@@ -1,0 +1,141 @@
+//@exit 42
+// ffi_002_dir_listing_count — stress std.fs directory creation, nested
+// listing, and stat aggregation; std.os cwd; std.time fixed-instant
+// calendar arithmetic. Deterministic and self-checking: expected entry
+// counts and byte totals are computed algebraically (triangular numbers,
+// "files + one subdir") and cross-checked against a fresh re-listing /
+// re-stat of the filesystem, rather than hard-coded magic totals.
+//
+// Features: std.fs (mkdir/listDir/stat/isFile/isDir/exists/remove/writeText),
+// std.os (cwd), std.time (fixed Instant/diffDays/ISO-8601 round trip),
+// variant matching (Result/Status), foreach ranges, structural invariants.
+
+from std.fs.fs import fs
+from std.os import os
+from std.common import Result, Status
+from dirlib import triangular, seedFiles, listCount, sumFileSizes, cleanupSeeded, retentionWindowHolds
+
+let const BASE: string = "./ffi002_scratch"
+let const NESTED: string = "./ffi002_scratch/nested"
+let const TOP_PREFIX: string = "f"
+let const NESTED_PREFIX: string = "g"
+let const TOP_COUNT: uint = 5u
+let const NESTED_COUNT: uint = 3u
+
+fn main() -> int {
+    // Refuse to run against leftovers from a previous crashed run: that
+    // would make every count below depend on unknown prior state.
+    if fs.exists(BASE) {
+        return 1
+    }
+
+    match fs.mkdir(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 2 }
+    }
+    match fs.mkdir(NESTED) {
+        Status.Done() { }
+        Status.Failed(_) { return 3 }
+    }
+
+    if !fs.isDir(BASE) || !fs.isDir(NESTED) {
+        return 4
+    }
+    if fs.isFile(BASE) || fs.isFile(NESTED) {
+        return 5
+    }
+
+    let topTotal: uint = 0u
+    match seedFiles(BASE, TOP_PREFIX, TOP_COUNT) {
+        Result.Ok(v) { topTotal = v }
+        Result.Err(_) { return 6 }
+    }
+    if topTotal != triangular(TOP_COUNT) {
+        return 7
+    }
+
+    let nestedTotal: uint = 0u
+    match seedFiles(NESTED, NESTED_PREFIX, NESTED_COUNT) {
+        Result.Ok(v) { nestedTotal = v }
+        Result.Err(_) { return 8 }
+    }
+    if nestedTotal != triangular(NESTED_COUNT) {
+        return 9
+    }
+
+    // Structural invariant: the top-level listing holds exactly the seeded
+    // files plus the one "nested" subdirectory.
+    let topCount: uint = 0u
+    match listCount(BASE) {
+        Result.Ok(n) { topCount = n }
+        Result.Err(_) { return 10 }
+    }
+    if topCount != TOP_COUNT + 1u {
+        return 11
+    }
+
+    let nestedCount: uint = 0u
+    match listCount(NESTED) {
+        Result.Ok(n) { nestedCount = n }
+        Result.Err(_) { return 12 }
+    }
+    if nestedCount != NESTED_COUNT {
+        return 13
+    }
+
+    // Re-derive the byte totals independently, by re-listing and re-stat'ing
+    // from disk, rather than trusting seedFiles' own return value.
+    let statTop: uint = 0u
+    match sumFileSizes(BASE) {
+        Result.Ok(v) { statTop = v }
+        Result.Err(_) { return 14 }
+    }
+    if statTop != topTotal {
+        return 15
+    }
+
+    let statNested: uint = 0u
+    match sumFileSizes(NESTED) {
+        Result.Ok(v) { statNested = v }
+        Result.Err(_) { return 16 }
+    }
+    if statNested != nestedTotal {
+        return 17
+    }
+
+    // Whole equals the sum of its parts.
+    if statTop + statNested != topTotal + nestedTotal {
+        return 18
+    }
+
+    // std.os: cwd is non-empty while the program runs (the relative
+    // "./..." paths above resolve against it).
+    if os.cwd().length() == 0u {
+        return 19
+    }
+
+    // std.time: fixed-instant retention-window arithmetic, sized off the
+    // total entry count actually seeded (an algebraic tie-in, not a magic
+    // constant).
+    let totalEntries = TOP_COUNT + NESTED_COUNT
+    if !retentionWindowHolds(totalEntries) {
+        return 20
+    }
+
+    // Clean up nested first (so BASE is empty when we remove it), then
+    // verify no trace remains — re-running this program must be idempotent.
+    match cleanupSeeded(NESTED, NESTED_PREFIX, NESTED_COUNT) {
+        Status.Done() { }
+        Status.Failed(_) { return 21 }
+    }
+    match cleanupSeeded(BASE, TOP_PREFIX, TOP_COUNT) {
+        Status.Done() { }
+        Status.Failed(_) { return 22 }
+    }
+
+    if fs.exists(BASE) || fs.exists(NESTED) {
+        return 23
+    }
+
+    return 42
+}

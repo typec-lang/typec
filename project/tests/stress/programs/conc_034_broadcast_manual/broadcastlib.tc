@@ -1,0 +1,100 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One message the broadcaster fans out: a round number plus the payload
+// for that round -- identical for every subscriber still active.
+type Msg = struct {
+    seq: uint,
+    payload: uint
+}
+
+// What a subscriber both returns (read via await) and independently
+// republishes on a shared ack channel (read via select fan-in) -- two
+// routes to the same numbers, cross-checked at the call site.
+type Report = struct {
+    id: uint,
+    count: uint,
+    checksum: uint,
+    seqOk: bool
+}
+
+// What the broadcaster itself returns.
+type BroadcastReport = struct {
+    totalSent: uint,
+    sendFailures: uint
+}
+
+// Deterministic per-round payload (Knuth multiplicative hash, xor-shift
+// fold, masked into a small strictly-positive range). No randomness, no
+// wall-clock -- every payload is >= 1 so checksums are strictly increasing
+// in count.
+fn mixVal(x: uint) -> uint {
+    let h: uint = x * 2654435761u
+    let m: uint = h ^ (h >> 13u)
+    return (m & 0xFFu) + 1u
+}
+
+// Purely sequential ground truth: sum mixVal over [0, count).
+fn foldChecksum(count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + mixVal(i)
+    }
+    return acc
+}
+
+// Manual subscription policy the broadcaster consults every round:
+// subscriber 1 unsubscribes after `cutoff` rounds, everyone else stays
+// subscribed the whole run. Type-C has no built-in pub/sub channel, so the
+// broadcaster owns and consults this bookkeeping itself.
+fn isActive(subId: uint, round: uint, cutoff: uint) -> bool = subId != 1u || round < cutoff
+
+// The broadcaster: for each round, manually walks the subscriber sender
+// list and replicates the SAME payload to every still-active one. This is
+// the "manual" in broadcast_manual -- there is no multicast primitive, so
+// fan-out is just an explicit nested loop over a sender list.
+fn broadcast(numRounds: uint, cutoff: uint, txs: sender<Msg>[]) -> BroadcastReport {
+    let totalSent: uint = 0u
+    let sendFailures: uint = 0u
+    foreach round: uint in 0u, numRounds {
+        let payload: uint = mixVal(round)
+        foreach subId: uint in 0u, txs.length {
+            if isActive(subId, round, cutoff) {
+                let st: ChannelStatus = txs[subId].send({seq: round, payload: payload})
+                if st != ChannelStatus.Ok {
+                    sendFailures = sendFailures + 1u
+                } else {
+                    totalSent = totalSent + 1u
+                }
+            }
+        }
+    }
+    return {totalSent: totalSent, sendFailures: sendFailures}
+}
+
+// One subscriber: receives exactly `expectedCount` broadcast messages (its
+// own, manually agreed subscription length), verifies each arrives with
+// the sequential round number it should carry, folds the payloads into a
+// checksum, then reports the same numbers two independent ways -- as its
+// return value and republished on `ackTx` -- so the two routes can be
+// cross-checked by the caller.
+fn subscribe(subId: uint, expectedCount: uint, rx: receiver<Msg>, ackTx: sender<Report>) -> Report {
+    let checksum: uint = 0u
+    let received: uint = 0u
+    let seqOk: bool = true
+    foreach k: uint in 0u, expectedCount {
+        let (m, status) = rx.recv()
+        if status != ChannelStatus.Ok {
+            seqOk = false
+        } else {
+            if m.seq != k { seqOk = false }
+            checksum = checksum + m.payload
+            received = received + 1u
+        }
+    }
+    let report: Report = {id: subId, count: received, checksum: checksum, seqOk: seqOk}
+    let ackStatus: ChannelStatus = ackTx.send(report)
+    if ackStatus != ChannelStatus.Ok {
+        return {id: subId, count: received, checksum: checksum + 1000000000u, seqOk: false}
+    }
+    return report
+}

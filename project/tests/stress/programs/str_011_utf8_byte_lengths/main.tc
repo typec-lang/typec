@@ -1,0 +1,94 @@
+//@exit 42
+// Theme: utf8_byte_lengths — an independent, from-scratch UTF-8 byte-length
+// calculator (built from code points via charCodeAt) is cross-checked
+// against the string builtins' bytesLength(), over a mix of pure-ASCII,
+// 2-byte, 3-byte and 4-byte-codepoint strings plus mixed-width strings.
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+from utf8lib import UtfStats, analyze, classifyBucket, encodeReport, decodeReport, rebuildViaCharAt, joinWithDelim, stringArraysEqual, firstTokenMatches, computeUtf8Bytes
+
+fn main() -> int {
+    // A spread of UTF-8 byte widths: 1-byte ASCII, a 1/2-byte mix (café),
+    // pure 2-byte (Cyrillic), pure 3-byte (CJK), pure 4-byte (emoji, via
+    // \u{} escapes), and another 1/3-byte mix.
+    let words: string[] = [
+        "Hello",
+        "café",
+        "Привет",
+        "日本語",
+        "\u{1F389}\u{1F600}",
+        "Hi世界!",
+        "world"
+    ]
+
+    // 1. Core invariant: a byte-length computed purely from code points
+    //    (utf8Width summed over charCodeAt) must equal the builtin
+    //    bytesLength(), for every word regardless of script.
+    foreach word in words {
+        let stats: UtfStats = analyze(word)
+        if stats.actualBytes != stats.computedBytes { return 1 }
+    }
+
+    // 2. Report round trip: encodeReport (cat) then decodeReport
+    //    (split + toInt) must recover the exact byte and codepoint counts.
+    foreach word in words {
+        let stats: UtfStats = analyze(word)
+        let report = encodeReport("w", stats)
+        let (label, bytes, codepoints) = decodeReport(report)
+        if label != "w" { return 2 }
+        if bytes != stats.actualBytes { return 2 }
+        if codepoints != stats.codepoints { return 2 }
+    }
+
+    // 3. charAt round trip: rebuilding a string one codepoint at a time via
+    //    at() + cat() must reproduce it exactly, including multi-byte runs.
+    foreach word in words {
+        if rebuildViaCharAt(word) != word { return 3 }
+    }
+
+    // 4. Bucket monotonicity: four pure single-width anchors (1/2/3/4 bytes
+    //    per codepoint) must have strictly increasing average byte width
+    //    and must fall into four pairwise-distinct buckets. No byte counts
+    //    are hardcoded here — everything is derived from analyze().
+    let asciiStats: UtfStats = analyze("Hello")
+    let narrowStats: UtfStats = analyze("Привет")
+    let wideStats: UtfStats = analyze("日本語")
+    let superwideStats: UtfStats = analyze("\u{1F389}\u{1F600}")
+
+    let asciiAvg: uint = asciiStats.computedBytes / asciiStats.codepoints
+    let narrowAvg: uint = narrowStats.computedBytes / narrowStats.codepoints
+    let wideAvg: uint = wideStats.computedBytes / wideStats.codepoints
+    let superwideAvg: uint = superwideStats.computedBytes / superwideStats.codepoints
+
+    if asciiAvg >= narrowAvg { return 4 }
+    if narrowAvg >= wideAvg { return 4 }
+    if wideAvg >= superwideAvg { return 4 }
+
+    let bAscii = classifyBucket(asciiStats)
+    let bNarrow = classifyBucket(narrowStats)
+    let bWide = classifyBucket(wideStats)
+    let bSuperwide = classifyBucket(superwideStats)
+    if bAscii == bNarrow { return 4 }
+    if bAscii == bWide { return 4 }
+    if bAscii == bSuperwide { return 4 }
+    if bNarrow == bWide { return 4 }
+    if bNarrow == bSuperwide { return 4 }
+    if bWide == bSuperwide { return 4 }
+
+    // 5. Hand-rolled join (cat) then builtin split must reproduce the
+    //    original string array exactly, across every script mixed together.
+    let joined = joinWithDelim(words, "|")
+    let parts = joined.split("|")
+    if !stringArraysEqual(parts, words) { return 5 }
+
+    // 6. indexOf + substring: the prefix bounded by the first delimiter in
+    //    the joined string must equal the first word — indices from
+    //    indexOf() and substring() must agree on codepoint units even
+    //    though earlier words contain multi-byte characters.
+    if !firstTokenMatches(joined, "|", words[0u]) { return 6 }
+
+    // 7. Extend check 1's invariant to the full joined string (longer,
+    //    with ASCII delimiters spliced between multi-byte runs).
+    if computeUtf8Bytes(joined) != joined.bytesLength() { return 7 }
+
+    return 42
+}

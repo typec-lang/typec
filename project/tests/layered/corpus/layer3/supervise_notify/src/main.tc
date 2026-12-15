@@ -1,0 +1,70 @@
+from std.concurrent.primitives import ChannelStatus
+from std.supervisor import RestartStrategy, RestartPolicy, ChildSpec, Supervisor
+
+// std.supervisor over the notify primitive. Two scenarios: a Permanent child
+// that crashes every run is restarted until the intensity budget stops the
+// supervisor (proving notify-driven restart), and a OneForAll set of clean
+// workers is torn down by shutdown's reverse-order kill (proving the control
+// path). Exit 0 iff both hold; the drain count is range-checked so the exact
+// budget arithmetic is not pinned.
+
+let const report: channel<uint> = channel<uint>(32u)
+
+fn crasher() -> void {
+    let s = report.send(1u)
+    let z: uint = 0u
+    let boom: uint = 7u / z
+}
+fn startCrasher() -> process<void> {
+    return spawn crasher()
+}
+
+fn steady() -> void {
+    foreach i: uint in 0, 1000, 1 {
+        process.yield()
+    }
+}
+fn startSteady() -> process<void> {
+    return spawn steady()
+}
+
+fn restartScenario() -> uint {
+    let sup = new Supervisor(RestartStrategy.OneForOne, 2u, 5u)
+    let spec: ChildSpec = {name: "c", start: startCrasher, policy: RestartPolicy.Permanent}
+    sup.addChild(spec)
+    let loop = sup.start()
+    let (r, s) = loop.await()
+
+    let runs: uint = 0u
+    let more: bool = true
+    while more {
+        let (v, st) = report.tryRecv()
+        if st == ChannelStatus.Ok { runs = runs + 1u } else { more = false }
+    }
+    if runs < 2u { return 10u }
+    if runs > 12u { return 11u }
+    return 0u
+}
+
+fn shutdownScenario() -> uint {
+    let sup = new Supervisor(RestartStrategy.OneForAll, 3u, 5u)
+    let spec: ChildSpec = {name: "s", start: startSteady, policy: RestartPolicy.Temporary}
+    sup.addChild(spec)
+    sup.addChild(spec)
+    sup.addChild(spec)
+    let loop = sup.start()
+    foreach i: uint in 0, 20, 1 {
+        process.yield()
+    }
+    sup.shutdown()
+    let (r, s) = loop.await()
+    return 0u
+}
+
+fn main() -> uint {
+    let a = restartScenario()
+    if a != 0u { return a }
+    let b = shutdownScenario()
+    if b != 0u { return b }
+    return 0u
+}

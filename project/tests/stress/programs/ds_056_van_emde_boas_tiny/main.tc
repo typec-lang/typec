@@ -1,0 +1,189 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Theme: a "tiny" (single-level-of-recursion) van Emde Boas tree over the
+// integer universe [0, 64) — clusterSize=8, numClusters=8. Drives a
+// TinyVEB through a scripted insert/remove sequence cross-checked against
+// an independently mirrored bool[64] "expected" reference built up with
+// the exact same edits (Phase 1). Then verifies structural invariants:
+// membership agrees pointwise (Phase 2), size() matches the mirror's true
+// count (Phase 3), minimum()/maximum() match brute-force scans of the
+// mirror (Phase 4), and a full minimum()+successor() chain walk visits
+// exactly the mirror's true positions, strictly increasing, with a
+// matching sum (Phase 5). Phase 6 exercises nullable-return edges on both
+// the max element and a genuinely empty tree. Phase 7 re-runs invariants
+// through the VEB interface instead of the concrete class. Phase 8 builds
+// two independent trees and cross-checks countCommon() against a
+// brute-force intersection. Phase 9 drains the tree element-by-element via
+// repeated minimum()-then-remove() until empty and checks the terminal
+// nullable state.
+from veb import VEB, TinyVEB, countCommon
+
+fn main() -> int {
+    let clusterSize: uint = 8u
+    let numClusters: uint = 8u
+    let universe: uint = clusterSize * numClusters
+
+    let set = new TinyVEB(clusterSize, numClusters)
+    let expected: bool[] = new bool[](universe, false)
+    foreach v: uint in 0u, universe {
+        expected[v] = false
+    }
+
+    // ---- Phase 1: scripted insert/remove sequence ----
+    if set.insert(5u) != true { return 1 }
+    expected[5u] = true
+    if set.insert(12u) != true { return 1 }
+    expected[12u] = true
+    if set.insert(12u) != false { return 1 }   // duplicate: no-op
+    if set.insert(70u) != false { return 1 }   // out of range (universe 64)
+    if set.insert(0u) != true { return 1 }
+    expected[0u] = true
+    if set.insert(63u) != true { return 1 }
+    expected[63u] = true
+    if set.insert(31u) != true { return 1 }
+    expected[31u] = true
+    if set.insert(32u) != true { return 1 }
+    expected[32u] = true
+
+    if set.remove(12u) != true { return 2 }
+    expected[12u] = false
+    if set.remove(100u) != false { return 2 }  // out of range
+    if set.remove(12u) != false { return 2 }   // already gone
+
+    if set.insert(12u) != true { return 1 }    // re-insert after removal
+    expected[12u] = true
+    if set.remove(0u) != true { return 2 }
+    expected[0u] = false
+    if set.insert(45u) != true { return 1 }
+    expected[45u] = true
+    if set.insert(46u) != true { return 1 }
+    expected[46u] = true
+    if set.insert(47u) != true { return 1 }
+    expected[47u] = true
+
+    // Final live set: {5, 12, 31, 32, 45, 46, 47, 63} spread across five
+    // distinct clusters (0,1,3,4,5,7) so the summary bitset actually earns
+    // its keep during the successor walk below.
+
+    // ---- Phase 2: pointwise membership agrees with the mirror ----
+    foreach v: uint in 0u, universe {
+        if set.member(v) != expected[v] {
+            return 3
+        }
+    }
+    if set.member(64u) != false { return 3 }    // exactly at universe bound
+    if set.member(1000u) != false { return 3 }  // far out of range
+
+    // ---- Phase 3: size() equals the mirror's true count ----
+    let expectedCount: uint = 0u
+    let expectedSum: uint = 0u
+    foreach v: uint in 0u, universe {
+        if expected[v] {
+            expectedCount = expectedCount + 1u
+            expectedSum = expectedSum + v
+        }
+    }
+    if set.size() != expectedCount { return 4 }
+
+    // ---- Phase 4: minimum()/maximum() match brute-force scans ----
+    let bruteMinVal: uint = 0u
+    let bruteMaxVal: uint = 0u
+    let foundAny: bool = false
+    foreach v: uint in 0u, universe {
+        if expected[v] {
+            if !foundAny {
+                bruteMinVal = v
+                foundAny = true
+            }
+            bruteMaxVal = v
+        }
+    }
+    if !foundAny { return 5 }
+    let mn = set.minimum()
+    let mx = set.maximum()
+    if mn == null || mx == null { return 5 }
+    if mn! != bruteMinVal { return 5 }
+    if mx! != bruteMaxVal { return 5 }
+
+    // ---- Phase 5: full successor chain walk ----
+    let chain: uint[] = []
+    let cur = set.minimum()
+    while cur != null {
+        let v = cur!
+        chain.push(v)
+        cur = set.successor(v)
+    }
+    if chain.length != expectedCount { return 6 }
+    let chainSum: uint = 0u
+    let prevSeen: uint = 0u
+    let havePrev: bool = false
+    foreach i: uint in 0u, chain.length {
+        let v = chain[i]
+        if !expected[v] { return 6 }
+        if havePrev && v <= prevSeen { return 6 }   // must be strictly increasing
+        prevSeen = v
+        havePrev = true
+        chainSum = chainSum + v
+    }
+    if chainSum != expectedSum { return 6 }
+
+    // ---- Phase 6: nullable-return edges ----
+    if set.successor(63u) != null { return 7 }      // 63 is the max element
+    if set.successor(universe - 1u) != null { return 7 }
+    if set.successor(1000u) != null { return 7 }    // out-of-range query
+
+    let emptyTree = new TinyVEB(clusterSize, numClusters)
+    if emptyTree.minimum() != null { return 7 }
+    if emptyTree.maximum() != null { return 7 }
+    if emptyTree.successor(0u) != null { return 7 }
+    if emptyTree.size() != 0u { return 7 }
+
+    // ---- Phase 7: same invariants through the VEB interface ----
+    let iface: VEB = set
+    if iface.size() != expectedCount { return 8 }
+    if iface.member(5u) != true { return 8 }
+    if iface.member(6u) != false { return 8 }
+    let ifaceMin = iface.minimum()
+    if ifaceMin == null || ifaceMin! != bruteMinVal { return 8 }
+    let ifaceMax = iface.maximum()
+    if ifaceMax == null || ifaceMax! != bruteMaxVal { return 8 }
+    if iface.insert(70u) != false { return 8 }   // still out of range via interface
+
+    // ---- Phase 8: two trees, real intersection algorithm ----
+    let a = new TinyVEB(clusterSize, numClusters)
+    let b = new TinyVEB(clusterSize, numClusters)
+    let membersA: uint[] = [1u, 5u, 9u, 20u, 40u, 63u]
+    let membersB: uint[] = [5u, 9u, 15u, 20u, 33u]
+    foreach v in membersA { a.insert(v) }
+    foreach v in membersB { b.insert(v) }
+
+    let common = countCommon(a, b)
+    let bruteForce: uint = 0u
+    foreach v in membersA {
+        if b.member(v) { bruteForce = bruteForce + 1u }
+    }
+    if common != bruteForce { return 9 }
+    if countCommon(b, a) != bruteForce { return 9 }  // intersection is symmetric
+
+    // ---- Phase 9: drain `set` to empty via minimum()+remove(), checking
+    //      that the mirror and the tree reach the empty state together ----
+    let drainedCount: uint = 0u
+    let drainCur = set.minimum()
+    while drainCur != null {
+        let v = drainCur!
+        if !set.remove(v) { return 10 }
+        expected[v] = false
+        drainedCount = drainedCount + 1u
+        drainCur = set.minimum()
+    }
+    if drainedCount != expectedCount { return 10 }
+    if set.size() != 0u { return 10 }
+    if set.minimum() != null { return 10 }
+    if set.maximum() != null { return 10 }
+    foreach v: uint in 0u, universe {
+        if set.member(v) { return 10 }
+    }
+
+    return 42
+}

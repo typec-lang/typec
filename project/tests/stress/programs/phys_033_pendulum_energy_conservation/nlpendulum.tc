@@ -1,0 +1,175 @@
+// nlpendulum.tc — nonlinear (large-angle) undamped pendulum library
+// Features: structural structs of floats, struct-returning fns, simulation loops
+//
+// theta'' = -(g/L) * sin(theta)   -- exact equation of motion, no small-angle
+// linearization. The Hamiltonian H(theta, omega) = KE(omega) + PE(theta) is
+// separable, so semi-implicit ("symplectic") Euler
+//     omega_{n+1} = omega_n - (g/L) sin(theta_n) dt
+//     theta_{n+1} = theta_n + omega_{n+1} dt
+// exactly conserves a nearby *shadow* Hamiltonian, which keeps the true
+// mechanical energy oscillating in a bounded band instead of drifting away.
+// Fully-explicit ("naive") Euler
+//     theta_{n+1} = theta_n + omega_n dt
+//     omega_{n+1} = omega_n - (g/L) sin(theta_n) dt
+// uses the same physics but is not symplectic, and its energy grows without
+// bound over time. That contrast is the whole point of this file.
+
+let const PI: f64 = 3.141592653589793
+
+type PendulumParams = struct {
+    g: f64,
+    armLen: f64,
+    mass: f64
+}
+
+type PendulumState = struct {
+    theta: f64,
+    omega: f64,
+    t: f64
+}
+
+type EnergyBreakdown = struct {
+    ke: f64,
+    pe: f64,
+    total: f64
+}
+
+type Trig = struct {
+    s: f64,
+    c: f64
+}
+
+type SimResult = struct {
+    last: PendulumState,
+    e0: f64,
+    maxDrift: f64,
+    maxTheta: f64,
+    maxAbsOmega: f64
+}
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => -x else x
+
+// Newton-Raphson square root (no std math dependency).
+fn sqrtNewton(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let r = if x > 1.0 => x else 1.0
+    foreach i in 0, 200 {
+        let next = 0.5 * (r + x / r)
+        if fabs(next - r) <= 1e-15 * r {
+            r = next
+            break
+        }
+        r = next
+    }
+    return r
+}
+
+// sin+cos in one pass: halve the argument until small, run a Taylor series,
+// then rebuild with the double-angle identities.
+fn sinCos(x: f64) -> Trig {
+    let neg = x < 0.0
+    let y = fabs(x)
+    let halvings = 0
+    while y > 0.1 {
+        y = y / 2.0
+        halvings = halvings + 1
+    }
+    let y2 = y * y
+    let c = 1.0
+    let ct = 1.0
+    let s = y
+    let st = y
+    foreach k in 1, 10 {
+        let kf = k as f64
+        ct = -ct * y2 / ((2.0 * kf - 1.0) * (2.0 * kf))
+        c = c + ct
+        st = -st * y2 / ((2.0 * kf) * (2.0 * kf + 1.0))
+        s = s + st
+    }
+    foreach j in 0, halvings {
+        let s2 = 2.0 * s * c
+        let c2 = c * c - s * s
+        s = s2
+        c = c2
+    }
+    if neg { s = -s }
+    return {s: s, c: c}
+}
+
+// Mechanical energy split into kinetic and potential parts. PE reference is
+// the pivot-level lowest point (theta = 0): PE = m g L (1 - cos theta).
+fn energyOf(st: PendulumState, p: PendulumParams) -> EnergyBreakdown {
+    let tr = sinCos(st.theta)
+    let ke = 0.5 * p.mass * p.armLen * p.armLen * st.omega * st.omega
+    let pe = p.mass * p.g * p.armLen * (1.0 - tr.c)
+    return {ke: ke, pe: pe, total: ke + pe}
+}
+
+// The speed at the bottom of the swing (theta = 0) implied purely by energy
+// conservation, for a pendulum released from rest at amplitude theta0.
+fn bottomSpeedFromEnergy(p: PendulumParams, theta0: f64) -> f64 {
+    let tr = sinCos(theta0)
+    return sqrtNewton(2.0 * p.g / p.armLen * (1.0 - tr.c))
+}
+
+// One semi-implicit ("symplectic") Euler step.
+fn symplecticStep(st: PendulumState, p: PendulumParams, dt: f64) -> PendulumState {
+    let tr = sinCos(st.theta)
+    let omegaNew = st.omega - (p.g / p.armLen) * tr.s * dt
+    let thetaNew = st.theta + omegaNew * dt
+    return {theta: thetaNew, omega: omegaNew, t: st.t + dt}
+}
+
+// One fully-explicit ("naive") Euler step -- same physics, but the theta
+// update uses the OLD omega instead of the just-updated one.
+fn naiveEulerStep(st: PendulumState, p: PendulumParams, dt: f64) -> PendulumState {
+    let tr = sinCos(st.theta)
+    let alpha = -(p.g / p.armLen) * tr.s
+    let thetaNew = st.theta + st.omega * dt
+    let omegaNew = st.omega + alpha * dt
+    return {theta: thetaNew, omega: omegaNew, t: st.t + dt}
+}
+
+fn initialState(theta0: f64) -> PendulumState = {theta: theta0, omega: 0.0, t: 0.0}
+
+// Release from rest at theta0 and integrate `steps` symplectic-Euler steps
+// of size dt, tracking the worst energy drift, peak amplitude and peak
+// angular speed observed along the way.
+fn simulateSymplectic(p: PendulumParams, theta0: f64, dt: f64, steps: uint) -> SimResult {
+    let st = initialState(theta0)
+    let e0 = energyOf(st, p).total
+    let maxDrift = 0.0
+    let maxTheta = fabs(st.theta)
+    let maxAbsOmega = fabs(st.omega)
+    foreach i: uint in 0u, steps, 1u {
+        st = symplecticStep(st, p, dt)
+        let e = energyOf(st, p).total
+        let drift = fabs(e - e0)
+        if drift > maxDrift { maxDrift = drift }
+        let at = fabs(st.theta)
+        if at > maxTheta { maxTheta = at }
+        let aw = fabs(st.omega)
+        if aw > maxAbsOmega { maxAbsOmega = aw }
+    }
+    return {last: st, e0: e0, maxDrift: maxDrift, maxTheta: maxTheta, maxAbsOmega: maxAbsOmega}
+}
+
+// Same bookkeeping, but stepped with fully-explicit ("naive") Euler.
+fn simulateNaiveEuler(p: PendulumParams, theta0: f64, dt: f64, steps: uint) -> SimResult {
+    let st = initialState(theta0)
+    let e0 = energyOf(st, p).total
+    let maxDrift = 0.0
+    let maxTheta = fabs(st.theta)
+    let maxAbsOmega = fabs(st.omega)
+    foreach i: uint in 0u, steps, 1u {
+        st = naiveEulerStep(st, p, dt)
+        let e = energyOf(st, p).total
+        let drift = fabs(e - e0)
+        if drift > maxDrift { maxDrift = drift }
+        let at = fabs(st.theta)
+        if at > maxTheta { maxTheta = at }
+        let aw = fabs(st.omega)
+        if aw > maxAbsOmega { maxAbsOmega = aw }
+    }
+    return {last: st, e0: e0, maxDrift: maxDrift, maxTheta: maxTheta, maxAbsOmega: maxAbsOmega}
+}

@@ -1,0 +1,73 @@
+// mmlib.tc -- deterministic array generation, serial min/max oracles,
+// and two independently-partitioned parallel min/max workers.
+
+type ChunkReport = struct {
+    id: uint,
+    minV: int,
+    maxV: int
+}
+
+// Deterministic pseudo-random-looking generator -- a pure function of n,
+// no external randomness, so results are reproducible across runs.
+fn genArray(n: uint) -> int[] {
+    let arr: int[] = []
+    foreach i: uint in 0u, n {
+        let base: int = ((i * 37u) % 101u) as int
+        let signedBase: int = if i % 3u == 0u => -base else base
+        arr.push(signedBase - 50)
+    }
+    return arr
+}
+
+fn serialMinMax(arr: int[]) -> (int, int) {
+    let mn: int = arr[0u]
+    let mx: int = arr[0u]
+    foreach v in arr {
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+    }
+    return (mn, mx)
+}
+
+fn chunkMinMax(arr: int[], lo: uint, hi: uint) -> (int, int) {
+    let mn: int = arr[lo]
+    let mx: int = arr[lo]
+    foreach i: uint in lo, hi {
+        if arr[i] < mn { mn = arr[i] }
+        if arr[i] > mx { mx = arr[i] }
+    }
+    return (mn, mx)
+}
+
+// Contiguous-range worker: computes min/max over arr[lo, hi), reports the
+// full pair over `ch`, and separately returns just the min via await --
+// two independent evidence paths for the same computation.
+fn rangeWorker(arr: int[], lo: uint, hi: uint, id: uint, ch: channel<ChunkReport>) -> int {
+    let (mn, mx) = chunkMinMax(arr, lo, hi)
+    ch.send({id: id, minV: mn, maxV: mx})
+    return mn
+}
+
+// Residue-class worker: computes min/max over indices congruent to `w`
+// mod `mod` -- a totally different partitioning of the same array, so
+// agreement with the range-partition result is a strong cross-check.
+fn residueWorker(arr: int[], w: uint, mod: uint, id: uint, ch: channel<ChunkReport>) -> int {
+    let n: uint = arr.length
+    let mn: int = 0
+    let mx: int = 0
+    let started: bool = false
+    foreach i: uint in 0u, n {
+        if i % mod == w {
+            if !started {
+                mn = arr[i]
+                mx = arr[i]
+                started = true
+            } else {
+                if arr[i] < mn { mn = arr[i] }
+                if arr[i] > mx { mx = arr[i] }
+            }
+        }
+    }
+    ch.send({id: id, minV: mn, maxV: mx})
+    return mn
+}

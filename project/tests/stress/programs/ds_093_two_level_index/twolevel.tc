@@ -1,0 +1,187 @@
+// twolevel.tc — a two-level (sparse-over-dense) index: keys are bulk-loaded,
+// already sorted, into fixed-capacity dense Blocks; a sparse first-level
+// array holds each block's max key. Point lookups and range sums binary-
+// search the sparse level to find/skip whole blocks before ever touching a
+// block's dense contents — the classic ISAM-style two-level index.
+
+type KeyValueIndex = interface {
+    mut fn get(key: int) -> int?
+    mut fn update(key: int, value: int) -> bool
+    mut fn size() -> uint
+}
+
+// One dense, sorted leaf of the index.
+type Block = class {
+    let keys: int[]
+    let values: int[]
+    let capacity: uint
+    let count: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.keys = new int[](capacity, 0)
+        this.values = new int[](capacity, 0)
+        this.count = 0u
+    }
+
+    // Appends in increasing-key order (bulk load). False if already full.
+    mut fn tryAppend(key: int, value: int) -> bool {
+        if this.count >= this.capacity { return false }
+        this.keys[this.count] = key
+        this.values[this.count] = value
+        this.count = this.count + 1u
+        return true
+    }
+
+    // Binary search over this block's dense, sorted keys.
+    mut fn get(key: int) -> int? {
+        if this.count == 0u { return null }
+        let lo = 0u
+        let hi = this.count - 1u
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2u
+            let midKey = this.keys[mid]
+            if midKey == key { return this.values[mid] }
+            if midKey < key {
+                lo = mid + 1u
+            } else {
+                if mid == 0u { return null }
+                hi = mid - 1u
+            }
+        }
+        return null
+    }
+
+    mut fn update(key: int, value: int) -> bool {
+        if this.count == 0u { return false }
+        let lo = 0u
+        let hi = this.count - 1u
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2u
+            let midKey = this.keys[mid]
+            if midKey == key {
+                this.values[mid] = value
+                return true
+            }
+            if midKey < key {
+                lo = mid + 1u
+            } else {
+                if mid == 0u { return false }
+                hi = mid - 1u
+            }
+        }
+        return false
+    }
+
+    fn maxKey() -> int = this.keys[this.count - 1u]
+    fn minKey() -> int = this.keys[0u]
+
+    // Linear scan restricted to THIS block's entries — safe once the
+    // sparse level has already narrowed the search to a candidate block.
+    mut fn sumRange(lo: int, hi: int) -> int {
+        let total = 0
+        let i = 0u
+        while i < this.count {
+            let k = this.keys[i]
+            if k >= lo && k <= hi {
+                total = total + this.values[i]
+            }
+            i = i + 1u
+        }
+        return total
+    }
+}
+
+// The two-level index proper: a sparse first level (`blockMax`) over a
+// dense second level (`blocks`), built once from sorted parallel arrays.
+type TwoLevelIndex = class KeyValueIndex {
+    let blocks: Block[]
+    let blockMax: int[]
+    let numBlocks: uint
+    let blockCapacity: uint
+    let totalCount: uint
+    let blocksScanned: uint
+
+    mut fn init(sortedKeys: int[], vals: int[], blockCapacity: uint) {
+        let n = sortedKeys.length
+        let cap = if blockCapacity == 0u => 1u else blockCapacity
+        this.blockCapacity = cap
+        this.numBlocks = (n + cap - 1u) / cap
+        this.blocks = new Block[](this.numBlocks, new Block(0u))
+        this.blockMax = new int[](this.numBlocks, 0)
+        this.totalCount = 0u
+        this.blocksScanned = 0u
+
+        let b = 0u
+        while b < this.numBlocks {
+            let blk = new Block(cap)
+            let start = b * cap
+            let end = if start + cap < n => start + cap else n
+            let i = start
+            while i < end {
+                blk.tryAppend(sortedKeys[i], vals[i])
+                i = i + 1u
+            }
+            this.blocks[b] = blk
+            this.blockMax[b] = blk.maxKey()
+            this.totalCount = this.totalCount + (end - start)
+            b = b + 1u
+        }
+    }
+
+    // Sparse first-level binary search: leftmost block whose max key is
+    // >= target, or numBlocks if the target exceeds every block's max.
+    mut fn locateBlock(key: int) -> uint {
+        let lo = 0u
+        let hi = this.numBlocks
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u
+            if this.blockMax[mid] < key {
+                lo = mid + 1u
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    mut fn get(key: int) -> int? {
+        let idx = this.locateBlock(key)
+        if idx >= this.numBlocks { return null }
+        this.blocksScanned = this.blocksScanned + 1u
+        let blk = this.blocks[idx]
+        let found = blk.get(key)
+        return found
+    }
+
+    mut fn update(key: int, value: int) -> bool {
+        let idx = this.locateBlock(key)
+        if idx >= this.numBlocks { return false }
+        let blk = this.blocks[idx]
+        return blk.update(key, value)
+    }
+
+    fn size() -> uint = this.totalCount
+
+    fn blockCount() -> uint = this.numBlocks
+
+    fn scannedCount() -> uint = this.blocksScanned
+
+    // Range sum using the sparse level to skip non-overlapping blocks;
+    // returns (sum, blocksTouched) so callers can confirm real skipping.
+    mut fn sumRange(lo: int, hi: int) -> (int, uint) {
+        let total = 0
+        let touched = 0u
+        let b = 0u
+        while b < this.numBlocks {
+            let blkMin = this.blocks[b].minKey()
+            let blkMax = this.blockMax[b]
+            if blkMax >= lo && blkMin <= hi {
+                total = total + this.blocks[b].sumRange(lo, hi)
+                touched = touched + 1u
+            }
+            b = b + 1u
+        }
+        return (total, touched)
+    }
+}

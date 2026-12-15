@@ -1,0 +1,134 @@
+//@exit 42
+// phys_069_impulse_momentum — the impulse-momentum theorem (J = integral F dt
+// = dp) applied to constant and time-varying force integration, restitution-
+// based collision resolution, friction braking, and a bounded chain sweep.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+// Invariants: constant-force impulse equals the momentum change; a linear
+// force ramp's midpoint-rule impulse matches its closed form; momentum is
+// conserved through inelastic and elastic collisions; the restitution law
+// v_rel' == -e*v_rel holds; Newton's third law (equal & opposite impulses)
+// holds; friction-stop time matches m*v0/F; a free multi-body chain conserves
+// momentum, a walled one never gains kinetic energy; bodies stay confined.
+from impulse import Body, Pair, Stop, makeBody, momentum, kinetic, sumMomentum, sumKinetic, simulateConstantForce, simulateRampForce, collideImpulse, frictionStop, chainStep, absf
+
+fn main() -> int {
+    let tol = 1e-7
+
+    // check 1: constant-force impulse-momentum theorem: dp == F * T
+    let b0 = makeBody(2.0, 0.0, 1.0)
+    let dt = 0.001
+    let steps = 1000u
+    let force = 5.0
+    let b1 = simulateConstantForce(b0, force, dt, steps)
+    let dp = momentum(b1) - momentum(b0)
+    let jAnalytic = force * (dt * (steps as f64))
+    if absf(dp - jAnalytic) > tol { return 1 }
+
+    // check 2: ramped force F(t) = f0 + k*t — the midpoint-rule impulse
+    // matches the closed-form integral f0*T + 0.5*k*T^2 (exact for a linear
+    // force, so this holds to floating precision, not just approximately)
+    let r0 = makeBody(3.0, 0.0, 0.0 - 2.0)
+    let f0 = 1.0
+    let k = 4.0
+    let r1 = simulateRampForce(r0, f0, k, dt, steps)
+    let dpr = momentum(r1) - momentum(r0)
+    let tTotal = dt * (steps as f64)
+    let jRamp = f0 * tTotal + 0.5 * k * tTotal * tTotal
+    if absf(dpr - jRamp) > tol { return 2 }
+
+    // check 3/4: perfectly inelastic collision (e = 0) — the bodies stick
+    // together (equal final velocities) and momentum is conserved
+    let ia = makeBody(4.0, 0.0, 3.0)
+    let ib = makeBody(1.0, 1.0, 0.0 - 6.0)
+    let pInelasticBefore = momentum(ia) + momentum(ib)
+    let stuck = collideImpulse(ia, ib, 0.0)
+    let pInelasticAfter = momentum(stuck.a) + momentum(stuck.b)
+    if absf(pInelasticAfter - pInelasticBefore) > tol { return 3 }
+    if absf(stuck.a.v - stuck.b.v) > tol { return 4 }
+
+    // check 5/6: elastic collision (e = 1), unequal masses — momentum AND
+    // kinetic energy are both conserved
+    let ea = makeBody(2.0, 0.0, 4.0)
+    let eb = makeBody(5.0, 1.0, 0.0 - 1.0)
+    let keBefore = kinetic(ea) + kinetic(eb)
+    let elastic = collideImpulse(ea, eb, 1.0)
+    let keAfter = kinetic(elastic.a) + kinetic(elastic.b)
+    if absf(momentum(elastic.a) + momentum(elastic.b) - (momentum(ea) + momentum(eb))) > tol { return 5 }
+    if absf(keAfter - keBefore) > tol { return 6 }
+
+    // check 7: restitution law — relative velocity reverses and scales by e
+    let pa = makeBody(3.0, 0.0, 5.0)
+    let pb = makeBody(2.0, 1.0, 0.0 - 1.0)
+    let e = 0.6
+    let vrelBefore = pa.v - pb.v
+    let part = collideImpulse(pa, pb, e)
+    let vrelAfter = part.a.v - part.b.v
+    if absf(vrelAfter - (0.0 - e) * vrelBefore) > tol { return 7 }
+
+    // check 8: Newton's third law — the impulse delivered to a is equal and
+    // opposite to the impulse delivered to b
+    let jOnA = pa.m * (part.a.v - pa.v)
+    let jOnB = pb.m * (part.b.v - pb.v)
+    if absf(jOnA + jOnB) > tol { return 8 }
+
+    // check 9/10: friction braking — a constant retarding impulse each step
+    // erases the initial momentum in exactly the time the theorem predicts
+    // (t_stop = m*v0 / F, since F*t_stop must equal the initial momentum)
+    let mover = makeBody(6.0, 0.0, 12.0)
+    let friction = 3.0
+    let brakeStep = 0.01
+    let stop = frictionStop(mover, friction, brakeStep, 5000u)   // t_stop = m*v0/F = 24 s at dt = 0.01 -> 2400 steps; 1000 could never reach rest
+    if absf(stop.body.v) > tol { return 9 }
+    let tExpected = mover.m * mover.v / friction
+    let tActual = (stop.steps as f64) * brakeStep
+    if absf(tActual - tExpected) > brakeStep { return 10 }
+
+    // check 11/12: multi-body chain sweep across many partially-inelastic ball
+    // impacts — momentum on a free run, kinetic energy on a walled one
+    let size = 20.0
+    let restitution = 0.85
+    let chain: Body[] = [
+        makeBody(1.0, 2.0, 3.0),
+        makeBody(2.0, 6.0, 1.0),
+        makeBody(1.5, 11.0, 0.0 - 0.5),
+        makeBody(3.0, 16.0, 0.0 - 2.0)
+    ]
+    // Momentum is conserved by the COLLISION phase alone, so it is checked on a run
+    // that never touches a wall. It cannot be checked on the walled run: an elastic
+    // wall bounce reverses a body's velocity, and the wall is an external impulse, so
+    // total momentum legitimately changes sign there.
+    //
+    // The box is [0, size], so widening `size` alone is not enough — the LOWER wall
+    // stays at 0 and the leftward bodies still reach it. The same chain is therefore
+    // shifted +100 as well; relative positions are untouched, so the collisions play
+    // out identically, but over 3000 * 0.005 = 15 s no body (|v| <= 3) can travel the
+    // 100 needed to reach either wall.
+    let freeChain: Body[] = [
+        makeBody(1.0, 102.0, 3.0),
+        makeBody(2.0, 106.0, 1.0),
+        makeBody(1.5, 111.0, 0.0 - 0.5),
+        makeBody(3.0, 116.0, 0.0 - 2.0)
+    ]
+    let fp0 = sumMomentum(freeChain)
+    foreach i: uint in 0u, 3000u {
+        freeChain = chainStep(freeChain, 1.0e9, 0.005, restitution)
+    }
+    if absf(sumMomentum(freeChain) - fp0) > 1e-6 { return 11 }
+
+    // The walled run keeps the invariants that DO survive a bounce: an elastic wall
+    // returns exactly the kinetic energy it absorbed and the inelastic body-body
+    // collisions only remove energy, so the total never rises; and nothing escapes.
+    let ck0 = sumKinetic(chain)
+    foreach i: uint in 0u, 3000u {
+        chain = chainStep(chain, size, 0.005, restitution)
+    }
+    if sumKinetic(chain) > ck0 + 1e-6 { return 12 }
+
+    // check 13/14: bodies remain confined to the box
+    foreach i: uint in 0u, chain.length {
+        if chain[i].x < 0.0 - 1e-6 { return 13 }
+        if chain[i].x > size + 1e-6 { return 14 }
+    }
+
+    return 42
+}

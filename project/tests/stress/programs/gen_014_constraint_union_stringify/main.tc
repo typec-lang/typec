@@ -1,0 +1,169 @@
+//@exit 42
+// Features: union-constrained generic functions (stringifyFixed, sumSeries,
+// meanSeries, minSeries, maxSeries over T: f32 | f64) with BOTH explicit and
+// inferred type-argument instantiation, a union-constrained generic class
+// (Series<T: f32 | f64>) built both via `new Series<f64>(...)` directly and
+// via the generic factory `seriesFromArray`, per-type overload dispatch
+// (isNeg/absVal/addVal/ltVal/divByCount) reached only through the
+// union-constrained T, and a plain (unconstrained) generic helper (countIf)
+// exercised over two unrelated element types (f64 and string). Domain: a
+// lab-instrument report generator that logs f64 temperature readings and
+// f32 voltage readings and stringifies both into aligned fixed-point
+// reports — checks are algebraic/structural invariants (sums, extremes,
+// digit counts, round-trip containment) rather than magic constants.
+from series import Series, seriesFromArray, stringifyFixed, sumSeries, meanSeries, minSeries, maxSeries, digitCountOf, isNeg, countIf
+
+local fn reversedF64(arr: f64[]) -> f64[] {
+    let out: f64[] = []
+    let i: uint = arr.length
+    while i > 0u {
+        i = i - 1u
+        out.push(arr[i])
+    }
+    return out
+}
+
+// Independently-written truncated-magnitude helpers (own "as uint" path,
+// not calling into series.tc's internal scaledHundredths) — used as a
+// second oracle for the digit-count cross-check below.
+local fn wholePartF64(v: f64) -> uint {
+    let m = if v < 0.0 => -v else v
+    return m as uint
+}
+
+local fn wholePartF32(v: f32) -> uint {
+    let m = if v < 0f => -v else v
+    return m as uint
+}
+
+fn main() -> int {
+    let temps: f64[] = [12.5, -3.75, 0.125, 100.25, -0.5, 45.375, 7.5, -12.125]
+    let volts: f32[] = [2.5f, -1.25f, 0.5f, 9.75f, -6.125f, 3.375f, 4.5f, -0.875f]
+
+    // ---- Direct explicit generic class instantiation, filled by hand ----
+    let manual = new Series<f64>("Manual")
+    foreach v in temps {
+        manual.record(v)
+    }
+    if manual.count() != temps.length { return 1 }
+
+    let refSum: f64 = 0.0
+    foreach v in temps {
+        refSum = refSum + v
+    }
+    if manual.total() != refSum { return 2 }
+
+    // ---- Generic factory: explicit vs. inferred instantiation ----
+    let tempSeries = seriesFromArray<f64>("Temps", temps)   // explicit
+    if tempSeries.count() != temps.length { return 3 }
+    if tempSeries.total() != manual.total() { return 4 }     // two build paths, same data
+
+    let voltSeries = seriesFromArray("Volts", volts)          // inferred (T = f32)
+    if voltSeries.count() != volts.length { return 5 }
+    if voltSeries.total() != sumSeries(volts) { return 6 }         // inferred sumSeries
+    if sumSeries(volts) != sumSeries<f32>(volts) { return 7 }          // inferred vs explicit agree
+
+    // ---- Sign correctness: stringifyFixed's leading char matches isNeg ----
+    foreach v in temps {
+        let s = stringifyFixed(v)
+        let leadsWithMinus = s.substring(0u, 1u) == "-"
+        if isNeg(v) != leadsWithMinus { return 8 }
+    }
+    foreach v in volts {
+        let s = stringifyFixed(v)
+        let leadsWithMinus = s.substring(0u, 1u) == "-"
+        if isNeg(v) != leadsWithMinus { return 9 }
+    }
+
+    // ---- Digit-count cross-check: stringifyFixed's length matches an
+    // independently-computed whole-part digit count plus the fixed ".XX"
+    // suffix and optional leading '-', not a hardcoded width table. ----
+    foreach v in temps {
+        let expectedWhole = digitCountOf(wholePartF64(v))
+        let expectedLen = expectedWhole + 3u + (if isNeg(v) => 1u else 0u)
+        if stringifyFixed(v).length() != expectedLen { return 10 }
+    }
+    foreach v in volts {
+        let expectedWhole = digitCountOf(wholePartF32(v))
+        let expectedLen = expectedWhole + 3u + (if isNeg(v) => 1u else 0u)
+        if stringifyFixed(v).length() != expectedLen { return 11 }
+    }
+
+    // ---- Extremes: min/max bound every element (independently checked
+    // with the plain `<`/`>` operators on the concrete, non-generic type) ----
+    let lo = minSeries(temps)
+    let hi = maxSeries(temps)
+    foreach v in temps {
+        if v < lo || v > hi { return 12 }
+    }
+    let loV = minSeries<f32>(volts)
+    let hiV = maxSeries<f32>(volts)
+    foreach v in volts {
+        if v < loV || v > hiV { return 13 }
+    }
+
+    // ---- Algebraic identity: mean * count reproduces the total, checked
+    // through the same fixed-point stringifier used everywhere else ----
+    let meanT = meanSeries(temps)
+    let backSumT = meanT * (temps.length as f64)
+    if stringifyFixed(backSumT) != stringifyFixed(manual.total()) { return 14 }
+
+    let meanV = meanSeries<f32>(volts)
+    let backSumV = meanV * (volts.length as f32)
+    if stringifyFixed(backSumV) != stringifyFixed(voltSeries.total()) { return 15 }
+
+    // ---- render(): header + one line per entry, each line contains that
+    // entry's formatted value verbatim. ----
+    let tempReport = tempSeries.render()
+    let tempLines = tempReport.split("\n")
+    if tempLines.length != tempSeries.count() + 1u { return 16 }
+    let i: uint = 0u
+    while i < temps.length {
+        if !tempLines[i + 1u].contains(stringifyFixed(temps[i])) { return 17 }
+        i = i + 1u
+    }
+
+    let voltReport = voltSeries.render()
+    let voltLines = voltReport.split("\n")
+    if voltLines.length != voltSeries.count() + 1u { return 18 }
+    let j: uint = 0u
+    while j < volts.length {
+        if !voltLines[j + 1u].contains(stringifyFixed(volts[j])) { return 19 }
+        j = j + 1u
+    }
+
+    // ---- countIf: plain generic dispatch, cross-checked against an
+    // independently-written loop, once per element type (f64, string, f32) ----
+    let negTempCountLoop: uint = 0u
+    foreach v in temps {
+        if v < 0.0 { negTempCountLoop = negTempCountLoop + 1u }
+    }
+    if countIf(temps, fn(v: f64) -> bool = isNeg(v)) != negTempCountLoop { return 20 }
+
+    let dashLineCountLoop: uint = 0u
+    foreach line in tempLines {
+        if line.contains("-") { dashLineCountLoop = dashLineCountLoop + 1u }
+    }
+    if countIf(tempLines, fn(s: string) -> bool = s.contains("-")) != dashLineCountLoop { return 21 }
+
+    let negVoltCountLoop: uint = 0u
+    foreach v in volts {
+        if v < 0f { negVoltCountLoop = negVoltCountLoop + 1u }
+    }
+    if countIf(volts, fn(v: f32) -> bool = isNeg(v)) != negVoltCountLoop { return 22 }
+
+    // ---- Zero boundary case ----
+    if stringifyFixed(0.0) != "0.00" { return 23 }
+    if stringifyFixed(0.0).length() != 4u { return 24 }
+    if stringifyFixed(0f) != "0.00" { return 25 }
+
+    // ---- Commutativity of sumSeries under reordering (algebraic
+    // invariant, not a magic constant) ----
+    if sumSeries(temps) != sumSeries(reversedF64(temps)) { return 26 }
+
+    // ---- stringifyFixed: explicit vs. inferred instantiation agree ----
+    if stringifyFixed<f64>(12.5) != stringifyFixed(12.5) { return 27 }
+    if stringifyFixed<f32>(3.375f) != stringifyFixed(3.375f) { return 28 }
+
+    return 42
+}

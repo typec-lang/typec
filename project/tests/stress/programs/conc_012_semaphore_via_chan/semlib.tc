@@ -1,0 +1,59 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Enter (kind 0) / exit (kind 1) of a critical section, tagged with the
+// semaphore token ("slot") the worker holds.
+type Event = struct {
+    worker: uint,
+    slot: uint,
+    kind: uint
+}
+
+// Depends ONLY on the worker's own id, never on which slot it draws, so
+// the value is identical no matter how the scheduler interleaves.
+fn genValue(id: uint) -> uint {
+    let h: uint = (id * 2654435761u + 999331u) % 1000000007u
+    return (h % 500u) + 1u
+}
+
+// Purely sequential ground truth: no concurrency involved at all.
+fn oracleSum(workerCount: uint) -> uint {
+    let acc: uint = 0u
+    foreach id: uint in 0u, workerCount {
+        acc = acc + genValue(id)
+    }
+    return acc
+}
+
+// Folds one monitoring event into the shared occupancy table, returning
+// the updated active-section count and whether the two semaphore safety
+// invariants held (no double-occupied slot; count never above `permits`).
+// Shared by both select arms in the caller so the check is defined once.
+fn applyEvent(e: Event, mut occupied: bool[], activeCount: uint, permits: uint) -> (uint, bool) {
+    if e.kind == 0u {
+        if occupied[e.slot] { return (activeCount, false) }
+        occupied[e.slot] = true
+        let next: uint = activeCount + 1u
+        return (next, next <= permits)
+    }
+    if !occupied[e.slot] { return (activeCount, false) }
+    occupied[e.slot] = false
+    return (activeCount - 1u, true)
+}
+
+// A worker guarded by a channel-based counting semaphore: `sem` holds a
+// fixed pool of distinct uint tokens. Acquire = blocking recv (blocks once
+// every token is checked out); release = send the SAME token back. Reports
+// entry/exit to `events`, and returns its own payload -- never sent over
+// any channel -- so the caller can cross-check independently.
+fn worker(id: uint, sem: channel<uint>, events: sender<Event>) -> uint {
+    let (slot, acquireStatus) = sem.recv()
+    let workVal: uint = genValue(id)
+    if acquireStatus != ChannelStatus.Ok { workVal = workVal + 1000000000u }
+    if acquireStatus != ChannelStatus.Ok { throw "status not Ok" }
+    let enterEvt: Event = {worker: id, slot: slot, kind: 0u}
+    if events.send(enterEvt) != ChannelStatus.Ok { workVal = workVal + 1000000000u }
+    let exitEvt: Event = {worker: id, slot: slot, kind: 1u}
+    if events.send(exitEvt) != ChannelStatus.Ok { workVal = workVal + 1000000000u }
+    if sem.send(slot) != ChannelStatus.Ok { workVal = workVal + 1000000000u }
+    return workVal
+}

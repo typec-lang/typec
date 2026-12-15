@@ -1,0 +1,97 @@
+from std.concurrent.primitives import ProcessStatus
+from std.testing.test import TestUnit, UnitSet
+
+// Stress: workers build many strings via concatenation; parent adopts and
+// concatenates further (STR_CAT_S_R path on adopted string objects).
+// Deterministic asserts: 0 mismatches, non-zero total length.
+
+type StringBundle = class {
+    let label: string
+    let lines: string[]
+    let combined: string
+
+    mut fn init(label: string) {
+        this.label = label
+        this.lines = []
+        this.combined = ""
+    }
+}
+
+fn stringWorker(id: uint) -> StringBundle {
+    let b = new StringBundle("bundle_" + id)
+
+    foreach i: uint in 0, 20 {
+        let line = "L" + id + "_"
+        line = line + "seg1_" + i + "_"
+        line = line + "seg2_" + i + "_"
+        line = line + "end"
+        b.lines = [...b.lines, line]
+    }
+
+    let acc = ""
+    foreach line in b.lines {
+        acc = acc + line + "|"
+    }
+    b.combined = acc
+
+    return b
+}
+
+fn t_string_heavy(mut rn: TestUnit) {
+    let n: uint = 30u
+
+    let handles: process<StringBundle>[] = []
+    foreach i: uint in 0, n {
+        handles = [...handles, spawn stringWorker(i)]
+    }
+
+    let mismatches: uint = 0u
+    let totalLen: uint = 0u
+    let bundles: StringBundle[] = []
+
+    foreach idx, h in handles {
+        let (b, _s) = h.await()
+        if _s != ProcessStatus.Ok { throw "status not Ok" }
+        bundles = [...bundles, b]
+
+        let check = b.label + ": " + b.combined
+        totalLen = totalLen + check.length()
+
+        if b.lines.length != 20u {
+            mismatches = mismatches + 1u
+        }
+    }
+
+    // second pass: cross-bundle concatenation after all adopted
+    foreach i: uint in 0, n {
+        let b = bundles[i]
+        foreach j: uint in 0, 5 {
+            let line = b.lines[j]
+            let rebuilt = b.label + "_" + line
+            if rebuilt.length() == 0u {
+                mismatches = mismatches + 1u
+            }
+        }
+
+        if b.combined.length() == 0u {
+            mismatches = mismatches + 1u
+        }
+
+        // GC pressure
+        if i % 5u == 4u {
+            let noise: string[] = []
+            foreach k: uint in 0, 50 {
+                noise = [...noise, "noise_" + i + "_" + k + "_padding_string"]
+            }
+        }
+    }
+
+    rn.assertEq(mismatches, 0u)
+    rn.assertNeq(totalLen, 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("gc-process-stress-string-heavy-adoption", "string-heavy worker adoption stress", t_string_heavy)
+    let set = new UnitSet("layer2/gc_process_stress_string_heavy_adoption", "string heavy adoption stress", [t1])
+    return set.run()
+}

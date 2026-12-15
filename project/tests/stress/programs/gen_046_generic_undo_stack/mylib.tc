@@ -1,0 +1,137 @@
+// mylib.tc — a generic linear undo/redo history, UndoStack<T>. It keeps a
+// full timeline of states (`history: T[]`) plus a `cursor` marking how many
+// of those states are on the "active" branch. record() always appends past
+// the cursor and — the one genuinely tricky invariant — DISCARDS any
+// dangling redo tail left over from a previous undo, exactly like a real
+// editor's undo history. undo()/redo() just slide the cursor and hand back
+// the resulting current state.
+//
+// Every method is self-contained (no this.method(...) calls into a sibling
+// method of the same generic class — see
+// tests/stress/repros/generic-class-self-call-unresolved).
+//
+// Around the class sit plain generic helper functions (newUndoStack /
+// applyEdits / undoTimes / redoTimes) and a pair of union-constrained
+// numeric aggregators (historySum / historyMax, T: int | f64).
+//
+// historySum routes its arithmetic through a pair of per-type overloaded
+// helpers (addNum(int,int) / addNum(f64,f64)) dispatched from inside the
+// union-constrained generic body — the usual idiom
+// for numeric work over a union-constrained T. The call must re-resolve
+// against the concrete T of each monomorphization: binding once to the
+// int overload would truncate every f64 operand before adding, which is
+// silent numeric corruption rather than a compile error.
+//
+type UndoStack<T> = class {
+    let history: T[]
+    let cursor: uint
+
+    mut fn init(*initial: T) {
+        this.history = [initial]
+        this.cursor = 1u
+    }
+
+    // Records a new state as the current one. Any redo tail (states past
+    // the cursor left over from an earlier undo) is discarded first —
+    // recording after undoing branches the timeline, like every real editor.
+    mut fn record(*state: T) -> void {
+        if this.cursor < this.history.length {
+            this.history = this.history.slice(0u, this.cursor)
+        }
+        this.history.push(state)
+        this.cursor = this.cursor + 1u
+    }
+
+    // Steps the cursor one state back and returns the resulting state.
+    // Caller must check canUndo() first.
+    mut fn *undo() -> T {
+        this.cursor = this.cursor - 1u
+        return this.history[this.cursor - 1u]
+    }
+
+    // Steps the cursor one state forward and returns the resulting state.
+    // Caller must check canRedo() first.
+    mut fn *redo() -> T {
+        let next = this.cursor + 1u
+        this.cursor = next
+        return this.history[next - 1u]
+    }
+
+    fn *current() -> T = this.history[this.cursor - 1u]
+    fn canUndo() -> bool = this.cursor > 1u
+    fn canRedo() -> bool = this.cursor < this.history.length
+    fn depth() -> uint = this.cursor
+    fn totalLen() -> uint = this.history.length
+
+    // Non-destructive copy of the active branch (index 0..cursor-1),
+    // oldest first.
+    fn *snapshot() -> T[] = this.history.slice(0u, this.cursor)
+}
+
+// Builds a fresh history seeded with `initial`. Lets a caller either name
+// T explicitly (newUndoStack<int>(0)) or let it be inferred from the
+// argument (newUndoStack("doc")).
+fn newUndoStack<T>(*initial: T) -> UndoStack<T> = new UndoStack<T>(initial)
+
+// Records every edit in order, returning the final depth.
+fn applyEdits<T>(mut stack: UndoStack<T>, *edits: T[]) -> uint {
+    foreach e in edits {
+        stack.record(e)
+    }
+    return stack.depth()
+}
+
+// Undoes up to `times` steps, stopping early if the history runs out.
+// Returns the resulting state after each undo, in the order they occurred.
+fn undoTimes<T>(mut *stack: UndoStack<T>, times: uint) -> T[] {
+    let out: T[] = []
+    let i: uint = 0u
+    while i < times && stack.canUndo() {
+        out.push(stack.undo())
+        i = i + 1u
+    }
+    return out
+}
+
+// Redoes up to `times` steps, stopping early if there's no more redo tail.
+fn redoTimes<T>(mut *stack: UndoStack<T>, times: uint) -> T[] {
+    let out: T[] = []
+    let i: uint = 0u
+    while i < times && stack.canRedo() {
+        out.push(stack.redo())
+        i = i + 1u
+    }
+    return out
+}
+
+// Per-type arithmetic for the union constraint below. A union constraint such as
+// `T: int | f64` grants no operators, so the addition goes through this overload set,
+// resolved against the concrete T of each instantiation.
+fn addNum(a: int, b: int) -> int = a + b
+fn addNum(a: f64, b: f64) -> f64 = a + b
+
+// Sums the active branch without mutating the stack.
+fn historySum<T: int | f64>(*stack: UndoStack<T>) -> T {
+    let snap = stack.snapshot()
+    let acc: T = snap[0u]
+    let i: uint = 1u
+    while i < snap.length {
+        acc = addNum(acc, snap[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// Union-constrained: largest state currently on the active branch.
+fn historyMax<T: int | f64>(*stack: UndoStack<T>) -> T {
+    let snap = stack.snapshot()
+    let best: T = snap[0u]
+    let i: uint = 1u
+    while i < snap.length {
+        if snap[i] > best {
+            best = snap[i]
+        }
+        i = i + 1u
+    }
+    return best
+}

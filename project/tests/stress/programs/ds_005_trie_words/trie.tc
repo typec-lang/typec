@@ -1,0 +1,182 @@
+// trie.tc — a 26-way prefix tree (trie) over lowercase ASCII words ('a'..'z').
+// Each node preallocates a fixed-size child array (new TrieNode?[](26u))
+// indexed by letter position, and threads two counts down every insert
+// path:
+//   passCount — how many inserted words have a path running through this
+//               node (the node itself may or may not be a word boundary),
+//   endCount  — how many inserted words end EXACTLY at this node (lets
+//               duplicate inserts of the same word be tracked, and lets
+//               removing one occurrence be a pure decrement).
+// countWithPrefix answers in O(|prefix|) off a single passCount read
+// instead of a subtree walk; remove() decrements passCount back down the
+// path and prunes any node left with nothing passing through and no word
+// ending on it, so the tree never accumulates dead branches.
+
+type WordStore = interface {
+    mut fn insert(word: string) -> void
+    mut fn contains(word: string) -> bool
+    mut fn size() -> uint
+}
+
+let local const ALPHABET: string = "abcdefghijklmnopqrstuvwxyz"
+let local const ALPHABET_SIZE: uint = 26u
+
+// 'a'..'z' -> 0..25; anything else (including "not found") -> ALPHABET_SIZE,
+// which every caller below treats as "not a trie letter".
+local fn letterIndex(c: string) -> uint = ALPHABET.indexOf(c)
+
+type TrieNode = class {
+    let children: TrieNode?[]
+    let passCount: uint
+    let endCount: uint
+
+    mut fn init() {
+        this.children = new TrieNode?[](ALPHABET_SIZE, null)
+        this.passCount = 0u
+        this.endCount = 0u
+    }
+}
+
+type Trie = class WordStore {
+    let root: TrieNode
+    let wordTotal: uint
+
+    mut fn init() {
+        this.root = new TrieNode()
+        this.wordTotal = 0u
+    }
+
+    fn size() -> uint = this.wordTotal
+
+    // Node reached after following `prefix` from the root, or null if that
+    // path isn't present in the trie.
+    fn *findNode(prefix: string) -> TrieNode? {
+        let cur = this.root
+        let n = prefix.length()
+        let i = 0u
+        while i < n {
+            let idx = letterIndex(prefix.charAt(i))
+            if idx >= ALPHABET_SIZE { return null }
+            let childSlot = cur.children[idx]
+            if childSlot == null { return null }
+            cur = childSlot!
+            i = i + 1u
+        }
+        return cur
+    }
+
+    mut fn insert(word: string) -> void {
+        let n = word.length()
+        if n == 0u { return }
+        let cur = this.root
+        let i = 0u
+        while i < n {
+            let idx = letterIndex(word.charAt(i))
+            if idx >= ALPHABET_SIZE { return }
+            let childSlot = cur.children[idx]
+            let next = if childSlot == null => new TrieNode() else childSlot!
+            if childSlot == null { cur.children[idx] = next }
+            next.passCount = next.passCount + 1u
+            cur = next
+            i = i + 1u
+        }
+        if cur.endCount == 0u { this.wordTotal = this.wordTotal + 1u }
+        cur.endCount = cur.endCount + 1u
+    }
+
+    mut fn contains(word: string) -> bool {
+        let found = this.findNode(word)
+        if found == null { return false }
+        return found!.endCount > 0u
+    }
+
+    mut fn startsWith(prefix: string) -> bool {
+        if prefix.length() == 0u { return this.wordTotal > 0u }
+        return this.findNode(prefix) != null
+    }
+
+    mut fn countWithPrefix(prefix: string) -> uint {
+        if prefix.length() == 0u { return this.wordTotal }
+        let found = this.findNode(prefix)
+        if found == null { return 0u }
+        return found!.passCount
+    }
+
+    // Shortest completion of `node`'s subtree that reaches a word boundary,
+    // scanning children in alphabetical order so length ties resolve to
+    // the lexicographically smallest completion. null if the subtree has
+    // no word at all.
+    mut fn shortestSuffixFrom(node: TrieNode) -> string? {
+        if node.endCount > 0u { return "" }
+        let best: string? = null
+        let idx = 0u
+        while idx < ALPHABET_SIZE {
+            let childSlot = node.children[idx]
+            if childSlot != null {
+                let sub = this.shortestSuffixFrom(childSlot!)
+                if sub != null {
+                    let candidate = ALPHABET.charAt(idx) + sub!
+                    if best == null {
+                        best = candidate
+                    } else {
+                        let bv = best!
+                        if candidate.length() < bv.length() { best = candidate }
+                    }
+                }
+            }
+            idx = idx + 1u
+        }
+        return best
+    }
+
+    // Shortest stored word that starts with `prefix`, or null if no stored
+    // word has that prefix at all.
+    mut fn shortestWordWithPrefix(prefix: string) -> string? {
+        let node = this.findNode(prefix)
+        if node == null { return null }
+        let suffix = this.shortestSuffixFrom(node!)
+        if suffix == null { return null }
+        return prefix + suffix!
+    }
+
+    // Removes one occurrence of `word`. Returns false if `word` was never
+    // inserted as a complete word (including the case where it's only a
+    // prefix of other stored words) or its path doesn't exist at all.
+    // Decrements passCount back down the path and prunes any node left
+    // with nothing passing through and no word ending on it.
+    mut fn remove(word: string) -> bool {
+        let n = word.length()
+        if n == 0u { return false }
+        let pathNodes = new TrieNode[](n + 1u, new TrieNode())
+        let indices = new uint[](n, 0u)
+        pathNodes[0u] = this.root
+        let cur = this.root
+        let i = 0u
+        while i < n {
+            let idx = letterIndex(word.charAt(i))
+            if idx >= ALPHABET_SIZE { return false }
+            let childSlot = cur.children[idx]
+            if childSlot == null { return false }
+            let child = childSlot!
+            indices[i] = idx
+            pathNodes[i + 1u] = child
+            cur = child
+            i = i + 1u
+        }
+        if cur.endCount == 0u { return false }
+        cur.endCount = cur.endCount - 1u
+        if cur.endCount == 0u { this.wordTotal = this.wordTotal - 1u }
+
+        let k = n
+        while k > 0u {
+            let node = pathNodes[k]
+            node.passCount = node.passCount - 1u
+            if node.passCount == 0u && node.endCount == 0u {
+                let parent = pathNodes[k - 1u]
+                parent.children[indices[k - 1u]] = null
+            }
+            k = k - 1u
+        }
+        return true
+    }
+}

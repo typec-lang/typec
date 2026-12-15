@@ -1,0 +1,78 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Thermostat FSM with hysteresis (a deadband around the target temperature).
+// Modes: Off, Heating, Cooling. With target T and band B:
+//   reading < T - B  -> Heating
+//   reading > T + B  -> Cooling
+//   otherwise        -> Off
+// A closure computes the desired mode for a reading; the FSM applies it and counts
+// how many times the mode actually CHANGED. We feed integer readings and assert the
+// final mode and the switch count.
+// Mix: enum (modes), class (Thermostat), closures (mode-decision fn injected), int
+// arithmetic, foreach drive.
+
+type Mode = enum {
+    Off,
+    Heating,
+    Cooling
+}
+
+type Thermostat = class {
+    let mode: Mode
+    let switches: uint
+    let decide: fn(int) -> Mode
+
+    mut fn init(*decide: fn(int) -> Mode) -> void {
+        this.mode = Mode.Off
+        this.switches = 0u
+        this.decide = decide
+    }
+
+    mut fn reading(temp: int) -> void {
+        let want = this.decide(temp)
+        if want != this.mode {
+            this.switches = this.switches + 1u
+            this.mode = want
+        }
+    }
+
+    mut fn feed(temps: int[]) -> void {
+        foreach t in temps {
+            this.reading(t)
+        }
+    }
+}
+
+fn t_thermostat(mut rn: TestUnit) {
+    // target 70, band 2 -> Off in [68,72], Heating below 68, Cooling above 72.
+    let decide = fn(temp: int) -> Mode {
+        if temp < 68 { return Mode.Heating }
+        if temp > 72 { return Mode.Cooling }
+        return Mode.Off
+    }
+    let th = new Thermostat(decide)
+    // readings: 70(Off,no switch from Off) 60(Heat,sw1) 65(Heat,no) 71(Off,sw2)
+    //           80(Cool,sw3) 70(Off,sw4) 90(Cool,sw5)
+    let temps: int[] = [70, 60, 65, 71, 80, 70, 90]
+    th.feed(temps)
+    rn.assertEq(th.mode == Mode.Cooling, true)
+    rn.assertEq(th.switches, 5u)
+
+    // Stay-Off case: all readings inside the band -> never switches.
+    let th2 = new Thermostat(decide)
+    th2.feed([69, 70, 71, 68, 72])
+    rn.assertEq(th2.mode == Mode.Off, true)
+    rn.assertEq(th2.switches, 0u)
+
+    // Cold soak: drops then climbs into band.
+    let th3 = new Thermostat(decide)
+    th3.feed([50, 55, 69])   // Heating(sw1), Heating(no), Off(sw2)
+    rn.assertEq(th3.mode == Mode.Off, true)
+    rn.assertEq(th3.switches, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-thermostat-modes", "heat/cool/off modes by temp", t_thermostat)
+    let set = new UnitSet("layer2/fsm_thermostat_modes", "thermostat FSM", [t1])
+    return set.run()
+}

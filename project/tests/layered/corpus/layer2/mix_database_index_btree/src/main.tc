@@ -1,0 +1,165 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_database_index_btree — a sorted index implemented as a binary search tree
+// (a "B-tree of order 2") over uint keys carrying a generic payload Row. A range
+// query uses a closure predicate; results are returned as a variant
+// QueryResult.Rows(...) / QueryResult.Empty(). A build process echoes the row
+// count built (order-independent). Asserts in-order keys, point lookup, and the
+// range-query result set.
+//
+// Features: recursive class (tree), generics (Row payload via Cell), variant,
+// closures, nullable (child links), processes/channel, recursion (insert/inorder).
+
+type Row = struct {
+    key: uint,
+    val: uint
+}
+
+type QueryResult = variant {
+    Rows(count: uint, sum: uint),
+    Empty()
+}
+
+type Node = class {
+    let key: uint
+    let val: uint
+    let left: Node?
+    let right: Node?
+    mut fn init(key: uint, val: uint) {
+        this.key = key
+        this.val = val
+        this.left = null
+        this.right = null
+    }
+}
+
+type BTreeIndex = class {
+    let root: Node?
+    let size: uint
+    mut fn init() {
+        this.root = null
+        this.size = 0u
+    }
+    mut fn insert(key: uint, val: uint) -> void {
+        this.root = this.insertAt(this.root, key, val)
+    }
+    // recursive insert; updates value on duplicate key
+    mut fn *insertAt(mut *n: Node?, key: uint, val: uint) -> Node {
+        if n == null {
+            this.size = this.size + 1u
+            return new Node(key, val)
+        }
+        let node = n!
+        if key < node.key {
+            node.left = this.insertAt(node.left, key, val)
+        } else if key > node.key {
+            node.right = this.insertAt(node.right, key, val)
+        } else {
+            node.val = val
+        }
+        return node
+    }
+    // point lookup
+    mut fn find(key: uint) -> uint {
+        let cur = this.root
+        while cur != null {
+            let node = cur!
+            if key == node.key { return node.val }
+            if key < node.key { cur = node.left } else { cur = node.right }
+        }
+        return 0u   // sentinel: not found
+    }
+    // in-order key collection (recursion)
+    fn inorder(n: Node?, mut out: uint[]) -> void {
+        if n == null { return }
+        let node = n!
+        this.inorder(node.left, out)
+        out.push(node.key)
+        this.inorder(node.right, out)
+    }
+    fn keys() -> uint[] {
+        let out: uint[] = []
+        this.inorder(this.root, out)
+        return out
+    }
+    // range query via a closure predicate over keys; returns a variant result.
+    fn rangeQuery(pred: fn(uint) -> bool) -> QueryResult {
+        let count = 0u
+        let sum = 0u
+        let ks = this.keys()
+        let i: uint = 0u
+        while i < ks.length {
+            if pred(ks[i]) {
+                count = count + 1u
+                sum = sum + this.find(ks[i])
+            }
+            i = i + 1u
+        }
+        if count == 0u { return QueryResult.Empty() }
+        return QueryResult.Rows(count, sum)
+    }
+}
+
+// build process: echo the row count built (flat scalar)
+fn echoCount(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_btree(mut rn: TestUnit) {
+    let idx = new BTreeIndex()
+    // insert rows: (key, val=key*10)
+    let inserts: Row[] = []
+    inserts.push({key: 5u, val: 50u})
+    inserts.push({key: 2u, val: 20u})
+    inserts.push({key: 8u, val: 80u})
+    inserts.push({key: 1u, val: 10u})
+    inserts.push({key: 3u, val: 30u})
+    inserts.push({key: 7u, val: 70u})
+    inserts.push({key: 9u, val: 90u})
+
+    let i: uint = 0u
+    while i < inserts.length {
+        idx.insert(inserts[i].key, inserts[i].val)
+        i = i + 1u
+    }
+    rn.assertEq(idx.size, 7u)
+
+    // in-order keys must be sorted: 1,2,3,5,7,8,9
+    let ks = idx.keys()
+    rn.assertEq(ks.length, 7u)
+    rn.assertEq(ks[0u], 1u)
+    rn.assertEq(ks[3u], 5u)
+    rn.assertEq(ks[6u], 9u)
+
+    // point lookup
+    rn.assertEq(idx.find(7u), 70u)
+    rn.assertEq(idx.find(4u), 0u)   // not found sentinel
+
+    // range query: keys in [3,8] inclusive -> {3,5,7,8}, vals {30,50,70,80} sum 230
+    let inRange = fn(k: uint) -> bool { return k >= 3u && k <= 8u }
+    let qr = idx.rangeQuery(inRange)
+    rn.assertEq(qr is QueryResult.Rows, true)
+    let rows = (qr as? QueryResult.Rows)!
+    rn.assertEq(rows.count, 4u)
+    rn.assertEq(rows.sum, 230u)
+
+    // empty range
+    let none = fn(k: uint) -> bool { return k > 100u }
+    let qe = idx.rangeQuery(none)
+    rn.assertEq(qe is QueryResult.Empty, true)
+
+    // build process echoes row count
+    let ch = channel<uint>(1)
+    spawn echoCount(ch, idx.size)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 7u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-db-index-btree", "tree index+range closure+variant result+process", t_btree)
+    let set = new UnitSet("layer2/mix_database_index_btree", "db btree index kitchen sink", [t1])
+    return set.run()
+}

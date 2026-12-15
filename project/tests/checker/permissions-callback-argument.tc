@@ -1,0 +1,192 @@
+// Spec 3.7: a parameter that is not marked 'mut' protects its argument during the call. This holds
+// for the parameters of a function value too: what the function writes, by itself or through what
+// it captures, stays apart from the argument. The enclosing function's own 'mut' does not lift it.
+type St = struct { n: int }
+type Node = struct { v: int, kids: Node[] }
+type Holder = struct { cb: fn(St) -> void }
+
+fn wrap(f: fn(St) -> void, x: St) { f(x) }
+fn wrapMut(mut f: fn(St) -> void, x: St) { f(x) }
+fn wrapBoth(mut f: fn(St) -> void, mut x: St) { f(x) }
+fn maker(mut *p: St) -> fn(St) -> void = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+
+fn writesItsArgument(mut p: St) {
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    action(p)                                       // @Warn(TCW30802)
+}
+fn separateObject(mut p: St) {
+    let q: St = {n: 0}
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    action(q)
+}
+fn onlyReads(mut p: St) {
+    let action = fn(x: St) -> int = p.n + x.n
+    let n = action(p)
+}
+fn mutParameter(mut p: St) {
+    let action = fn(mut x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    action(p)
+}
+fn throughWrapper(mut p: St) {
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    wrap(action, p)                                 // @Warn(TCW30802)
+}
+fn throughMutWrapper(mut p: St) {
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    wrapMut(action, p)                              // @Warn(TCW30802)
+}
+fn throughBothMut(mut p: St) {
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    wrapBoth(action, p)                             // @Warn(TCW30802)
+}
+fn throughBothMutApart(mut p: St) {
+    let q: St = {n: 0}
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    wrapBoth(action, q)
+}
+
+fn inAField(mut p: St) {
+    let h: Holder = { cb: fn(x: St) { p.n = 1 } }   /// @Error(TCE30002) // closure capture write
+    h.cb(p)                                         // @Warn(TCW30802)
+}
+fn inAnArray(mut p: St) {
+    let hs: (fn(St) -> void)[] = [fn(x: St) { p.n = 1 }]   /// @Error(TCE30002) // closure capture write
+    hs[0](p)                                        // @NoWarn(TCW30802)
+}
+fn givenBack(mut p: St) {
+    let a = maker(p)
+    a(p)                                            // @Warn(TCW30802)
+}
+fn givenBackAtOnce(mut p: St) {
+    maker(p)(p)                                     // @Warn(TCW30802)
+}
+fn givenBackApart() {
+    let p: St = {n: 0}
+    let q: St = {n: 0}
+    maker(p)(q)
+}
+fn insideTheArgument(mut p: St) {
+    let b = { inner: p }
+    let action = fn(x: { inner: St }) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    action(b)                                       // @Warn(TCW30802)
+}
+fn maybeInsideTheArgument(mut p: Node) {
+    let action = fn(x: Node) { p.v = 1 }   /// @Error(TCE30002) // closure capture write
+    action(p.kids[0])                               // @NoWarn(TCW30802)
+}
+
+fn otherParameter(mut p: St, q: St) {
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    action(q)
+}
+fn otherParameterCallers() {
+    let s: St = {n: 0}
+    let t: St = {n: 0}
+    otherParameter(s, t)
+    otherParameter(s, s)                            // @Warn(TCW30802)
+}
+
+fn nested(mut p: St) {
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    let outer = fn(y: St) { action(y) }   /// @Error(TCE30002) // closure capture write
+    outer(p)                                        // @Warn(TCW30802)
+}
+fn nestedMut(mut p: St) {
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    let again = fn(y: St) { action(y) }   /// @Error(TCE30002) // closure capture write
+    let outer = fn(mut z: St) { again(z) }   /// @Error(TCE30002) // closure capture write
+    outer(p)                                        // @Warn(TCW30802)
+}
+fn nestedMutApart(mut p: St) {
+    let q: St = {n: 0}
+    let action = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    let outer = fn(mut z: St) { action(z) }   /// @Error(TCE30002) // closure capture write
+    outer(q)
+}
+fn keepsItsArguments() {
+    let acc: St[] = []
+    /// @Error(TCE30019)
+    let add = fn(x: St) { acc.push(x) }   /// @Error(TCE30002) // closure capture write
+    let a: St = {n: 1}
+    add(a)
+    add(a)
+    add(acc[0])
+}
+fn visitsATree() {
+    let seen: Node[] = []
+    fn visit(n: Node) -> void { /// @Error(TCE30019)
+        seen.push(n)   /// @Error(TCE30002) // closure capture write
+        foreach k in n.kids { visit(k) }   /// @Error(TCE30002) // closure capture write
+    }
+    let root: Node = {v: 0, kids: []}
+    visit(root)
+}
+
+type Emitter = class {
+    let cb: fn(St) -> void
+    let keep: St
+    let count: int
+    mut fn init(mut *cb: fn(St) -> void) { this.cb = cb  this.keep = {n: 0}  this.count = 0 }
+    fn *handler() -> fn(St) -> void = fn(x: St) { this.cb(x) }
+    fn *get() -> fn(St) -> void = this.cb
+    mut fn run(mut x: St) -> void { this.cb(x) }
+    mut fn runUnmarked(x: St) -> void { this.cb(x) }
+    mut fn own() -> void { this.cb(this.keep) }
+    mut fn viaOwn() -> void { this.own() }
+    mut fn fresh() -> void { this.cb({n: 1}) }
+    mut fn installOwn() -> void { this.cb = fn(x: St) { this.keep.n = 1 } }   /// @Error(TCE30002) // closure capture write
+    mut fn counts() -> void {
+        let visit = fn(x: St) { this.count = this.count + 1 }   /// @Error(TCE30002) // closure capture write
+        visit(this.keep)
+    }
+}
+
+fn handlerWritesTheArgument(mut p: St) {
+    let c = new Emitter(fn(x: St) { p.n = 1 })   /// @Error(TCE30002) // closure capture write
+    /// @Error(TCE30002) // known returned closure writes a capture
+    c.handler()(p)                                  // @Warn(TCW30802)
+}
+fn handlerWritesAnother() {
+    let p: St = {n: 0}
+    let q: St = {n: 0}
+    let c = new Emitter(fn(x: St) { q.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.handler()(p) /// @Error(TCE30002) // known returned closure writes a capture
+}
+fn heldFunctionGivenBack(mut p: St) {
+    let c = new Emitter(fn(x: St) { p.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.get()(p)                                      // @Warn(TCW30802)
+}
+fn methodWithMut(mut p: St) {
+    let c = new Emitter(fn(x: St) { p.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.run(p)                                        // @Warn(TCW30802)
+}
+fn methodUnmarked(mut p: St) {
+    let c = new Emitter(fn(x: St) { p.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.runUnmarked(p)                                // @Warn(TCW30802)
+}
+fn methodApart(mut p: St) {
+    let q: St = {n: 0}
+    let c = new Emitter(fn(x: St) { q.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.run(p)
+    c.runUnmarked(p)
+}
+fn ownDataApart() {
+    let q: St = {n: 0}
+    let c = new Emitter(fn(x: St) { q.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.own()
+    c.viaOwn()
+    c.fresh()
+    c.counts()
+}
+fn ownDataWritten() {
+    let c = new Emitter(fn(x: St) { })
+    c.installOwn()
+    c.own()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+fn ownDataWrittenThroughAHelper() {
+    let c = new Emitter(fn(x: St) { })
+    c.installOwn()
+    c.viaOwn()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+
+fn main() -> int = 0

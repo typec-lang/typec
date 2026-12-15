@@ -1,0 +1,96 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Infinite Fibonacci generator: F(0)=0, F(1)=1, F(2)=1, F(3)=2, ...
+// `while true` never terminates normally, so the body never falls off the
+// end -- no `return` needed.
+cfn fibGen() -> uint {
+    let a: uint = 0u
+    let b: uint = 1u
+    while true {
+        yield a
+        let next: uint = a + b
+        a = b
+        b = next
+    }
+}
+
+// Resume a live coroutine `n` times, discarding the values -- fast-forwards
+// a generator to an arbitrary starting index before it is consumed.
+fn advance(co: coro() -> uint, n: uint) -> void {
+    foreach i: uint in 0u, n {
+        co()
+    }
+}
+
+// Resume a live coroutine `n` times and sum the values. Threaded across
+// repeated calls on the SAME instance (with advance()), this sums whatever
+// window the generator is positioned at, without ever restarting from zero.
+fn drainSum(co: coro() -> uint, n: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, n {
+        acc = acc + co()
+    }
+    return acc
+}
+
+// Purely iterative ground truth, independent of the coroutine machinery:
+// sum of F(start) .. F(start + count - 1).
+fn fibRangeSum(start: uint, count: uint) -> uint {
+    let a: uint = 0u
+    let b: uint = 1u
+    foreach i: uint in 0u, start {
+        let next: uint = a + b
+        a = b
+        b = next
+    }
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + a
+        let next: uint = a + b
+        a = b
+        b = next
+    }
+    return acc
+}
+
+// One streamed chunk of a shard's Fibonacci partial sum.
+type FibChunk = struct {
+    worker: uint,
+    seq: uint,
+    sum: uint
+}
+
+// What a shard worker hands back through await().
+type ShardResult = struct {
+    total: uint,
+    chunksSent: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// One shard worker: waits for its start gate, then owns a private fibGen
+// coroutine (coroutines run in-process, so each spawned worker gets its own
+// generator -- no sharing, no race). Fast-forwards past `startIdx` terms via
+// advance(), then streams `numChunks` chunk sums of `chunkSize` terms each,
+// threading the SAME live coroutine through repeated drainSum() calls so
+// each chunk picks up exactly where the last one left off.
+fn fibWorker(id: uint, startIdx: uint, numChunks: uint, chunkSize: uint, out: sender<FibChunk>, ctrl: receiver<bool>) -> ShardResult {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let gen = coro fibGen
+    advance(gen, startIdx)
+
+    let total: uint = 0u
+    let sendFailures: uint = 0u
+    foreach c: uint in 0u, numChunks {
+        let chunkSum: uint = drainSum(gen, chunkSize)
+        total = total + chunkSum
+        let st: ChannelStatus = out.send({worker: id, seq: c, sum: chunkSum})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {total: total, chunksSent: numChunks, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

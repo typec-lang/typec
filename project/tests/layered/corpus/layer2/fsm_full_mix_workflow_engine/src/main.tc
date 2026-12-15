@@ -1,0 +1,225 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+
+// KITCHEN-SINK workflow engine FSM mixing:
+//   - generic Machine<S, E>            (the engine, parameterized over state/event ids)
+//   - variant events (WfEvent)         (Submit/Approve/Reject/Publish/Edit)
+//   - enum states (Stage)              (Draft/Submitted/Approved/Published/Rejected)
+//   - closure guards + actions         (per-transition fn(uint)->bool guard, fn()->void action)
+//   - interface State                  (StageInfo: name + terminal flag)
+//   - a process feeding events on an ORDERED channel (single sender => deterministic)
+//   - Result variant on invalid transition (TransResult)
+// A 10-event workflow runs; we assert the final state, an action tally, and that an
+// invalid transition produced an Err.
+//
+// Determinism: ONE producer process, fixed event list, bounded recv loop -> the
+// final engine state is order-independent of scheduling.
+//
+// Known-failure avoidance: NO `%` anywhere; `if x is Ctor` chains (no block-body
+// match); `while i < n` loops; awaited process returns a FLAT scalar (event count).
+
+type Stage = enum {
+    Draft,
+    Submitted,
+    Approved,
+    Published,
+    Rejected
+}
+
+type WfEvent = variant {
+    Submit(),
+    Approve(),
+    Reject(),
+    Publish(),
+    Edit()
+}
+
+// Generic over the next-state type so `to` is already an S (no uint->S cast).
+type TransResult<S> = variant {
+    Ok(to: S),
+    Err(reason: string)
+}
+
+// interface describing a stage
+type StageInfo = interface {
+    mut fn name() -> string
+    mut fn terminal() -> bool
+}
+
+type DraftInfo = class StageInfo {
+    mut fn init() {}
+    fn name() -> string = "Draft"
+    fn terminal() -> bool = false
+}
+type PublishedInfo = class StageInfo {
+    mut fn init() {}
+    fn name() -> string = "Published"
+    fn terminal() -> bool = true
+}
+type GenericInfo = class StageInfo {
+    let nm: string
+    mut fn init(nm: string) { this.nm = nm }
+    fn name() -> string = this.nm
+    fn terminal() -> bool = false
+}
+
+fn infoFor(s: Stage) -> StageInfo {
+    if s == Stage.Draft { return new DraftInfo() }
+    if s == Stage.Published { return new PublishedInfo() }
+    if s == Stage.Submitted { return new GenericInfo("Submitted") }
+    if s == Stage.Approved { return new GenericInfo("Approved") }
+    return new GenericInfo("Rejected")
+}
+
+// Generic engine: state and event are uint ids; transition logic + guard + action
+// are injected as closures.
+type Machine<S, E> = class {
+    let state: S
+    let transition: fn(S, E) -> TransResult<S>
+    let actions: uint     // count of successful transitions (the "action tally")
+    let rejects: uint     // count of invalid transitions
+
+    mut fn init(*start: S, *tr: fn(S, E) -> TransResult<S>) {
+        this.state = start
+        this.transition = tr
+        this.actions = 0u
+        this.rejects = 0u
+    }
+
+    mut fn fire(ev: E) -> TransResult<S> {
+        let r = this.transition(this.state, ev)
+        if r is TransResult.Ok {
+            let ok = (r as? TransResult.Ok)!
+            this.state = ok.to
+            this.actions = this.actions + 1u
+        } else {
+            this.rejects = this.rejects + 1u
+        }
+        return r
+    }
+
+    fn *cur() -> S = this.state
+}
+
+// the workflow transition function (closure body): maps (stageId, eventId) -> result.
+// stage ids match enum order: Draft0 Submitted1 Approved2 Published3 Rejected4
+// event ids: Submit0 Approve1 Reject2 Publish3 Edit4
+fn wfTransition(s: uint, e: uint) -> TransResult<uint> {
+    if s == 0u {                       // Draft
+        if e == 0u { return TransResult.Ok(1u) }   // submit -> Submitted
+        if e == 4u { return TransResult.Ok(0u) }   // edit -> stay Draft
+        return TransResult.Err("invalid-from-draft")
+    }
+    if s == 1u {                       // Submitted
+        if e == 1u { return TransResult.Ok(2u) }   // approve -> Approved
+        if e == 2u { return TransResult.Ok(4u) }   // reject -> Rejected
+        return TransResult.Err("invalid-from-submitted")
+    }
+    if s == 2u {                       // Approved
+        if e == 3u { return TransResult.Ok(3u) }   // publish -> Published
+        if e == 2u { return TransResult.Ok(4u) }   // reject -> Rejected
+        return TransResult.Err("invalid-from-approved")
+    }
+    if s == 4u {                       // Rejected
+        if e == 4u { return TransResult.Ok(0u) }   // edit -> back to Draft
+        return TransResult.Err("invalid-from-rejected")
+    }
+    // Published (3) is terminal
+    return TransResult.Err("terminal-published")
+}
+
+// event-id -> WfEvent variant (used by the producer process)
+fn evOf(id: uint) -> WfEvent {
+    if id == 0u { return WfEvent.Submit() }
+    if id == 1u { return WfEvent.Approve() }
+    if id == 2u { return WfEvent.Reject() }
+    if id == 3u { return WfEvent.Publish() }
+    return WfEvent.Edit()
+}
+
+// producer process: send a fixed 10-event id stream on the channel, then close.
+// returns a FLAT scalar (number of events sent).
+fn producer(ch: channel<uint>) -> uint {
+    // Reject @ Draft (invalid), Submit, Reject (->Rejected), Edit (->Draft),
+    // Submit, Approve, Publish (->Published), Edit (invalid: terminal),
+    // Submit (invalid: terminal), Approve (invalid: terminal)
+    let ids: uint[] = [2u, 0u, 2u, 4u, 0u, 1u, 3u, 4u, 0u, 1u]
+    let i = 0u
+    while i < ids.length {
+        ch.send(ids[i])
+        i = i + 1u
+    }
+    ch.close()
+    return ids.length
+}
+
+fn t_workflow_engine(mut rn: TestUnit) {
+    let ch = channel<uint>(16u)
+    let p = spawn producer(ch)
+
+    let engine = new Machine<uint, uint>(0u, wfTransition)
+    let firstErrReason = ""
+    let sawErr = false
+    let consumed = 0u
+    let draining = true
+    while draining {
+        let (id, st) = ch.recv()
+        if st == ChannelStatus.Closed {
+            draining = false
+        } else if st == ChannelStatus.Ok {
+            // build the variant event (exercises WfEvent), then derive its id back
+            let ev = evOf(id)
+            let evId = 0u
+            if ev is WfEvent.Submit { evId = 0u }
+            else if ev is WfEvent.Approve { evId = 1u }
+            else if ev is WfEvent.Reject { evId = 2u }
+            else if ev is WfEvent.Publish { evId = 3u }
+            else { evId = 4u }
+
+            let r = engine.fire(evId)
+            if r is TransResult.Err {
+                if !sawErr {
+                    let er = (r as? TransResult.Err)!
+                    firstErrReason = er.reason
+                    sawErr = true
+                }
+            }
+            consumed = consumed + 1u
+        } else {
+            draining = false
+        }
+    }
+
+    let (sent, pst) = p.await()
+    if pst != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sent, 10u)
+    rn.assertEq(consumed, 10u)
+
+    // Trace the engine through the 10 events:
+    //  Draft, Reject(invalid err), Submit->Submitted, Reject->Rejected,
+    //  Edit->Draft, Submit->Submitted, Approve->Approved, Publish->Published,
+    //  Edit(invalid: terminal), Submit(invalid), Approve(invalid)
+    // successful transitions = 6 ; invalid = 4
+    let final = engine.cur()
+    rn.assertEq(final, 3u)                  // Published
+    rn.assertEq(engine.actions, 6u)
+    rn.assertEq(engine.rejects, 4u)
+
+    // first invalid transition was Reject from Draft
+    rn.assertEq(sawErr, true)
+    rn.assertEq(firstErrReason, "invalid-from-draft")
+
+    // interface dispatch on the final stage
+    let info = infoFor(Stage.Published)
+    rn.assertEq(info.name(), "Published")
+    rn.assertEq(info.terminal(), true)
+
+    let draftInfo = infoFor(Stage.Draft)
+    rn.assertEq(draftInfo.terminal(), false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-full-mix-workflow-engine", "kitchen-sink workflow engine FSM", t_workflow_engine)
+    let set = new UnitSet("layer2/fsm_full_mix_workflow_engine", "full-mix workflow FSM", [t1])
+    return set.run()
+}

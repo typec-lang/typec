@@ -1,0 +1,158 @@
+//@exit 42
+// phys_045_em_lorentz_force — charged-particle motion under the Lorentz
+// force F = q(E + v x B), integrated with a Boris pusher: pure-magnetic
+// gyration, E x B guiding-centre drift, and the algebraic invariants that
+// tie the numeric simulation back to closed-form electrodynamics.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from lorentz import Vec3, Particle, Field
+from lorentz import dot, cross, vAdd, vSub, vScale, vLen, absf
+from lorentz import lorentzForce, kineticEnergy, driftVelocity, simulate
+
+fn main() -> int {
+    // --- checks 1-2: cross-product algebra — antisymmetry, Lagrange's
+    // identity, and orthogonality to both operands — for arbitrary vectors ---
+    let va: Vec3 = {x: 1.0, y: 2.0, z: 3.0}
+    let vb: Vec3 = {x: 0.0 - 1.0, y: 4.0, z: 2.0}
+    let cab = cross(va, vb)
+    let cba = cross(vb, va)
+    if absf(cab.x + cba.x) > 1e-12 { return 1 }
+    if absf(cab.y + cba.y) > 1e-12 { return 1 }
+    if absf(cab.z + cba.z) > 1e-12 { return 1 }
+    if absf(dot(cab, cab) - (dot(va, va) * dot(vb, vb) - dot(va, vb) * dot(va, vb))) > 1e-9 { return 1 }
+    if absf(dot(va, cab)) > 1e-12 { return 2 }
+    if absf(dot(vb, cab)) > 1e-12 { return 2 }
+
+    // --- check 3: hand-computed Lorentz force matches F = q(E + v x B) ---
+    let fld0: Field = {E: {x: 1.0, y: 2.0, z: 3.0}, B: {x: 0.0, y: 0.0, z: 1.0}}
+    let probe: Particle = {pos: {x: 0.0, y: 0.0, z: 0.0}, vel: {x: 1.0, y: 0.0, z: 0.0}, q: 2.0, m: 1.0}
+    let force = lorentzForce(probe, fld0)
+    if absf(force.x - 2.0) > 1e-12 { return 3 }
+    if absf(force.y - 2.0) > 1e-12 { return 3 }
+    if absf(force.z - 6.0) > 1e-12 { return 3 }
+
+    // --- check 4: B == 0 reduces the force to plain qE, for any velocity ---
+    let noB: Field = {E: {x: 0.5, y: 0.0 - 0.25, z: 0.1}, B: {x: 0.0, y: 0.0, z: 0.0}}
+    let velocities: Vec3[] = [
+        {x: 1.0, y: 0.0, z: 0.0},
+        {x: 0.0, y: 5.0, z: 0.0 - 3.0},
+        {x: 2.0, y: 2.0, z: 2.0}
+    ]
+    foreach v in velocities {
+        let pr: Particle = {pos: {x: 0.0, y: 0.0, z: 0.0}, vel: v, q: 3.0, m: 1.0}
+        let f = lorentzForce(pr, noB)
+        if absf(f.x - 3.0 * noB.E.x) > 1e-12 { return 4 }
+        if absf(f.y - 3.0 * noB.E.y) > 1e-12 { return 4 }
+        if absf(f.z - 3.0 * noB.E.z) > 1e-12 { return 4 }
+    }
+
+    // --- check 5: E == 0 leaves a force always perpendicular to v (the
+    // magnetic part of the Lorentz force never does work) ---
+    let noE: Field = {E: {x: 0.0, y: 0.0, z: 0.0}, B: {x: 0.3, y: 0.0 - 0.6, z: 0.9}}
+    foreach v in velocities {
+        let pr: Particle = {pos: {x: 0.0, y: 0.0, z: 0.0}, vel: v, q: 1.5, m: 1.0}
+        let f = lorentzForce(pr, noE)
+        if absf(dot(v, f)) > 1e-9 { return 5 }
+    }
+
+    // ================= simulation setup: pure magnetic field =================
+    // q/m == 1, B0 == 2 -> cyclotron angular frequency omega == q*B0/m == 2,
+    // gyroperiod T == 2*pi/omega == pi. Launched at rest-frame speed 3,
+    // purely across the field -> gyroradius r == v/omega == 1.5.
+    let const PI: f64 = 3.141592653589793
+    let const q0 = 1.0
+    let const m0 = 1.0
+    let const b0 = 2.0
+    let const omega0 = q0 * b0 / m0
+    let const speed0 = 3.0
+    let const radius0 = speed0 / omega0
+    let const period0 = 2.0 * PI / omega0
+    let const steps0: uint = 14400u
+    let const dt0 = period0 / (steps0 as f64)
+    let fieldB: Field = {E: {x: 0.0, y: 0.0, z: 0.0}, B: {x: 0.0, y: 0.0, z: b0}}
+    let start: Particle = {pos: {x: 0.0, y: 0.0, z: 0.0}, vel: {x: speed0, y: 0.0, z: 0.0}, q: q0, m: m0}
+    // Closed-form guiding centre for this launch geometry: the orbit is a
+    // circle of radius `radius0` centred at (0, -radius0, 0).
+    let center0: Vec3 = {x: 0.0, y: 0.0 - radius0, z: 0.0}
+    let checkpoints: uint[] = [3600u, 7200u, 10800u, 14400u]
+
+    // --- check 6: a pure magnetic field does no work, so kinetic energy is
+    // conserved at every checkpoint along the orbit ---
+    let ke0 = kineticEnergy(start)
+    foreach n in checkpoints {
+        let st = simulate(start, fieldB, dt0, n)
+        if absf(kineticEnergy(st) - ke0) > 1e-9 { return 6 }
+    }
+
+    // --- check 7: the orbit stays on the circle of radius `radius0` centred
+    // at `center0` (constant distance from the guiding centre) ---
+    foreach n in checkpoints {
+        let st = simulate(start, fieldB, dt0, n)
+        let rel = vSub(st.pos, center0)
+        if absf(vLen(rel) - radius0) > 1e-3 { return 7 }
+    }
+
+    // --- check 8: after exactly one full gyroperiod, position and velocity
+    // return to the launch state ---
+    let full = simulate(start, fieldB, dt0, steps0)
+    if absf(full.pos.x - start.pos.x) > 1e-4 { return 8 }
+    if absf(full.pos.y - start.pos.y) > 1e-4 { return 8 }
+    if absf(full.vel.x - start.vel.x) > 1e-4 { return 8 }
+    if absf(full.vel.y - start.vel.y) > 1e-4 { return 8 }
+
+    // --- check 9: doubling the charge doubles the cyclotron frequency, so
+    // half as many steps at the SAME dt closes the orbit just the same ---
+    let fastStart: Particle = {pos: start.pos, vel: start.vel, q: q0 * 2.0, m: m0}
+    let halfSteps: uint = steps0 / 2u
+    let fast = simulate(fastStart, fieldB, dt0, halfSteps)
+    if absf(fast.pos.x - start.pos.x) > 1e-4 { return 9 }
+    if absf(fast.pos.y - start.pos.y) > 1e-4 { return 9 }
+    if absf(fast.vel.x - start.vel.x) > 1e-4 { return 9 }
+    if absf(fast.vel.y - start.vel.y) > 1e-4 { return 9 }
+
+    // --- check 10: reversing B mirrors the orbit at any matched point along
+    // the path — x/vx unchanged, y/vy negated ---
+    let fieldBneg: Field = {E: {x: 0.0, y: 0.0, z: 0.0}, B: {x: 0.0, y: 0.0, z: 0.0 - b0}}
+    let quarter: uint = steps0 / 4u
+    let fwd = simulate(start, fieldB, dt0, quarter)
+    let rev = simulate(start, fieldBneg, dt0, quarter)
+    if absf(fwd.pos.x - rev.pos.x) > 1e-4 { return 10 }
+    if absf(fwd.pos.y + rev.pos.y) > 1e-4 { return 10 }
+    if absf(fwd.vel.x - rev.vel.x) > 1e-4 { return 10 }
+    if absf(fwd.vel.y + rev.vel.y) > 1e-4 { return 10 }
+
+    // ================= simulation setup: crossed E x B drift =================
+    // E along y, B along z -> a classic ExB guiding-centre drift along x at
+    // speed E0/B0, independent of q and m. Particle launched at rest.
+    let const e0 = 0.5
+    let const driftSpeed = e0 / b0
+    let fieldEB: Field = {E: {x: 0.0, y: e0, z: 0.0}, B: {x: 0.0, y: 0.0, z: b0}}
+    let atRest: Particle = {pos: {x: 0.0, y: 0.0, z: 0.0}, vel: {x: 0.0, y: 0.0, z: 0.0}, q: q0, m: m0}
+
+    // --- check 11: driftVelocity() (E x B / |B|^2) matches the scalar
+    // formula E0/B0 for this perpendicular-field configuration ---
+    let vd = driftVelocity(fieldEB)
+    if absf(vd.x - driftSpeed) > 1e-9 { return 11 }
+    if absf(vd.y) > 1e-9 { return 11 }
+    if absf(vd.z) > 1e-9 { return 11 }
+
+    // --- check 12: work-energy theorem — since the magnetic part of the
+    // Lorentz force never does work, kinetic energy gained up to any point
+    // equals q * E . displacement from the launch point ---
+    foreach n in checkpoints {
+        let st = simulate(atRest, fieldEB, dt0, n)
+        let disp = vSub(st.pos, atRest.pos)
+        let workDone = q0 * dot(fieldEB.E, disp)
+        if absf(kineticEnergy(st) - workDone) > 1e-4 { return 12 }
+    }
+
+    // --- check 13: after one full gyroperiod the cycloidal wobble cancels
+    // and only the guiding-centre drift remains: net displacement equals
+    // driftSpeed * period0 along x, ~0 along y, velocity back to rest ---
+    let ebFull = simulate(atRest, fieldEB, dt0, steps0)
+    if absf(ebFull.pos.x - driftSpeed * period0) > 1e-5 { return 13 }
+    if absf(ebFull.pos.y) > 1e-5 { return 13 }
+    if absf(ebFull.vel.x) > 1e-5 { return 13 }
+    if absf(ebFull.vel.y) > 1e-5 { return 13 }
+
+    return 42
+}

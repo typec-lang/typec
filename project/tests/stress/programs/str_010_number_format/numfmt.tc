@@ -1,0 +1,232 @@
+// numfmt.tc — human-readable number formatting: thousands-grouped integers,
+// fixed-point decimal strings (scaled-integer representation), percentages,
+// zero-padding, and a ";"-delimited record codec over int[].
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+
+let const DIGITS: string = "0123456789"
+
+fn isDigitChar(c: string) -> bool = DIGITS.indexOf(c) < DIGITS.length()
+
+// True iff every char of `s` is a decimal digit, and `s` is non-empty.
+fn isAllDigits(s: string) -> bool {
+    if s.length() == 0u {
+        return false
+    }
+    foreach i: uint in 0u, s.length() {
+        if !isDigitChar(s.charAt(i)) {
+            return false
+        }
+    }
+    return true
+}
+
+// r = 10^n, computed iteratively (no builtin pow for uint).
+fn pow10(n: uint) -> uint {
+    let r: uint = 1u
+    foreach i: uint in 0u, n {
+        r = r * 10u
+    }
+    return r
+}
+
+// Plain (no separators) decimal rendering of a signed int, digit-by-digit
+// via DIGITS.charAt, built low-to-high and prepended so no reverse needed.
+fn intToStr(value: int) -> string {
+    if value == 0 {
+        return "0"
+    }
+    let negative = value < 0
+    let mag: uint = if negative => (-value) as uint else value as uint
+    let out: string = ""
+    while mag > 0u {
+        let d = mag % 10u
+        out = DIGITS.charAt(d).cat(out)
+        mag = mag / 10u
+    }
+    return if negative => "-".cat(out) else out
+}
+
+// Insert "," every 3 digits from the right into a plain (non-negative,
+// no-sign) digit string, e.g. "1234567" -> "1,234,567".
+fn insertThousandsSeparators(digits: string) -> string {
+    let n = digits.length()
+    if n <= 3u {
+        return digits
+    }
+    let firstLen = n % 3u
+    let firstLenAdj = if firstLen == 0u => 3u else firstLen
+    let out = digits.substring(0u, firstLenAdj)
+    let i = firstLenAdj
+    while i < n {
+        out = out.cat(",").cat(digits.substring(i, i + 3u))
+        i = i + 3u
+    }
+    return out
+}
+
+// Full grouped-thousands rendering, sign-aware: -1234567 -> "-1,234,567".
+fn formatThousands(n: int) -> string {
+    let negative = n < 0
+    let magStr = intToStr(if negative => -n else n)
+    let grouped = insertThousandsSeparators(magStr)
+    return if negative => "-".cat(grouped) else grouped
+}
+
+// Inverse of formatThousands: strip the sign, split off the "," groups,
+// rejoin digits with cat, and parse the plain digit string with toInt().
+fn parseThousands(s: string) -> int {
+    let negative = s.length() > 0u && s.charAt(0u) == "-"
+    let body = if negative => s.substring(1u, s.length()) else s
+    let parts = body.split(",")
+    let joined: string = ""
+    foreach p in parts {
+        joined = joined.cat(p)
+    }
+    let mag = joined.toInt()
+    return if negative => -mag else mag
+}
+
+// True iff `s` is a well-formed grouped-thousands number: optional leading
+// '-', a 1-3 digit first group (no leading zero unless the group IS "0"),
+// then zero or more exactly-3-digit groups.
+fn isValidGroupedNumber(s: string) -> bool {
+    let negative = s.length() > 0u && s.charAt(0u) == "-"
+    let body = if negative => s.substring(1u, s.length()) else s
+    if body.length() == 0u {
+        return false
+    }
+    let groups = body.split(",")
+    if groups.length == 0u {
+        return false
+    }
+    foreach idx, g in groups {
+        if !isAllDigits(g) {
+            return false
+        }
+        if idx == 0u {
+            if g.length() > 3u {
+                return false
+            }
+            if g.length() > 1u && g.charAt(0u) == "0" {
+                return false
+            }
+        } else {
+            if g.length() != 3u {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Zero-pad the magnitude of `n` to at least `width` digits; sign (if any)
+// is prepended after padding, so it never counts toward the width.
+fn padZero(n: int, width: uint) -> string {
+    let negative = n < 0
+    let padded = intToStr(if negative => -n else n)
+    while padded.length() < width {
+        padded = "0".cat(padded)
+    }
+    return if negative => "-".cat(padded) else padded
+}
+
+// `scaled` is an integer representing value * 10^decimals (e.g. 12345 with
+// decimals=2 means 123.45). Renders "-5.00", "123.45", "0.05", etc.
+fn formatFixed(scaled: int, decimals: uint) -> string {
+    if decimals == 0u {
+        return intToStr(scaled)
+    }
+    let negative = scaled < 0
+    let magScaled: uint = if negative => (-scaled) as uint else scaled as uint
+    let divisor = pow10(decimals)
+    let whole = magScaled / divisor
+    let frac = magScaled % divisor
+    let fracStr = padZero(frac as int, decimals)
+    let out = intToStr(whole as int).cat(".").cat(fracStr)
+    return if negative => "-".cat(out) else out
+}
+
+// Inverse of formatFixed: locate '.' with indexOf, split whole/frac parts
+// with substring, pad-or-truncate the fraction to exactly `decimals`
+// digits, then recombine into the scaled integer.
+fn parseFixed(s: string, decimals: uint) -> int {
+    let negative = s.length() > 0u && s.charAt(0u) == "-"
+    let body = if negative => s.substring(1u, s.length()) else s
+    let dotIdx = body.indexOf(".")
+    let hasDot = dotIdx < body.length()
+    let wholeStr = if hasDot => body.substring(0u, dotIdx) else body
+    let fracRaw = if hasDot => body.substring(dotIdx + 1u, body.length()) else ""
+    let fracStr = fracRaw
+    while fracStr.length() < decimals {
+        fracStr = fracStr.cat("0")
+    }
+    if fracStr.length() > decimals {
+        fracStr = fracStr.substring(0u, decimals)
+    }
+    let whole = wholeStr.toInt()
+    let frac = if decimals == 0u => 0 else fracStr.toInt()
+    let scaled = whole * (pow10(decimals) as int) + frac
+    return if negative => -scaled else scaled
+}
+
+// Percentage string with one decimal digit, truncating (not rounding),
+// e.g. formatPercent(1, 3) -> "33.3%". "N/A" on division by zero.
+fn formatPercent(numerator: int, denominator: int) -> string {
+    if denominator == 0 {
+        return "N/A"
+    }
+    let scaled = (numerator * 1000) / denominator
+    return formatFixed(scaled, 1u).cat("%")
+}
+
+// Encode an int[] as a ";"-delimited record of grouped-thousands numbers.
+fn formatRecord(values: int[]) -> string {
+    let out: string = ""
+    foreach idx, v in values {
+        let piece = formatThousands(v)
+        out = if idx == 0u => piece else out.cat(";").cat(piece)
+    }
+    return out
+}
+
+// Inverse of formatRecord.
+fn parseRecord(s: string) -> int[] {
+    let parts = s.split(";")
+    let out: int[] = []
+    foreach p in parts {
+        out.push(parseThousands(p))
+    }
+    return out
+}
+
+fn intArraysEqual(a: int[], b: int[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach idx, v in a {
+        if v != b[idx] {
+            return false
+        }
+    }
+    return true
+}
+
+// Property: formatThousands/parseThousands round-trips every value.
+fn allThousandsRoundTripOk(values: int[]) -> bool {
+    foreach v in values {
+        if parseThousands(formatThousands(v)) != v {
+            return false
+        }
+    }
+    return true
+}
+
+// Property: formatFixed/parseFixed round-trips every value at `decimals`.
+fn allFixedRoundTripOk(values: int[], decimals: uint) -> bool {
+    foreach v in values {
+        if parseFixed(formatFixed(v, decimals), decimals) != v {
+            return false
+        }
+    }
+    return true
+}

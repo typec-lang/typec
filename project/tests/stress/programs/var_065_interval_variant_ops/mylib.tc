@@ -1,0 +1,182 @@
+// mylib.tc — a tiny interval-algebra library over a 3-constructor variant.
+//
+// `Interval` models a 1-D integer interval as one of three shapes: an empty
+// interval, a single point, or a closed range [lo, hi]. `normalize` folds a
+// possibly-degenerate or inverted Range down to a canonical form (Point-like
+// ranges collapse into Range(at,at); inverted Range(lo,hi) with lo>hi
+// collapses to Empty) so every other operation only has to reason about
+// Empty vs. Range once it has normalized its inputs — but every match here
+// still covers all three constructors exhaustively, since the compiler
+// can't see that Point never survives normalization.
+//
+// `widthOf`/`classify` are expression-form matches. `IntervalLog.record` is
+// a statement-form match. `overlaps`/`intersect`/`hull`/`mergeAll` pick
+// apart normalized values via is-check + as!-narrowing (cast result bound
+// to a `let` before field access, never inline).
+
+type Interval = variant {
+    Empty(),
+    Point(at: int),
+    Range(lo: int, hi: int)
+}
+
+// Canonical constructors.
+fn makeRange(lo: int, hi: int) -> Interval {
+    if lo > hi {
+        return Interval.Empty()
+    }
+    return Interval.Range(lo, hi)
+}
+
+fn makePoint(at: int) -> Interval = Interval.Point(at)
+
+// Folds Point -> Range(at,at) and inverted Range -> Empty. Exhaustive
+// expression-form match over all three constructors.
+fn normalize(iv: Interval) -> Interval {
+    return match iv {
+        Interval.Empty() => Interval.Empty(),
+        Interval.Point(at) => Interval.Range(at, at),
+        Interval.Range(lo, hi) => (if lo > hi => Interval.Empty() else Interval.Range(lo, hi))
+    }
+}
+
+// Number of integer units strictly between endpoints (0 for Point/Empty).
+// Second expression-form match, exhaustive over all three constructors even
+// though the Point arm is unreachable once `normalize` has run first.
+fn widthOf(iv: Interval) -> int {
+    let n = normalize(iv)
+    return match n {
+        Interval.Empty() => 0,
+        Interval.Point(at) => 0,
+        Interval.Range(lo, hi) => hi - lo
+    }
+}
+
+fn classify(iv: Interval) -> string {
+    return match iv {
+        Interval.Empty() => "empty",
+        Interval.Point(at) => "point",
+        Interval.Range(lo, hi) => "range"
+    }
+}
+
+// How many of the three is-checks match a given interval. Constructors are
+// mutually exclusive, so this must always come out to exactly 1.
+fn matchingTagCount(iv: Interval) -> uint {
+    let count = 0u
+    if iv is Interval.Empty { count = count + 1u }
+    if iv is Interval.Point { count = count + 1u }
+    if iv is Interval.Range { count = count + 1u }
+    return count
+}
+
+// True if the two intervals share at least one integer point.
+fn overlaps(a: Interval, b: Interval) -> bool {
+    let na = normalize(a)
+    let nb = normalize(b)
+    if na is Interval.Empty || nb is Interval.Empty {
+        return false
+    }
+    let ra = (na as? Interval.Range)!
+    let rb = (nb as? Interval.Range)!
+    let lo = if ra.lo > rb.lo => ra.lo else rb.lo
+    let hi = if ra.hi < rb.hi => ra.hi else rb.hi
+    return lo <= hi
+}
+
+// The overlap of a and b, or Empty if they don't overlap.
+fn intersect(a: Interval, b: Interval) -> Interval {
+    if !overlaps(a, b) {
+        return Interval.Empty()
+    }
+    let na = normalize(a)
+    let nb = normalize(b)
+    let ra = (na as? Interval.Range)!
+    let rb = (nb as? Interval.Range)!
+    let lo = if ra.lo > rb.lo => ra.lo else rb.lo
+    let hi = if ra.hi < rb.hi => ra.hi else rb.hi
+    return Interval.Range(lo, hi)
+}
+
+// The smallest interval enclosing both a and b (ignores gaps between them).
+fn hull(a: Interval, b: Interval) -> Interval {
+    let na = normalize(a)
+    let nb = normalize(b)
+    if na is Interval.Empty {
+        return nb
+    }
+    if nb is Interval.Empty {
+        return na
+    }
+    let ra = (na as? Interval.Range)!
+    let rb = (nb as? Interval.Range)!
+    let lo = if ra.lo < rb.lo => ra.lo else rb.lo
+    let hi = if ra.hi > rb.hi => ra.hi else rb.hi
+    return Interval.Range(lo, hi)
+}
+
+// Merges a list of intervals that is already sorted ascending by (normalized)
+// lower bound, coalescing any pair that overlaps or touches. Empty entries
+// are skipped. Returns the merged, pairwise-disjoint list.
+fn mergeAll(list: Interval[]) -> Interval[] {
+    let result: Interval[] = []
+    let n: uint = list.length
+    if n == 0u {
+        return result
+    }
+    let current = normalize(list[0u])
+    foreach i: uint in 1u, n {
+        let next = normalize(list[i])
+        if next is Interval.Empty {
+            continue
+        }
+        if current is Interval.Empty {
+            current = next
+            continue
+        }
+        let rc = (current as? Interval.Range)!
+        let rn = (next as? Interval.Range)!
+        if rn.lo <= rc.hi {
+            current = hull(current, next)
+        } else {
+            result.push(current)
+            current = next
+        }
+    }
+    result.push(current)
+    return result
+}
+
+// Tallies a batch of intervals by constructor kind (statement-form match:
+// every arm mutates counters and produces no value) and accumulates total
+// width of the Range-tagged ones.
+type IntervalLog = class {
+    let emptyCount: uint
+    let pointCount: uint
+    let rangeCount: uint
+    let totalWidth: int
+
+    mut fn init() {
+        this.emptyCount = 0u
+        this.pointCount = 0u
+        this.rangeCount = 0u
+        this.totalWidth = 0
+    }
+
+    mut fn record(iv: Interval) -> void {
+        match iv {
+            Interval.Empty() {
+                this.emptyCount = this.emptyCount + 1u
+            }
+            Interval.Point(at) {
+                this.pointCount = this.pointCount + 1u
+            }
+            Interval.Range(lo, hi) {
+                this.rangeCount = this.rangeCount + 1u
+                this.totalWidth = this.totalWidth + (hi - lo)
+            }
+        }
+    }
+
+    fn taggedTotal() -> uint = this.emptyCount + this.pointCount + this.rangeCount
+}

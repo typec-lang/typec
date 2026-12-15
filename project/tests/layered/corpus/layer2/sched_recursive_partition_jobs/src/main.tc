@@ -1,0 +1,66 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Recursive divide-and-conquer job partitioning across processes. partitionSum
+// splits a [start,end) range; for ranges larger than a threshold it SPAWNS two
+// worker processes (one per half) and awaits their flat scalar results, summing
+// them; small ranges are summed sequentially. The total is order-independent
+// (addition is associative+commutative), so the assert is interleaving-safe.
+// Mix: processes (spawn+await, recursive spawning), recursion, arrays,
+// deterministic reduction. Awaited results are flat uint scalars (no nested tuples).
+
+// leaf: sum a small slice directly
+fn sumSlice(work: uint[], start: uint, end: uint) -> uint {
+    let total: uint = 0u
+    let i: uint = start
+    while i < end {
+        total = total + work[i]
+        i = i + 1u
+    }
+    return total
+}
+
+// recursive partition: split until span <= threshold, spawning for the two halves
+fn partitionSum(*work: uint[], start: uint, end: uint, threshold: uint) -> uint {
+    let span = end - start
+    if span <= threshold {
+        return sumSlice(work, start, end)
+    }
+    let mid = start + (span / 2u)
+    let left = spawn partitionSum(work, start, mid, threshold)
+    let right = spawn partitionSum(work, mid, end, threshold)
+    let (lr, lst) = left.await()
+    let (rr, rst) = right.await()
+    // statuses ignored in the reduction; correctness asserted at top level
+    if rst != ProcessStatus.Ok { throw "status not Ok" }
+    if lst != ProcessStatus.Ok { throw "status not Ok" }
+    return lr + rr
+}
+
+fn t_partition(mut rn: TestUnit) {
+    // 8 jobs; total work = 1+2+3+4+5+6+7+8 = 36
+    let work: uint[] = [1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u]
+    // top-level call spawns recursively; threshold 2 -> several spawn levels
+    let p = spawn partitionSum(work, 0u, work.length, 2u)
+    let (total, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 36u)
+}
+
+fn t_partition_uneven(mut rn: TestUnit) {
+    // 5 jobs; total = 10+20+30+40+50 = 150 ; threshold 1 forces maximal splitting
+    let work: uint[] = [10u, 20u, 30u, 40u, 50u]
+    let p = spawn partitionSum(work, 0u, work.length, 1u)
+    let (total, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 150u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-recursive-partition", "recursive process partition sum", t_partition)
+    let t2 = new TestUnit("sched-recursive-partition-uneven", "uneven recursive split", t_partition_uneven)
+    let set = new UnitSet("layer2/sched_recursive_partition_jobs", "Recursive partition jobs", [t1, t2])
+    return set.run()
+}

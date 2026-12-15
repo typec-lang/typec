@@ -1,0 +1,110 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_query_result_pagination_variant — a paged query cursor returns a variant
+// PageResult { Page(rows, next), End() }. Caller iterates: fetch a page, accumulate
+// its rows, follow `next` to the next offset, until End. The aggregate (total rows
+// across pages, plus per-page sizes) is deterministic. Features: variant (2 arms
+// carrying a struct array + a uint cursor), struct (Row), class (PagedTable),
+// recursion-free iteration, BNT-free, deterministic asserts.
+// NOTE: a method-call result used DIRECTLY as a
+// variant-ctor arg miscompiles — so each page's slice is bound to a local first.
+
+type Row = struct {
+    id: uint,
+    val: uint
+}
+
+fn mkRow(id: uint, val: uint) -> Row {
+    return {id: id, val: val}
+}
+
+type PageResult = variant {
+    Page(rows: Row[], next: uint),
+    End()
+}
+
+type PagedTable = class {
+    let rows: Row[]
+    let pageSize: uint
+    mut fn init(pageSize: uint) {
+        this.rows = []
+        this.pageSize = pageSize
+    }
+    mut fn add(mut *r: Row) -> void {
+        this.rows.push(r)
+    }
+    // slice [off, off+pageSize) into a fresh array (helper avoids method-call-as-ctor-arg)
+    fn *sliceFrom(off: uint) -> Row[] {
+        let out: Row[] = []
+        let end = off + this.pageSize
+        let i = off
+        while i < end && i < this.rows.length {
+            out.push(this.rows[i])
+            i = i + 1u
+        }
+        return out
+    }
+    fn *fetch(off: uint) -> PageResult {
+        if off >= this.rows.length {
+            return PageResult.End()
+        }
+        let chunk = this.sliceFrom(off)      // bound to a local first
+        let nextOff = off + this.pageSize
+        return PageResult.Page(chunk, nextOff)
+    }
+}
+
+fn t_pagination(mut rn: TestUnit) {
+    let t = new PagedTable(3u)
+    // 7 rows -> pages of 3,3,1 -> 3 pages then End.
+    for let i: uint = 0u; i < 7u; i += 1 {
+        t.add(mkRow(i, i * 10u))
+    }
+
+    let off: uint = 0u
+    let pages: uint = 0u
+    let totalRows: uint = 0u
+    let valSum: uint = 0u
+    let firstPageSize: uint = 0u
+    let lastPageSize: uint = 0u
+
+    let done = false
+    while !done {
+        let pr = t.fetch(off)
+        if pr is PageResult.End {
+            done = true
+        } else {
+            let pg = (pr as? PageResult.Page)!
+            let sz = pg.rows.length
+            if pages == 0u { firstPageSize = sz }
+            lastPageSize = sz
+            pages = pages + 1u
+            totalRows = totalRows + sz
+            foreach r in pg.rows {
+                valSum = valSum + r.val
+            }
+            off = pg.next
+        }
+    }
+
+    rn.assertEq(pages, 3u)            // 3 full+partial pages
+    rn.assertEq(firstPageSize, 3u)
+    rn.assertEq(lastPageSize, 1u)     // 7 = 3+3+1
+    rn.assertEq(totalRows, 7u)
+    // vals are 0,10,20,...,60 -> sum = 10*(0+1+..+6) = 210
+    rn.assertEq(valSum, 210u)
+}
+
+fn t_empty_pagination(mut rn: TestUnit) {
+    // empty table: first fetch is immediately End.
+    let t = new PagedTable(5u)
+    let pr = t.fetch(0u)
+    rn.assertEq(pr is PageResult.End, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-query-pagination-variant", "Page/End variant cursor", t_pagination)
+    let t2 = new TestUnit("db-query-pagination-empty", "empty table -> End", t_empty_pagination)
+    let set = new UnitSet("layer2/db_query_result_pagination_variant", "Query result pagination variant", [t1, t2])
+    return set.run()
+}

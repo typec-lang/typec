@@ -1,0 +1,186 @@
+//@exit 42
+// gen_016_opcon_arith_average -- a small statistics toolkit stressing
+// operator-constrained generic functions (sumWith, diffWith, minWith,
+// maxWith -- raw `+`/`-`/`<` on a T proven by the `||` constraint),
+// union-constrained generic functions (average, varianceAround --
+// `T: int | uint | f64`, routed through the overloaded toF64 helper
+// instead of a raw operator on T), and a union-constrained generic class
+// (RunningAverage<T>) instantiated both explicitly (RunningAverage<int>)
+// and inferred from a constructor argument (RunningAverage(uintArr)).
+// Checks are algebraic/structural invariants -- cross-oracle agreement
+// between the operator- and union-constrained numeric paths, the
+// split-and-recombine weighted-mean identity, and variance-of-a-constant
+// -- rather than magic constants.
+
+from avgmath import toF64, sumWith, diffWith, minWith, maxWith, average, varianceAround, RunningAverage
+
+local fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+local fn approxEq(a: f64, b: f64) -> bool = absF64(a - b) < 1e-9
+
+// Independently-written accumulator (C-style indexed loop, not foreach)
+// used to cross-check sumWith's generic fold.
+local fn manualSumInt(arr: int[]) -> int {
+    let acc = 0
+    let n = arr.length
+    for let i: uint = 0u; i < n; i = i + 1u {
+        acc = acc + arr[i]
+    }
+    return acc
+}
+
+// Independently-written dual min/max scan, used to cross-check
+// minWith/maxWith.
+local fn manualMinMax(arr: int[]) -> (int, int) {
+    let lo = arr[0u]
+    let hi = arr[0u]
+    foreach v in arr {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    return (lo, hi)
+}
+
+// A second, hand-rolled mean over int data that calls toF64 directly
+// instead of going through average() -- a second oracle for the same
+// numeric conversion.
+local fn manualMeanInt(arr: int[]) -> f64 {
+    let total: f64 = 0.0
+    foreach v in arr {
+        total = total + toF64(v)
+    }
+    return total / (arr.length as f64)
+}
+
+fn main() -> int {
+    let intArr: int[] = [4, 8, 15, 16, 23, 42, -7, 3, 9, 12]
+    let uintArr: uint[] = [10u, 20u, 5u, 40u, 15u, 30u, 25u]
+    let fArr: f64[] = [2.5, 3.75, -1.25, 4.0, 0.5, 6.25, -0.75]
+
+    // ---- explicit operator-constrained sum, cross-checked against an
+    // independently-written accumulator ----
+    let sumI = sumWith<int>(intArr, 0)
+    if sumI != manualSumInt(intArr) {
+        return 1
+    }
+
+    // ---- union-constrained average() cross-checked against a second,
+    // independently-written mean that also calls toF64 directly ----
+    let avgI = average(intArr)               // inferred T=int
+    if !approxEq(avgI, manualMeanInt(intArr)) {
+        return 2
+    }
+
+    // ---- average() must also agree with sumWith's own total divided by
+    // count -- the operator- and union-constrained paths meeting at the
+    // same numeric answer ----
+    if !approxEq(avgI, (sumI as f64) / (intArr.length as f64)) {
+        return 3
+    }
+
+    // ---- min/max (operator-constrained `<`) cross-checked against a
+    // hand-rolled dual scan ----
+    let (manLo, manHi) = manualMinMax(intArr)
+    let loI = minWith<int>(intArr)            // explicit instantiation
+    let hiI = maxWith(intArr)                 // inferred instantiation
+    if loI != manLo {
+        return 4
+    }
+    if hiI != manHi {
+        return 5
+    }
+
+    // ---- range via diffWith (operator-constrained `-`) must be
+    // non-negative and equal hi - lo ----
+    let rangeI = diffWith(hiI, loI)           // inferred instantiation
+    if rangeI != manHi - manLo {
+        return 6
+    }
+    if rangeI < 0 {
+        return 7
+    }
+
+    // ---- RunningAverage<int>: explicit instantiation seeded from
+    // intArr; mean() must match average() over the same data ----
+    let raI = new RunningAverage<int>(intArr)
+    if raI.count() != intArr.length {
+        return 8
+    }
+    if !approxEq(raI.mean(), avgI) {
+        return 9
+    }
+
+    // ---- push mutates the running sample: mean after push must match
+    // average() over the manually-extended array. `extendedI` is built
+    // via spread BEFORE the push -- a spread copies elements into a new
+    // backing array, whereas `raI.data` aliases `intArr` itself (arrays
+    // are reference-assigned), so pushing onto raI also grows intArr in
+    // place; building extendedI first avoids depending on that aliasing
+    // order. ----
+    let extendedI: int[] = [...intArr, 100]
+    raI.push(100)
+    if raI.count() != extendedI.length {
+        return 10
+    }
+    if raI.values().length != raI.count() {
+        return 11
+    }
+    if !approxEq(raI.mean(), average(extendedI)) {
+        return 12
+    }
+
+    // ---- population variance of a constant sample is exactly 0 ----
+    let constArr: int[] = [7, 7, 7, 7, 7]
+    let raConst = new RunningAverage<int>(constArr)
+    if raConst.variance() != 0.0 {
+        return 13
+    }
+
+    // ---- uint sample: inferred class instantiation (T inferred from
+    // the constructor argument's element type) ----
+    let raU = new RunningAverage(uintArr)     // inferred T=uint
+    if raU.count() != uintArr.length {
+        return 14
+    }
+    let avgU = average(uintArr)
+    if !approxEq(raU.mean(), avgU) {
+        return 15
+    }
+
+    let loU = minWith(uintArr)                // inferred
+    let hiU = maxWith<uint>(uintArr)          // explicit
+    let rangeU = diffWith<uint>(hiU, loU)     // explicit
+    if rangeU != hiU - loU {
+        return 16
+    }
+
+    // ---- f64: split-and-recombine invariant -- the average of the
+    // whole sample equals the count-weighted average of its two halves
+    // ----
+    let half: uint = fArr.length / 2u
+    let partA = fArr.slice(0u, half)
+    let partB = fArr.slice(half, fArr.length)
+    let avgA = average(partA)
+    let avgB = average(partB)
+    let avgWhole = average(fArr)
+    let nA = partA.length as f64
+    let nB = partB.length as f64
+    let combined = (avgA * nA + avgB * nB) / (nA + nB)
+    if !approxEq(avgWhole, combined) {
+        return 17
+    }
+
+    // ---- RunningAverage<f64> built from partA then extended with
+    // partB via repeated push must equal the whole-sample statistics ----
+    let raF = new RunningAverage<f64>(partA)
+    foreach v in partB {
+        raF.push(v)
+    }
+    if !approxEq(raF.mean(), avgWhole) {
+        return 18
+    }
+    if !approxEq(raF.variance(), varianceAround(fArr, avgWhole)) {
+        return 19
+    }
+
+    return 42
+}

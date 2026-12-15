@@ -1,0 +1,98 @@
+//@exit 42
+// Features: variants with payload ctors, match statement, match
+// expression, is-checks, as! narrowing, sibling import.
+// Theme: HTTP method dispatch. Builds a small route table and a fixed
+// batch of requests, resolves each to a status code, and cross-checks
+// three independent computations against each other (rather than
+// against hand-picked totals): body-byte totals computed via a match
+// expression vs. via is-check + as! narrowing, per-method tallies kept
+// by a match-statement counter vs. a write/non-write split kept by
+// is-checks in the driving loop.
+from httpdispatch import Request, Router, MethodStats, methodName, requestPath, requestBodyLength, isWriteMethod, writeBodyBytes, findRouteIndex, statusFor, statusLabel
+
+fn buildRouter() -> Router {
+    let router = new Router()
+    router.addRoute("/health", ["GET"])
+    router.addRoute("/users", ["GET", "POST"])
+    router.addRoute("/users/1", ["GET", "PUT", "DELETE"])
+    router.addRoute("/orders", ["GET", "POST", "PATCH"])
+    return router
+}
+
+fn buildRequests() -> Request[] {
+    return [
+        Request.Get("/health"),
+        Request.Get("/users"),
+        Request.Post("/users", "name=alice"),
+        Request.Get("/users/1"),
+        Request.Put("/users/1", "name=alice2"),
+        Request.Delete("/users/1"),
+        Request.Get("/orders"),
+        Request.Post("/orders", "item=book&qty=2"),
+        Request.Patch("/orders", "qty=3"),
+        Request.Delete("/orders"),
+        Request.Get("/missing")
+    ]
+}
+
+fn main() -> int {
+    let router = buildRouter()
+    let stats = new MethodStats()
+    let requests = buildRequests()
+
+    let expectedStatuses: uint[] = [200u, 200u, 200u, 200u, 200u, 200u, 200u, 200u, 200u, 405u, 404u]
+
+    let matchBodyTotal: uint = 0u
+    let narrowBodyTotal: uint = 0u
+    let writeCount: uint = 0u
+    let nonWriteCount: uint = 0u
+
+    foreach idx, req in requests {
+        stats.record(req)
+
+        let status = statusFor(router, req)
+        if status != expectedStatuses[idx] {
+            return 1
+        }
+        if statusLabel(status) == "Unknown" {
+            return 2
+        }
+
+        if isWriteMethod(req) {
+            writeCount = writeCount + 1u
+            matchBodyTotal = matchBodyTotal + requestBodyLength(req)
+            narrowBodyTotal = narrowBodyTotal + writeBodyBytes(req)
+        } else {
+            nonWriteCount = nonWriteCount + 1u
+        }
+    }
+
+    // Invariant 1: two independently-computed body-byte totals agree
+    // (match expression vs. is-check + as! narrowing).
+    if matchBodyTotal != narrowBodyTotal {
+        return 3
+    }
+
+    // Invariant 2: match-statement tally accounts for every request.
+    if stats.total() != requests.length {
+        return 4
+    }
+
+    // Invariant 3: per-method write tally (match statement) agrees with
+    // the is-check-based write tally kept in the driving loop.
+    if stats.postCount + stats.putCount + stats.patchCount != writeCount {
+        return 5
+    }
+
+    // Invariant 4: per-method read/delete tally agrees with the
+    // is-check-based non-write tally, and write+non-write covers all
+    // requests exactly once.
+    if stats.getCount + stats.deleteCount != nonWriteCount {
+        return 6
+    }
+    if writeCount + nonWriteCount != requests.length {
+        return 7
+    }
+
+    return 42
+}

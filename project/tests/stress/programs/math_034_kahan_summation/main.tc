@@ -1,0 +1,102 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants.
+// Theme: Kahan / Neumaier compensated summation vs. a plain running sum.
+// Self-checks: closed-form arithmetic-series ground truth (int/uint mixing
+// in the closed form itself), order invariance, additivity under
+// concatenation, scale invariance, the classic large/small/large
+// cancellation case where plain Kahan has a blind spot but Neumaier
+// recovers, and an f32 mirror of the repeated-value drift case.
+from kahan import naive_sum, kahan_sum, neumaier_sum, naive_sum_f32, kahan_sum_f32, arithmetic_series_sum, reverse_f64, absf64
+
+// `eps` carries a default: most comparisons want the same tolerance, and the
+// few that need a tighter or looser one pass it explicitly. An omitted default
+// has to be materialised by the CALLER — the callee has no notion of a missing
+// argument, every parameter is just a register in its frame.
+local fn approx(a: f64, b: f64, eps: f64 = 1.0e-9) -> bool = absf64(a - b) < eps
+
+fn main() -> int {
+    // --- 1: repeated value — naive drifts, kahan stays exact ---
+    let const n1: uint = 100000u
+    let const v1: f64 = 0.1
+    let repeated: f64[] = []
+    foreach i: uint in 0u, n1 {
+        repeated.push(v1)
+    }
+    if repeated.length != n1 { return 1 }
+
+    let target1 = (n1 as f64) * v1
+    let ks1 = kahan_sum(repeated)
+    let ns1 = naive_sum(repeated)
+    if !approx(ks1, target1) { return 2 }
+    if absf64(ns1 - target1) <= absf64(ks1 - target1) { return 3 }
+
+    // --- 2: arithmetic ramp vs. its closed form (int/uint mixing) ---
+    let const n2: uint = 5000u
+    let const a2: f64 = 0.0001
+    let const d2: f64 = 0.00003
+    let ramp: f64[] = []
+    foreach i: uint in 0u, n2 {
+        ramp.push(a2 + d2 * (i as f64))
+    }
+    if (ramp.length as int) != (n2 as int) { return 4 }
+
+    let closed2 = arithmetic_series_sum(a2, d2, n2)
+    let ks2 = kahan_sum(ramp)
+    if !approx(ks2, closed2) { return 5 }
+
+    // --- 3: order invariance of kahan_sum on a well-conditioned dataset ---
+    let rampRev = reverse_f64(ramp)
+    let ks2rev = kahan_sum(rampRev)
+    if !approx(ks2rev, ks2) { return 6 }
+
+    // --- 4: additivity under concatenation (uint/int length mixing) ---
+    let combined = repeated.concat(ramp)
+    let combinedLenAsInt: int = combined.length as int
+    if combinedLenAsInt != (n1 as int) + (n2 as int) { return 7 }
+
+    let ksCombined = kahan_sum(combined)
+    if !approx(ksCombined, ks1 + ks2, 1e-6) { return 8 }
+
+    // --- 5: scale invariance ---
+    let const scale: f64 = 2.5
+    let scaled: f64[] = []
+    foreach x in ramp {
+        scaled.push(scale * x)
+    }
+    let ksScaled = kahan_sum(scaled)
+    if !approx(ksScaled, scale * ks2) { return 9 }
+
+    // --- 6: BIG + many small + -BIG, monotone order — kahan handles it ---
+    let const big: f64 = 1e16
+    let const kSmall: uint = 1000u
+    let biglist: f64[] = [big]
+    foreach i: uint in 0u, kSmall {
+        biglist.push(1.0)
+    }
+    biglist.push(-big)
+    let ksBig = kahan_sum(biglist)
+    if !approx(ksBig, kSmall as f64) { return 10 }
+
+    // --- 7: Kahan's blind spot (term outweighs running sum) vs. Neumaier ---
+    let tricky: f64[] = [1.0, 1e100, 1.0, -1e100]
+    let ksTricky = kahan_sum(tricky)
+    let neuTricky = neumaier_sum(tricky)
+    if !approx(neuTricky, 2.0) { return 11 }
+    if absf64(ksTricky - 2.0) <= absf64(neuTricky - 2.0) { return 12 }
+
+    // --- 8: f32 mirror of check 1 ---
+    let const n3: uint = 2000u
+    let const v3: f32 = 0.1f
+    let repeated32: f32[] = []
+    foreach i: uint in 0u, n3 {
+        repeated32.push(v3)
+    }
+    let ks3 = kahan_sum_f32(repeated32)
+    let ns3 = naive_sum_f32(repeated32)
+    let target3: f64 = (n3 as f64) * (v3 as f64)
+    if !approx(ks3 as f64, target3, 1e-4) { return 13 }
+    if absf64((ns3 as f64) - target3) <= absf64((ks3 as f64) - target3) { return 14 }
+
+    return 42
+}

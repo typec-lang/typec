@@ -1,0 +1,70 @@
+// flowlib.tc — deterministic job-routing logic for ffi_016_file_exists_flow.
+// Pure content/checksum generation; the only I/O is the routing rename.
+
+from std.common import Status
+from std.fs.fs import fs
+
+type JobRecord = struct {
+    idx: uint,
+    name: string,
+    content: string
+}
+
+// Deterministic payload for job `idx` — length grows with idx, no randomness.
+fn genContent(idx: uint) -> string {
+    let const tile = "payload-"
+    let reps = (idx % 4u) + 1u
+    let body = ""
+    let i: uint = 0u
+    while i < reps {
+        body = body + tile + idx
+        i = i + 1u
+    }
+    return body
+}
+
+// djb2-style checksum, pure (no I/O).
+fn checksum(s: string) -> uint {
+    let acc: uint = 5381u
+    foreach b in s.bytes() {
+        acc = ((acc * 33u) + (b as uint)) % 1000000007u
+    }
+    return acc
+}
+
+fn isEven(c: uint) -> bool = c % 2u == 0u
+fn jobName(idx: uint) -> string = "job" + idx + ".dat"
+
+// Build the deterministic batch of job records (pure, no I/O).
+fn buildJobs(count: uint) -> JobRecord[] {
+    let jobs: JobRecord[] = []
+    foreach i: uint in 0u, count {
+        jobs.push({idx: i, name: jobName(i), content: genContent(i)})
+    }
+    return jobs
+}
+
+// Pure count of jobs whose generated content checksums even — the value
+// main.tc's on-disk tallies must match after the write/read/route round trip.
+fn expectedEvenCount(jobs: JobRecord[]) -> uint {
+    let n: uint = 0u
+    foreach j in jobs {
+        if isEven(checksum(j.content)) {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Route a job just read back from `pendingPath`: rename it into `doneDir`
+// if its on-disk checksum is even, else into `failedDir`.
+// Returns (wasEven, renameSucceeded).
+fn routeJob(pendingPath: string, doneDir: string, failedDir: string, name: string, onDiskContent: string) -> (bool, bool) {
+    let even = isEven(checksum(onDiskContent))
+    let target = if even => doneDir + "/" + name else failedDir + "/" + name
+    let moved = match fs.rename(pendingPath, target) {
+        Status.Done() => true,
+        Status.Failed(_) => false
+    }
+    return (even, moved)
+}

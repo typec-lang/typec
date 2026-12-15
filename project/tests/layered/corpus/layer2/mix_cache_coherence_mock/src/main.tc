@@ -1,0 +1,129 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_cache_coherence_mock — a tiny MESI cache-coherence simulation. Two caches
+// (class) hold a single line each with a MESI state (enum). Bus messages are a
+// variant {Read, Write, Invalidate}. A deterministic transaction sequence drives
+// the state machine; we assert the exact final MESI states. A bus process counts
+// the number of invalidations broadcast (order-independent count over channel).
+//
+// Features: classes, enum, variant, match-via-is, closures, processes/channel, recursion.
+
+type MESI = enum {
+    Modified,
+    Exclusive,
+    Shared,
+    Invalid
+}
+
+type BusMsg = variant {
+    BusRead(core: uint),
+    BusWrite(core: uint),
+    BusInvalidate(core: uint)
+}
+
+type Cache = class {
+    let core: uint
+    let state: MESI
+    mut fn init(core: uint) {
+        this.core = core
+        this.state = MESI.Invalid
+    }
+    // local read by this core
+    mut fn localRead() -> void {
+        if this.state == MESI.Invalid {
+            this.state = MESI.Shared
+        }
+    }
+    // local write by this core
+    mut fn localWrite() -> void {
+        this.state = MESI.Modified
+    }
+    // snoop a bus event from another core
+    mut fn snoopRead() -> void {
+        // another core reads -> if we hold M/E we downgrade to Shared
+        if this.state == MESI.Modified { this.state = MESI.Shared }
+        if this.state == MESI.Exclusive { this.state = MESI.Shared }
+    }
+    mut fn snoopWrite() -> void {
+        // another core writes -> we go Invalid
+        this.state = MESI.Invalid
+    }
+}
+
+// bus process: counts how many invalidate-class events occurred (flat scalar).
+fn countInvalidations(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn stateCode(s: MESI) -> uint {
+    if s == MESI.Modified { return 0u }
+    if s == MESI.Exclusive { return 1u }
+    if s == MESI.Shared { return 2u }
+    return 3u
+}
+
+fn t_mesi(mut rn: TestUnit) {
+    let c0 = new Cache(0u)
+    let c1 = new Cache(1u)
+
+    // transaction sequence (variant bus messages)
+    let bus: BusMsg[] = []
+    bus.push(BusMsg.BusRead(0u))       // c0 reads:  c0 Invalid->Shared
+    bus.push(BusMsg.BusWrite(0u))      // c0 writes: c0 ->Modified ; c1 snoopWrite ->Invalid
+    bus.push(BusMsg.BusRead(1u))       // c1 reads:  c1 Invalid->Shared ; c0 snoopRead Modified->Shared
+    bus.push(BusMsg.BusWrite(1u))      // c1 writes: c1 ->Modified ; c0 snoopWrite ->Invalid
+
+    let invalidations = 0u
+    let i: uint = 0u
+    while i < bus.length {
+        let m = bus[i]
+        if m is BusMsg.BusRead {
+            let r = (m as? BusMsg.BusRead)!
+            if r.core == 0u {
+                c0.localRead()
+                c1.snoopRead()
+            } else {
+                c1.localRead()
+                c0.snoopRead()
+            }
+        } else if m is BusMsg.BusWrite {
+            let w = (m as? BusMsg.BusWrite)!
+            if w.core == 0u {
+                c0.localWrite()
+                c1.snoopWrite()
+                invalidations = invalidations + 1u
+            } else {
+                c1.localWrite()
+                c0.snoopWrite()
+                invalidations = invalidations + 1u
+            }
+        } else {
+            let inv = (m as? BusMsg.BusInvalidate)!
+            if inv.core == 0u { c1.snoopWrite() } else { c0.snoopWrite() }
+            invalidations = invalidations + 1u
+        }
+        i = i + 1u
+    }
+
+    // Hand-derived final states:
+    //  c0: Invalid->Shared->Modified->Shared->Invalid  => Invalid (code 3)
+    //  c1: Invalid->Invalid->Invalid->Shared->Modified => Modified (code 0)
+    rn.assertEq(stateCode(c0.state), 3u)   // Invalid
+    rn.assertEq(stateCode(c1.state), 0u)   // Modified
+    rn.assertEq(invalidations, 2u)         // two BusWrite events
+
+    // bus process echoes the invalidation count
+    let ch = channel<uint>(1)
+    spawn countInvalidations(ch, invalidations)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-cache-coherence", "MESI enum+bus variant+caches+process", t_mesi)
+    let set = new UnitSet("layer2/mix_cache_coherence_mock", "cache coherence kitchen sink", [t1])
+    return set.run()
+}

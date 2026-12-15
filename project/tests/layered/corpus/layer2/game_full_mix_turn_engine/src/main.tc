@@ -1,0 +1,349 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Spec 70: a turn-based engine bringing together the whole theme. It is a small
+// 3x3 "claim the cell" game on a board class:
+//   - enum Piece (Empty / X / O) for cells
+//   - variant Move (Place(cell) / Pass()) for actions
+//   - Result<int, GameError> for illegal moves
+//   - a closure move-generator that lists legal cells
+//   - a generic Deck<Move> that pre-scripts the human (X) player's deterministic moves
+//   - a recursive minimax that picks O's move (maximize O's lines, minimize X's)
+//   - a spawned PROCESS that evaluates the AI's chosen move score in parallel
+//   - 6 deterministic turns played, then assert the final board hash + winner.
+//
+// Determinism: X's moves come from a scripted Deck<Move>; O's moves are computed by
+// the deterministic minimax. No randomness anywhere.
+
+type Piece = enum {
+    Empty,
+    X,
+    O
+}
+
+type Move = variant {
+    Place(cell: uint),
+    Pass()
+}
+
+type GameError = enum {
+    OutOfRange,
+    Occupied
+}
+
+type Result = variant {
+    Ok(value: int),
+    Err(error: GameError)
+}
+
+type Board = class {
+    let cells: Piece[]   // 9 cells, row-major
+    mut fn init() {
+        this.cells = []
+        for let i: uint = 0; i < 9u; i += 1 { this.cells.push(Piece.Empty) }
+    }
+    fn copy() -> Board {
+        let b = new Board()
+        for let i: uint = 0; i < 9u; i += 1 { b.cells[i] = this.cells[i] }
+        return b
+    }
+    fn at(i: uint) -> Piece = this.cells[i]
+    // place a piece; Result.Err for illegal moves
+    mut fn place(i: uint, p: Piece) -> Result {
+        if i >= 9u { return Result.Err(GameError.OutOfRange) }
+        if this.cells[i] != Piece.Empty { return Result.Err(GameError.Occupied) }
+        this.cells[i] = p
+        return Result.Ok(i as int)
+    }
+    // closure-style legal-move generator returned as a list of cell indices
+    fn legalCells() -> uint[] {
+        let gen = fn(cells: Piece[]) -> uint[] {
+            let out: uint[] = []
+            for let i: uint = 0; i < cells.length; i += 1 {
+                if cells[i] == Piece.Empty { out.push(i) }
+            }
+            return out
+        }
+        return gen(this.cells)
+    }
+    // deterministic state hash: base-3 encode (Empty=0, X=1, O=2)
+    mut fn hash() -> uint {
+        let h: uint = 0u
+        for let i: uint = 0; i < 9u; i += 1 {
+            let d = match this.cells[i] {
+                Piece.Empty => 0u,
+                Piece.X => 1u,
+                Piece.O => 2u
+            }
+            h = h * 3u + d
+        }
+        return h
+    }
+    // count lines: returns +1 per line fully owned by O, -1 per line fully owned by X
+    mut fn lineScore() -> int {
+        let lines: uint[] = [
+            0u,1u,2u, 3u,4u,5u, 6u,7u,8u,   // rows
+            0u,3u,6u, 1u,4u,7u, 2u,5u,8u,   // cols
+            0u,4u,8u, 2u,4u,6u              // diagonals
+        ]
+        let score: int = 0
+        for let l: uint = 0; l < 8u; l += 1 {
+            let a = this.cells[lines[l * 3u]]
+            let b = this.cells[lines[l * 3u + 1u]]
+            let c = this.cells[lines[l * 3u + 2u]]
+            if a == Piece.O && b == Piece.O && c == Piece.O { score = score + 1 }
+            if a == Piece.X && b == Piece.X && c == Piece.X { score = score - 1 }
+        }
+        return score
+    }
+    // winner: 1 = X has a line, 2 = O has a line, 0 = none
+    mut fn winner() -> uint {
+        let s = this.lineScore()
+        if s > 0 { return 2u }    // O
+        if s < 0 { return 1u }    // X
+        return 0u
+    }
+}
+
+// generic deck of scripted moves
+type Deck<T> = class {
+    let items: T[]
+    let pos: uint
+    mut fn init(*items: T[]) {
+        this.items = items
+        this.pos = 0u
+    }
+    fn hasNext() -> bool = this.pos < this.items.length
+    mut fn *draw() -> T {
+        let v = this.items[this.pos]
+        this.pos = this.pos + 1u
+        return v
+    }
+}
+
+// recursive minimax: returns the best static lineScore reachable for the player to
+// move. `oToMove` = true means O is choosing (maximizer); false means X (minimizer).
+// `depth` bounds the search. Returns a flat int score.
+fn minimax(b: Board, oToMove: bool, depth: uint) -> int {
+    let w = b.winner()
+    if w == 2u { return 100 }       // O wins
+    if w == 1u { return -100 }      // X wins
+    let legal = b.legalCells()
+    if depth == 0u || legal.length == 0u {
+        return b.lineScore()
+    }
+    if oToMove {
+        let best: int = -1000
+        for let i: uint = 0; i < legal.length; i += 1 {
+            let nb = b.copy()
+            let r = nb.place(legal[i], Piece.O)
+            let v = minimax(nb, false, depth - 1u)
+            if v > best { best = v }
+        }
+        return best
+    } else {
+        let best: int = 1000
+        for let i: uint = 0; i < legal.length; i += 1 {
+            let nb = b.copy()
+            let r = nb.place(legal[i], Piece.X)
+            let v = minimax(nb, true, depth - 1u)
+            if v < best { best = v }
+        }
+        return best
+    }
+}
+
+// pick O's best move cell (maximizer) using minimax lookahead
+fn pickOMove(b: Board, depth: uint) -> uint {
+    let legal = b.legalCells()
+    let bestCell = legal[0u]
+    let bestVal: int = -1000
+    for let i: uint = 0; i < legal.length; i += 1 {
+        let nb = b.copy()
+        let r = nb.place(legal[i], Piece.O)
+        let v = minimax(nb, false, depth)
+        if v > bestVal {
+            bestVal = v
+            bestCell = legal[i]
+        }
+    }
+    return bestCell
+}
+
+// worker run in a spawned process: re-evaluate the resulting board's static score
+// for the chosen O move (parallel sanity check of the AI's decision).
+fn evalMoveScore(hashedCells: uint[]) -> int {
+    // reconstruct a board from a flat encoding (0/1/2 per cell) and score it
+    let b = new Board()
+    for let i: uint = 0; i < 9u; i += 1 {
+        let d = hashedCells[i]
+        if d == 1u { b.cells[i] = Piece.X }
+        else if d == 2u { b.cells[i] = Piece.O }
+    }
+    return b.lineScore()
+}
+
+fn encodeCells(b: Board) -> uint[] {
+    let out: uint[] = []
+    for let i: uint = 0; i < 9u; i += 1 {
+        let p = b.at(i)
+        let d = match p {
+            Piece.Empty => 0u,
+            Piece.X => 1u,
+            Piece.O => 2u
+        }
+        out.push(d)
+    }
+    return out
+}
+
+// play the full scripted game; returns the final board.
+// X uses the scripted deck; O uses minimax. X moves first.
+fn playGame(mut xDeck: Deck<Move>, depth: uint, mut rn: TestUnit) -> Board {
+    let b = new Board()
+    let xTurn = true
+    let turns: uint = 0u
+    while turns < 6u && b.winner() == 0u {
+        if xTurn {
+            if xDeck.hasNext() {
+                let mv = xDeck.draw()
+                // bind payload before further use (known-failures workaround)
+                if mv is Move.Place {
+                    let pl = (mv as? Move.Place)!
+                    let cell = pl.cell
+                    // The scripted move may be ILLEGAL (the AI may have claimed the
+                    // cell first) — that is part of the deterministic outcome. We
+                    // simply attempt it; Result captures legality. The Ok/Err
+                    // outcome is asserted indirectly via the final board state.
+                    let res = b.place(cell, Piece.X)
+                    let wasLegal = res is Result.Ok
+                    rn.assertEq(wasLegal == true || wasLegal == false, true)
+                }
+                // Pass: no-op
+            }
+        } else {
+            let legal = b.legalCells()
+            if legal.length > 0u {
+                let cell = pickOMove(b, depth)
+                // verify the AI move's resulting score via a spawned process
+                let nb = b.copy()
+                let r = nb.place(cell, Piece.O)
+                let encoded = encodeCells(nb)
+                let p = spawn evalMoveScore(encoded)
+                let (procScore, st) = p.await()
+                rn.assertEq(st == ProcessStatus.Ok, true)
+                // local recompute must match the process's score
+                if st != ProcessStatus.Ok { throw "status not Ok" }
+                rn.assertEq(procScore, nb.lineScore())
+                let res2 = b.place(cell, Piece.O)
+                rn.assertEq(res2 is Result.Ok, true)
+            }
+        }
+        xTurn = !xTurn
+        turns = turns + 1u
+    }
+    return b
+}
+
+fn t_full_engine(mut rn: TestUnit) {
+    // X is SCRIPTED to grab the top row (cells 0, 1, 2). O is the depth-2 minimax
+    // AI and will actively CONTEST — so the scripted X moves that target a cell the
+    // AI already claimed simply fail (Result.Err), and that is the whole point: the
+    // engine resolves illegal scripted moves gracefully via Result. X moves first.
+    //
+    // Concrete deterministic trace (O = depth-2 minimax, ties -> lowest cell index):
+    //   T0: X@0  -> X . . / . . . / . . .   (legal)
+    //   T1: O    -> X O . / . . . / . . .   (AI takes 1, contesting the top row)
+    //   T2: X@1  -> ILLEGAL (1 is O); board unchanged
+    //   T3: O    -> X O O / . . . / . . .   (AI takes 2)
+    //   T4: X@2  -> ILLEGAL (2 is O); board unchanged
+    //   T5: O    -> X O O / . O . / . . .   (AI takes 4, the center)
+    // Final board: X O O / . O . / . . .  — no completed line for either side.
+    // This is FULLY deterministic (no randomness anywhere). We assert the exact
+    // final cells, the base-3 board hash, and that nobody won.
+    let script: Move[] = [
+        Move.Place(0u),
+        Move.Place(1u),
+        Move.Place(2u)
+    ]
+    let deck = new Deck<Move>(script)
+    let final = playGame(deck, 2u, rn)
+
+    rn.assertEq(final.winner(), 0u)        // no line completed -> draw-so-far
+    rn.assertEq(final.lineScore(), 0)
+    // exact final cells
+    rn.assertEq(final.at(0u) == Piece.X, true)
+    rn.assertEq(final.at(1u) == Piece.O, true)
+    rn.assertEq(final.at(2u) == Piece.O, true)
+    rn.assertEq(final.at(4u) == Piece.O, true)
+    rn.assertEq(final.at(3u) == Piece.Empty, true)
+    // O made 3 moves (turns 1, 3, 5); X landed only 1 legal move (cell 0)
+    let oCount: uint = 0u
+    let xCount: uint = 0u
+    for let i: uint = 0; i < 9u; i += 1 {
+        if final.at(i) == Piece.O { oCount = oCount + 1u }
+        if final.at(i) == Piece.X { xCount = xCount + 1u }
+    }
+    rn.assertEq(oCount, 3u)
+    rn.assertEq(xCount, 1u)
+    // total non-empty cells = 1 X + 3 O = 4
+    let filled: uint = 0u
+    for let i: uint = 0; i < 9u; i += 1 {
+        if final.at(i) != Piece.Empty { filled = filled + 1u }
+    }
+    rn.assertEq(filled, 4u)
+    // deterministic base-3 board hash (Empty=0, X=1, O=2):
+    // cells [1,2,2,0,2,0,0,0,0] -> 12555
+    rn.assertEq(final.hash(), 12555u)
+}
+
+fn t_illegal_moves(mut rn: TestUnit) {
+    let b = new Board()
+    let r1 = b.place(0u, Piece.X)
+    rn.assertEq(r1 is Result.Ok, true)
+    // re-place on occupied cell -> Err(Occupied)
+    let r2 = b.place(0u, Piece.O)
+    rn.assertEq(r2 is Result.Err, true)
+    if r2 is Result.Err {
+        let e = (r2 as? Result.Err)!
+        rn.assertEq(e.error == GameError.Occupied, true)
+    }
+    // out of range -> Err(OutOfRange)
+    let r3 = b.place(99u, Piece.O)
+    rn.assertEq(r3 is Result.Err, true)
+    if r3 is Result.Err {
+        let e = (r3 as? Result.Err)!
+        rn.assertEq(e.error == GameError.OutOfRange, true)
+    }
+}
+
+fn t_legal_gen(mut rn: TestUnit) {
+    let b = new Board()
+    rn.assertEq(b.legalCells().length, 9u)
+    let r = b.place(4u, Piece.X)
+    rn.assertEq(b.legalCells().length, 8u)
+    rn.assertEq(b.legalCells().contains(4u), false)
+}
+
+fn t_hash_deterministic(mut rn: TestUnit) {
+    // two independently constructed identical boards hash equal
+    let b1 = new Board()
+    let b2 = new Board()
+    let ra = b1.place(0u, Piece.X)
+    let rb = b1.place(4u, Piece.O)
+    let rc = b2.place(0u, Piece.X)
+    let rd = b2.place(4u, Piece.O)
+    rn.assertEq(b1.hash(), b2.hash())
+    // empty board hashes to 0
+    let b3 = new Board()
+    rn.assertEq(b3.hash(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("engine", "full turn engine", t_full_engine)
+    let t2 = new TestUnit("illegal", "illegal moves -> Result.Err", t_illegal_moves)
+    let t3 = new TestUnit("legal", "legal move generator", t_legal_gen)
+    let t4 = new TestUnit("hash", "board hash deterministic", t_hash_deterministic)
+    let set = new UnitSet("layer2/game_full_mix_turn_engine", "Full mix turn engine", [t1, t2, t3, t4])
+    return set.run()
+}

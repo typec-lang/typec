@@ -1,0 +1,51 @@
+// `when` expressions with scalar results reply through the VM, not a channel: a plain int,
+// a nullable int (null and present, the flag must survive), a bool, and four processes
+// asking one owner at once, so replies land both on parked askers and on ones still running.
+//@exit 42
+from std.concurrent.primitives import ProcessStatus
+type Counter = class {
+    let n: int
+    let hits: int[]
+    mut fn init() { this.n = 0  this.hits = [] }
+}
+fn newCounter() -> Counter = new Counter()
+
+fn client(s: shared<Counter>, rounds: int) -> int {
+    let i = 0
+    let last = 0
+    while i < rounds {
+        last = when s as c => do { c.n = c.n + 1  return c.n }
+        i = i + 1
+    }
+    return last
+}
+
+fn main() -> int {
+    let s = shared spawn newCounter()
+    let one = when s as c => do { c.n = c.n + 1  return c.n }
+    if one != 1 { return 1 }
+    let none = when s as c => do { let r: int? = null  return r }
+    if none != null { return 2 }
+    let some = when s as c => do { let r: int? = c.n * 10  return r }
+    if some == null || some != 10 { return 3 }
+    let flag = when s as c => c.n == 1
+    if !flag { return 4 }
+    let p1 = spawn client(s, 50000)
+    let p2 = spawn client(s, 50000)
+    let p3 = spawn client(s, 50000)
+    let p4 = spawn client(s, 50000)
+    let (r1, s1) = p1.await()
+    let (r2, s2) = p2.await()
+    let (r3, s3) = p3.await()
+    let (r4, s4) = p4.await()
+    let total = when s as c => c.n
+    s.close()
+    let (c, st) = s.p.await()
+    if total != 200001 { return 5 }
+    if s4 != ProcessStatus.Ok { throw "status not Ok" }
+    if s3 != ProcessStatus.Ok { throw "status not Ok" }
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    if r1 > 200001 || r2 > 200001 || r3 > 200001 || r4 > 200001 { return 6 }
+    return 42
+}

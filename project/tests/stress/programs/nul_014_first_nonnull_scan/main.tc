@@ -1,0 +1,143 @@
+//@exit 42
+// Features: nullable BASIC types (f64?, bool?, int?), ?? nullish coalescing
+// (single- and multi-level failover ladders), ! denull, ?. optional-chain
+// access through a nullable struct field, and explicit null checks with
+// BOTH branches doing real work -- over a first-non-null failover scan
+// across redundant sensor channels (temperature/alarm/retry-counter).
+from sensors import TempChannel, AlarmChannel, RetryChannel, Rig, Station, absF64, firstNonNullF64, leadingGapCount, totalGapTicks, resolveTemp, resolveAlarm, resolveRetry, isReporting, stationTemp, sumResolvedRetries, anyAlarmActive, averageResolved
+
+fn main() -> int {
+    // ---- a day of temperature ticks: every failover branch fires ----------
+    let t0: TempChannel = {primary: 21.5, secondary: null, tertiary: null}   // primary wins
+    let t1: TempChannel = {primary: null, secondary: 22.0, tertiary: null}   // secondary wins
+    let t2: TempChannel = {primary: null, secondary: null, tertiary: 19.5}   // tertiary wins
+    let t3: TempChannel = {primary: null, secondary: null, tertiary: null}   // total gap
+    let t4: TempChannel = {primary: 18.0, secondary: 30.0, tertiary: 40.0}   // priority beats presence
+    let t5: TempChannel = {primary: null, secondary: null, tertiary: 25.0}
+
+    let v0 = resolveTemp(t0)
+    if v0 == null { return 1 } else { if v0! != 21.5 { return 2 } }
+    let v1 = resolveTemp(t1)
+    if v1 == null { return 3 } else { if v1! != 22.0 { return 4 } }
+    let v2 = resolveTemp(t2)
+    if v2 == null { return 5 } else { if v2! != 19.5 { return 6 } }
+    if resolveTemp(t3) != null { return 7 }
+    let v4 = resolveTemp(t4)
+    if v4 == null { return 8 } else { if v4! != 18.0 { return 9 } }
+    let v5 = resolveTemp(t5)
+    if v5 == null { return 10 } else { if v5! != 25.0 { return 11 } }
+
+    let dayTemps: f64?[] = [v0, v1, v2, resolveTemp(t3), v4, v5]
+    if leadingGapCount(dayTemps) != 0 { return 12 }
+    if totalGapTicks(dayTemps) != 1 { return 13 }
+
+    let avgDay = averageResolved(dayTemps)
+    if avgDay == null {
+        return 14
+    } else {
+        // algebraic check: avg * count-of-present == sum-of-present
+        if absF64(avgDay! * 5.0 - 106.0) > 1e-9 { return 15 }
+    }
+
+    // ---- a run that starts silent, then comes online -----------------------
+    let s0: TempChannel = {primary: null, secondary: null, tertiary: null}
+    let s1: TempChannel = {primary: null, secondary: null, tertiary: null}
+    let s2: TempChannel = {primary: null, secondary: 15.0, tertiary: null}
+    let s3: TempChannel = {primary: 10.0, secondary: null, tertiary: null}
+    let startupTemps: f64?[] = [resolveTemp(s0), resolveTemp(s1), resolveTemp(s2), resolveTemp(s3)]
+    if leadingGapCount(startupTemps) != 2 { return 16 }
+    if totalGapTicks(startupTemps) != 2 { return 17 }
+
+    let neverOnline: f64?[] = [null, null, null]
+    if leadingGapCount(neverOnline) != 3 { return 18 }
+    if firstNonNullF64(neverOnline) != null { return 19 }
+
+    // ---- alarm channels: an explicit false must not be masked by a later
+    // true, and an unresolved pair must stay null, not collapse to false ---
+    let alA: AlarmChannel = {a: null, b: null}
+    let alB: AlarmChannel = {a: null, b: true}
+    let alC: AlarmChannel = {a: false, b: null}
+    let alD: AlarmChannel = {a: null, b: false}
+
+    if resolveAlarm(alA) != null { return 20 }
+    let ab = resolveAlarm(alB)
+    if ab == null { return 21 } else { if !ab! { return 22 } }
+    let ac = resolveAlarm(alC)
+    if ac == null { return 23 } else { if ac! { return 24 } }
+    let ad = resolveAlarm(alD)
+    if ad == null { return 25 } else { if ad! { return 26 } }
+
+    // ---- retry channels: an explicit 0 is a real reading, not a gap -------
+    let r1: RetryChannel = {fast: 2, slow: null}
+    let r2: RetryChannel = {fast: null, slow: 5}
+    let r3: RetryChannel = {fast: null, slow: null}
+    let r4: RetryChannel = {fast: 0, slow: 9}
+
+    let rr1 = resolveRetry(r1)
+    if rr1 == null { return 27 } else { if rr1! != 2 { return 28 } }
+    let rr2 = resolveRetry(r2)
+    if rr2 == null { return 29 } else { if rr2! != 5 { return 30 } }
+    if resolveRetry(r3) != null { return 31 }
+    let rr4 = resolveRetry(r4)
+    if rr4 == null { return 32 } else { if rr4! != 0 { return 33 } }
+
+    // ---- rigs bundle all three channel kinds; stations bundle rigs --------
+    let rigOnline: Rig = {temp: t4, alarm: alB, retry: r1}
+    let rigSilent: Rig = {temp: s0, alarm: alA, retry: r3}      // present rig, every channel a gap
+    let rigDegraded: Rig = {temp: s2, alarm: alC, retry: r4}
+
+    let stationOnline: Station = {label: "north", rig: rigOnline}
+    let stationOffline: Station = {label: "south", rig: null}
+    let stationSilent: Station = {label: "east", rig: rigSilent}
+    let stationDegraded: Station = {label: "west", rig: rigDegraded}
+
+    if !isReporting(stationOnline) { return 34 }
+    if isReporting(stationOffline) { return 35 }
+    if isReporting(stationSilent) { return 36 }
+    if !isReporting(stationDegraded) { return 37 }
+
+    // the ?.-chained failover must agree with the loop-based scan
+    let chainOnline = stationTemp(stationOnline)
+    if chainOnline == null { return 38 } else { if chainOnline! != resolveTemp(rigOnline.temp)! { return 39 } }
+    if stationTemp(stationOffline) != null { return 40 }
+    if stationTemp(stationSilent) != null { return 41 }
+    let chainDegraded = stationTemp(stationDegraded)
+    if chainDegraded == null {
+        return 43
+    } else {
+        if chainDegraded! != resolveTemp(rigDegraded.temp)! { return 44 }
+    }
+
+    // ---- aggregates across a fleet of rigs ---------------------------------
+    let fleet: Rig[] = [rigOnline, rigSilent, rigDegraded]
+    // 2 (rigOnline) + 0 (rigSilent, gap) + 0 (rigDegraded resolves to 0) == 2
+    if sumResolvedRetries(fleet) != 2 { return 45 }
+    if !anyAlarmActive(fleet) { return 46 }               // rigOnline's alarm resolves true
+
+    let calmFleet: Rig[] = [rigSilent, rigDegraded]        // null, then explicit false -- never true
+    if anyAlarmActive(calmFleet) { return 47 }
+
+    // ---- standalone nullable basics + a plain ?? ladder --------------------
+    let knownFlag: bool? = true
+    let unknownFlag: bool? = null
+    if unknownFlag == null {
+        // expected: absence is genuine, not a stand-in for false
+    } else {
+        return 48
+    }
+    if knownFlag! != true { return 49 }
+
+    let rawRetries: int? = 9
+    let backupRetries: int? = null
+    if (rawRetries ?? -1) != 9 { return 50 }
+    if (backupRetries ?? -1) != -1 { return 51 }
+
+    let missingTemp: f64? = null
+    if missingTemp == null {
+        if (missingTemp ?? -1.0) != -1.0 { return 52 }
+    } else {
+        return 53
+    }
+
+    return 42
+}

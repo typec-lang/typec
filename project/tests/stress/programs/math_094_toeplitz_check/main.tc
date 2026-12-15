@@ -1,0 +1,125 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over Toeplitz-matrix diagonal
+//           constancy -- construction, perturbation sensitivity,
+//           transpose/sum/scale closure, symmetry, an f32 trace
+//           cross-check, and linearity of the matrix-vector map. No
+//           magic constants: every check is a shape/algebra fact.
+from toeplitz import buildToeplitz, isToeplitz, transpose, addMatrices, scaleMatrix, matVecMul, traceF32, isSymmetric, matricesEqual, diffOf
+from std.math import absF
+
+fn approx(a: f64, b: f64) -> bool {
+    let d = absF(a - b)
+    let s = absF(b)
+    if s < 1.0 { s = 1.0 }
+    return d < s * 0.0000001
+}
+
+fn vecAdd(a: f64[], b: f64[]) -> f64[] {
+    let r: f64[] = []
+    foreach i: uint in 0u, a.length { r.push(a[i] + b[i]) }
+    return r
+}
+
+fn vecScale(a: f64[], c: f64) -> f64[] {
+    let r: f64[] = []
+    foreach x in a { r.push(x * c) }
+    return r
+}
+
+fn main() -> int {
+    // A non-square (rows=4, cols=6) Toeplitz matrix -- firstRow/firstCol
+    // must agree at the shared top-left corner.
+    let firstRow: f64[] = [2.0, 1.5, -0.5, 3.25, 0.0, -2.75]
+    let firstCol: f64[] = [2.0, -1.25, 4.5, 0.75]
+    let t1 = buildToeplitz(firstRow, firstCol)
+
+    // 1: a freshly-built matrix satisfies the Toeplitz invariant.
+    if !isToeplitz(t1) { return 1 }
+
+    // 2: a single perturbed cell must break the invariant -- proves the
+    // checker is actually sensitive, not vacuously true.
+    let broken = buildToeplitz(firstRow, firstCol)
+    broken[1u][4u] = broken[1u][4u] + 1.0
+    if isToeplitz(broken) { return 2 }
+
+    // 3: transpose of a Toeplitz matrix is Toeplitz, and transposing
+    // twice returns to the original matrix (dimensions swap back twice).
+    let t1t = transpose(t1)
+    if !isToeplitz(t1t) { return 3 }
+    let t1tt = transpose(t1t)
+    if !matricesEqual(t1tt, t1) { return 3 }
+
+    // 4: Toeplitz matrices of the same shape are closed under addition.
+    let firstRow2: f64[] = [1.0, 0.25, 0.25, 0.25, 0.25, 0.25]
+    let firstCol2: f64[] = [1.0, -0.5, -0.5, -0.5]
+    let t2 = buildToeplitz(firstRow2, firstCol2)
+    let sum = addMatrices(t1, t2)
+    if !isToeplitz(sum) { return 4 }
+
+    // 5: closed under scalar multiplication too.
+    let scaled = scaleMatrix(t1, -3.5)
+    if !isToeplitz(scaled) { return 5 }
+
+    // 6: matVecMul is linear -- additivity and homogeneity, checked
+    // against independently-composed vectors.
+    let v1: f64[] = [1.0, -2.0, 0.5, 3.0, -1.5, 2.25]
+    let v2: f64[] = [0.5, 1.0, -1.0, 0.25, 2.0, -0.75]
+    let lhsAdd = matVecMul(t1, vecAdd(v1, v2))
+    let rhsAdd = vecAdd(matVecMul(t1, v1), matVecMul(t1, v2))
+    foreach i: uint in 0u, lhsAdd.length {
+        if !approx(lhsAdd[i], rhsAdd[i]) { return 6 }
+    }
+    let const scaleFactor: f64 = -2.5
+    let lhsScale = matVecMul(t1, vecScale(v1, scaleFactor))
+    let rhsScale = vecScale(matVecMul(t1, v1), scaleFactor)
+    foreach i: uint in 0u, lhsScale.length {
+        if !approx(lhsScale[i], rhsScale[i]) { return 6 }
+    }
+
+    // 7: trace of a SQUARE Toeplitz matrix is n * T[0][0] -- every
+    // diagonal entry is forced equal by construction; cross-checked
+    // through an independent f32 accumulation lane.
+    let sqRow: f64[] = [4.0, -1.0, 0.5, 2.0, -3.0]
+    let sqCol: f64[] = [4.0, 2.5, -0.5, 1.0, 3.0]
+    let tsq = buildToeplitz(sqRow, sqCol)
+    let n: uint = sqRow.length
+    let expectedTrace32: f32 = (n as f32) * (tsq[0u][0u] as f32)
+    let gotTrace32 = traceF32(tsq)
+    let diff32 = gotTrace32 - expectedTrace32
+    if diff32 < 0.0f { diff32 = 0.0f - diff32 }
+    if diff32 > 0.0001f { return 7 }
+
+    // 8: a Toeplitz matrix built with firstRow == firstCol is symmetric.
+    let r: f64[] = []
+    foreach k: uint in 0u, 5u {
+        let kf: f64 = k as f64
+        r.push(1.0 / (1.0 + kf * kf))
+    }
+    let tsym = buildToeplitz(r, r)
+    if !isSymmetric(tsym) { return 8 }
+
+    // 9: direct diagonal-index invariant (deliberate int/uint mixing) --
+    // any two cells sharing the same signed row-col difference must
+    // agree, checked independently of isToeplitz's adjacent-neighbor
+    // definition. Also demand the search actually found non-trivial
+    // matches (not just each cell matching itself).
+    let rows: uint = firstCol.length
+    let cols: uint = firstRow.length
+    let checked: uint = 0u
+    foreach i1: uint in 0u, rows {
+        foreach j1: uint in 0u, cols {
+            foreach i2: uint in 0u, rows {
+                foreach j2: uint in 0u, cols {
+                    if diffOf(i1, j1) == diffOf(i2, j2) {
+                        if t1[i1][j1] != t1[i2][j2] { return 9 }
+                        checked = checked + 1u
+                    }
+                }
+            }
+        }
+    }
+    if checked <= rows * cols { return 9 }
+
+    return 42
+}

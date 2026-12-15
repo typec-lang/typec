@@ -1,0 +1,185 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_calendar_scheduler — events (struct: [start,end) intervals) + a conflict
+// detection closure (overlap predicate) + an interval BST (class, recursion) +
+// a worker process counting total conflicts (order-independent).
+//
+// Events are half-open intervals. Two events conflict if they overlap. We build
+// an interval BST keyed by start time (recursive insert), then count conflicting
+// pairs by a recursive in-order walk + a closure overlap test. A worker process
+// recomputes the conflict count from flattened arrays. Asserts: the in-order
+// (sorted-by-start) sequence, the conflict count, and the worker's matching count.
+
+type Event = struct {
+    id: uint,
+    start: uint,
+    finish: uint
+}
+
+type INode = class {
+    let ev: Event
+    let left: INode?
+    let right: INode?
+    mut fn init(mut *ev: Event) {
+        this.ev = ev
+        this.left = null
+        this.right = null
+    }
+}
+
+type IntervalTree = class {
+    let root: INode?
+    mut fn init() {
+        this.root = null
+    }
+    mut fn *insert(mut *ev: Event) -> void {
+        if this.root == null {
+            this.root = new INode(ev)
+            return
+        }
+        this.insertInto(this.root!, ev)
+    }
+    mut fn *insertInto(mut *node: INode, mut *ev: Event) -> void {
+        if ev.start < node.ev.start {
+            if node.left == null {
+                node.left = new INode(ev)
+            } else {
+                this.insertInto(node.left!, ev)
+            }
+        } else {
+            if node.right == null {
+                node.right = new INode(ev)
+            } else {
+                this.insertInto(node.right!, ev)
+            }
+        }
+    }
+    // recursive in-order traversal collecting event ids (sorted by start)
+    fn inorder(node: INode?, mut out: uint[]) -> void {
+        if node == null { return }
+        let n = node!
+        this.inorder(n.left, out)
+        out.push(n.ev.id)
+        this.inorder(n.right, out)
+    }
+    fn inorderIds() -> uint[] {
+        let out: uint[] = []
+        this.inorder(this.root, out)
+        return out
+    }
+    // recursive collection of all events into a flat array
+    fn collect(*node: INode?, mut out: Event[]) -> void {
+        if node == null { return }
+        let n = node!
+        this.collect(n.left, out)
+        out.push(n.ev)
+        this.collect(n.right, out)
+    }
+    fn *allEvents() -> Event[] {
+        let out: Event[] = []
+        this.collect(this.root, out)
+        return out
+    }
+}
+
+// count conflicting pairs using an injected overlap closure
+fn countConflicts(events: Event[], overlap: fn(const Event, const Event) -> bool) -> uint {
+    let c: uint = 0u
+    let i: uint = 0u
+    while i < events.length {
+        let j: uint = i + 1u
+        while j < events.length {
+            if overlap(events[i], events[j]) {
+                c = c + 1u
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+    return c
+}
+
+// worker process: count conflicts from flattened start/finish arrays
+fn conflictWorker(starts: uint[], finishes: uint[]) -> uint {
+    let c: uint = 0u
+    let i: uint = 0u
+    while i < starts.length {
+        let j: uint = i + 1u
+        while j < starts.length {
+            // overlap if a.start < b.finish && b.start < a.finish
+            if starts[i] < finishes[j] && starts[j] < finishes[i] {
+                c = c + 1u
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+    return c
+}
+
+fn t_calendar(mut rn: TestUnit) {
+    let tree = new IntervalTree()
+    // events (id, start, finish):
+    //   1: [10,20)
+    //   2: [15,25)   conflicts with 1
+    //   3: [30,40)
+    //   4: [35,45)   conflicts with 3
+    //   5: [20,30)   conflicts with 2 (15<30 && 20<25) but not 1 (10<20? a.start10 < b.finish30 yes, b.start20 < a.finish20? no) -> no
+    let evs: Event[] = []
+    evs.push({id: 1u, start: 10u, finish: 20u})
+    evs.push({id: 2u, start: 15u, finish: 25u})
+    evs.push({id: 3u, start: 30u, finish: 40u})
+    evs.push({id: 4u, start: 35u, finish: 45u})
+    evs.push({id: 5u, start: 20u, finish: 30u})
+    // insert in a deliberately unsorted order
+    tree.insert(evs[2u])   // start 30
+    tree.insert(evs[0u])   // start 10
+    tree.insert(evs[4u])   // start 20
+    tree.insert(evs[1u])   // start 15
+    tree.insert(evs[3u])   // start 35
+
+    // in-order = sorted by start: 10(1),15(2),20(5),30(3),35(4) -> ids [1,2,5,3,4]
+    let order = tree.inorderIds()
+    rn.assertEq(order.length, 5u)
+    rn.assertEq(order[0u], 1u)
+    rn.assertEq(order[1u], 2u)
+    rn.assertEq(order[2u], 5u)
+    rn.assertEq(order[3u], 3u)
+    rn.assertEq(order[4u], 4u)
+
+    // overlap closure: half-open intervals
+    let overlap = fn(a: const Event, b: const Event) -> bool {
+        return a.start < b.finish && b.start < a.finish
+    }
+    // hand-derived conflicting pairs:
+    //   (1,2): 10<25 && 15<20 -> yes
+    //   (2,5): 15<30 && 20<25 -> yes
+    //   (3,4): 30<45 && 35<40 -> yes
+    // others: (1,5) 10<30 && 20<20? no.  (2,3),(2,4) no.  total = 3
+    let all = tree.allEvents()
+    rn.assertEq(all.length, 5u)
+    let conflicts = countConflicts(all, overlap)
+    rn.assertEq(conflicts, 3u)
+
+    // worker recomputes from flattened arrays
+    let starts: uint[] = []
+    let finishes: uint[] = []
+    let i: uint = 0u
+    while i < all.length {
+        starts.push(all[i].start)
+        finishes.push(all[i].finish)
+        i = i + 1u
+    }
+    let p = spawn conflictWorker(starts, finishes)
+    let (wc, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(wc, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-calendar-scheduler", "struct events+closure overlap+interval BST recursion+process", t_calendar)
+    let set = new UnitSet("layer2/mix_calendar_scheduler", "calendar scheduler kitchen sink", [t1])
+    return set.run()
+}

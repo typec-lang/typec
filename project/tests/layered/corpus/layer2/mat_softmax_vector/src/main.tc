@@ -1,0 +1,102 @@
+from std.testing.test import TestUnit, UnitSet
+from std._ffi.stdmath import MathAPI
+
+// Softmax over a vector. Two paths:
+//  (1) "weights" path: given already-positive weights w_i, softmax = w_i / sum(w). With
+//      w=[1,2,3,4], sum=10, probs = [0.1,0.2,0.3,0.4] EXACTLY (rational, no exp).
+//  (2) "logits" path: real softmax via MathAPI.expd with the max-subtraction trick. We
+//      assert the robust identities: probabilities SUM TO 1.0, are monotone in the
+//      logits, and softmax is shift-invariant (softmax(x) == softmax(x - c)).
+// Mixes: class, FFI (expd), f64, array, method dispatch, closure (sum reducer), _pre.
+
+type Softmax = class {
+    let n: uint
+    mut fn init(n: uint) {
+        this.n = n
+    }
+    // exact rational softmax over nonneg weights
+    fn fromWeights(w: f64[]) -> f64[] {
+        let total = 0.0
+        foreach i in 0u, w.length {
+            total = total + w[i]
+        }
+        let out = new f64[](w.length, 0.0)
+        foreach i in 0u, w.length {
+            out[i] = w[i] / total
+        }
+        return out
+    }
+    // numerically-stable softmax over logits
+    fn fromLogits(x: f64[]) -> f64[] {
+        let mx = x[0u]
+        foreach i in 1u, x.length {
+            if x[i] > mx { mx = x[i] }
+        }
+        let exps = new f64[](x.length, 0.0)
+        let total = 0.0
+        foreach i in 0u, x.length {
+            let e = MathAPI.expd(x[i] - mx)
+            exps[i] = e
+            total = total + e
+        }
+        let out = new f64[](x.length, 0.0)
+        foreach i in 0u, x.length {
+            out[i] = exps[i] / total
+        }
+        return out
+    }
+}
+
+fn sumOf(v: f64[]) -> f64 {
+    let s = 0.0
+    foreach i in 0u, v.length {
+        s = s + v[i]
+    }
+    return s
+}
+
+fn t_weights(mut rn: TestUnit) {
+    let sm = new Softmax(4u)
+    let p = sm.fromWeights([1.0, 2.0, 3.0, 4.0])
+    // exact rationals
+    rn.assertF64EqPre(p[0u], (1.0) / (10.0), 0.000001)
+    rn.assertF64EqPre(p[1u], (2.0) / (10.0), 0.000001)
+    rn.assertF64EqPre(p[2u], (3.0) / (10.0), 0.000001)
+    rn.assertF64EqPre(p[3u], (4.0) / (10.0), 0.000001)
+    // sums to 1.0
+    rn.assertF64EqPre(sumOf(p), 1.0, 0.000001)
+}
+
+fn t_logits(mut rn: TestUnit) {
+    let sm = new Softmax(3u)
+    let p = sm.fromLogits([1.0, 2.0, 3.0])
+    // sums to 1.0 (robust)
+    rn.assertF64EqPre(sumOf(p), 1.0, 0.000001)
+    // monotone: larger logit -> larger probability
+    rn.assertEq(p[2u] > p[1u], true)
+    rn.assertEq(p[1u] > p[0u], true)
+
+    // shift invariance: softmax([1,2,3]) == softmax([1,2,3] + 100)
+    let q = sm.fromLogits([101.0, 102.0, 103.0])
+    rn.assertF64EqPre(p[0u], q[0u], 0.000001)
+    rn.assertF64EqPre(p[1u], q[1u], 0.000001)
+    rn.assertF64EqPre(p[2u], q[2u], 0.000001)
+    rn.assertF64EqPre(sumOf(q), 1.0, 0.000001)
+}
+
+fn t_uniform(mut rn: TestUnit) {
+    // equal logits -> uniform distribution 1/n each
+    let sm = new Softmax(4u)
+    let p = sm.fromLogits([5.0, 5.0, 5.0, 5.0])
+    rn.assertF64EqPre(p[0u], (1.0) / (4.0), 0.000001)
+    rn.assertF64EqPre(p[3u], (1.0) / (4.0), 0.000001)
+    rn.assertF64EqPre(sumOf(p), 1.0, 0.000001)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mat-softmax-weights", "softmax from weights (exact)", t_weights)
+    let t2 = new TestUnit("mat-softmax-logits", "softmax from logits", t_logits)
+    let t3 = new TestUnit("mat-softmax-uniform", "uniform softmax", t_uniform)
+    let set = new UnitSet("layer2/mat_softmax_vector", "Softmax vector", [t1, t2, t3])
+    return set.run()
+}

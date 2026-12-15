@@ -1,0 +1,70 @@
+// Runtime guard: a struct LITERAL in argument position keeps its nullable fields null.
+//
+// A `let` gives its initializer the declared type as an expected type, so `{t: null}` knows
+// the field is `f64?` and stores the BNT null bit. Call arguments did not: the literal lowered
+// against its OWN inferred shape, where the field `t: null` has type `null` and not `f64?`,
+// so no bit was written and the field read back NON-null in the callee. Nothing in the type
+// checker notices — every one of these programs checks clean, which is why this is e2e.
+//
+// The damage is silent and downstream: `c.t ?? d.t` then takes the left branch and yields
+// garbage instead of the default. That is exactly how nul_033_null_object_pattern misclassified
+// a sensor — a partially-configured struct behaved as if fully configured.
+//
+// All three argument paths were separately broken and are all exercised here: free functions
+// (lower_expr in the call loop), constructors and methods (both via lower_method_arg).
+//@exit 42
+
+type Cfg = struct { p: int?, t: f64?, m: bool? }
+
+type Box = class {
+    let cfg: Cfg?
+    mut fn init(mut *cfg: Cfg?) { this.cfg = cfg }
+    mut fn set(mut *c: Cfg?) -> void { this.cfg = c }
+}
+
+fn allUnset(c: Cfg) -> int {
+    if c.p != null { return 1 }
+    if c.t != null { return 2 }
+    if c.m != null { return 3 }
+    return 0
+}
+
+// non-nullable param, so the nullable-struct unwrap is not what makes it work
+fn viaPlainParam(c: Cfg) -> int = allUnset(c)
+// nullable param — the shape nul_033 actually used
+fn viaNullableParam(c: Cfg?) -> int = allUnset(c!)
+
+// a partially-filled literal: the SET fields must survive too, not just the unset ones
+fn partial(c: Cfg?) -> int {
+    let const u = c!
+    if u.p == null { return 1 }
+    if u.p != 5 { return 2 }
+    if u.t != null { return 3 }        // this is the one that used to read as set
+    if u.m == null { return 4 }
+    if u.m { return 5 }
+    return 0
+}
+
+fn main() -> int {
+    if viaPlainParam({p: null, t: null, m: null}) != 0 { return 1 }
+    if viaNullableParam({p: null, t: null, m: null}) != 0 { return 2 }
+    if partial({p: 5, t: null, m: false}) != 0 { return 3 }
+
+    // constructor argument
+    let b = new Box({p: null, t: null, m: null})
+    if allUnset(b.cfg!) != 0 { return 4 }
+
+    // method argument
+    let b2 = new Box(null)
+    b2.set({p: null, t: null, m: null})
+    if allUnset(b2.cfg!) != 0 { return 5 }
+
+    // `??` against a default is what the bug actually corrupted: an unset field must fall
+    // through to the default rather than yielding whatever the uninitialized slot held
+    let d: Cfg = {p: 3, t: 75.0, m: null}
+    let u = b.cfg!
+    if (u.t ?? d.t)! != 75.0 { return 6 }
+    if (u.p ?? d.p)! != 3 { return 7 }
+
+    return 42
+}

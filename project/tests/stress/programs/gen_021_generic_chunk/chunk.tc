@@ -1,0 +1,144 @@
+// chunk.tc — a generic chunking library: a fixed-capacity Chunk<T> buffer, a
+// streaming ChunkedBuffer<T> that groups pushed items into fixed-size chunks
+// (auto-flushing full chunks, finalizing any remainder on demand), chunk <->
+// flat-array conversions, and union-constrained (int | f64) per-chunk
+// numeric reduction dispatched through overloaded helpers.
+
+type Chunk<T> = class {
+    let items: T[]
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.items = []
+        this.capacity = capacity
+    }
+
+    fn isFull() -> bool = this.items.length >= this.capacity
+
+    // Appends v if there is room; returns false (no-op) once full.
+    mut fn push(*v: T) -> bool {
+        if this.isFull() {
+            return false
+        }
+        this.items.push(v)
+        return true
+    }
+
+    fn size() -> uint = this.items.length
+
+    fn *toArray() -> T[] = this.items
+}
+
+// Explicit-instantiation factory: no value argument carries T, so callers
+// must supply it explicitly (`newChunk<int>(4u)`).
+fn newChunk<T>(capacity: uint) -> Chunk<T> = new Chunk<T>(capacity)
+
+// Flat array -> fixed-size chunks (last chunk may be partial). T is
+// inferred here from `arr`.
+fn chunkify<T>(*arr: T[], size: uint) -> Chunk<T>[] {
+    let chunks: Chunk<T>[] = []
+    let cur = newChunk<T>(size)
+    foreach v in arr {
+        if !cur.push(v) {
+            chunks.push(cur)
+            cur = newChunk<T>(size)
+            cur.push(v)
+        }
+    }
+    if cur.size() > 0u {
+        chunks.push(cur)
+    }
+    return chunks
+}
+
+// Inverse of chunkify: chunks -> flat array, preserving order.
+fn unchunk<T>(*chunks: Chunk<T>[]) -> T[] {
+    let out: T[] = []
+    foreach c in chunks {
+        foreach v in c.toArray() {
+            out.push(v)
+        }
+    }
+    return out
+}
+
+// Streaming batcher: push one item at a time; a full chunk auto-flushes into
+// `completed`. Call finalize() to flush any leftover partial chunk.
+type ChunkedBuffer<T> = class {
+    let capacity: uint
+    let current: Chunk<T>
+    let completed: Chunk<T>[]
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.current = newChunk<T>(capacity)
+        this.completed = []
+    }
+
+    mut fn push(*v: T) -> void {
+        this.current.push(v)
+        if this.current.isFull() {
+            this.completed.push(this.current)
+            this.current = newChunk<T>(this.capacity)
+        }
+    }
+
+    mut fn finalize() -> void {
+        if this.current.size() > 0u {
+            this.completed.push(this.current)
+            this.current = newChunk<T>(this.capacity)
+        }
+    }
+
+    fn chunkCount() -> uint = this.completed.length
+
+    fn pending() -> uint = this.current.size()
+
+    mut fn totalItems() -> uint {
+        let total: uint = 0u
+        foreach c in this.completed {
+            total = total + c.size()
+        }
+        return total
+    }
+}
+
+// Union-constrained numeric add, dispatched per monomorphization — a raw `+`
+// on a union-constrained T is rejected, so route through these overloads.
+fn addVals(a: int, b: int) -> int = a + b
+fn addVals(a: f64, b: f64) -> f64 = a + b
+
+// Sum of one chunk's elements. Only ever called on chunks produced by
+// chunkify/ChunkedBuffer, which never emit an empty chunk.
+fn chunkSum<T: int | f64>(*c: Chunk<T>) -> T {
+    let arr = c.toArray()
+    let acc: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        acc = addVals(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+fn chunkSums<T: int | f64>(*chunks: Chunk<T>[]) -> T[] {
+    let out: T[] = []
+    foreach c in chunks {
+        out.push(chunkSum(c))
+    }
+    return out
+}
+
+// Rebuilds each chunk's contents through f, preserving chunk boundaries and
+// per-chunk capacity.
+fn mapChunks<T, U>(mut chunks: Chunk<T>[], f: fn(T) -> U) -> Chunk<U>[] {
+    let out: Chunk<U>[] = []
+    foreach c in chunks {
+        let nc = newChunk<U>(c.capacity)
+        foreach v in c.toArray() {
+            nc.push(f(v))
+        }
+        out.push(nc)
+    }
+    return out
+}

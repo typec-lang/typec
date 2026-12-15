@@ -1,0 +1,188 @@
+// quizlib.tc — grading engine for a quiz with partial answers. Every
+// question in every section may be left blank (null = "skipped"), so all
+// three sections are keyed by BASIC nullable types: int?, f64?, bool?.
+// Grading combines exact match (int/bool), tolerance-based partial credit
+// (f64), optional negative marking, and a per-student bonus reached through
+// a 2-hop `?.` chain (attempt?.profile?.bonus) that may be absent at any hop.
+
+type Profile = struct {
+    name: string,
+    bonus: f64?
+}
+
+type Attempt = struct {
+    profile: Profile?,
+    intAnswers: int?[],
+    floatAnswers: f64?[],
+    boolAnswers: bool?[]
+}
+
+type AnswerKey = struct {
+    intKeys: int[],
+    intPoints: int[],
+    floatKeys: f64[],
+    floatPoints: int[],
+    boolKeys: bool[],
+    boolPoints: int[],
+    negativeMarking: bool,
+    tightTol: f64,
+    looseTol: f64
+}
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+// --- Single-question graders: null check BOTH branches every time. ------
+
+fn gradeInt(answer: int?, key: int, points: int, negativeMarking: bool) -> (int, string) {
+    if answer == null {
+        return (0, "skipped")
+    } else {
+        if answer! == key {
+            return (points, "correct")
+        } else {
+            if negativeMarking {
+                return (-1, "wrong")
+            } else {
+                return (0, "wrong")
+            }
+        }
+    }
+}
+
+fn gradeBool(answer: bool?, key: bool, points: int, negativeMarking: bool) -> (int, string) {
+    if answer == null {
+        return (0, "skipped")
+    } else {
+        if answer! == key {
+            return (points, "correct")
+        } else {
+            if negativeMarking {
+                return (-1, "wrong")
+            } else {
+                return (0, "wrong")
+            }
+        }
+    }
+}
+
+fn gradeFloat(answer: f64?, key: f64, points: int, tightTol: f64, looseTol: f64) -> (int, string) {
+    if answer == null {
+        return (0, "skipped")
+    } else {
+        let d = absF64(answer! - key)
+        if d <= tightTol {
+            return (points, "correct")
+        } else {
+            if d <= looseTol {
+                return (points / 2, "partial")
+            } else {
+                return (0, "wrong")
+            }
+        }
+    }
+}
+
+// --- Section aggregators: uniform 5-tuple (score, correct, partial, wrong,
+// skipped) so the three sections combine with plain addition. ------------
+
+fn gradeIntSection(answers: int?[], keys: int[], points: int[], negativeMarking: bool) -> (int, uint, uint, uint, uint) {
+    let score = 0
+    let correct = 0u
+    let partial = 0u
+    let wrong = 0u
+    let skipped = 0u
+    foreach i, a in answers {
+        let (pts, status) = gradeInt(a, keys[i], points[i], negativeMarking)
+        score = score + pts
+        if status == "correct" {
+            correct = correct + 1u
+        } else {
+            if status == "wrong" {
+                wrong = wrong + 1u
+            } else {
+                skipped = skipped + 1u
+            }
+        }
+    }
+    return (score, correct, partial, wrong, skipped)
+}
+
+fn gradeBoolSection(answers: bool?[], keys: bool[], points: int[], negativeMarking: bool) -> (int, uint, uint, uint, uint) {
+    let score = 0
+    let correct = 0u
+    let partial = 0u
+    let wrong = 0u
+    let skipped = 0u
+    foreach i, a in answers {
+        let (pts, status) = gradeBool(a, keys[i], points[i], negativeMarking)
+        score = score + pts
+        if status == "correct" {
+            correct = correct + 1u
+        } else {
+            if status == "wrong" {
+                wrong = wrong + 1u
+            } else {
+                skipped = skipped + 1u
+            }
+        }
+    }
+    return (score, correct, partial, wrong, skipped)
+}
+
+fn gradeFloatSection(answers: f64?[], keys: f64[], points: int[], tightTol: f64, looseTol: f64) -> (int, uint, uint, uint, uint) {
+    let score = 0
+    let correct = 0u
+    let partial = 0u
+    let wrong = 0u
+    let skipped = 0u
+    foreach i, a in answers {
+        let (pts, status) = gradeFloat(a, keys[i], points[i], tightTol, looseTol)
+        score = score + pts
+        if status == "correct" {
+            correct = correct + 1u
+        } else {
+            if status == "partial" {
+                partial = partial + 1u
+            } else {
+                if status == "wrong" {
+                    wrong = wrong + 1u
+                } else {
+                    skipped = skipped + 1u
+                }
+            }
+        }
+    }
+    return (score, correct, partial, wrong, skipped)
+}
+
+// --- Bonus: a 2-hop optional chain, any hop may be missing. --------------
+
+fn bonusFraction(attempt: Attempt?) -> f64 = attempt?.profile?.bonus ?? 0.0
+
+fn applyBonus(rawScore: int, bonusFrac: f64) -> int {
+    let bonusPoints = ((rawScore as f64) * bonusFrac) as int
+    return rawScore + bonusPoints
+}
+
+// --- Whole-attempt grader: the attempt itself may be entirely absent
+// (a no-show), which is checked with BOTH branches, not an early return. --
+
+fn gradeAttempt(attempt: Attempt?, key: AnswerKey) -> (int, uint, uint, uint, uint) {
+    if attempt == null {
+        let totalQ = key.intKeys.length + key.floatKeys.length + key.boolKeys.length
+        return (0, 0u, 0u, 0u, totalQ)
+    } else {
+        let const a = attempt!
+        let (intScore, intC, intP, intW, intS) = gradeIntSection(a.intAnswers, key.intKeys, key.intPoints, key.negativeMarking)
+        let (floatScore, floatC, floatP, floatW, floatS) = gradeFloatSection(a.floatAnswers, key.floatKeys, key.floatPoints, key.tightTol, key.looseTol)
+        let (boolScore, boolC, boolP, boolW, boolS) = gradeBoolSection(a.boolAnswers, key.boolKeys, key.boolPoints, key.negativeMarking)
+        let raw = intScore + floatScore + boolScore
+        let bonusFrac = bonusFraction(attempt)
+        let final = applyBonus(raw, bonusFrac)
+        let totalCorrect = intC + floatC + boolC
+        let totalPartial = intP + floatP + boolP
+        let totalWrong = intW + floatW + boolW
+        let totalSkipped = intS + floatS + boolS
+        return (final, totalCorrect, totalPartial, totalWrong, totalSkipped)
+    }
+}

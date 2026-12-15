@@ -1,0 +1,74 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Each worker produces a Report struct {workerId, processed, sum}. A Coordinator
+// class instance (held on the main thread) ingests every report as it arrives,
+// updating internal accumulators: total processed, grand sum, and the max single
+// per-worker sum. All accumulators are order-independent (count/sum are additive;
+// max is associative/commutative). We assert the coordinator's final fields.
+// Mix: processes/channels + structs (Report) + class (Coordinator with method state).
+
+type Report = {
+    workerId: uint,
+    processed: uint,
+    sum: uint,
+}
+
+type Coordinator = class {
+    let totalProcessed: uint
+    let grandSum: uint
+    let maxWorkerSum: uint
+    let reportsSeen: uint
+    mut fn init() {
+        this.totalProcessed = 0u
+        this.grandSum = 0u
+        this.maxWorkerSum = 0u
+        this.reportsSeen = 0u
+    }
+    mut fn ingest(r: Report) -> void {
+        this.totalProcessed = this.totalProcessed + r.processed
+        this.grandSum = this.grandSum + r.sum
+        if r.sum > this.maxWorkerSum {
+            this.maxWorkerSum = r.sum
+        }
+        this.reportsSeen = this.reportsSeen + 1u
+    }
+}
+
+fn worker(out: channel<Report>, id: uint, base: uint, n: uint) -> void {
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < n {
+        s = s + (base + i)
+        i = i + 1u
+    }
+    let r: Report = {workerId: id, processed: n, sum: s}
+    out.send(r)
+}
+
+fn t_coordinator_class_state(mut rn: TestUnit) {
+    let out = channel<Report>(8)
+    spawn worker(out, 0u, 1u, 10u)    // 1..10  -> sum 55
+    spawn worker(out, 1u, 100u, 10u)  // 100..109 -> sum 1045
+    spawn worker(out, 2u, 1000u, 5u)  // 1000..1004 -> sum 5010
+
+    let coord = new Coordinator()
+    let got: uint = 0u
+    while got < 3u {
+        let (r, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        coord.ingest(r)
+        got = got + 1u
+    }
+    rn.assertEq(coord.reportsSeen, 3u)
+    rn.assertEq(coord.totalProcessed, 25u)         // 10+10+5
+    rn.assertEq(coord.grandSum, 6110u)             // 55+1045+5010
+    rn.assertEq(coord.maxWorkerSum, 5010u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("coordinator-class-state", "coordinator class folds worker reports", t_coordinator_class_state)
+    let set = new UnitSet("layer2/pipe_coordinator_class_state", "pipe coordinator class state", [t1])
+    return set.run()
+}

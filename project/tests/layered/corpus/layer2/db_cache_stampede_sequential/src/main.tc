@@ -1,0 +1,90 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_cache_stampede_sequential — a memoizing cache with single-flight semantics: the
+// expensive value for a key is computed at most ONCE; concurrent-looking repeated
+// requests in the same (sequential) burst all return the cached value, and the
+// recompute counter for that key increments exactly once. A second distinct key
+// triggers a second recompute. Features: class (Cache holding parallel key/val arrays
+// + a global recompute counter), closure (the expensive loader injected into the
+// cache), BNT-free (idx sentinel), deterministic recompute count.
+
+type Cache = class {
+    let keys: uint[]
+    let vals: int[]
+    let loader: fn(mut CallCounter, uint) -> int
+    let calls: CallCounter
+    let recomputes: uint     // total number of times the loader actually ran
+    mut fn init(mut *calls: CallCounter, *loader: fn(mut CallCounter, uint) -> int) {
+        this.keys = []
+        this.vals = []
+        this.loader = loader
+        this.calls = calls
+        this.recomputes = 0u
+    }
+    mut fn idxOf(k: uint) -> int {
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if this.keys[i] == k { return i as int }
+        }
+        return -1
+    }
+    // single-flight get: compute via loader only on a miss; cache the result.
+    mut fn get(k: uint) -> int {
+        let i = this.idxOf(k)
+        if i >= 0 {
+            return this.vals[i as uint]
+        }
+        let v = this.loader(this.calls, k)            // the ONE recompute for this key
+        this.recomputes = this.recomputes + 1u
+        this.keys.push(k)
+        this.vals.push(v)
+        return v
+    }
+}
+
+fn t_stampede(mut rn: TestUnit) {
+    // a "loader" that also bumps an external counter so we can prove call-once.
+    // Use a tiny class to hold the mutable loader-call counter (closures capture it
+    // by reference through the heap object).
+    let calls = new CallCounter()
+    let loader = fn(mut target: CallCounter, k: uint) -> int {
+        target.bump()
+        // expensive computation: k squared plus a constant
+        return (k as int) * (k as int) + 1
+    }
+
+    let c = new Cache(calls, loader)
+
+    // a burst of 5 requests for the SAME key 7 -> 1 recompute, all return 50.
+    let r0 = c.get(7u)
+    let r1 = c.get(7u)
+    let r2 = c.get(7u)
+    let r3 = c.get(7u)
+    let r4 = c.get(7u)
+    rn.assertEq(r0, 50)   // 7*7+1
+    rn.assertEq(r1, 50)
+    rn.assertEq(r2, 50)
+    rn.assertEq(r3, 50)
+    rn.assertEq(r4, 50)
+    rn.assertEq(c.recomputes, 1u)   // single-flight: computed once
+    rn.assertEq(calls.count, 1u)    // loader fired exactly once
+
+    // a distinct key 3 triggers exactly one more recompute.
+    let q0 = c.get(3u)
+    let q1 = c.get(3u)
+    rn.assertEq(q0, 10)   // 3*3+1
+    rn.assertEq(q1, 10)
+    rn.assertEq(c.recomputes, 2u)
+    rn.assertEq(calls.count, 2u)
+}
+
+type CallCounter = class {
+    let count: uint
+    mut fn init() { this.count = 0u }
+    mut fn bump() -> void { this.count = this.count + 1u }
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-cache-stampede-sequential", "single-flight recompute once", t_stampede)
+    let set = new UnitSet("layer2/db_cache_stampede_sequential", "Cache stampede sequential", [t1])
+    return set.run()
+}

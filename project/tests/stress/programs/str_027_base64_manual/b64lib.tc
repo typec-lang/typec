@@ -1,0 +1,184 @@
+// b64lib.tc — hand-rolled RFC 4648 base64 codec (§4, standard alphabet, '='
+// padding), plus a tiny length-prefixed framing format built on top of it.
+// Exercises: charAt (alphabet lookup), substring (quad slicing + framing),
+// indexOf (reverse alphabet lookup), split (caller-side, batch corpus),
+// toInt (framing length field), cat (piecewise string assembly).
+
+let const B64_ALPHABET: string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// 6-bit value (0..63) -> its base64 character.
+fn valueToChar(v: uint) -> string {
+    return B64_ALPHABET.charAt(v)
+}
+
+// base64 character -> its 6-bit value, or B64_ALPHABET.length() (64u, the
+// native indexOf "not found" behavior collapses to) if `c` isn't in the
+// alphabet. Callers that need validity should check isValidB64Char first.
+fn charToValue(c: string) -> uint {
+    return B64_ALPHABET.indexOf(c)
+}
+
+fn isValidB64Char(c: string) -> bool {
+    return B64_ALPHABET.indexOf(c) < B64_ALPHABET.length()
+}
+
+// Core encoder: 3 input bytes -> 4 output chars (6 bits each), '=' padding
+// on the final partial group. Built by `cat`-ing four characters at a time
+// rather than a string[] + join, so the accumulation path itself is stressed.
+fn encodeBytes(data: byte[]) -> string {
+    let n = data.length
+    let result: string = ""
+    let i: uint = 0u
+
+    while i + 3u <= n {
+        let b0 = data[i] as uint
+        let b1 = data[i + 1u] as uint
+        let b2 = data[i + 2u] as uint
+
+        let c0 = valueToChar((b0 >> 2u) & 0x3Fu)
+        let c1 = valueToChar(((b0 << 4u) | (b1 >> 4u)) & 0x3Fu)
+        let c2 = valueToChar(((b1 << 2u) | (b2 >> 6u)) & 0x3Fu)
+        let c3 = valueToChar(b2 & 0x3Fu)
+        result = result.cat(c0).cat(c1).cat(c2).cat(c3)
+        i = i + 3u
+    }
+
+    let rem = n - i
+    if rem == 1u {
+        let b0 = data[i] as uint
+        let c0 = valueToChar((b0 >> 2u) & 0x3Fu)
+        let c1 = valueToChar((b0 << 4u) & 0x3Fu)
+        result = result.cat(c0).cat(c1).cat("==")
+    } else if rem == 2u {
+        let b0 = data[i] as uint
+        let b1 = data[i + 1u] as uint
+        let c0 = valueToChar((b0 >> 2u) & 0x3Fu)
+        let c1 = valueToChar(((b0 << 4u) | (b1 >> 4u)) & 0x3Fu)
+        let c2 = valueToChar((b1 << 2u) & 0x3Fu)
+        result = result.cat(c0).cat(c1).cat(c2).cat("=")
+    }
+
+    return result
+}
+
+// Convenience: encode the raw UTF-8 bytes of a string.
+fn encodeText(s: string) -> string {
+    return encodeBytes(s.bytes())
+}
+
+// Number of trailing '=' padding characters (0, 1, or 2) at the end of an
+// otherwise-well-formed base64 string.
+fn paddingCountOf(s: string) -> uint {
+    let n = s.length()
+    if n == 0u {
+        return 0u
+    }
+    let count: uint = 0u
+    if s.charAt(n - 1u) == "=" {
+        count = 1u
+    }
+    if count == 1u && n >= 2u && s.charAt(n - 2u) == "=" {
+        count = 2u
+    }
+    return count
+}
+
+// Core decoder: 4 input chars -> up to 3 output bytes, stopping the group
+// short on the first '=' padding char. Walks the string 4 chars at a time
+// via `substring`, pulling each char out with `charAt`.
+fn decodeToBytes(s: string) -> byte[] {
+    let out: byte[] = []
+    let n = s.length()
+    let i: uint = 0u
+
+    while i + 4u <= n {
+        let quad = s.substring(i, i + 4u)
+        let c0 = quad.charAt(0u)
+        let c1 = quad.charAt(1u)
+        let c2 = quad.charAt(2u)
+        let c3 = quad.charAt(3u)
+
+        let v0 = charToValue(c0)
+        let v1 = charToValue(c1)
+        let byte0 = ((v0 << 2u) | (v1 >> 4u)) & 0xFFu
+        out.push(byte0 as byte)
+
+        if c2 != "=" {
+            let v2 = charToValue(c2)
+            let byte1 = ((v1 << 4u) | (v2 >> 2u)) & 0xFFu
+            out.push(byte1 as byte)
+
+            if c3 != "=" {
+                let v3 = charToValue(c3)
+                let byte2 = ((v2 << 6u) | v3) & 0xFFu
+                out.push(byte2 as byte)
+            }
+        }
+
+        i = i + 4u
+    }
+
+    return out
+}
+
+// True iff `s` is a syntactically well-formed base64 string: length a
+// multiple of 4, only alphabet chars before the (0..2-char) padding tail.
+fn isValidEncoded(s: string) -> bool {
+    let n = s.length()
+    if n == 0u {
+        return true
+    }
+    if n % 4u != 0u {
+        return false
+    }
+    let pads = paddingCountOf(s)
+    let dataLen = n - pads
+    let i: uint = 0u
+    while i < dataLen {
+        if !isValidB64Char(s.charAt(i)) {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+fn bytesEqual(a: byte[], b: byte[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach idx, x in a {
+        if x != b[idx] {
+            return false
+        }
+    }
+    return true
+}
+
+// Batch-encode a whole string array (e.g. straight off a `.split(...)`).
+fn encodeMessages(msgs: string[]) -> string[] {
+    let out: string[] = []
+    foreach m in msgs {
+        out.push(encodeText(m))
+    }
+    return out
+}
+
+// Length-prefixed framing: "<byteLength>:<base64>". `cat` builds the frame;
+// `indexOf` + `substring` + `toInt` unpack it.
+fn packMessage(s: string) -> string {
+    let encoded = encodeText(s)
+    let byteLen = s.bytes().length
+    let lenStr = "" + byteLen
+    return lenStr.cat(":").cat(encoded)
+}
+
+// Returns (declaredByteLength, encodedPayload).
+fn unpackMessage(packed: string) -> (uint, string) {
+    let sep = packed.indexOf(":")
+    let lenStr = packed.substring(0u, sep)
+    let encoded = packed.substring(sep + 1u, packed.length())
+    let declared = lenStr.toInt() as uint
+    return (declared, encoded)
+}

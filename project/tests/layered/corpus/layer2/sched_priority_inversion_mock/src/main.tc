@@ -1,0 +1,119 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Priority-inversion detector. Classic scenario: a HIGH-priority task H is blocked
+// waiting on a lock held by a LOW-priority task L, while a MEDIUM-priority task M
+// (which does NOT need the lock) preempts L and runs — so H is effectively waiting
+// behind M, an inversion. We model a fixed event trace (variant events: Acquire,
+// Release, Block, Run) and a detector class that flags an inversion when, at any
+// point, a higher-priority task is Blocked on a lock held by a lower-priority task
+// AND a medium task runs in between. Assert: inversion detected in scenario A, NOT
+// detected in scenario B (priority inheritance lifts L's prio). Mix: variant (Event),
+// class (Detector), struct (Task), enum-free, deterministic.
+
+type Event = variant {
+    Acquire(task: uint),     // task acquires the lock
+    Block(task: uint),       // task blocks waiting for the lock
+    Run(task: uint),         // task gets the CPU
+    Release(task: uint)      // task releases the lock
+}
+
+// task -> priority (lower number = higher priority)
+fn prioOf(task: uint) -> uint {
+    // 1=High(0), 2=Medium(1), 3=Low(2)
+    if task == 1u { return 0u }
+    if task == 2u { return 1u }
+    return 2u
+}
+
+type Detector = class {
+    let lockHolder: uint     // 0 = free
+    let blockedHigh: uint    // task id of a high-prio task blocked on the lock, 0 = none
+    let inverted: bool
+    mut fn init() {
+        this.lockHolder = 0u
+        this.blockedHigh = 0u
+        this.inverted = false
+    }
+    mut fn handle(e: Event) -> void {
+        if e is Event.Acquire {
+            let a = (e as? Event.Acquire)!
+            this.lockHolder = a.task
+            return
+        }
+        if e is Event.Release {
+            this.lockHolder = 0u
+            this.blockedHigh = 0u
+            return
+        }
+        if e is Event.Block {
+            let b = (e as? Event.Block)!
+            // a high-prio task blocks on a lock held by a lower-prio task
+            if this.lockHolder != 0u {
+                let hp = prioOf(b.task)
+                let holderP = prioOf(this.lockHolder)
+                if hp < holderP {
+                    this.blockedHigh = b.task
+                }
+            }
+            return
+        }
+        // e can only be Event.Run here — every other variant returned above, so
+        // flow narrowing makes an `is Event.Run` check guaranteed-true (a compile
+        // error under current rules). Cast directly instead.
+        let r = (e as? Event.Run)!
+        // inversion: a MEDIUM task runs while a HIGH task is blocked behind LOW
+        if this.blockedHigh != 0u {
+            let runP = prioOf(r.task)
+            let highP = prioOf(this.blockedHigh)
+            let holderP = prioOf(this.lockHolder)
+            // medium runs strictly between high(blocked) and the low holder
+            if (runP > highP) && (runP < holderP) {
+                this.inverted = true
+            }
+        }
+    }
+    mut fn run(trace: Event[]) -> void {
+        let i: uint = 0u
+        while i < trace.length {
+            this.handle(trace[i])
+            i = i + 1u
+        }
+    }
+}
+
+fn t_inversion_detected(mut rn: TestUnit) {
+    // L=3 acquires; H=1 blocks; M=2 runs -> inversion
+    let trace: Event[] = [
+        Event.Acquire(3u),   // Low holds lock
+        Event.Run(3u),       // Low runs
+        Event.Block(1u),     // High blocks on lock held by Low
+        Event.Run(2u),       // Medium preempts Low -> INVERSION
+        Event.Release(3u)
+    ]
+    let d = new Detector()
+    d.run(trace)
+    rn.assertEq(d.inverted, true)
+}
+
+fn t_no_inversion_with_inheritance(mut rn: TestUnit) {
+    // With priority inheritance, Low's prio is boosted to High while holding the
+    // lock, so Medium can NEVER run in between -> no Run(2) event occurs.
+    let trace: Event[] = [
+        Event.Acquire(3u),   // Low holds lock (inherits High prio)
+        Event.Run(3u),       // boosted Low runs
+        Event.Block(1u),     // High blocks
+        Event.Run(3u),       // boosted Low keeps running (Medium can't preempt)
+        Event.Release(3u),   // Low releases -> High proceeds
+        Event.Run(1u)        // High runs
+    ]
+    let d = new Detector()
+    d.run(trace)
+    rn.assertEq(d.inverted, false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-inversion-detected", "priority inversion detected", t_inversion_detected)
+    let t2 = new TestUnit("sched-inversion-avoided", "inheritance avoids inversion", t_no_inversion_with_inheritance)
+    let set = new UnitSet("layer2/sched_priority_inversion_mock", "Priority inversion", [t1, t2])
+    return set.run()
+}

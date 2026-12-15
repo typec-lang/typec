@@ -1,0 +1,60 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Two worker processes each emit several labeled string fragments {label, text}.
+// Labels are distinct integer keys spanning a known range. The reducer scatters each
+// fragment into a slot table indexed by label, then concatenates the texts in
+// ascending label order. Concatenation order is fixed by label, so the result is
+// independent of which worker's fragments arrive first.
+// Mix: processes/channels + structs (Frag payload) + string ops + arrays (slot table).
+
+type Frag = {
+    label: uint,
+    text: string,
+}
+
+fn fragment(label: uint) -> string {
+    return match label { 0u => "al", 1u => "i", 2u => "ce", 3u => "ph", 4u => "on", _ => "e" }
+}
+fn worker(out: channel<Frag>, labels: uint[]) -> void {
+    let i: uint = 0u
+    while i < labels.length {
+        let label = labels[i]
+        with out.send { return {label, text: fragment(label)} }
+        i = i + 1u
+    }
+}
+
+fn t_two_workers_string_concat_sorted(mut rn: TestUnit) {
+    let out = channel<Frag>(16)
+    // worker A owns even labels, worker B owns odd labels; together they cover 0..5
+    spawn worker(out, [0u, 2u, 4u])
+    spawn worker(out, [1u, 3u, 5u])
+
+    let slots: string[] = ["", "", "", "", "", ""]
+    let got: uint = 0u
+    while got < 6u {
+        let (f, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        slots[f.label] = f.text
+        got = got + 1u
+    }
+
+    let acc: string = ""
+    let i: uint = 0u
+    while i < 6u {
+        acc = acc + slots[i]
+        i = i + 1u
+    }
+    // labels 0..5 -> "al"+"i"+"ce"+"ph"+"on"+"e" = "alicephone"
+    rn.assertEq(acc, "alicephone")
+    rn.assertEq(slots[0u], "al")
+    rn.assertEq(slots[5u], "e")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("two-workers-string-concat-sorted", "labeled strings concatenated by label order", t_two_workers_string_concat_sorted)
+    let set = new UnitSet("layer2/pipe_two_workers_string_concat_sorted", "pipe two workers string concat sorted", [t1])
+    return set.run()
+}

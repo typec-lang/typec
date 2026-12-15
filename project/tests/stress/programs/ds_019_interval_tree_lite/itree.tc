@@ -1,0 +1,134 @@
+// itree.tc — augmented interval tree (lite): an unbalanced BST keyed by
+// interval start (`lo`), where each node also tracks the max `hi` in its
+// subtree (CLRS-style augmentation), letting overlap queries prune whole
+// subtrees instead of a plain O(n) scan. No rebalancing.
+
+type Interval = struct {
+    lo: int,
+    hi: int
+}
+
+// Half-open interval overlap test: [a.lo, a.hi) intersects [b.lo, b.hi).
+fn overlaps(a: Interval, b: Interval) -> bool = a.lo < b.hi && b.lo < a.hi
+
+type IntervalIndex = interface {
+    mut fn *insert(mut *iv: Interval, id: int) -> void
+    mut fn count() -> uint
+    mut fn isEmpty() -> bool
+    mut fn anyOverlap(query: Interval) -> bool
+    mut fn *firstOverlap(query: Interval) -> Interval?
+    mut fn findOverlapping(query: Interval) -> int[]
+}
+
+type ITNode = class {
+    let iv: Interval
+    let id: int
+    let maxEnd: int
+    let left: ITNode?
+    let right: ITNode?
+
+    mut fn init(mut *iv: Interval, id: int) {
+        this.iv = iv
+        this.id = id
+        this.maxEnd = iv.hi
+        this.left = null
+        this.right = null
+    }
+}
+
+// Recursive BST insert ordered by `lo`, refreshing the max-end augmentation
+// on every node along the path back up. Returns the (possibly unchanged)
+// subtree root so callers can rebind their child pointer uniformly.
+local fn insertNode(mut *node: ITNode?, mut *iv: Interval, id: int) -> ITNode {
+    if node is null {
+        return new ITNode(iv, id)
+    }
+    let n = node!
+    if iv.lo < n.iv.lo {
+        n.left = insertNode(n.left, iv, id)
+    } else {
+        n.right = insertNode(n.right, iv, id)
+    }
+    if iv.hi > n.maxEnd {
+        n.maxEnd = iv.hi
+    }
+    return n
+}
+
+// CLRS INTERVAL-SEARCH: walks down a single path and is guaranteed to land
+// on *some* overlapping node if one exists anywhere in the tree, purely
+// from the max-end invariant (no full traversal required).
+local fn searchAny(*node: ITNode?, query: Interval) -> ITNode? {
+    if node is null {
+        return null
+    }
+    let n = node!
+    if overlaps(n.iv, query) {
+        return n
+    }
+    if n.left != null && n.left!.maxEnd > query.lo {
+        return searchAny(n.left, query)
+    }
+    return searchAny(n.right, query)
+}
+
+// Collects EVERY overlapping interval's id into `buf` starting at offset
+// `n`, returning the new offset. Two independent prunes:
+//   - skip the left subtree entirely when its maxEnd can't reach query.lo
+//   - skip the right subtree when this node's own lo already clears query.hi
+//     (every lo in the right subtree is >= n.iv.lo, by BST order)
+local fn collectInto(node: ITNode?, query: Interval, mut buf: int[], n: uint) -> uint {
+    if node is null {
+        return n
+    }
+    let nd = node!
+    let count = n
+    if nd.left != null && nd.left!.maxEnd > query.lo {
+        count = collectInto(nd.left, query, buf, count)
+    }
+    if overlaps(nd.iv, query) {
+        buf[count] = nd.id
+        count = count + 1u
+    }
+    if nd.iv.lo < query.hi {
+        count = collectInto(nd.right, query, buf, count)
+    }
+    return count
+}
+
+type IntervalTree = class IntervalIndex {
+    let root: ITNode?
+    let size: uint
+
+    mut fn init() {
+        this.root = null
+        this.size = 0u
+    }
+
+    mut fn *insert(mut *iv: Interval, id: int) -> void {
+        this.root = insertNode(this.root, iv, id)
+        this.size = this.size + 1u
+    }
+
+    fn count() -> uint = this.size
+
+    fn isEmpty() -> bool = this.size == 0u
+
+    mut fn anyOverlap(query: Interval) -> bool = searchAny(this.root, query) != null
+
+    fn *firstOverlap(query: Interval) -> Interval? {
+        let found = searchAny(this.root, query)
+        if found is null {
+            return null
+        }
+        return found!.iv
+    }
+
+    // Preallocates a worst-case-sized buffer (every stored interval could
+    // overlap) and trims it down to the number actually written.
+    fn findOverlapping(query: Interval) -> int[] {
+        let buf: int[] = new int[](this.size, 0)
+        let written = collectInto(this.root, query, buf, 0u)
+        return buf.slice(0u, written)
+    }
+}

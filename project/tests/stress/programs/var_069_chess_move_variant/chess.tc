@@ -1,0 +1,166 @@
+// chess.tc — chess move geometry + a move-history ledger.
+//
+// A Move is one of six payload-carrying variants. Legality is checked
+// algebraically from board-square deltas (no board array needed): straight
+// lines, diagonals, the knight's L-shape, a king's single step, and pawn
+// advance/attack deltas. MoveHistory tallies applied moves by kind and
+// exposes structural invariants the caller can check (counts sum to the
+// total, capture flags line up with the variant tag).
+
+type Piece = enum as byte {
+    Pawn = 0,
+    Knight = 1,
+    Bishop = 2,
+    Rook = 3,
+    Queen = 4,
+    King = 5
+}
+
+type Position = struct {
+    file: uint,
+    rank: uint
+}
+
+type Move = variant {
+    Quiet(piece: Piece, from: Position, to: Position),
+    Capture(piece: Piece, from: Position, to: Position, captured: Piece),
+    Castle(kingside: bool, from: Position, to: Position),
+    EnPassant(from: Position, to: Position, capturedPawn: Position),
+    Promotion(from: Position, to: Position, promotedTo: Piece),
+    PromotionCapture(from: Position, to: Position, promotedTo: Piece, captured: Piece)
+}
+
+fn absDiff(a: uint, b: uint) -> uint = if a > b => a - b else b - a
+
+fn isStraightLine(from: Position, to: Position) -> bool = from.file == to.file || from.rank == to.rank
+
+fn isDiagonal(from: Position, to: Position) -> bool {
+    let df = absDiff(from.file, to.file)
+    let dr = absDiff(from.rank, to.rank)
+    return df == dr && df != 0u
+}
+
+fn isKnightShape(from: Position, to: Position) -> bool {
+    let df = absDiff(from.file, to.file)
+    let dr = absDiff(from.rank, to.rank)
+    return (df == 1u && dr == 2u) || (df == 2u && dr == 1u)
+}
+
+fn isKingStep(from: Position, to: Position) -> bool {
+    let df = absDiff(from.file, to.file)
+    let dr = absDiff(from.rank, to.rank)
+    return df <= 1u && dr <= 1u && (df + dr) > 0u
+}
+
+// Pawns advance straight (one square, or two from the start rank).
+fn isPawnAdvance(from: Position, to: Position) -> bool {
+    if to.file != from.file { return false }
+    if to.rank == from.rank + 1u { return true }
+    return from.rank == 1u && to.rank == 3u
+}
+
+// Pawns attack one square diagonally forward.
+fn isPawnAttack(from: Position, to: Position) -> bool = to.rank == from.rank + 1u && absDiff(from.file, to.file) == 1u
+
+fn pieceMovementValid(piece: Piece, from: Position, to: Position) -> bool {
+    return match piece {
+        Piece.Rook => isStraightLine(from, to),
+        Piece.Bishop => isDiagonal(from, to),
+        Piece.Queen => isStraightLine(from, to) || isDiagonal(from, to),
+        Piece.Knight => isKnightShape(from, to),
+        Piece.King => isKingStep(from, to),
+        Piece.Pawn => isPawnAdvance(from, to)
+    }
+}
+
+fn isCastleGeometry(kingside: bool, from: Position, to: Position) -> bool {
+    if from.rank != to.rank { return false }
+    return if kingside => to.file == from.file + 2u else from.file == to.file + 2u
+}
+
+fn isLegalMove(m: Move) -> bool {
+    return match m {
+        Move.Quiet(piece, from, to) => pieceMovementValid(piece, from, to),
+        Move.Capture(piece, from, to, captured) => if piece == Piece.Pawn => isPawnAttack(from, to) else pieceMovementValid(piece, from, to),
+        Move.Castle(kingside, from, to) => isCastleGeometry(kingside, from, to),
+        Move.EnPassant(from, to, capturedPawn) => isPawnAttack(from, to) && capturedPawn.rank == from.rank && capturedPawn.file == to.file,
+        Move.Promotion(from, to, promotedTo) => isPawnAdvance(from, to) && to.rank == 7u,
+        Move.PromotionCapture(from, to, promotedTo, captured) => isPawnAttack(from, to) && to.rank == 7u
+    }
+}
+
+fn pieceName(p: Piece) -> string {
+    return match p {
+        Piece.Pawn => "Pawn",
+        Piece.Knight => "Knight",
+        Piece.Bishop => "Bishop",
+        Piece.Rook => "Rook",
+        Piece.Queen => "Queen",
+        Piece.King => "King"
+    }
+}
+
+fn describeMove(m: Move) -> string {
+    return match m {
+        Move.Quiet(piece, from, to) => pieceName(piece) + " quiet move",
+        Move.Capture(piece, from, to, captured) => pieceName(piece) + " captures " + pieceName(captured),
+        Move.Castle(kingside, from, to) => if kingside => "Kingside castle" else "Queenside castle",
+        Move.EnPassant(from, to, capturedPawn) => "En passant capture",
+        Move.Promotion(from, to, promotedTo) => "Pawn promotes to " + pieceName(promotedTo),
+        Move.PromotionCapture(from, to, promotedTo, captured) => "Pawn captures " + pieceName(captured) + " and promotes to " + pieceName(promotedTo)
+    }
+}
+
+// Tallies applied moves by kind through a statement-form match.
+type MoveHistory = class {
+    let moves: Move[]
+    let quietCount: uint
+    let captureCount: uint
+    let castleCount: uint
+    let enPassantCount: uint
+    let promotionCount: uint
+    let promotionCaptureCount: uint
+
+    mut fn init() {
+        this.moves = []
+        this.quietCount = 0u
+        this.captureCount = 0u
+        this.castleCount = 0u
+        this.enPassantCount = 0u
+        this.promotionCount = 0u
+        this.promotionCaptureCount = 0u
+    }
+
+    mut fn apply(*m: Move) -> void {
+        this.moves.push(m)
+        match m {
+            Move.Quiet(_, _, _) {
+                this.quietCount = this.quietCount + 1u
+            }
+            Move.Capture(_, _, _, _) {
+                this.captureCount = this.captureCount + 1u
+            }
+            Move.Castle(_, _, _) {
+                this.castleCount = this.castleCount + 1u
+            }
+            Move.EnPassant(_, _, _) {
+                this.enPassantCount = this.enPassantCount + 1u
+            }
+            Move.Promotion(_, _, _) {
+                this.promotionCount = this.promotionCount + 1u
+            }
+            Move.PromotionCapture(_, _, _, _) {
+                this.promotionCaptureCount = this.promotionCaptureCount + 1u
+            }
+        }
+    }
+
+    mut fn wasCapture(idx: uint) -> bool {
+        let m = this.moves[idx]
+        return m is Move.Capture || m is Move.PromotionCapture
+    }
+
+    fn totalMoves() -> uint = this.moves.length
+
+    fn sumOfCounts() -> uint = this.quietCount + this.captureCount + this.castleCount + this.enPassantCount + this.promotionCount + this.promotionCaptureCount
+}

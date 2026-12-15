@@ -1,0 +1,135 @@
+// ranklib.tc — a "succinct-lite" rank structure: a word-packed bitvector
+// (`new uint[](n)`, explicitly zeroed since fresh arrays carry no
+// zero-initialization guarantee) with block-level rank precomputation
+// (one running popcount per 64-bit word, à la classic rank/select
+// sketches), plus a naive bool[]-backed reference implementation sharing
+// the same RankStructure interface for differential cross-checking.
+
+type RankStructure = interface {
+    mut fn rank1(i: uint) -> uint
+    mut fn access(i: uint) -> bool?
+    mut fn size() -> uint
+}
+
+let const WORD_BITS: uint = 64u
+
+type BitVector = class RankStructure {
+    let words: uint[]
+    let numBits: uint
+    let blockRank: uint[]
+
+    mut fn init(numBits: uint) {
+        this.numBits = numBits
+        let numWords = (numBits + (WORD_BITS - 1u)) / WORD_BITS
+        this.words = new uint[](numWords, 0u)
+        foreach w: uint in 0u, numWords {
+            this.words[w] = 0u
+        }
+        this.blockRank = new uint[](numWords + 1u, 0u)
+        foreach b: uint in 0u, numWords + 1u {
+            this.blockRank[b] = 0u
+        }
+    }
+
+    mut fn setBit(i: uint, value: bool) -> void {
+        let w = i / WORD_BITS
+        let b = i % WORD_BITS
+        let mask: uint = 1u << b
+        if value {
+            this.words[w] = this.words[w] | mask
+        } else {
+            this.words[w] = this.words[w] & (~mask)
+        }
+    }
+
+    mut fn getBit(i: uint) -> bool {
+        let w = i / WORD_BITS
+        let b = i % WORD_BITS
+        let mask: uint = 1u << b
+        return (this.words[w] & mask) != 0u
+    }
+
+    // Kernighan's bit-count: each iteration clears the word's lowest set bit.
+    mut fn popcountWord(x: uint) -> uint {
+        let count: uint = 0u
+        let v = x
+        while v != 0u {
+            v = v & (v - 1u)
+            count = count + 1u
+        }
+        return count
+    }
+
+    // Precompute one running popcount per word boundary. Must be called
+    // after all setBit() edits and before rank1() is trusted.
+    mut fn build() -> void {
+        let numWords = this.words.length
+        let cum: uint = 0u
+        foreach idx: uint in 0u, numWords {
+            this.blockRank[idx] = cum
+            cum = cum + this.popcountWord(this.words[idx])
+        }
+        this.blockRank[numWords] = cum
+    }
+
+    // Count of set bits in [0, i), clamped to size().
+    mut fn rank1(i: uint) -> uint {
+        let limit = if i > this.numBits => this.numBits else i
+        let w = limit / WORD_BITS
+        let b = limit % WORD_BITS
+        let count = this.blockRank[w]
+        if b > 0u {
+            let mask: uint = (1u << b) - 1u
+            count = count + this.popcountWord(this.words[w] & mask)
+        }
+        return count
+    }
+
+    mut fn access(i: uint) -> bool? {
+        if i >= this.numBits {
+            return null
+        }
+        return this.getBit(i)
+    }
+
+    fn size() -> uint = this.numBits
+}
+
+// Brute-force reference: same interface, O(i) rank1, no block structure.
+// Used to differentially validate BitVector's block-based rank1.
+type NaiveRank = class RankStructure {
+    let bits: bool[]
+    let numBits: uint
+
+    mut fn init(numBits: uint) {
+        this.numBits = numBits
+        this.bits = new bool[](numBits, false)
+        foreach idx: uint in 0u, numBits {
+            this.bits[idx] = false
+        }
+    }
+
+    mut fn setBit(i: uint, value: bool) -> void {
+        this.bits[i] = value
+    }
+
+    mut fn rank1(i: uint) -> uint {
+        let limit = if i > this.numBits => this.numBits else i
+        let count: uint = 0u
+        foreach idx: uint in 0u, limit {
+            if this.bits[idx] {
+                count = count + 1u
+            }
+        }
+        return count
+    }
+
+    mut fn access(i: uint) -> bool? {
+        if i >= this.numBits {
+            return null
+        }
+        return this.bits[i]
+    }
+
+    fn size() -> uint = this.numBits
+}

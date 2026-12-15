@@ -1,0 +1,113 @@
+// modmath.tc — modular exponentiation utilities for math_133_mod_pow_chain.
+//
+// Core primitive is `modPow` (iterative binary exponentiation). Everything
+// else builds a genuine "chain" on top of it (each step folds the previous
+// result into the next base) plus a battery of algebraic-law helpers used to
+// self-check the chain without any hardcoded expected numbers.
+
+from std.math import pow, floor, round
+
+// modPow computes (base ^ exp) mod modulus using iterative binary
+// (square-and-multiply) exponentiation. Requires modulus >= 1u.
+fn modPow(base: uint, exp: uint, modulus: uint) -> uint {
+    if modulus == 1u {
+        return 0u
+    }
+    let result: uint = 1u
+    let b: uint = base % modulus
+    let e: uint = exp
+    while e > 0u {
+        if (e % 2u) == 1u {
+            result = (result * b) % modulus
+        }
+        b = (b * b) % modulus
+        e = e / 2u
+    }
+    return result
+}
+
+// chainStep folds the running chain state into the next base before
+// exponentiating, producing one link of a dependent chain of modular
+// exponentiations: state' = (base + state)^exp mod modulus.
+fn chainStep(state: uint, base: uint, exp: uint, modulus: uint) -> uint {
+    let combinedBase: uint = (base + state) % modulus
+    return modPow(combinedBase, exp, modulus)
+}
+
+// runChain drives chainStep across parallel tables of bases/exps/mods,
+// starting from `seed`, and returns the full sequence of states
+// [seed, state1, state2, ...] — one longer than the input tables.
+fn runChain(seed: uint, bases: uint[], exps: uint[], mods: uint[]) -> uint[] {
+    let n: uint = bases.length
+    let states: uint[] = new uint[](n + 1u, 0u)
+    states[0u] = seed
+    foreach i: uint in 0u, n {
+        states[i + 1u] = chainStep(states[i], bases[i], exps[i], mods[i])
+    }
+    return states
+}
+
+// adjustExponent nudges a uint exponent by a signed delta, clamping to zero
+// on underflow instead of wrapping. Deliberately mixes int and uint
+// arithmetic: the addition happens in `int` (so negative deltas are
+// meaningful), the clamp decision is an `int` comparison, and only the
+// final, known-nonnegative value is cast back to `uint`.
+fn adjustExponent(base: uint, delta: int) -> uint {
+    let signed: int = (base as int) + delta
+    return if signed < 0 => 0u else signed as uint
+}
+
+// floatCrossCheck recomputes base^exp mod modulus using f64 floating point
+// (via std.math.pow), independently of modPow's integer algorithm. Only
+// valid when base^exp stays well within f64's exact-integer range; callers
+// must keep base/exp small enough for that (checked in main with small
+// fixed tables).
+fn floatCrossCheck(base: uint, exp: uint, modulus: uint) -> uint {
+    let raw: f64 = pow(base as f64, exp as f64)
+    let m: f64 = modulus as f64
+    let quotient: f64 = floor(raw / m)
+    let remainder: f64 = raw - quotient * m
+    return round(remainder) as uint
+}
+
+// ratioSpread computes, in f32, the average of states[i+1] / mods[i] across
+// a chain. Because modPow always yields a value in [0, modulus), this
+// average must land in the structural bound [0.0f, 1.0f) regardless of the
+// specific bases/exponents/moduli used.
+fn ratioSpread(states: uint[], mods: uint[]) -> f32 {
+    let n: uint = mods.length
+    let total: f32 = 0.0f
+    foreach i: uint in 0u, n {
+        let r: f32 = (states[i + 1u] as f32) / (mods[i] as f32)
+        total = total + r
+    }
+    return total / (n as f32)
+}
+
+// --- Algebraic laws of modular exponentiation, used as self-checks ---
+
+// lawIdentity: a^0 mod m == 1 mod m (the base case of exponentiation).
+fn lawIdentity(a: uint, m: uint) -> bool {
+    return modPow(a, 0u, m) == (1u % m)
+}
+
+// lawAdditive: a^(e1+e2) mod m == (a^e1 mod m * a^e2 mod m) mod m.
+fn lawAdditive(a: uint, e1: uint, e2: uint, m: uint) -> bool {
+    let lhs: uint = modPow(a, e1 + e2, m)
+    let rhs: uint = (modPow(a, e1, m) * modPow(a, e2, m)) % m
+    return lhs == rhs
+}
+
+// lawTower: a^(e1*e2) mod m == (a^e1 mod m)^e2 mod m.
+fn lawTower(a: uint, e1: uint, e2: uint, m: uint) -> bool {
+    let lhs: uint = modPow(a, e1 * e2, m)
+    let rhs: uint = modPow(modPow(a, e1, m), e2, m)
+    return lhs == rhs
+}
+
+// lawDistributive: (a*b)^e mod m == (a^e mod m * b^e mod m) mod m.
+fn lawDistributive(a: uint, b: uint, e: uint, m: uint) -> bool {
+    let lhs: uint = modPow((a * b) % m, e, m)
+    let rhs: uint = (modPow(a, e, m) * modPow(b, e, m)) % m
+    return lhs == rhs
+}

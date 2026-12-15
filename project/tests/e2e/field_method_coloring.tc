@@ -1,0 +1,146 @@
+// Runtime guard: a struct field lives at its declaration position, a class method at the slot of
+// its name.
+//
+// A struct fits a target that is its ordered prefix, so a field has one position through every view
+// and readers index by position. A wider value read through a narrower type finds the same storage.
+// Interfaces dispatch by name: every distinct method name gets one program-wide slot and every class
+// carrying that name uses it (src/tc_color.c).
+//
+//@exit 42
+
+type Big    = struct { a: int, b: int, c: int }
+type Small  = struct { a: int, b: int }
+type Middle = struct { b: int, c: int }
+
+// each reads through a DIFFERENT static type — all must find the same storage
+fn readB(s: Small)  -> int = s.b
+fn readBC(m: Big) -> int = m.b + m.c
+fn readTail(m: Middle) -> int = m.b + m.c
+
+// a field name that appears in shapes of different widths, at different positions
+type LeftHeavy  = struct { z: int, y: int, x: int }
+type RightHeavy = struct { x: int, z: int }
+fn readX(r: LeftHeavy) -> int = r.x
+fn readZ(r: RightHeavy) -> int = r.z
+
+// unrelated shapes with no field name in common occupy the same positions
+type P1 = struct { p: int, q: int }
+type P2 = struct { m: int, n: int }
+fn sumP(v: P1) -> int = v.p + v.q
+fn sumM(v: P2) -> int = v.m + v.n
+
+// INTERFACES dispatch structurally: the call site knows only the interface, so it must reach
+// the method through the same colored slot the class published.
+type Shape = interface {
+    fn area() -> int
+    mut fn name() -> int
+}
+type Sq = class {
+    let s: int
+    mut fn init(s: int) { this.s = s }
+    fn area() -> int = this.s * this.s
+    fn name() -> int = 1
+}
+type Rect = class {
+    let w: int
+    let h: int
+    mut fn init(w: int, h: int) { this.w = w  this.h = h }
+    fn area() -> int = this.w * this.h
+    fn name() -> int = 2
+}
+fn totalArea(a: Shape, b: Shape) -> int = a.area() + b.area()
+
+// VARIANT payloads are deliberately NOT colored. A variant is NOMINAL — there is no width
+// subtyping to make a reader's field order differ from the allocator's — and both the match
+// lowering and the cross-variant rule address payloads POSITIONALLY (tc_rel.c
+// vctor_shapes_match compares `params[i]` pairwise). Positional is the correct layout here, and
+// this case exists to stop a future "color everything" from landing on it.
+type Result<T, E> = variant { Ok(value: T), Err(error: E) }
+type Other<T, E>  = variant { Ok(value: T), Err(error: E) }
+fn takeOk(x: Result.Ok<int, string>) -> int = x.value
+fn makeResult(n: int) -> Result<int, string> = if n > 0 => Result.Ok(n) else Result.Err("neg")
+
+type Counter = class {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn bump() -> int { this.n = this.n + 1  return this.n }
+    fn value() -> int = this.n
+}
+// a second class with entirely different method names — colouring lets these share slots
+type Greeter = class {
+    let k: int
+    mut fn init() { this.k = 7 }
+    fn greet() -> int = this.k
+    fn shout() -> int = this.k * 2
+}
+
+fn main() -> int {
+    let big: Big = {a: 1, b: 2, c: 3}
+    if readB(big) != 2 { return 1 }                 // the original failure
+    if readBC(big) != 5 { return 2 }                // b + c through a 2-field view
+    if big.a != 1 || big.b != 2 || big.c != 3 { return 3 }   // and still correct at full width
+
+    // same field name, opposite positions in the two shapes
+    let lh: LeftHeavy = {z: 10, y: 20, x: 30}
+    if readX(lh) != 30 || readZ({x: 1, z: 2}) != 2 { return 4 }   // x is at index 2 there, 0 here
+    if lh.z != 10 || lh.y != 20 { return 5 }
+
+    // a literal written OUT of declaration order stores by field, not by ordinal
+    let rev: Big = {c: 33, a: 11, b: 22}
+    if rev.a != 11 { return 6 }
+    if rev.b != 22 { return 7 }
+    if rev.c != 33 { return 8 }
+    if readB(rev) != 22 { return 9 }
+
+    // disjoint shapes may share slots without interfering
+    let p: P1 = {p: 4, q: 5}
+    let q: P2 = {m: 6, n: 7}
+    if sumP(p) != 9 { return 10 }
+    if sumM(q) != 13 { return 11 }
+
+    // an anonymous literal read through a structurally-equal annotation
+    let anon = {b: 99, c: 1}
+    if readTail(anon) != 100 { return 12 }
+
+    // a shallow copy keeps the source's layout
+    let cp = { ...big }
+    if readB(cp) != 2 { return 13 }
+    if cp.a != 1 || cp.c != 3 { return 14 }
+
+    // rest-destructuring builds a NEW shape whose slots are its own fields' positions
+    let { a, ...rest } = big
+    if a != 1 { return 15 }
+    if rest.b != 2 || rest.c != 3 { return 16 }
+    if readTail(rest) != 5 { return 17 }
+
+    // methods: two classes with disjoint method names share vtable slots
+    let ctr = new Counter()
+    if ctr.bump() != 1 { return 18 }
+    if ctr.bump() != 2 { return 19 }
+    if ctr.value() != 2 { return 20 }
+    let g = new Greeter()
+    if g.greet() != 7 { return 21 }
+    if g.shout() != 14 { return 22 }
+    if ctr.value() != 2 { return 23 }               // Greeter's calls must not have hit Counter's slots
+
+    // arrays of structs keep the same layout
+    let arr: Big[] = [{a: 1, b: 2, c: 3}, {c: 30, b: 20, a: 10}]
+    if arr[1u].a != 10 || arr[1u].b != 20 || arr[1u].c != 30 { return 24 }
+    if readB(arr[1u]) != 20 { return 25 }
+
+    // interface dispatch: two classes, same method names, reached through the interface
+    let sq = new Sq(3)
+    let rc = new Rect(2, 5)
+    if totalArea(sq, rc) != 19 { return 26 }
+    if sq.name() != 1 || rc.name() != 2 { return 27 }
+
+    // variant payloads stay positional: a constructor from another variant with the same name
+    // and payload shape is assignable, and its payload must still be found
+    let oo: Other.Ok<int, string> = Other.Ok(7)
+    if takeOk(oo) != 7 { return 28 }
+    let rr = makeResult(5)                          // opaque to the checker, so `is` is a real test
+    if rr is Result.Ok { let k: Result.Ok<int, string> = rr  if k.value != 5 { return 29 } }
+    else { return 30 }
+
+    return 42
+}

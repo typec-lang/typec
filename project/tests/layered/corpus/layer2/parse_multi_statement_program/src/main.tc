@@ -1,0 +1,178 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Parse and run a tiny statement program: assignments "name = expr" separated by ';'
+// inside the SOURCE STRING. Each statement is parsed into a variant, then executed
+// against an Env, with later statements able to reference earlier variables. Asserts
+// the final value of a chosen variable and the statement count. Mix: variant (Stmt),
+// class (Env + Interp), recursion (expr eval), is/as!, BNT (env get).
+
+type Stmt = variant {
+    Assign(name: string, rhs: string)
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+fn isLower(c: uint) -> bool = c >= 97u && c <= 122u
+
+type Env = class {
+    let names: string[]
+    let vals: int[]
+    mut fn init() {
+        this.names = []
+        this.vals = []
+    }
+    mut fn set(name: string, v: int) -> void {
+        // overwrite if present
+        let i = 0u
+        while i < this.names.length {
+            if this.names[i] == name {
+                this.vals[i] = v
+                return
+            }
+            i = i + 1u
+        }
+        this.names.push(name)
+        this.vals.push(v)
+    }
+    mut fn get(name: string) -> int {
+        let i = 0u
+        while i < this.names.length {
+            if this.names[i] == name {
+                return this.vals[i]
+            }
+            i = i + 1u
+        }
+        return 0
+    }
+}
+
+// trim leading/trailing spaces from a substring
+fn trim(s: string) -> string {
+    let n = s.length()
+    let lo = 0u
+    while lo < n && s.charCodeAt(lo) == 32u {
+        lo = lo + 1u
+    }
+    let hi = n
+    while hi > lo && s.charCodeAt(hi - 1u) == 32u {
+        hi = hi - 1u
+    }
+    return s.substring(lo, hi)
+}
+
+// split a program into Assign statements on ';'
+fn parseProgram(src: string) -> Stmt[] {
+    let stmts: Stmt[] = []
+    let n = src.length()
+    let i = 0u
+    while i < n {
+        let start = i
+        while i < n && src.charCodeAt(i) != 59u {  // ';'
+            i = i + 1u
+        }
+        let raw = trim(src.substring(start, i))
+        if raw.length() > 0u {
+            // find '='
+            let eq = 0u
+            let m = raw.length()
+            while eq < m && raw.charCodeAt(eq) != 61u {
+                eq = eq + 1u
+            }
+            let name = trim(raw.substring(0u, eq))
+            let rhs = trim(raw.substring(eq + 1u, m))
+            stmts.push(Stmt.Assign(name, rhs))
+        }
+        if i < n {
+            i = i + 1u  // skip ';'
+        }
+    }
+    return stmts
+}
+
+// evaluate a simple rhs: term (('+'|'-'|'*') term)* over numbers/vars (left-to-right)
+fn evalRhs(rhs: string, env: Env) -> int {
+    let n = rhs.length()
+    let pos = 0u
+    // helper inlined: read a factor (number or single-letter var)
+    let acc = 0
+    let op = 43u  // start with '+'
+    let first = true
+    while pos < n {
+        let c = rhs.charCodeAt(pos)
+        if c == 32u {
+            pos = pos + 1u
+            continue
+        }
+        if c == 43u || c == 45u || c == 42u {
+            op = c
+            pos = pos + 1u
+            continue
+        }
+        let val = 0
+        if isLower(c) {
+            let name = rhs.substring(pos, pos + 1u)
+            val = env.get(name)
+            pos = pos + 1u
+        } else {
+            while pos < n && isDigit(rhs.charCodeAt(pos)) {
+                val = val * 10 + ((rhs.charCodeAt(pos) - 48u) as int)
+                pos = pos + 1u
+            }
+        }
+        if first {
+            acc = val
+            first = false
+        } else if op == 43u {
+            acc = acc + val
+        } else if op == 45u {
+            acc = acc - val
+        } else {
+            acc = acc * val
+        }
+    }
+    return acc
+}
+
+type Interp = class {
+    let env: Env
+    mut fn init() {
+        this.env = new Env()
+    }
+    mut fn run(src: string) -> uint {
+        let stmts = parseProgram(src)
+        let i = 0u
+        while i < stmts.length {
+            let s = stmts[i]
+            let sa = (s as? Stmt.Assign)!
+            let nm = sa.name
+            let rh = sa.rhs
+            let v = evalRhs(rh, this.env)
+            this.env.set(nm, v)
+            i = i + 1u
+        }
+        return stmts.length
+    }
+    fn lookup(name: string) -> int = this.env.get(name)
+}
+
+fn t_program(mut rn: TestUnit) {
+    // x=3 ; y=4 ; z = x * y ; w = z + x  => z=12, w=15
+    let ip = new Interp()
+    let count = ip.run("x = 3; y = 4; z = x * y; w = z + x")
+    rn.assertEq<uint>(count, 4u)
+    rn.assertEq<int>(ip.lookup("x"), 3)
+    rn.assertEq<int>(ip.lookup("y"), 4)
+    rn.assertEq<int>(ip.lookup("z"), 12)
+    rn.assertEq<int>(ip.lookup("w"), 15)
+
+    // reassignment: a=1 ; a = a + 10 ; a = a * 2  => 22
+    let ip2 = new Interp()
+    let c2 = ip2.run("a = 1; a = a + 10; a = a * 2")
+    rn.assertEq<uint>(c2, 3u)
+    rn.assertEq<int>(ip2.lookup("a"), 22)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_multi_statement_program", "parse+run 4-statement program", t_program)
+    let set = new UnitSet("layer2/parse_multi_statement_program", "multi statement program", [t1])
+    return set.run()
+}

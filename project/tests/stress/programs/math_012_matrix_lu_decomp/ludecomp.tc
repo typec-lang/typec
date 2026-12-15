@@ -1,0 +1,185 @@
+// ludecomp.tc — Doolittle LU decomposition over flat row-major f64[] matrices.
+// Exercises: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//            nested loops, recursion (cofactor-expansion determinant).
+//
+// All matrices are n x n, stored as a flat f64[] of length n*n with
+// element (i, j) at index i*n + j.
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn zeros(n: uint) -> f64[] {
+    let a: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        a[i] = 0.0
+    }
+    return a
+}
+
+// Doolittle decomposition without pivoting: A = L*U, L unit-lower-triangular,
+// U upper-triangular. Returns (L, U, pivotCount) where pivotCount (int) is the
+// number of diagonal U entries found to be non-negligible — int/uint mixing
+// lets the caller compare it against n directly.
+fn lu_decompose(a: f64[], n: uint) -> (f64[], f64[], int) {
+    let l = zeros(n * n)
+    let u = zeros(n * n)
+    let pivotCount: int = 0
+    foreach k: uint in 0u, n {
+        l[k * n + k] = 1.0
+        foreach j: uint in k, n {
+            let sum: f64 = 0.0
+            foreach s: uint in 0u, k {
+                sum = sum + l[k * n + s] * u[s * n + j]
+            }
+            u[k * n + j] = a[k * n + j] - sum
+        }
+        if fabs(u[k * n + k]) > 1e-9 {
+            pivotCount = pivotCount + 1
+        }
+        foreach i: uint in k + 1u, n {
+            let sum2: f64 = 0.0
+            foreach s: uint in 0u, k {
+                sum2 = sum2 + l[i * n + s] * u[s * n + k]
+            }
+            l[i * n + k] = (a[i * n + k] - sum2) / u[k * n + k]
+        }
+    }
+    return (l, u, pivotCount)
+}
+
+fn mat_mul_n(a: f64[], b: f64[], n: uint) -> f64[] {
+    let r = zeros(n * n)
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let acc: f64 = 0.0
+            foreach k: uint in 0u, n {
+                acc = acc + a[i * n + k] * b[k * n + j]
+            }
+            r[i * n + j] = acc
+        }
+    }
+    return r
+}
+
+fn mat_vec_mul(a: f64[], x: f64[], n: uint) -> f64[] {
+    let y = zeros(n)
+    foreach i: uint in 0u, n {
+        let acc: f64 = 0.0
+        foreach j: uint in 0u, n {
+            acc = acc + a[i * n + j] * x[j]
+        }
+        y[i] = acc
+    }
+    return y
+}
+
+// Solve L*y = b (L unit-lower-triangular).
+fn forward_sub(l: f64[], b: f64[], n: uint) -> f64[] {
+    let y = zeros(n)
+    foreach i: uint in 0u, n {
+        let sum: f64 = 0.0
+        foreach j: uint in 0u, i {
+            sum = sum + l[i * n + j] * y[j]
+        }
+        y[i] = b[i] - sum
+    }
+    return y
+}
+
+// Solve U*x = y (U upper-triangular), walking rows bottom-up.
+fn back_sub(u: f64[], y: f64[], n: uint) -> f64[] {
+    let x = zeros(n)
+    let i: uint = n
+    while i > 0u {
+        i = i - 1u
+        let sum: f64 = 0.0
+        foreach j: uint in i + 1u, n {
+            sum = sum + u[i * n + j] * x[j]
+        }
+        x[i] = (y[i] - sum) / u[i * n + i]
+    }
+    return x
+}
+
+fn det_from_u(u: f64[], n: uint) -> f64 {
+    let d: f64 = 1.0
+    foreach i: uint in 0u, n {
+        d = d * u[i * n + i]
+    }
+    return d
+}
+
+// (n-1)x(n-1) minor of a, dropping skipRow/skipCol.
+fn minor(a: f64[], n: uint, skipRow: uint, skipCol: uint) -> f64[] {
+    let m = zeros((n - 1u) * (n - 1u))
+    let mi: uint = 0u
+    foreach i: uint in 0u, n {
+        if i == skipRow { continue }
+        let mj: uint = 0u
+        foreach j: uint in 0u, n {
+            if j == skipCol { continue }
+            m[mi * (n - 1u) + mj] = a[i * n + j]
+            mj = mj + 1u
+        }
+        mi = mi + 1u
+    }
+    return m
+}
+
+// Independent determinant via recursive cofactor expansion along row 0 —
+// a cross-check for det_from_u that shares no code with the LU path.
+fn det_recursive(a: f64[], n: uint) -> f64 {
+    if n == 1u { return a[0u] }
+    if n == 2u { return a[0u] * a[3u] - a[1u] * a[2u] }
+    let det: f64 = 0.0
+    let sign: f64 = 1.0
+    foreach col: uint in 0u, n {
+        let m = minor(a, n, 0u, col)
+        det = det + sign * a[col] * det_recursive(m, n - 1u)
+        sign = 0.0 - sign
+    }
+    return det
+}
+
+fn is_lower_unit_triangular(l: f64[], n: uint, eps: f64) -> bool {
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            if j == i {
+                if fabs(l[i * n + j] - 1.0) > eps { return false }
+            } else if j > i {
+                if fabs(l[i * n + j]) > eps { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn is_upper_triangular(u: f64[], n: uint, eps: f64) -> bool {
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            if j < i {
+                if fabs(u[i * n + j]) > eps { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn max_abs_diff(a: f64[], b: f64[], len: uint) -> f64 {
+    let m: f64 = 0.0
+    foreach i: uint in 0u, len {
+        let d = fabs(a[i] - b[i])
+        if d > m { m = d }
+    }
+    return m
+}
+
+// f32 pass over U's diagonal — a lower-precision cross-check that every
+// pivot is bounded away from zero (sum of squares must be strictly positive).
+fn diag_energy_f32(u: f64[], n: uint) -> f32 {
+    let e: f32 = 0.0f
+    foreach i: uint in 0u, n {
+        let d: f32 = u[i * n + i] as f32
+        e = e + d * d
+    }
+    return e
+}

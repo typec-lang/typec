@@ -1,0 +1,125 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives a BloomFilter(512 bits, 4 hash rounds) through 24 inserts and
+// checks properties that hold by CONSTRUCTION of a Bloom filter, not by
+// hash luck: no false negatives ever occur, the live bit count is
+// monotonic non-decreasing and bounded above by n*k (each add sets at
+// most k new bits), re-inserting a key is a no-op on the bit array, and
+// mightContain()/findWitnessBit() must always agree with each other. The
+// one "is this value absent" probe uses an implication rather than a hard
+// equality, so the check never depends on the two hash mixes avoiding a
+// collision on a specific number.
+from bloomlib import Filter, BloomFilter
+
+let const M: uint = 512u        // bit-array width
+let const K: uint = 4u          // hash rounds per key
+let const START: uint = 5u
+let const STEP: uint = 13u
+let const COUNT: uint = 24u     // distinct keys inserted
+
+// i-th key of a strictly increasing arithmetic progression — injective,
+// so distinct indices in [0, COUNT) never collide on a key value.
+local fn keyAt(i: uint) -> uint = START + STEP * i
+
+// Dispatches through the structural Filter interface rather than the
+// concrete BloomFilter type.
+local fn addVia(mut flt: Filter, x: uint) -> void {
+    flt.add(x)
+}
+
+local fn containsVia(flt: Filter, x: uint) -> bool = flt.mightContain(x)
+
+fn main() -> int {
+    let f = new BloomFilter(M, K)
+
+    // 1. fresh filter: nothing inserted, no bit set, every probe both
+    //    reports absent AND produces a concrete witness.
+    if f.count() != 0u { return 1 }
+    if f.bitsSetCount() != 0u { return 2 }
+    let freshProbes: uint[] = [0u, 1u, 999u, 5000000u]
+    foreach p in freshProbes {
+        if f.mightContain(p) { return 3 }
+        if f.findWitnessBit(p) == null { return 4 }
+    }
+
+    // 2. preallocate the key list, then insert one at a time, checking
+    //    after EVERY insert that: bits-set never decreases, the
+    //    just-inserted key is immediately present, and it has no witness
+    //    of absence.
+    let keys: uint[] = new uint[](COUNT, 0u)
+    foreach i: uint in 0u, COUNT {
+        keys[i] = keyAt(i)
+    }
+
+    let prevBits = 0u
+    foreach i: uint in 0u, COUNT {
+        let k = keys[i]
+        f.add(k)
+        let curBits = f.bitsSetCount()
+        if curBits < prevBits { return 5 }
+        prevBits = curBits
+        if !f.mightContain(k) { return 6 }
+        if f.findWitnessBit(k) != null { return 7 }
+    }
+    if f.count() != COUNT { return 8 }
+
+    // 3. bit-count invariants that hold regardless of hash quality: at
+    //    least one bit is set, at most n*k bits are set (k per insert),
+    //    and the array is nowhere near saturated at this load.
+    let bits = f.bitsSetCount()
+    if bits == 0u { return 9 }
+    if bits > COUNT * K { return 10 }
+    if bits >= M { return 11 }
+
+    // 4. batch re-check: no false negatives across the whole key set.
+    if f.firstAbsent(keys) != null { return 12 }
+
+    // 5. re-inserting an existing key is idempotent on the bit array but
+    //    still counted as an add() call.
+    let bitsBeforeDup = f.bitsSetCount()
+    let countBeforeDup = f.count()
+    f.add(keys[0u])
+    if f.bitsSetCount() != bitsBeforeDup { return 13 }
+    if f.count() != countBeforeDup + 1u { return 14 }
+
+    // 6. cross-consistency: mightContain() and findWitnessBit() must
+    //    never disagree, across a dense range including both inserted
+    //    and never-inserted values.
+    let rangeLimit = 600u
+    foreach x: uint in 0u, rangeLimit {
+        let has = f.mightContain(x)
+        let witness = f.findWitnessBit(x)
+        if has != (witness == null) { return 15 }
+    }
+
+    // 7. a value far outside the key progression's index range can never
+    //    equal any inserted key (injectivity of keyAt). Probe it alongside
+    //    every real key: if firstAbsent flags anything, it can only be
+    //    this one truly-absent value — never a real key (that would be a
+    //    false negative, which must never happen).
+    let absentCandidate = keyAt(COUNT * 1000u)
+    let probes: uint[] = new uint[](COUNT + 1u, 0u)
+    foreach i: uint in 0u, COUNT {
+        probes[i] = keys[i]
+    }
+    probes[COUNT] = absentCandidate
+    let flagged = f.firstAbsent(probes)
+    if flagged != null {
+        if flagged! != absentCandidate { return 16 }
+    }
+
+    // 8. add a brand-new key purely through the Filter interface, and
+    //    confirm it is present immediately afterward (again: no false
+    //    negatives, this time through structural dispatch).
+    let extraKey = absentCandidate + 1u
+    addVia(f, extraKey)
+    if !containsVia(f, extraKey) { return 17 }
+    if f.count() != COUNT + 2u { return 18 }
+
+    // 9. static configuration accessors.
+    if f.capacityBits() != M { return 19 }
+    if f.numHashes() != K { return 20 }
+
+    return 42
+}

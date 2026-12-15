@@ -1,0 +1,93 @@
+//@exit 42
+// Features: variant with payload ctors (MigrationStep: CreateTable,
+// DropTable, AddColumn, DropColumn, RenameTable, CreateIndex), match
+// statement (applyStep dispatch, block bodies), match expression
+// (stepWeight classification), is-checks (isDestructive,
+// countUniqueIndexes), as! narrowing (bound to a let before field
+// access). Theme: database schema migration — a plan of typed steps is
+// applied in order against a SchemaState; one step is deliberately
+// invalid (it targets a table name that was renamed away earlier in the
+// plan) to exercise the reject path alongside the accept path.
+
+from migration import MigrationStep, SchemaState, stepWeight, isDestructive, countUniqueIndexes, applyStep, totalWeight, destructiveCount
+
+fn main() -> int {
+    // Standalone is-check + as! narrowing sanity check on one payload.
+    let sample: MigrationStep = MigrationStep.CreateIndex("accounts", "email", true)
+    if !(sample is MigrationStep.CreateIndex) { return 1 }
+    let sampleIdx = (sample as? MigrationStep.CreateIndex)!
+    if !(sampleIdx.table == "accounts" && sampleIdx.column == "email" && sampleIdx.unique) { return 2 }
+
+    // A realistic plan: two tables stood up with columns and indexes,
+    // one renamed mid-plan, then pruned. Step index 9 (AddColumn onto
+    // the stale name "orders") is deliberately invalid: by the time it
+    // runs, "orders" has already been renamed to "purchase_orders".
+    let plan: MigrationStep[] = [
+        MigrationStep.CreateTable("users"),
+        MigrationStep.AddColumn("users", "id"),
+        MigrationStep.AddColumn("users", "name"),
+        MigrationStep.CreateIndex("users", "id", true),
+        MigrationStep.CreateTable("orders"),
+        MigrationStep.AddColumn("orders", "id"),
+        MigrationStep.AddColumn("orders", "user_id"),
+        MigrationStep.CreateIndex("orders", "user_id", false),
+        MigrationStep.RenameTable("orders", "purchase_orders"),
+        MigrationStep.AddColumn("orders", "total"),
+        MigrationStep.AddColumn("purchase_orders", "total"),
+        MigrationStep.DropColumn("users", "name"),
+        MigrationStep.DropTable("purchase_orders")
+    ]
+
+    // Structural invariant: per-kind cost is independent of validity —
+    // 3 CreateTable(x2=6) + 5 DropTable(x1) + 1 AddColumn(x5=5) +
+    // 2 DropColumn(x1) + 4 RenameTable(x1) + 1 CreateIndex(x2=2) = 25.
+    if totalWeight(plan) != 25 { return 3 }
+
+    // Structural invariant: exactly the DropTable + DropColumn steps
+    // count as destructive (1 of each in this plan).
+    if destructiveCount(plan) != 2u { return 4 }
+
+    // as!-narrowed scan: of the two CreateIndex steps, exactly one asked
+    // for uniqueness.
+    if countUniqueIndexes(plan) != 1u { return 5 }
+
+    let state = new SchemaState()
+    let appliedCount: uint = 0u
+    let failedCount: uint = 0u
+    let firstFailureIndex: uint = 999u
+    let i: uint = 0u
+    while i < plan.length {
+        let ok = applyStep(state, plan[i])
+        if ok {
+            appliedCount = appliedCount + 1u
+        } else {
+            failedCount = failedCount + 1u
+            if firstFailureIndex == 999u {
+                firstFailureIndex = i
+            }
+        }
+        i = i + 1u
+    }
+
+    // Structural invariant: every step lands in exactly one bucket.
+    if appliedCount + failedCount != plan.length { return 6 }
+    if appliedCount != 12u { return 7 }
+    if failedCount != 1u { return 8 }
+    if firstFailureIndex != 9u { return 9 }
+
+    // Final schema: "users" survives with only its "id" column ("name"
+    // was dropped); "orders" was renamed then the renamed table was
+    // dropped entirely; the invalid AddColumn onto stale "orders" never
+    // took effect, so "orders.total" was never recorded.
+    if !state.hasTable("users") { return 10 }
+    if state.hasTable("orders") { return 11 }
+    if state.hasTable("purchase_orders") { return 12 }
+    if !state.hasColumn("users", "id") { return 13 }
+    if state.hasColumn("users", "name") { return 14 }
+    if state.hasColumn("orders", "total") { return 15 }
+    if !state.hasColumn("purchase_orders", "total") { return 16 }
+    if state.columnCount() != 4u { return 17 }
+    if state.tableCount() != 1u { return 18 }
+
+    return 42
+}

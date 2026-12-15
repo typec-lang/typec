@@ -1,0 +1,109 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Each worker process bins a slice of values into a fixed-bucket Histogram class
+// (bucket = value % K) and ships a Histogram instance built inside a message builder
+// on a channel. The coordinator drains the channel and MERGES each received Histogram
+// into a master via a class method that adds the per-bucket counts. Because addition
+// of bucket counts is associative+commutative, the merged histogram is independent of
+// which worker's result arrives first. Mix: processes/channels (built messages)
+// + classes (Histogram with method-level merge) + arrays (bucket storage) +
+// fan-in reduction.
+
+type Histogram = class {
+    let buckets: uint[]
+    let k: uint
+    mut fn init(k: uint) {
+        this.k = k
+        this.buckets = []
+        let i: uint = 0u
+        while i < k {
+            this.buckets.push(0u)
+            i = i + 1u
+        }
+    }
+    mut fn add(v: uint) -> void {
+        let b: uint = v % this.k
+        this.buckets[b] = this.buckets[b] + 1u
+    }
+    mut fn merge(other: Histogram) -> void {
+        let i: uint = 0u
+        while i < this.k {
+            this.buckets[i] = this.buckets[i] + other.bucket(i)
+            i = i + 1u
+        }
+    }
+    mut fn bucket(i: uint) -> uint { return this.buckets[i] }
+    mut fn set(i: uint, n: uint) -> void { this.buckets[i] = n }
+    mut fn total() -> uint {
+        let s: uint = 0u
+        let i: uint = 0u
+        while i < this.k {
+            s = s + this.buckets[i]
+            i = i + 1u
+        }
+        return s
+    }
+}
+
+// The worker bins locally, then rebuilds the Histogram inside a message builder from the
+// four bucket counts (a class instance cannot be captured; only scalars and `.copy()` of a
+// string can).
+fn worker(out: channel<Histogram>, data: uint[], start: uint, end: uint, k: uint) -> void {
+    let h = new Histogram(k)
+    let i: uint = start
+    while i < end {
+        h.add(data[i])
+        i = i + 1u
+    }
+    let b0 = h.bucket(0u)
+    let b1 = h.bucket(1u)
+    let b2 = h.bucket(2u)
+    let b3 = h.bucket(3u)
+    with out.send {
+        let m = new Histogram(k)
+        m.set(0u, b0)
+        m.set(1u, b1)
+        m.set(2u, b2)
+        m.set(3u, b3)
+        return m
+    }
+}
+
+fn t_workers_histogram_merge_class(mut rn: TestUnit) {
+    // values 0..23 (24 of them), K=4. value % 4: each residue class appears 6 times.
+    let data: uint[] = []
+    let v: uint = 0u
+    while v < 24u {
+        data.push(v)
+        v = v + 1u
+    }
+    let k: uint = 4u
+    let out = channel<Histogram>(8)
+    spawn worker(out, data, 0u, 8u, k)
+    spawn worker(out, data, 8u, 16u, k)
+    spawn worker(out, data, 16u, 24u, k)
+
+    let master = new Histogram(k)
+    let got: uint = 0u
+    while got < 3u {
+        let (h, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        master.merge(h)
+        got = got + 1u
+    }
+
+    // each residue 0,1,2,3 occurs exactly 6 times in 0..23
+    rn.assertEq(master.bucket(0u), 6u)
+    rn.assertEq(master.bucket(1u), 6u)
+    rn.assertEq(master.bucket(2u), 6u)
+    rn.assertEq(master.bucket(3u), 6u)
+    rn.assertEq(master.total(), 24u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-histogram-merge-class", "merge per-worker histogram class instances", t_workers_histogram_merge_class)
+    let set = new UnitSet("layer2/pipe_workers_histogram_merge_class", "pipe workers histogram merge class", [t1])
+    return set.run()
+}

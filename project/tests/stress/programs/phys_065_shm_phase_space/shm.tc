@@ -1,0 +1,88 @@
+// shm.tc — simple harmonic motion, phase-space (x, v) trajectory library.
+//
+// Integrated with the symplectic (semi-implicit) Euler method:
+//   v_{n+1} = v_n - omega2 * x_n * dt
+//   x_{n+1} = x_n + v_{n+1} * dt
+//
+// Each step is a shear in (x, v)-space, so the single-step Jacobian is
+//   | 1 - omega2*dt^2     dt |
+//   | -omega2*dt           1 |
+// whose determinant is exactly 1 for ANY dt, omega2. Composing n such
+// shears keeps det == 1, so phase-space AREA is preserved exactly by
+// construction, independent of step size or accumulated truncation error
+// — a genuine structural invariant of the discrete map, not merely an
+// approximation of the continuous flow (which also preserves area).
+//
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+from std.math import sin, cos, TAU
+
+type State = struct {
+    x: f64,
+    v: f64
+}
+
+// Aggregated statistics gathered while tracking a trajectory.
+type SimStats = struct {
+    final: State,
+    maxAbsX: f64,
+    maxEnergy: f64,
+    minEnergy: f64
+}
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => -x else x
+
+// Period of x'' = -omega^2 x
+fn period(omega: f64) -> f64 = TAU / omega
+
+// One symplectic-Euler step.
+fn step(s: State, dt: f64, omega2: f64) -> State {
+    let vNew = s.v - omega2 * s.x * dt
+    let xNew = s.x + vNew * dt
+    return {x: xNew, v: vNew}
+}
+
+// Advance a state through n steps of the integrator, tracking no stats.
+fn evolve(s: State, dt: f64, omega2: f64, n: uint) -> State {
+    let cur: State = {x: s.x, v: s.v}
+    foreach i in 0u, n {
+        cur = step(cur, dt, omega2)
+    }
+    return cur
+}
+
+// Total mechanical energy E = 1/2 v^2 + 1/2 omega^2 x^2
+fn energy(s: State, omega2: f64) -> f64 = 0.5 * s.v * s.v + 0.5 * omega2 * s.x * s.x
+
+// Advance a state through n steps, tracking the max |x| reached and the
+// energy envelope (max/min) seen along the way.
+fn evolveTracked(s: State, dt: f64, omega2: f64, n: uint) -> SimStats {
+    let cur: State = {x: s.x, v: s.v}
+    let maxAbsX = fabs(cur.x)
+    let e0 = energy(cur, omega2)
+    let maxE = e0
+    let minE = e0
+    foreach i in 0u, n {
+        cur = step(cur, dt, omega2)
+        let ax = fabs(cur.x)
+        if ax > maxAbsX { maxAbsX = ax }
+        let e = energy(cur, omega2)
+        if e > maxE { maxE = e }
+        if e < minE { minE = e }
+    }
+    return {final: cur, maxAbsX: maxAbsX, maxEnergy: maxE, minEnergy: minE}
+}
+
+// Closed-form analytic solution of x'' = -omega^2 x, initial condition
+// (x0, v0) at t = 0, evaluated at time t.
+fn analytic(x0: f64, v0: f64, omega: f64, t: f64) -> State {
+    let c = cos(omega * t)
+    let sn = sin(omega * t)
+    let xNew = x0 * c + (v0 / omega) * sn
+    let vNew = -x0 * omega * sn + v0 * c
+    return {x: xNew, v: vNew}
+}
+
+// Signed area (2D cross product / determinant) of the parallelogram spanned
+// by two phase-space displacement vectors (ex1, ev1) and (ex2, ev2).
+fn crossArea(ex1: f64, ev1: f64, ex2: f64, ev2: f64) -> f64 = ex1 * ev2 - ev1 * ex2

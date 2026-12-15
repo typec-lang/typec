@@ -1,0 +1,218 @@
+// Spec 3.1.15.1: a pointer-backed opaque handle has no const form, and its copies name one native
+// resource. Read-only access that a `let const` binding imposes on it is kept through copies and
+// aliases: passing it to a `mut` parameter is refused, whatever the callee does with it.
+type H = opaque<ptr>
+type St = struct { n: int }
+type Box = struct { h: H }
+extern hl from "hl" = {
+    fn open() -> H
+    fn same(*h: H) -> H
+    fn touch(mut h: H) -> void
+    fn look(h: H) -> int
+    fn info(h: H) -> St
+}
+fn close(mut h: H) { hl.touch(h) }
+fn idle(mut h: H) { }
+
+fn direct() {
+    let const k = hl.open()
+    hl.touch(k)                                     // @Error(TCE30002)
+}
+fn externResult() {
+    let const k = hl.open()
+    hl.touch(hl.same(k))                            // @Error(TCE30002)
+}
+fn copy() {
+    let const k = hl.open()
+    let j = k
+    hl.touch(j)                                     // @Error(TCE30002)
+}
+fn copyWithAType() {
+    let const k = hl.open()
+    let j: H = k
+    hl.touch(j)                                     // @Error(TCE30002)
+}
+fn copyOfTheResult() {
+    let const k = hl.open()
+    let j = hl.same(k)
+    hl.touch(j)                                     // @Error(TCE30002)
+}
+fn inAField() {
+    let const k = hl.open()
+    let b: Box = { h: k }
+    hl.touch(b.h)                                   // @Error(TCE30002)
+}
+fn inAnArray() {
+    let const k = hl.open()
+    let hs: H[] = []
+    hs.push(k)
+    hl.touch(hs[0u])                                // @Error(TCE30002)
+}
+fn oneBranch(c: bool) {
+    let const k = hl.open()
+    let m = hl.open()
+    let j = if c => k else m
+    hl.touch(j)                                     // @Error(TCE30002)
+}
+fn throughAFunction() {
+    let const k = hl.open()
+    close(k)                                        // @Error(TCE30002)
+}
+fn calleeDoesNotWrite() {
+    let const k = hl.open()
+    idle(k)                                         // @Error(TCE30002)
+}
+fn throughALambda() {
+    let const k = hl.open()
+    let l = fn(mut h: H) { hl.touch(h) }
+    l(k)                                            // @Error(TCE30002)
+}
+fn throughAFunctionValue(f: fn(mut H) -> void) {
+    let const k = hl.open()
+    f(k)                                            // @Error(TCE30002)
+}
+fn constData() {
+    let const b: Box = { h: hl.open() }
+    hl.touch(b.h)                                   // @Error(TCE30002)
+    idle(b.h)                                       // @Error(TCE30002)
+}
+
+// A global is a `let const` binding.
+let const G = hl.open()
+let const CFG: Box = { h: hl.open() }
+fn globalHandle() { hl.touch(G) }                   // @Error(TCE30002)
+fn globalField() { hl.touch(CFG.h) }                // @Error(TCE30002)
+fn globalRead() -> int = hl.look(G)
+
+// An attribute declared `let const`.
+type Conn = class {
+    let const h: H
+    mut fn init() { this.h = hl.open() }
+    fn poke() { hl.touch(this.h) }                  // @Error(TCE30002)
+    mut fn peek() -> int = hl.look(this.h)
+}
+
+type Reg = class {
+    let static const one: H = hl.open()
+    mut fn init() {}
+}
+fn staticAttribute() { hl.touch(Reg.one) }          // @Error(TCE30002)
+
+// Taken out of const data by a pattern or a destructuring.
+fn byPattern() {
+    let const c: Box = { h: hl.open() }
+    match c {
+        { h } { idle(h) }                           // @Error(TCE30002)
+    }
+}
+fn byDestructuring() -> int {
+    let const [x, y] = [hl.open(), hl.open()]
+    idle(x)                                         // @Error(TCE30002)
+    return hl.look(y)
+}
+
+// A copy kept in an object: a method that changes it is refused where it is called.
+type Keep = class {
+    let h: H
+    let buf: St
+    mut fn init(*h: H) { this.h = h  this.buf = {n: 0} }
+    mut fn poke() { hl.touch(this.h) }
+    mut fn peek() -> int = hl.look(this.h)
+    mut fn setBuf() { this.buf.n = 3 }
+}
+fn keptCopy() -> int {
+    let const k = hl.open()
+    let c = new Keep(k)
+    c.buf.n = 1
+    c.setBuf()
+    c.poke()                                        // @Error(TCE30002)
+    return c.peek()
+}
+
+// A function result is a copy: it keeps the read-only access of the handle it gives back, a
+// module-level one too, whichever way the function is called.
+type Giver = interface { mut fn *give() -> H }
+type KeepConst = class Giver {
+    let const k: H
+    mut fn init() { this.k = hl.open() }
+    fn *give() -> H = this.k
+}
+fn getGlobal() -> H = G
+fn getLocal() -> H { let const k = hl.open()  return k }
+fn getCopy() -> H { let const k = hl.open()  let j = k  return j }
+fn getBoxed() -> Box { let const k = hl.open()  return {h: k} }
+fn getFresh() -> H = hl.open()
+fn resultOfAFunction() {
+    hl.touch(getLocal())                            // @Error(TCE30002)
+    hl.touch(getCopy())                             // @Error(TCE30002)
+    hl.touch(getFresh())                            /// @NoError
+}
+fn resultInALocal() {
+    let j = getLocal()
+    hl.touch(j)                                     // @Error(TCE30002)
+    let n = getFresh()
+    hl.touch(n)                                     /// @NoError
+}
+fn resultOfAGlobal() {
+    hl.touch(getGlobal())                           // @Error(TCE30002)
+    close(getGlobal())                              // @Error(TCE30002)
+}
+fn resultInsideAStruct() {
+    let b = getBoxed()
+    hl.touch(b.h)                                   // @Error(TCE30002)
+}
+fn resultThroughAFunctionValue() {
+    let g = getGlobal
+    hl.touch(g())                                   // @Error(TCE30002)
+    let fresh = getFresh
+    hl.touch(fresh())                               /// @NoError
+}
+fn resultThroughAnInterface(mut s: Giver) {
+    hl.touch(s.give())                              // @Error(TCE30002)
+}
+fn resultRead() -> int = hl.look(getGlobal()) + hl.look(getLocal())     /// @NoError
+
+// Accepted: reads, results of another type, and handles no `let const` holds.
+fn reads() -> int {
+    let const k = hl.open()
+    let s = hl.info(k)
+    s.n = 1
+    return hl.look(k) + hl.look(hl.same(k)) + s.n
+}
+fn plainHandle() {
+    let k = hl.open()
+    hl.touch(k)
+    hl.touch(hl.same(k))
+    close(k)
+    let c = new Keep(k)
+    c.poke()
+}
+// A function value that a call gave back, or one given as a callback, keeps the read-only access
+// of the handle it gives back: the `mut` parameter that takes the result refuses it.
+fn makerConst() -> fn() -> H { let const k = hl.open()  return fn() -> H = k }
+fn makerPlain() -> fn() -> H { let k = hl.open()  return fn() -> H = k }
+fn fromReturnedFunction() {
+    hl.touch(makerConst()())                        // @Error(TCE30002)
+    let g = makerConst()
+    hl.touch(g())                                   // @Error(TCE30002)
+    hl.touch(makerPlain()())                        /// @NoError
+    hl.look(makerConst()())                         /// @NoError
+}
+fn touchResult(mut f: fn() -> H) { hl.touch(f()) }
+fn lookResult(mut f: fn() -> H) { hl.look(f()) }
+fn touchThrough(mut f: fn() -> H) { touchResult(f) }
+let const sharedHandle = hl.open()
+fn giveShared() -> H = sharedHandle
+fn giveNew() -> H = hl.open()
+fn fromCallback() {
+    touchResult(giveShared)                         // @Error(TCE30002)
+    touchThrough(giveShared)                        // @Error(TCE30002)
+    let const k = hl.open()
+    touchResult(fn() -> H = k)                      // @Error(TCE30002)
+    let j = hl.open()
+    touchResult(fn() -> H = j)                      /// @NoError
+    touchResult(giveNew)                            /// @NoError
+    touchThrough(giveNew)                           /// @NoError
+    lookResult(giveShared)                          /// @NoError
+}
+fn main() -> int = 0

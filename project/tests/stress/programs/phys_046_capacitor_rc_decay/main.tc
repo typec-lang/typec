@@ -1,0 +1,77 @@
+//@exit 42
+// phys_046_capacitor_rc_decay — charged capacitor discharging through a
+// resistor (no source): closed-form exponential decay cross-checked against
+// a forward-Euler simulation, plus series/parallel capacitance algebra and
+// an energy-conservation invariant.
+// Features: structural structs of f64 (incl. width subtyping into CapParams),
+//           struct-returning fns, forward-Euler simulation loops, sibling import
+from rcdecay import CapParams, DecayState, timeConstant, seriesCapacitance, parallelCapacitance, seriesCombine, parallelCombine, storedEnergy, simulate, simulateWithChecks, analyticV
+
+// Relative-ish comparison: |a - b| <= tol * (1 + max(|a|, |b|))
+fn approxEq(a: f64, b: f64, tol: f64) -> bool {
+    let d = if a > b => a - b else b - a
+    let sa = if a < 0.0 => -a else a
+    let sb = if b < 0.0 => -b else b
+    let scale = if sa > sb => sa else sb
+    return d <= tol * (1.0 + scale)
+}
+
+fn main() -> int {
+    let const p: CapParams = {r: 2000.0, c: 0.000001}   // 2 kOhm, 1 uF
+    let const v0 = 9.0
+    let const tau = timeConstant(p)
+
+    // check 1: a structurally WIDER struct (extra field) is accepted where
+    // CapParams is expected, and yields the identical time constant.
+    let wide = {r: p.r, c: p.c, tolerancePct: 5.0}
+    if !approxEq(timeConstant(wide), tau, 1e-12) { return 1 }
+
+    // check 2: two equal capacitors in series halve the capacitance (and tau);
+    // in parallel they double it — standard combination rules.
+    let ser = seriesCombine(p, p)
+    let par = parallelCombine(p, p)
+    if !approxEq(timeConstant(ser), tau / 2.0, 1e-9) { return 2 }
+    if !approxEq(timeConstant(par), tau * 2.0, 1e-9) { return 2 }
+
+    // check 3: series-parallel product identity Cs*Cp == C1*C2, for two
+    // DISTINCT capacitances (holds for any pair, not just equal ones).
+    let c1 = 0.000002
+    let c2 = 0.000005
+    let cs = seriesCapacitance(c1, c2)
+    let cp = parallelCapacitance(c1, c2)
+    if !approxEq(cs * cp, c1 * c2, 1e-20) { return 3 }
+
+    // check 4: forward-Euler discharge over ~3*tau obeys three structural
+    // invariants at every step: v strictly decreasing, i == v/r, q == c*v.
+    let coarse = simulateWithChecks(p, v0, tau / 500.0, 1500u)
+    if !coarse.monotoneOk { return 4 }
+    if !coarse.ohmOk { return 4 }
+    if !coarse.chargeOk { return 4 }
+
+    // check 5: fine-step Euler converges to the closed-form solution
+    // v(t) = v0 * e^(-t/tau) at t = 2*tau.
+    let fine = simulate(p, v0, tau / 2000.0, 4000u)
+    let exact = analyticV(p, v0, 2.0 * tau)
+    if !approxEq(fine.v, exact, 0.002) { return 5 }
+    if !approxEq(fine.t, 2.0 * tau, 1e-9) { return 5 }
+
+    // check 6: energy conservation — trapezoidal-accumulated dissipation
+    // (i^2 * r) over 3*tau must match the drop in stored energy 0.5*c*v^2.
+    let summary = simulateWithChecks(p, v0, tau / 2000.0, 6000u)
+    let e0 = storedEnergy(p, v0)
+    let ef = storedEnergy(p, summary.finalState.v)
+    let deltaE = e0 - ef
+    let diff = if deltaE > summary.energyDissipated => deltaE - summary.energyDissipated else summary.energyDissipated - deltaE
+    if diff > 1e-3 * deltaE { return 6 }
+
+    // check 7: stored energy decays as e^(-2t/tau) (since E ~ v^2), so its
+    // decay factor obeys the exponential functional equation
+    // f(t1)*f(t2) == f(t1+t2), where f(t) = E(t)/E0.
+    let f = fn(t: f64) -> f64 = storedEnergy(p, analyticV(p, v0, t)) / e0
+    let f1 = f(0.6 * tau)
+    let f2 = f(1.1 * tau)
+    let f12 = f(1.7 * tau)
+    if !approxEq(f1 * f2, f12, 1e-9) { return 7 }
+
+    return 42
+}

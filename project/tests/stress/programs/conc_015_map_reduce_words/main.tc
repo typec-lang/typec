@@ -1,0 +1,89 @@
+//@exit 42
+// Features: spawn/await (parallel map workers), channel send/recv with
+// status, select-statement fan-in over two channels (partial word-count
+// tables + per-doc stats), deterministic map-reduce word-frequency count.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from wordstat import WordCount, PartialResult, buildDocs, tokenize, countWordsInDoc, mergeCounts, sumCounts, findCount, mapWorker
+
+fn main() -> int {
+    let docs: string[] = buildDocs()
+    let const numDocs: uint = docs.length
+
+    // Serial oracle: fold the very same MAP/REDUCE functions over every
+    // document directly, with no concurrency at all -- the independent
+    // ground truth the parallel run is checked against.
+    let oracleEntries: WordCount[] = []
+    let oracleTotalWords: uint = 0u
+    foreach doc in docs {
+        let words = tokenize(doc)
+        oracleTotalWords = oracleTotalWords + words.length
+        oracleEntries = mergeCounts(oracleEntries, countWordsInDoc(words))
+    }
+
+    let resultChan: channel<PartialResult> = channel<PartialResult>(numDocs)
+    let statChan: channel<uint> = channel<uint>(numDocs)
+
+    let workers: process<uint>[] = []
+    foreach d: uint in 0u, numDocs {
+        workers.push(spawn mapWorker(d, docs[d], resultChan, statChan))
+    }
+
+    // Fan-in via select: merge partial word-count tables and accumulate
+    // per-doc stats until every worker has flushed exactly one of each.
+    // Arrival order across the two channels (and across workers) is
+    // irrelevant -- mergeCounts is a commutative/associative reduce.
+    let mergedEntries: WordCount[] = []
+    let statSum: uint = 0u
+    let docIdxSum: uint = 0u
+    let received: uint = 0u
+    let const totalExpected: uint = numDocs * 2u
+    while received < totalExpected {
+        select {
+            partial << resultChan {
+                mergedEntries = mergeCounts(mergedEntries, partial.entries)
+                docIdxSum = docIdxSum + partial.docIdx
+                received = received + 1u
+            }
+            s << statChan {
+                statSum = statSum + s
+                received = received + 1u
+            }
+        }
+    }
+
+    // --- reduced table matches the serial oracle exactly ------------------
+    if mergedEntries.length != oracleEntries.length { return 1 }
+    if sumCounts(mergedEntries) != oracleTotalWords { return 2 }
+    foreach e in oracleEntries {
+        if findCount(mergedEntries, e.word) != e.count { return 3 }
+    }
+
+    // --- independent path #2: per-doc stats received over statChan --------
+    if statSum != oracleTotalWords { return 4 }
+
+    // --- independent path #3: each worker's own returned raw word count,
+    //     reachable only via spawn/await, never over either channel -------
+    let awaitedTotal: uint = 0u
+    foreach p in workers {
+        let (localWords, status) = p.await()
+        if status != ProcessStatus.Ok { return 5 }
+        awaitedTotal = awaitedTotal + localWords
+    }
+    if awaitedTotal != oracleTotalWords { return 6 }
+
+    // --- docIdx integrity: every worker's document index arrived exactly
+    //     once, so they sum to 0 + 1 + ... + (numDocs - 1) -----------------
+    let const expectedIdxSum: uint = (numDocs * (numDocs - 1u)) / 2u
+    if docIdxSum != expectedIdxSum { return 7 }
+
+    // --- explicit recv-with-status: after close, a receive on a drained,
+    //     closed channel must report Closed -------------------------------
+    resultChan.close()
+    statChan.close()
+    let (_, drainStatus1) = resultChan.recv()
+    if drainStatus1 != ChannelStatus.Closed { return 8 }
+    let (_, drainStatus2) = statChan.recv()
+    if drainStatus2 != ChannelStatus.Closed { return 9 }
+
+    return 42
+}

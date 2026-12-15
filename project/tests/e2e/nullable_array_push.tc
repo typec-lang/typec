@@ -1,0 +1,79 @@
+// Runtime guard: `push(null)` into a nullable-SCALAR array actually stores a null.
+//
+// A `null` literal is typed from its own node — a pointer-null — so it lowered to a plain
+// `MOV_RI 0` with no null BIT. Every cell then read back as NON-NULL: a graph built with
+// `row.push(null)` reported an edge between every pair of nodes. Type-checked clean, so this
+// has to be an e2e test.
+//
+// The VM has no null-bit-aware ARRAY_PUSH (only ARRAY_SET_NB_*), so the fix belongs on the
+// VALUE, not the store — ARRAY_PUSH carries the bit from its source register. Confirmed with
+// tests/tools/bytecode-diff.sh: the reference emits MOV_NULL + ARRAY_PUSH for this source
+// where we emitted MOV_RI 0 + ARRAY_PUSH.
+//@exit 42
+type Slot = struct { key: int?, weight: f64? }
+
+fn main() -> int {
+    // the reported shape: an all-null row, then one cell set
+    let row: f64?[] = []
+    foreach i: uint in 0u, 4u { row.push(null) }
+    if row.length != 4u { return 1 }
+    if row[0] != null { return 2 }
+    if row[3] != null { return 3 }
+    row[2] = 7.5
+    if row[2] == null { return 4 }
+    if row[2]! != 7.5 { return 5 }
+    if row[1] != null { return 6 }          // a neighbour must stay null
+
+    // interleaved values and nulls keep their own bits
+    let mixed: int?[] = []
+    mixed.push(1)
+    mixed.push(null)
+    mixed.push(3)
+    if mixed[0] == null { return 7 }
+    if mixed[0]! != 1 { return 8 }
+    if mixed[1] != null { return 9 }
+    if mixed[2] == null { return 10 }
+    if mixed[2]! != 3 { return 11 }
+
+    // bool? too — a different scalar width
+    let flags: bool?[] = []
+    flags.push(null)
+    flags.push(true)
+    if flags[0] != null { return 12 }
+    if flags[1] == null { return 13 }
+    if flags[1]! != true { return 14 }
+
+    // a NON-nullable array must be unaffected
+    let plain: int[] = []
+    plain.push(5)
+    plain.push(6)
+    if plain[0] != 5 || plain[1] != 6 { return 15 }
+
+    // A struct LITERAL with null fields, stored into an array slot. The literal has to be
+    // built against the ELEMENT type — without that hint it is typed from its own contents and
+    // the null fields become plain zeros, so every slot reads back non-null. A cache built this
+    // way reported an eviction on its first insert into an empty table. The same
+    // literal bound to a `let` always worked, because the declared type supplied the hint.
+    let slots = new Slot[](3, {key: null, weight: null})
+    foreach i: uint in 0u, 3u { slots[i] = {key: null, weight: null} }
+    if slots[0].key != null { return 19 }
+    if slots[2].weight != null { return 20 }
+    slots[1] = {key: 7, weight: null}
+    if slots[1].key == null { return 21 }
+    if slots[1].key! != 7 { return 22 }
+    if slots[1].weight != null { return 23 }
+    if slots[0].key != null { return 24 }        // neighbours undisturbed
+
+    // 2-D, which is how the graph corpus program builds its adjacency matrix
+    let m: f64?[][] = []
+    foreach i: uint in 0u, 3u {
+        let r: f64?[] = []
+        foreach j: uint in 0u, 3u { r.push(null) }
+        m.push(r)
+    }
+    m[0][1] = 2.0
+    if m[0][1] == null { return 16 }
+    if m[1][0] != null { return 17 }        // the directed edge must NOT appear reversed
+    if m[2][2] != null { return 18 }
+    return 42
+}

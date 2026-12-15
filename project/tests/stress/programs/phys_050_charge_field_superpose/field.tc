@@ -1,0 +1,136 @@
+// field.tc — 2D electrostatics: softened Coulomb fields/potentials from point
+// charges, the superposition principle, and an N-charge velocity-Verlet
+// simulator (a conservative, Newton's-third-law-respecting force law).
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+let const K: f64 = 1.0        // Coulomb constant, natural units
+let const SOFT2: f64 = 1e-4   // softening length^2 — removes the r=0 singularity
+
+type Vec2 = struct {
+    x: f64,
+    y: f64
+}
+
+type Charge = struct {
+    q: f64,
+    pos: Vec2,
+    vel: Vec2,
+    mass: f64
+}
+
+type Energy = struct {
+    kinetic: f64,
+    potential: f64
+}
+
+fn vAdd(a: Vec2, b: Vec2) -> Vec2 = {x: a.x + b.x, y: a.y + b.y}
+fn vSub(a: Vec2, b: Vec2) -> Vec2 = {x: a.x - b.x, y: a.y - b.y}
+fn vScale(a: Vec2, s: f64) -> Vec2 = {x: a.x * s, y: a.y * s}
+fn vDot(a: Vec2, b: Vec2) -> f64 = a.x * b.x + a.y * b.y
+
+fn absF(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// Newton's method square root — fixed iteration count, deterministic.
+fn sqrtF(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g = if x > 1.0 => x else 1.0
+    foreach i in 0, 40 {
+        g = 0.5 * (g + x / g)
+    }
+    return g
+}
+
+fn vLen(a: Vec2) -> f64 = sqrtF(vDot(a, a))
+
+// Softened Coulomb field of a single point charge `q` at `src`, sampled at `at`.
+// E = K*q*(at-src) / r^3, with r^2 = |at-src|^2 + SOFT2. At at==src the
+// displacement vector is exactly zero, so self-field is exactly zero too.
+fn fieldFromCharge(q: f64, src: Vec2, at: Vec2) -> Vec2 {
+    let d = vSub(at, src)
+    let r2 = vDot(d, d) + SOFT2
+    let r = sqrtF(r2)
+    let strength = K * q / (r2 * r)
+    return vScale(d, strength)
+}
+
+// Softened Coulomb potential of a single point charge: V = K*q / r.
+fn potentialFromCharge(q: f64, src: Vec2, at: Vec2) -> f64 {
+    let d = vSub(at, src)
+    let r2 = vDot(d, d) + SOFT2
+    return K * q / sqrtF(r2)
+}
+
+// Superposition principle: the total field is the vector sum of the fields
+// each source charge would produce alone.
+fn fieldAt(charges: Charge[], at: Vec2) -> Vec2 {
+    let total: Vec2 = {x: 0.0, y: 0.0}
+    foreach c in charges {
+        total = vAdd(total, fieldFromCharge(c.q, c.pos, at))
+    }
+    return total
+}
+
+fn potentialAt(charges: Charge[], at: Vec2) -> f64 {
+    let total = 0.0
+    foreach c in charges {
+        total = total + potentialFromCharge(c.q, c.pos, at)
+    }
+    return total
+}
+
+// Force on a test charge `q` sitting at `at`, due to a background of sources.
+fn forceAt(q: f64, at: Vec2, charges: Charge[]) -> Vec2 = vScale(fieldAt(charges, at), q)
+
+// Total kinetic + potential energy of the whole system (softened pair potential,
+// exactly the potential whose negative gradient is fieldFromCharge above).
+fn systemEnergy(charges: Charge[]) -> Energy {
+    let ke = 0.0
+    foreach c in charges {
+        ke = ke + 0.5 * c.mass * vDot(c.vel, c.vel)
+    }
+    let pe = 0.0
+    let n = charges.length
+    foreach i: uint in 0u, n {
+        foreach j: uint in i + 1u, n {
+            pe = pe + potentialFromCharge(charges[i].q, charges[i].pos, charges[j].pos) * charges[j].q
+        }
+    }
+    return {kinetic: ke, potential: pe}
+}
+
+fn totalMomentum(charges: Charge[]) -> Vec2 {
+    let p: Vec2 = {x: 0.0, y: 0.0}
+    foreach c in charges {
+        p = vAdd(p, vScale(c.vel, c.mass))
+    }
+    return p
+}
+
+// One velocity-Verlet step for all charges under mutual (softened) Coulomb
+// interaction. Symplectic, so energy oscillates around its true value instead
+// of drifting, and momentum is conserved to floating-point precision because
+// every pairwise force term appears with equal and opposite sign in the sum.
+fn step(charges: Charge[], dt: f64) -> Charge[] {
+    let n = charges.length
+    let acc0: Vec2[] = []
+    foreach i: uint in 0u, n {
+        let f = forceAt(charges[i].q, charges[i].pos, charges)
+        acc0.push(vScale(f, 1.0 / charges[i].mass))
+    }
+    let mid: Charge[] = []
+    foreach i: uint in 0u, n {
+        let c = charges[i]
+        let newPos = vAdd(c.pos, vAdd(vScale(c.vel, dt), vScale(acc0[i], 0.5 * dt * dt)))
+        mid.push({...c, pos: newPos})
+    }
+    let next: Charge[] = []
+    foreach i: uint in 0u, n {
+        let f = forceAt(mid[i].q, mid[i].pos, mid)
+        let acc1 = vScale(f, 1.0 / mid[i].mass)
+        let newVel = vAdd(mid[i].vel, vScale(vAdd(acc0[i], acc1), 0.5 * dt))
+        next.push({...mid[i], vel: newVel})
+    }
+    return next
+}

@@ -1,0 +1,172 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Min s-t cut via max-flow (max-flow min-cut theorem). Edmonds-Karp (BFS augmenting
+// paths) computes the max flow; by the theorem this equals the min cut capacity
+// separating s from t. We also recover the cut value directly as the sum of original
+// capacities of edges crossing from the s-side (reachable in the residual graph) to
+// the t-side, and assert the two agree.
+//
+// Mixes: classes (FlowNet with a FLAT residual matrix), structs (CutEdge), arrays,
+// recursion-free BFS, hoisted nested-index reads (per known-failure workaround).
+
+type CutEdge = struct {
+    u: uint,
+    v: uint,
+    cap: uint
+}
+
+type FlowNet = class {
+    let n: uint
+    // flat residual capacity matrix res[u*n + v]
+    let res: uint[]
+    // original capacity (for cut recovery)
+    let cap0: uint[]
+    mut fn init(n: uint) {
+        this.n = n
+        this.res = []
+        this.cap0 = []
+        let total = n * n
+        for let i: uint = 0; i < total; i += 1 {
+            this.res.push(0u)
+            this.cap0.push(0u)
+        }
+    }
+    mut fn idx(u: uint, v: uint) -> uint = u * this.n + v
+    mut fn addEdge(u: uint, v: uint, c: uint) -> void {
+        let i = this.idx(u, v)
+        this.res[i] += c
+        this.cap0[i] += c
+    }
+    // BFS in residual graph; fills parent[] (-1 = unvisited). Returns true if t reached.
+    fn bfsAugment(s: uint, t: uint, mut parent: int[]) -> bool {
+        for let i: uint = 0; i < this.n; i += 1 {
+            parent[i] = -1
+        }
+        parent[s] = s as int
+        let queue: uint[] = [s]
+        let head = 0u
+        while head < queue.length {
+            let u = queue[head]
+            head += 1u
+            for let v: uint = 0; v < this.n; v += 1 {
+                let cuv = this.res[this.idx(u, v)]   // hoist nested read out of cond
+                let pv = parent[v]
+                if pv == -1 && cuv > 0u {
+                    parent[v] = u as int
+                    if v == t {
+                        return true
+                    }
+                    queue.push(v)
+                }
+            }
+        }
+        return false
+    }
+    mut fn maxflow(s: uint, t: uint) -> uint {
+        let parent: int[] = []
+        for let i: uint = 0; i < this.n; i += 1 {
+            parent.push(-1)
+        }
+        let flow = 0u
+        while this.bfsAugment(s, t, parent) {
+            // find bottleneck along s..t
+            let bottleneck = 0u
+            let first = true
+            let v = t
+            while v != s {
+                let u = parent[v] as uint
+                let avail = this.res[this.idx(u, v)]
+                if first || avail < bottleneck {
+                    bottleneck = avail
+                    first = false
+                }
+                v = u
+            }
+            // apply
+            v = t
+            while v != s {
+                let u = parent[v] as uint
+                let fwd = this.idx(u, v)
+                let bwd = this.idx(v, u)
+                this.res[fwd] -= bottleneck
+                this.res[bwd] += bottleneck
+                v = u
+            }
+            flow += bottleneck
+        }
+        return flow
+    }
+    // After maxflow, s-side = nodes reachable from s in residual graph.
+    mut fn cutValue(s: uint, t: uint) -> uint {
+        let side: bool[] = []
+        for let i: uint = 0; i < this.n; i += 1 {
+            side.push(false)
+        }
+        let queue: uint[] = [s]
+        side[s] = true
+        let head = 0u
+        while head < queue.length {
+            let u = queue[head]
+            head += 1u
+            for let v: uint = 0; v < this.n; v += 1 {
+                let cuv = this.res[this.idx(u, v)]
+                let sv = side[v]
+                if !sv && cuv > 0u {
+                    side[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+        // sum original capacities of edges from s-side to t-side
+        let total = 0u
+        for let u: uint = 0; u < this.n; u += 1 {
+            for let v: uint = 0; v < this.n; v += 1 {
+                let su = side[u]
+                let sv = side[v]
+                if su && !sv {
+                    total += this.cap0[this.idx(u, v)]
+                }
+            }
+        }
+        return total
+    }
+}
+
+fn t_mincut(mut rn: TestUnit) {
+    // Classic CLRS-style network (6 nodes, s=0, t=5):
+    //   0->1 (16), 0->2 (13)
+    //   1->2 (10), 1->3 (12)
+    //   2->1 (4),  2->4 (14)
+    //   3->2 (9),  3->5 (20)
+    //   4->3 (7),  4->5 (4)
+    // Known max flow = 23, and min cut = 23.
+    let edges: CutEdge[] = [
+        {u: 0u, v: 1u, cap: 16u},
+        {u: 0u, v: 2u, cap: 13u},
+        {u: 1u, v: 2u, cap: 10u},
+        {u: 1u, v: 3u, cap: 12u},
+        {u: 2u, v: 1u, cap: 4u},
+        {u: 2u, v: 4u, cap: 14u},
+        {u: 3u, v: 2u, cap: 9u},
+        {u: 3u, v: 5u, cap: 20u},
+        {u: 4u, v: 3u, cap: 7u},
+        {u: 4u, v: 5u, cap: 4u}
+    ]
+    let net = new FlowNet(6)
+    foreach e in edges {
+        net.addEdge(e.u, e.v, e.cap)
+    }
+
+    let flow = net.maxflow(0u, 5u)
+    rn.assertEq(flow, 23u)
+
+    let cut = net.cutValue(0u, 5u)
+    rn.assertEq(cut, 23u)
+    rn.assertEq(cut, flow)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("min-cut", "min s-t cut == max flow", t_mincut)
+    let set = new UnitSet("layer2/graph_min_cut_two_nodes", "Min cut == max flow", [t1])
+    return set.run()
+}

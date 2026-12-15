@@ -1,0 +1,195 @@
+// spatiallib.tc — uniform-grid spatial hash for 2D points.
+//
+// Points are bucketed by their integer grid cell (floor(coord / cellSize)),
+// then the cell coordinate pair is hashed into a fixed-size table of
+// singly-linked chains (`new Entry?[](tableSize)`, preallocated once).
+// Because the table is smaller than the (unbounded) space of cell
+// coordinates, distinct cells can collide on the same hash slot — every
+// query re-checks the entry's *real* (cellX, cellY) before accepting it,
+// so collisions never corrupt results, only chain length.
+
+type SpatialIndex = interface {
+    mut fn insert(id: uint, x: f64, y: f64) -> void
+    mut fn remove(id: uint, x: f64, y: f64) -> bool
+    mut fn queryCount(x: f64, y: f64, radius: f64) -> uint
+    mut fn size() -> uint
+}
+
+type Entry = class {
+    let id: uint
+    let x: f64
+    let y: f64
+    let cellX: int
+    let cellY: int
+    let next: Entry?
+
+    mut fn init(id: uint, x: f64, y: f64, cellX: int, cellY: int) {
+        this.id = id
+        this.x = x
+        this.y = y
+        this.cellX = cellX
+        this.cellY = cellY
+        this.next = null
+    }
+}
+
+type GridHash = class SpatialIndex {
+    let cellSize: f64
+    let tableSize: uint
+    let buckets: Entry?[]
+    let count: uint
+
+    mut fn init(cellSize: f64, tableSize: uint) {
+        this.cellSize = cellSize
+        this.tableSize = tableSize
+        this.buckets = new Entry?[](tableSize, null)
+        this.count = 0u
+    }
+
+    // Non-negative coordinates only (the whole corpus uses coord >= 0), so
+    // truncation toward zero coincides with floor.
+    mut fn cellCoord(v: f64) -> int = (v / this.cellSize) as int
+
+    mut fn hashCell(cx: int, cy: int) -> uint {
+        let hx = (cx * 92837111) as uint
+        let hy = (cy * 689287499) as uint
+        return (hx ^ hy) % this.tableSize
+    }
+
+    mut fn insert(id: uint, x: f64, y: f64) -> void {
+        let cx = this.cellCoord(x)
+        let cy = this.cellCoord(y)
+        let idx = this.hashCell(cx, cy)
+        let e = new Entry(id, x, y, cx, cy)
+        e.next = this.buckets[idx]
+        this.buckets[idx] = e
+        this.count = this.count + 1u
+    }
+
+    // Caller supplies the (x, y) the point was last inserted/moved at, so
+    // the correct cell — and hence bucket — can be located directly.
+    mut fn remove(id: uint, x: f64, y: f64) -> bool {
+        let cx = this.cellCoord(x)
+        let cy = this.cellCoord(y)
+        let idx = this.hashCell(cx, cy)
+        let cur = this.buckets[idx]
+        let prev: Entry? = null
+        while cur != null {
+            let n = cur!
+            if n.id == id && n.cellX == cx && n.cellY == cy {
+                if prev == null {
+                    this.buckets[idx] = n.next
+                } else {
+                    let p = prev!
+                    p.next = n.next
+                }
+                this.count = this.count - 1u
+                return true
+            }
+            prev = cur
+            cur = n.next
+        }
+        return false
+    }
+
+    // Moves a live point from its old cell to its new one; false if the
+    // point wasn't found at the old coordinates (nothing is inserted).
+    mut fn move(id: uint, oldX: f64, oldY: f64, newX: f64, newY: f64) -> bool {
+        if !this.remove(id, oldX, oldY) {
+            return false
+        }
+        this.insert(id, newX, newY)
+        return true
+    }
+
+    // Exact circle query: scans only the grid cells the query's bounding
+    // box overlaps, and re-verifies real Euclidean distance per candidate
+    // (the bounding box is a superset of the circle, and hash collisions
+    // can put foreign cells in the same bucket).
+    mut fn queryCount(x: f64, y: f64, radius: f64) -> uint {
+        let minCx = this.cellCoord(x - radius)
+        let maxCx = this.cellCoord(x + radius)
+        let minCy = this.cellCoord(y - radius)
+        let maxCy = this.cellCoord(y + radius)
+        let r2 = radius * radius
+        let found = 0u
+        let cy = minCy
+        while cy <= maxCy {
+            let cx = minCx
+            while cx <= maxCx {
+                let idx = this.hashCell(cx, cy)
+                let cur = this.buckets[idx]
+                while cur != null {
+                    let n = cur!
+                    if n.cellX == cx && n.cellY == cy {
+                        let dx = n.x - x
+                        let dy = n.y - y
+                        if dx * dx + dy * dy <= r2 {
+                            found = found + 1u
+                        }
+                    }
+                    cur = n.next
+                }
+                cx = cx + 1
+            }
+            cy = cy + 1
+        }
+        return found
+    }
+
+    // Nearest point within maxRadius, or null if none — the grid-hash
+    // analogue of a nearest-neighbor probe. Nullable CLASS return (never a
+    // nullable primitive), so a plain `!= null` / `!` narrows it cleanly.
+    fn *findNearest(x: f64, y: f64, maxRadius: f64) -> Entry? {
+        let minCx = this.cellCoord(x - maxRadius)
+        let maxCx = this.cellCoord(x + maxRadius)
+        let minCy = this.cellCoord(y - maxRadius)
+        let maxCy = this.cellCoord(y + maxRadius)
+        let best: Entry? = null
+        let bestDist2 = maxRadius * maxRadius
+        let cy = minCy
+        while cy <= maxCy {
+            let cx = minCx
+            while cx <= maxCx {
+                let idx = this.hashCell(cx, cy)
+                let cur = this.buckets[idx]
+                while cur != null {
+                    let n = cur!
+                    if n.cellX == cx && n.cellY == cy {
+                        let dx = n.x - x
+                        let dy = n.y - y
+                        let d2 = dx * dx + dy * dy
+                        if d2 <= bestDist2 {
+                            bestDist2 = d2
+                            best = n
+                        }
+                    }
+                    cur = n.next
+                }
+                cx = cx + 1
+            }
+            cy = cy + 1
+        }
+        return best
+    }
+
+    fn size() -> uint = this.count
+
+    // Independent cross-check: walks the raw (preallocated) bucket table
+    // and sums live chain lengths, which must equal `count` regardless of
+    // how insert/remove/move touched the table.
+    mut fn totalEntries() -> uint {
+        let total = 0u
+        let i = 0u
+        while i < this.tableSize {
+            let cur = this.buckets[i]
+            while cur != null {
+                let n = cur!
+                total = total + 1u
+                cur = n.next
+            }
+            i = i + 1u
+        }
+        return total
+    }
+}

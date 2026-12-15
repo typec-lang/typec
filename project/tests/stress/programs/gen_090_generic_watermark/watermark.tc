@@ -1,0 +1,76 @@
+// watermark.tc -- generic low/high watermark tracking over a stream of
+// values (as in buffer/queue-depth monitoring: the low watermark is the
+// smallest level ever seen, the high watermark the largest), plus an
+// independent batch min/max scan used purely as a cross-check. T is
+// restricted to the two integer domains typec supports (`T: int | uint`);
+// every comparison on the generic parameter is routed through the
+// overloaded `lessVal` helper below rather than a raw `<` on T (raw
+// operators on a union-constrained T are rejected by the checker).
+
+fn lessVal(a: int, b: int) -> bool = a < b
+fn lessVal(a: uint, b: uint) -> bool = a < b
+
+// A running low/high/last watermark over an observed stream of T.
+type WatermarkTracker<T: int | uint> = class {
+    let low: T
+    let high: T
+    let last: T
+    let updates: uint
+
+    mut fn init(*seed: T) {
+        this.low = seed
+        this.high = seed
+        this.last = seed
+        this.updates = 0u
+    }
+
+    // Feed one more observation. Returns true if either watermark moved.
+    mut fn observe(*value: T) -> bool {
+        let moved = false
+        if lessVal(value, this.low) {
+            this.low = value
+            moved = true
+        }
+        if lessVal(this.high, value) {
+            this.high = value
+            moved = true
+        }
+        this.last = value
+        this.updates = this.updates + 1u
+        return moved
+    }
+}
+
+// Build a tracker by replaying an entire array through it in order.
+// Exercises BOTH explicit (`trackAll<uint>(...)`) and inferred
+// (`trackAll(...)`) type-argument instantiation at the call sites in
+// main.tc -- which in turn drives explicit vs. inferred instantiation of
+// the WatermarkTracker<T> class itself.
+fn trackAll<T: int | uint>(*seed: T, *values: T[]) -> WatermarkTracker<T> {
+    let tracker = new WatermarkTracker<T>(seed)
+    foreach v in values {
+        tracker.observe(v)
+    }
+    return tracker
+}
+
+// Independent batch reference: scan the whole array for its true low/high
+// without touching WatermarkTracker at all, so main.tc can cross-check the
+// streaming result against a structurally different computation path.
+fn pickExtreme<T: int | uint>(*values: T[], wantHigh: bool) -> T {
+    let best = values[0u]
+    let i: uint = 1u
+    while i < values.length {
+        let candidate = values[i]
+        let takeIt = if wantHigh => lessVal(best, candidate) else lessVal(candidate, best)
+        if takeIt {
+            best = candidate
+        }
+        i = i + 1u
+    }
+    return best
+}
+
+// Fully unconstrained generic identity -- proves a value survives a round
+// trip through a generic function with no constraint attached at all.
+fn identityTrace<T>(*x: T) -> T = x

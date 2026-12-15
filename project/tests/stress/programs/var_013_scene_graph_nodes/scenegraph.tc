@@ -1,0 +1,180 @@
+// scenegraph.tc — a small 2D scene graph. Group/Mesh/Light/Camera nodes,
+// each carrying a name and a local (tx, ty) translation offset relative to
+// its parent. `SceneNode` is recursive (Group holds SceneNode[] children —
+// a named back-reference through the type, not an expansion).
+//
+// Exercises: recursive world-transform accumulation (match statement),
+// aggregate queries over the tree (match expression), depth-first search
+// with is-checks + as! narrowing.
+
+type SceneNode = variant {
+    Group(name: string, tx: f64, ty: f64, children: SceneNode[]),
+    Mesh(name: string, tx: f64, ty: f64, vertexCount: uint),
+    Light(name: string, tx: f64, ty: f64, intensity: f64),
+    Camera(name: string, tx: f64, ty: f64, fov: f64)
+}
+
+// A flattened, world-space snapshot of one node — produced by flatten().
+type WorldNode = class {
+    let name: string
+    let kind: string
+    let wx: f64
+    let wy: f64
+    mut fn init(name: string, kind: string, wx: f64, wy: f64) {
+        this.name = name
+        this.kind = kind
+        this.wx = wx
+        this.wy = wy
+    }
+}
+
+// -- per-node shape queries (match expression) -----------------------------
+
+fn nameOf(node: SceneNode) -> string {
+    return match node {
+        SceneNode.Group(name, _, _, _) => name,
+        SceneNode.Mesh(name, _, _, _) => name,
+        SceneNode.Light(name, _, _, _) => name,
+        SceneNode.Camera(name, _, _, _) => name
+    }
+}
+
+fn kindOf(node: SceneNode) -> string {
+    return match node {
+        SceneNode.Group(_, _, _, _) => "Group",
+        SceneNode.Mesh(_, _, _, _) => "Mesh",
+        SceneNode.Light(_, _, _, _) => "Light",
+        SceneNode.Camera(_, _, _, _) => "Camera"
+    }
+}
+
+// local translation offset (tx, ty) relative to the parent — tuple return.
+// NOTE: a tuple cannot be a match-ARM result (tuples are returns/unpacking only — the
+// reference rejects `=> (a, b)` at parse time, and typec reports TCE05022). Narrow with
+// `is` + `as!` and return from each branch instead.
+fn localOffset(node: SceneNode) -> (f64, f64) {
+    if node is SceneNode.Group {
+        let g = (node as? SceneNode.Group)!
+        return (g.tx, g.ty)
+    }
+    if node is SceneNode.Mesh {
+        let m = (node as? SceneNode.Mesh)!
+        return (m.tx, m.ty)
+    }
+    if node is SceneNode.Light {
+        let l = (node as? SceneNode.Light)!
+        return (l.tx, l.ty)
+    }
+    let c = (node as? SceneNode.Camera)!
+    return (c.tx, c.ty)
+}
+
+// true for anything that contributes pixels: meshes and groups (a group is
+// "renderable" in the sense that it may contain renderable content); lights
+// and cameras never rasterize themselves.
+fn isRenderable(node: SceneNode) -> bool {
+    return match node {
+        SceneNode.Mesh(_, _, _, _) => true,
+        SceneNode.Group(_, _, _, _) => true,
+        SceneNode.Light(_, _, _, _) => false,
+        SceneNode.Camera(_, _, _, _) => false
+    }
+}
+
+// -- subtree aggregates (match expression, recursive) ----------------------
+
+fn sumVertices(node: SceneNode) -> uint {
+    return match node {
+        SceneNode.Mesh(_, _, _, vertexCount) => vertexCount,
+        SceneNode.Group(_, _, _, children) => sumVerticesAll(children),
+        SceneNode.Light(_, _, _, _) => 0u,
+        SceneNode.Camera(_, _, _, _) => 0u
+    }
+}
+fn sumVerticesAll(nodes: SceneNode[]) -> uint {
+    let total = 0u
+    foreach n in nodes { total = total + sumVertices(n) }
+    return total
+}
+
+fn sumIntensity(node: SceneNode) -> f64 {
+    return match node {
+        SceneNode.Light(_, _, _, intensity) => intensity,
+        SceneNode.Group(_, _, _, children) => sumIntensityAll(children),
+        SceneNode.Mesh(_, _, _, _) => 0.0,
+        SceneNode.Camera(_, _, _, _) => 0.0
+    }
+}
+fn sumIntensityAll(nodes: SceneNode[]) -> f64 {
+    let total = 0.0
+    foreach n in nodes { total = total + sumIntensity(n) }
+    return total
+}
+
+// depth of the subtree, leaf = depth 1 (match statement, recursive).
+fn maxDepth(node: SceneNode) -> uint {
+    let depth = 1u
+    match node {
+        SceneNode.Group(_, _, _, children) {
+            let best = 0u
+            foreach c in children {
+                let d = maxDepth(c)
+                if d > best { best = d }
+            }
+            depth = 1u + best
+        }
+        SceneNode.Mesh(_, _, _, _) { }
+        SceneNode.Light(_, _, _, _) { }
+        SceneNode.Camera(_, _, _, _) { }
+    }
+    return depth
+}
+
+// -- world-space flattening (match statement, recursive) -------------------
+// Every node's world position is its parent's world position plus its own
+// local offset; Group is the only kind that recurses into children.
+fn flatten(node: SceneNode, parentX: f64, parentY: f64, mut out: WorldNode[]) -> void {
+    let (lx, ly) = localOffset(node)
+    let wx = parentX + lx
+    let wy = parentY + ly
+    out.push(new WorldNode(nameOf(node), kindOf(node), wx, wy))
+    match node {
+        SceneNode.Group(_, _, _, children) {
+            foreach c in children {
+                flatten(c, wx, wy, out)
+            }
+        }
+        SceneNode.Mesh(_, _, _, _) { }
+        SceneNode.Light(_, _, _, _) { }
+        SceneNode.Camera(_, _, _, _) { }
+    }
+}
+
+fn countByKind(nodes: WorldNode[], kind: string) -> uint {
+    let total = 0u
+    foreach n in nodes {
+        if n.kind == kind { total = total + 1u }
+    }
+    return total
+}
+
+fn findWorld(*nodes: WorldNode[], name: string) -> WorldNode? {
+    foreach n in nodes {
+        if n.name == name { return n }
+    }
+    return null
+}
+
+// depth-first search for the first Camera in the subtree — is-check +
+// as! narrowing to reach into the Group's children.
+fn findCamera(*node: SceneNode) -> SceneNode? {
+    if node is SceneNode.Camera { return node }
+    if node is SceneNode.Group {
+        let g = (node as? SceneNode.Group)!
+        foreach c in g.children {
+            let found = findCamera(c)
+            if found != null { return found }
+        }
+    }
+    return null
+}

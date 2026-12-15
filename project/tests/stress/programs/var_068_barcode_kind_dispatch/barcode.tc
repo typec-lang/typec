@@ -1,0 +1,200 @@
+// barcode.tc — classify a raw scan string into one of four real barcode
+// symbologies, each validated by its OWN checksum rule, or Malformed(reason)
+// naming exactly which stage rejected it.
+//
+//   EAN13    13 digits, weights 1/3 alternating from position 1, mod-10 check
+//   UPCA     12 digits, weights 3/1 alternating from position 1 (opposite of
+//            EAN13), mod-10 check
+//   CODE39   alnum payload + a mod-43 check character over a 43-symbol table
+//   QR       free payload + version(1..40) + an XOR byte-fold "checksum"
+//
+// scan() is the single dispatch entry point every caller goes through.
+
+let const ALPHABET39: string = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%"
+
+type BarcodeKind = variant {
+    Ean13(digits: string, checkDigit: byte),
+    Upca(digits: string, checkDigit: byte),
+    Code39(payload: string, checkIndex: uint),
+    Qr(payload: string, version: uint, fold: uint),
+    Malformed(reason: string)
+}
+
+fn isAllDigits(s: string) -> bool {
+    if s.length() == 0u { return false }
+    return s.isNumeric()
+}
+
+fn digitAt(s: string, idx: uint) -> uint = s.charCodeAt(idx) - 48u
+
+// EAN-13: weight 1 on 1-indexed odd positions, 3 on even, over 12 digits.
+fn ean13Sum(twelve: string) -> uint {
+    let sum = 0u
+    foreach i: uint in 0u, 12u {
+        let pos = i + 1u
+        let w = if pos % 2u == 1u => 1u else 3u
+        sum = sum + digitAt(twelve, i) * w
+    }
+    return sum
+}
+
+fn ean13Check(twelve: string) -> uint {
+    let r = ean13Sum(twelve) % 10u
+    return if r == 0u => 0u else 10u - r
+}
+
+// UPC-A: weight 3 on 1-indexed odd positions, 1 on even — mirrored vs EAN13.
+fn upcaSum(eleven: string) -> uint {
+    let sum = 0u
+    foreach i: uint in 0u, 11u {
+        let pos = i + 1u
+        let w = if pos % 2u == 1u => 3u else 1u
+        sum = sum + digitAt(eleven, i) * w
+    }
+    return sum
+}
+
+fn upcaCheck(eleven: string) -> uint {
+    let r = upcaSum(eleven) % 10u
+    return if r == 0u => 0u else 10u - r
+}
+
+fn code39Value(c: string) -> uint = ALPHABET39.indexOf(c)
+
+fn code39Sum(payload: string) -> uint {
+    let sum = 0u
+    let n = payload.length()
+    foreach i: uint in 0u, n {
+        sum = sum + code39Value(payload.at(i))
+    }
+    return sum % 43u
+}
+
+fn byteFold(payload: string) -> uint {
+    let acc = 0u
+    let n = payload.length()
+    foreach i: uint in 0u, n {
+        acc = acc ^ payload.charCodeAt(i)
+    }
+    return acc % 256u
+}
+
+// The single classification entry point every caller goes through.
+fn scan(input: string) -> BarcodeKind {
+    let parts = input.split(":")
+    if parts.length == 0u { return BarcodeKind.Malformed("empty-input") }
+    let tag = parts[0u]
+
+    if tag == "EAN13" {
+        if parts.length != 2u { return BarcodeKind.Malformed("ean13-shape") }
+        let digits = parts[1u]
+        if digits.length() != 13u { return BarcodeKind.Malformed("ean13-length") }
+        if !isAllDigits(digits) { return BarcodeKind.Malformed("ean13-digits") }
+        let body = digits.substring(0u, 12u)
+        let given = digitAt(digits, 12u)
+        let computed = ean13Check(body)
+        if computed != given { return BarcodeKind.Malformed("ean13-checksum") }
+        return BarcodeKind.Ean13(body, computed as byte)
+    } else if tag == "UPCA" {
+        if parts.length != 2u { return BarcodeKind.Malformed("upca-shape") }
+        let digits = parts[1u]
+        if digits.length() != 12u { return BarcodeKind.Malformed("upca-length") }
+        if !isAllDigits(digits) { return BarcodeKind.Malformed("upca-digits") }
+        let body = digits.substring(0u, 11u)
+        let given = digitAt(digits, 11u)
+        let computed = upcaCheck(body)
+        if computed != given { return BarcodeKind.Malformed("upca-checksum") }
+        return BarcodeKind.Upca(body, computed as byte)
+    } else if tag == "CODE39" {
+        if parts.length != 3u { return BarcodeKind.Malformed("code39-shape") }
+        let payload = parts[1u]
+        let checkChar = parts[2u]
+        if payload.length() == 0u { return BarcodeKind.Malformed("code39-empty") }
+        if checkChar.length() != 1u { return BarcodeKind.Malformed("code39-check-shape") }
+        let checkIdx = code39Value(checkChar)
+        if checkIdx >= 43u { return BarcodeKind.Malformed("code39-check-char") }
+        let computed = code39Sum(payload)
+        if computed != checkIdx { return BarcodeKind.Malformed("code39-checksum") }
+        return BarcodeKind.Code39(payload, checkIdx)
+    } else if tag == "QR" {
+        if parts.length != 4u { return BarcodeKind.Malformed("qr-shape") }
+        let payload = parts[1u]
+        let versionStr = parts[2u]
+        let foldStr = parts[3u]
+        if !isAllDigits(versionStr) { return BarcodeKind.Malformed("qr-version-digits") }
+        let version = versionStr.toUInt()
+        if version < 1u || version > 40u { return BarcodeKind.Malformed("qr-version-range") }
+        if !isAllDigits(foldStr) { return BarcodeKind.Malformed("qr-fold-digits") }
+        let given = foldStr.toUInt()
+        let computed = byteFold(payload)
+        if computed != given { return BarcodeKind.Malformed("qr-checksum") }
+        return BarcodeKind.Qr(payload, version, computed)
+    }
+    return BarcodeKind.Malformed("unknown-tag")
+}
+
+fn isValid(code: BarcodeKind) -> bool = !(code is BarcodeKind.Malformed)
+
+fn isNumericSymbology(code: BarcodeKind) -> bool = code is BarcodeKind.Ean13 || code is BarcodeKind.Upca
+
+// Match expression over all five ctors — short label per kind.
+fn kindName(code: BarcodeKind) -> string {
+    return match code {
+        BarcodeKind.Ean13(_, _) => "EAN13",
+        BarcodeKind.Upca(_, _) => "UPCA",
+        BarcodeKind.Code39(_, _) => "CODE39",
+        BarcodeKind.Qr(_, _, _) => "QR",
+        BarcodeKind.Malformed(_) => "MALFORMED"
+    }
+}
+
+// Match expression rebuilding a human-readable descriptor per ctor.
+fn describe(code: BarcodeKind) -> string {
+    return match code {
+        BarcodeKind.Ean13(digits, check) => "EAN13:" + digits + "-" + check,
+        BarcodeKind.Upca(digits, check) => "UPCA:" + digits + "-" + check,
+        BarcodeKind.Code39(payload, idx) => "CODE39:" + payload + "#" + idx,
+        BarcodeKind.Qr(payload, version, fold) => "QR:" + payload + "@v" + version + "#" + fold,
+        BarcodeKind.Malformed(reason) => "MALFORMED:" + reason
+    }
+}
+
+// Consumes a batch of classified codes via a match STATEMENT.
+type BarcodeStats = class {
+    let ean13Count: uint
+    let upcaCount: uint
+    let code39Count: uint
+    let qrCount: uint
+    let malformedCount: uint
+    let total: uint
+
+    mut fn init() {
+        this.ean13Count = 0u
+        this.upcaCount = 0u
+        this.code39Count = 0u
+        this.qrCount = 0u
+        this.malformedCount = 0u
+        this.total = 0u
+    }
+
+    mut fn record(code: BarcodeKind) -> void {
+        this.total = this.total + 1u
+        match code {
+            BarcodeKind.Ean13(_, _) {
+                this.ean13Count = this.ean13Count + 1u
+            }
+            BarcodeKind.Upca(_, _) {
+                this.upcaCount = this.upcaCount + 1u
+            }
+            BarcodeKind.Code39(_, _) {
+                this.code39Count = this.code39Count + 1u
+            }
+            BarcodeKind.Qr(_, _, _) {
+                this.qrCount = this.qrCount + 1u
+            }
+            BarcodeKind.Malformed(_) {
+                this.malformedCount = this.malformedCount + 1u
+            }
+        }
+    }
+}

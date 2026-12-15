@@ -1,0 +1,240 @@
+// pricing.tc — a small shopping-cart pricing-rule engine for
+// oop_015_cart_pricing_rules.
+//
+// Three nominally distinct rule classes (PercentageOff, FlatAmountOff,
+// ThresholdPercentOff) all implement the structural `PricingRule`
+// interface but compute their discount completely differently. All three
+// reuse the SAME impl bundle (DiscountLedger) verbatim for application
+// bookkeeping -- the bundle only ever touches its own bound
+// (timesApplied, totalDiscounted) fields, never anything rule-specific.
+// Each class also keeps an independent tally (ruleCount,
+// classDiscountGiven) so per-class state never bleeds into a sibling
+// class. Cart holds line items and a cartStats.cartsCreated counter.
+// Library helpers drive an arbitrary PricingRule[] chain purely through
+// the interface, exercising dispatch across all three concrete types.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type CartItem = struct {
+    name: string,
+    unitPrice: f64,
+    quantity: uint
+}
+
+type PricingRule = interface {
+    fn describe() -> string
+    fn applicationCount() -> uint
+    fn totalDiscountGiven() -> f64
+    mut fn computeDiscount(price: f64) -> f64
+}
+
+// Reusable "how many times has this rule fired, and for how much"
+// bookkeeping, bound to whatever (timesApplied, totalDiscounted) fields
+// the host rule class supplies.
+type DiscountLedger = impl (timesApplied: uint, totalDiscounted: f64) {
+    mut fn record(amount: f64) -> void {
+        this.timesApplied = this.timesApplied + 1u
+        this.totalDiscounted = this.totalDiscounted + amount
+    }
+
+    fn averageDiscount() -> f64 = if this.timesApplied == 0u => 0.0 else this.totalDiscounted / (this.timesApplied as f64)
+}
+
+// The running numbers kept for PercentageOff as a whole: main creates one and hands it to every PercentageOff.
+type PercentageOffStats = class {
+    let ruleCount: uint = 0u
+    let classDiscountGiven: f64 = 0.0
+}
+
+// A flat percentage off whatever price it is handed.
+type PercentageOff = class PricingRule {
+    let label: string
+    let percent: f64
+    let timesApplied: uint
+    let totalDiscounted: f64
+    let percentageOffStats: PercentageOffStats
+
+    impl DiscountLedger(timesApplied, totalDiscounted)
+
+    mut fn init(mut *percentageOffStats: PercentageOffStats, label: string, percent: f64) {
+        this.percentageOffStats = percentageOffStats
+        this.label = label
+        this.percent = percent
+        this.timesApplied = 0u
+        this.totalDiscounted = 0.0
+        percentageOffStats.ruleCount = percentageOffStats.ruleCount + 1u
+    }
+
+    fn describe() -> string = this.label
+    fn applicationCount() -> uint = this.timesApplied
+    fn totalDiscountGiven() -> f64 = this.totalDiscounted
+
+    mut fn computeDiscount(price: f64) -> f64 {
+        let amount = price * this.percent
+        this.record(amount)
+        this.percentageOffStats.classDiscountGiven = this.percentageOffStats.classDiscountGiven + amount
+        return amount
+    }
+}
+
+// The running numbers kept for FlatAmountOff as a whole: main creates one and hands it to every FlatAmountOff.
+type FlatAmountOffStats = class {
+    let ruleCount: uint = 0u
+    let classDiscountGiven: f64 = 0.0
+}
+
+// A flat cash amount off, clamped so it never discounts more than the
+// price it is handed (a running, already-discounted price when chained).
+type FlatAmountOff = class PricingRule {
+    let label: string
+    let amount: f64
+    let timesApplied: uint
+    let totalDiscounted: f64
+    let flatAmountOffStats: FlatAmountOffStats
+
+    impl DiscountLedger(timesApplied, totalDiscounted)
+
+    mut fn init(mut *flatAmountOffStats: FlatAmountOffStats, label: string, amount: f64) {
+        this.flatAmountOffStats = flatAmountOffStats
+        this.label = label
+        this.amount = amount
+        this.timesApplied = 0u
+        this.totalDiscounted = 0.0
+        flatAmountOffStats.ruleCount = flatAmountOffStats.ruleCount + 1u
+    }
+
+    fn describe() -> string = this.label
+    fn applicationCount() -> uint = this.timesApplied
+    fn totalDiscountGiven() -> f64 = this.totalDiscounted
+
+    mut fn computeDiscount(price: f64) -> f64 {
+        let applied = if this.amount < price => this.amount else price
+        this.record(applied)
+        this.flatAmountOffStats.classDiscountGiven = this.flatAmountOffStats.classDiscountGiven + applied
+        return applied
+    }
+}
+
+// The running numbers kept for ThresholdPercentOff as a whole: main creates one and hands it to every ThresholdPercentOff.
+type ThresholdPercentOffStats = class {
+    let ruleCount: uint = 0u
+    let classDiscountGiven: f64 = 0.0
+}
+
+// A percentage off that only fires once the price it is handed meets a
+// minimum threshold; below that it contributes nothing (and does NOT
+// record an application).
+type ThresholdPercentOff = class PricingRule {
+    let label: string
+    let percent: f64
+    let threshold: f64
+    let timesApplied: uint
+    let totalDiscounted: f64
+    let thresholdPercentOffStats: ThresholdPercentOffStats
+
+    impl DiscountLedger(timesApplied, totalDiscounted)
+
+    mut fn init(mut *thresholdPercentOffStats: ThresholdPercentOffStats, label: string, percent: f64, threshold: f64) {
+        this.thresholdPercentOffStats = thresholdPercentOffStats
+        this.label = label
+        this.percent = percent
+        this.threshold = threshold
+        this.timesApplied = 0u
+        this.totalDiscounted = 0.0
+        thresholdPercentOffStats.ruleCount = thresholdPercentOffStats.ruleCount + 1u
+    }
+
+    fn describe() -> string = this.label
+    fn applicationCount() -> uint = this.timesApplied
+    fn totalDiscountGiven() -> f64 = this.totalDiscounted
+
+    mut fn computeDiscount(price: f64) -> f64 {
+        if price < this.threshold {
+            return 0.0
+        }
+        let amount = price * this.percent
+        this.record(amount)
+        this.thresholdPercentOffStats.classDiscountGiven = this.thresholdPercentOffStats.classDiscountGiven + amount
+        return amount
+    }
+}
+
+// -- cart --
+
+// The running numbers kept for Cart as a whole: main creates one and hands it to every Cart.
+type CartStats = class {
+    let cartsCreated: uint = 0u
+}
+
+type Cart = class {
+    let items: CartItem[]
+
+    mut fn init(mut cartStats: CartStats) {
+        this.items = []
+        cartStats.cartsCreated = cartStats.cartsCreated + 1u
+    }
+
+    mut fn addItem(name: string, unitPrice: f64, quantity: uint) -> void {
+        this.items.push({name, unitPrice, quantity})
+    }
+
+    mut fn subtotal() -> f64 {
+        let total = 0.0
+        foreach it in this.items {
+            total = total + it.unitPrice * (it.quantity as f64)
+        }
+        return total
+    }
+
+    mut fn itemCount() -> uint {
+        let n = 0u
+        foreach it in this.items {
+            n = n + it.quantity
+        }
+        return n
+    }
+}
+
+// -- helpers operating purely through the PricingRule interface --
+
+// Applies rules IN ORDER, chaining: each rule computes its discount off
+// the running (already-discounted) price, and the price is clamped at
+// zero after every step. Returns the final price.
+fn applyRuleChain(mut rules: PricingRule[], startPrice: f64) -> f64 {
+    let price = startPrice
+    foreach r in rules {
+        let discount = r.computeDiscount(price)
+        price = price - discount
+        if price < 0.0 {
+            price = 0.0
+        }
+    }
+    return price
+}
+
+fn totalDiscountGivenByAll(rules: PricingRule[]) -> f64 {
+    let total = 0.0
+    foreach r in rules {
+        total = total + r.totalDiscountGiven()
+    }
+    return total
+}
+
+fn totalApplications(rules: PricingRule[]) -> uint {
+    let n = 0u
+    foreach r in rules {
+        n = n + r.applicationCount()
+    }
+    return n
+}
+
+fn findByLabel(*rules: PricingRule[], targetLabel: string) -> PricingRule? {
+    foreach r in rules {
+        if r.describe() == targetLabel {
+            return r
+        }
+    }
+    return null
+}

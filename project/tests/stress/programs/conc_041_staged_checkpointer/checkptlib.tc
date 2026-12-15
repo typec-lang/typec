@@ -1,0 +1,81 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic per-(worker,stage) contribution -- distinct inputs give
+// distinct-enough outputs that a dropped or duplicated checkpoint report
+// would show up as a sum mismatch rather than being masked by a collision.
+fn contrib(workerId: uint, stage: uint) -> uint {
+    let h: uint = (workerId * 2654435761u + stage * 40503u + 12345u) % 1000000007u
+    return (h % 50u) + 1u
+}
+
+// Oracle: sum of a single worker's contributions over stages [fromStage, toStage).
+fn foldWorkerStages(workerId: uint, fromStage: uint, toStage: uint) -> uint {
+    let sum: uint = 0u
+    foreach s: uint in fromStage, toStage {
+        sum = sum + contrib(workerId, s)
+    }
+    return sum
+}
+
+// Oracle: sum of every worker's contribution at a single stage -- what a
+// fully-committed stage's aggregated checkpoint total must equal.
+fn stageOracleSum(stage: uint, numWorkers: uint) -> uint {
+    let sum: uint = 0u
+    foreach w: uint in 0u, numWorkers {
+        sum = sum + contrib(w, stage)
+    }
+    return sum
+}
+
+// One checkpoint report: worker `workerId` finished `stage`, contributing `value`.
+type Checkpoint = struct {
+    workerId: uint,
+    stage: uint,
+    value: uint
+}
+
+// A worker's final report after its run ends (normally or by crashing).
+type WorkResult = struct {
+    workerId: uint,
+    stagesDone: uint,
+    partialSum: uint
+}
+
+// A healthy worker: runs every stage to completion, checkpointing its
+// per-stage contribution to `out` as it goes.
+fn stageWorker(workerId: uint, numStages: uint, out: sender<Checkpoint>) -> WorkResult {
+    let sum: uint = 0u
+    let bad: uint = 0u
+    foreach s: uint in 0u, numStages {
+        let c: uint = contrib(workerId, s)
+        if out.send({workerId: workerId, stage: s, value: c}) != ChannelStatus.Ok { bad = bad + 1u }
+        sum = sum + c
+    }
+    return {workerId: workerId, stagesDone: numStages, partialSum: sum + bad * 1000000000u}
+}
+
+// A worker that crashes right after checkpointing `cutoffStage` stages --
+// it simply never runs the remaining ones, leaving them un-checkpointed.
+fn faultyWorker(workerId: uint, cutoffStage: uint, out: sender<Checkpoint>) -> WorkResult {
+    let sum: uint = 0u
+    let bad: uint = 0u
+    foreach s: uint in 0u, cutoffStage {
+        let c: uint = contrib(workerId, s)
+        if out.send({workerId: workerId, stage: s, value: c}) != ChannelStatus.Ok { bad = bad + 1u }
+        sum = sum + c
+    }
+    return {workerId: workerId, stagesDone: cutoffStage, partialSum: sum + bad * 1000000000u}
+}
+
+// Recovery: resume a crashed worker starting at the first stage its
+// checkpoint log is missing, re-checkpointing only what's left to do.
+fn resumeWorker(workerId: uint, fromStage: uint, numStages: uint, out: sender<Checkpoint>) -> uint {
+    let sum: uint = 0u
+    let bad: uint = 0u
+    foreach s: uint in fromStage, numStages {
+        let c: uint = contrib(workerId, s)
+        if out.send({workerId: workerId, stage: s, value: c}) != ChannelStatus.Ok { bad = bad + 1u }
+        sum = sum + c
+    }
+    return sum + bad * 1000000000u
+}

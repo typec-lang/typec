@@ -1,0 +1,114 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Two-level scheduler: a TOP-level scheduler picks among GROUPS by group priority
+// (round-robin among groups of equal weight here, lower group-id first on ties),
+// and within the chosen group jobs run FIFO. This models cgroup-style hierarchical
+// scheduling. We give each group a weight = number of consecutive quanta it gets per
+// top-level turn, then run until all groups drain, recording the global run order of
+// job ids. Assert the exact interleaved order. Mix: class (Group, TwoLevel), arrays,
+// FIFO sub-queues, weighted round-robin top level, deterministic.
+
+type Group = class {
+    let gid: uint
+    let weight: uint        // quanta per top-level turn
+    let queue: uint[]       // job ids, FIFO
+    let head: uint
+    mut fn init(gid: uint, weight: uint) {
+        this.gid = gid
+        this.weight = weight
+        this.queue = []
+        this.head = 0u
+    }
+    mut fn submit(jobId: uint) -> void {
+        this.queue.push(jobId)
+    }
+    fn hasWork() -> bool = this.head < this.queue.length
+    mut fn next() -> uint {
+        let j = this.queue[this.head]
+        this.head = this.head + 1u
+        return j
+    }
+}
+
+type TwoLevel = class {
+    let groups: Group[]
+    let order: uint[]
+    mut fn init() {
+        this.groups = []
+        this.order = []
+    }
+    mut fn addGroup(*g: Group) -> void {
+        this.groups.push(g)
+    }
+    mut fn anyWork() -> bool {
+        let i: uint = 0u
+        while i < this.groups.length {
+            if this.groups[i].hasWork() {
+                return true
+            }
+            i = i + 1u
+        }
+        return false
+    }
+    // one top-level pass: each group in id order runs up to `weight` of its FIFO jobs
+    mut fn topPass() -> void {
+        let i: uint = 0u
+        while i < this.groups.length {
+            let g = this.groups[i]
+            let q: uint = 0u
+            while (q < g.weight) && g.hasWork() {
+                this.order.push(g.next())
+                q = q + 1u
+            }
+            i = i + 1u
+        }
+    }
+    mut fn run() -> void {
+        while this.anyWork() {
+            this.topPass()
+        }
+    }
+}
+
+fn t_two_level(mut rn: TestUnit) {
+    let sched = new TwoLevel()
+    // group 0: weight 2, jobs [10,11,12]
+    // group 1: weight 1, jobs [20,21]
+    // group 2: weight 3, jobs [30,31,32,33]
+    let g0 = new Group(0u, 2u)
+    g0.submit(10u)
+    g0.submit(11u)
+    g0.submit(12u)
+    let g1 = new Group(1u, 1u)
+    g1.submit(20u)
+    g1.submit(21u)
+    let g2 = new Group(2u, 3u)
+    g2.submit(30u)
+    g2.submit(31u)
+    g2.submit(32u)
+    g2.submit(33u)
+    sched.addGroup(g0)
+    sched.addGroup(g1)
+    sched.addGroup(g2)
+    sched.run()
+
+    // pass1: g0 runs 2 (10,11), g1 runs 1 (20), g2 runs 3 (30,31,32)
+    // pass2: g0 runs 1 left (12), g1 runs 1 (21), g2 runs 1 left (33)
+    // global order: 10,11,20,30,31,32, 12,21,33
+    rn.assertEq(sched.order.length, 9u)
+    rn.assertEq(sched.order[0u], 10u)
+    rn.assertEq(sched.order[1u], 11u)
+    rn.assertEq(sched.order[2u], 20u)
+    rn.assertEq(sched.order[3u], 30u)
+    rn.assertEq(sched.order[4u], 31u)
+    rn.assertEq(sched.order[5u], 32u)
+    rn.assertEq(sched.order[6u], 12u)
+    rn.assertEq(sched.order[7u], 21u)
+    rn.assertEq(sched.order[8u], 33u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-two-level-scheduler", "group + per-group FIFO run order", t_two_level)
+    let set = new UnitSet("layer2/sched_two_level_scheduler", "Two-level scheduler", [t1])
+    return set.run()
+}

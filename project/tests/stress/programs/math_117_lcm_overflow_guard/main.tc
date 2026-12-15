@@ -1,0 +1,210 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants
+// Theme: LCM overflow guard — a uint64 LCM that refuses to silently wrap.
+// safeLcm() divides before it multiplies and reports (value, ok) so a
+// would-be-overflowing result is caught instead of returned as garbage.
+// Every check below is an algebraic property (divisibility, commutativity,
+// associativity, guard soundness/completeness, float cross-checks, array
+// folds) verified against independently-computed values — never a
+// hardcoded expected table.
+from lcmguard import UINT_MAX_C, gcdU, wouldOverflowMul, safeLcm, lcmFromInts, lcmF64Estimate, lcmF32Estimate, gcdUSet, lcmUSet
+
+local fn floatGap(a: f64, b: f64) -> f64 = if a > b => a - b else b - a
+
+fn main() -> int {
+    // 1: the magic constant UINT_MAX_C must be the true uint64 maximum —
+    // verified structurally (odd, and one past it wraps to zero) rather
+    // than trusted as a bare literal.
+    if UINT_MAX_C % 2u != 1u {
+        return 1
+    }
+    if UINT_MAX_C + 1u != 0u {
+        return 1
+    }
+
+    // 2: gcdU divides both operands, for every pair in a small range.
+    foreach a: uint in 1u, 41u {
+        foreach b: uint in 1u, 41u {
+            let g = gcdU(a, b)
+            if g == 0u || a % g != 0u || b % g != 0u {
+                return 2
+            }
+        }
+    }
+
+    // 3: gcdU is MAXIMAL — cross-checked against a brute-force scan of
+    // every candidate divisor up to min(a, b).
+    foreach a: uint in 1u, 21u {
+        foreach b: uint in 1u, 21u {
+            let g = gcdU(a, b)
+            let m = if a < b => a else b
+            let brute: uint = 1u
+            foreach d: uint in 1u, m + 1u {
+                if a % d == 0u && b % d == 0u {
+                    brute = d
+                }
+            }
+            if brute != g {
+                return 3
+            }
+        }
+    }
+
+    // 4: safeLcm's result is divisible by both operands, and satisfies the
+    // defining identity lcm(a,b) * gcd(a,b) == a * b.
+    foreach a: uint in 1u, 41u {
+        foreach b: uint in 1u, 41u {
+            let (value, ok) = safeLcm(a, b)
+            if !ok {
+                return 4
+            }
+            let g = gcdU(a, b)
+            if value % a != 0u || value % b != 0u {
+                return 4
+            }
+            if value * g != a * b {
+                return 4
+            }
+        }
+    }
+
+    // 5: commutativity — safeLcm(a, b) == safeLcm(b, a).
+    foreach a: uint in 1u, 41u {
+        foreach b: uint in 1u, 41u {
+            let (v1, ok1) = safeLcm(a, b)
+            let (v2, ok2) = safeLcm(b, a)
+            if v1 != v2 || ok1 != ok2 {
+                return 5
+            }
+        }
+    }
+
+    // 6: idempotency — gcd(a, a) == a and lcm(a, a) == a.
+    foreach a: uint in 1u, 51u {
+        if gcdU(a, a) != a {
+            return 6
+        }
+        let (v, ok) = safeLcm(a, a)
+        if !ok || v != a {
+            return 6
+        }
+    }
+
+    // 7: associativity — lcm(lcm(a,b),c) == lcm(a,lcm(b,c)).
+    foreach a: uint in 1u, 13u {
+        foreach b: uint in 1u, 13u {
+            foreach c: uint in 1u, 13u {
+                let (ab, okAB) = safeLcm(a, b)
+                let (abc1, ok1) = safeLcm(ab, c)
+                let (bc, okBC) = safeLcm(b, c)
+                let (abc2, ok2) = safeLcm(a, bc)
+                if !okAB || !okBC || !ok1 || !ok2 {
+                    return 7
+                }
+                if abc1 != abc2 {
+                    return 7
+                }
+            }
+        }
+    }
+
+    // 8: the guard fires (true positive) for a pair whose exact product
+    // exceeds UINT_MAX_C — two consecutive integers near 5e9, so
+    // gcd == 1 and the product is ~2.5e19, past uint64's ~1.84e19 ceiling.
+    let bigA: uint = 5000000000u
+    let bigB: uint = 5000000001u
+    let (bigVal, bigOk) = safeLcm(bigA, bigB)
+    if bigOk || bigVal != 0u {
+        return 8
+    }
+    if !wouldOverflowMul(bigA, bigB) {
+        return 8
+    }
+
+    // 9: the guard stays quiet (true negative) for a pair that is large
+    // but whose LCM safely fits — and the algebraic identity still holds.
+    let safeA: uint = 1000000000000u
+    let safeB: uint = 7u
+    let (safeVal, safeOk) = safeLcm(safeA, safeB)
+    if !safeOk {
+        return 9
+    }
+    let gSafe = gcdU(safeA, safeB)
+    if safeVal % safeA != 0u || safeVal % safeB != 0u {
+        return 9
+    }
+    if safeVal != safeA * safeB / gSafe {
+        return 9
+    }
+    if wouldOverflowMul(safeA, safeB) {
+        return 9
+    }
+
+    // 10: int/uint mixing — lcmFromInts rejects negative operands, and
+    // agrees with safeLcm on the shared non-negative domain.
+    let (negVal, negOk) = lcmFromInts(-4, 6)
+    if negOk || negVal != 0u {
+        return 10
+    }
+    let (mixVal, mixOk) = lcmFromInts(12, 18)
+    let (refVal, refOk) = safeLcm(12u, 18u)
+    if mixVal != refVal || mixOk != refOk {
+        return 10
+    }
+
+    // 11: f64 and f32 estimates of the LCM agree with the exact uint
+    // result, within tolerances appropriate to each format's precision.
+    foreach a: uint in 1u, 61u {
+        foreach b: uint in 1u, 61u {
+            let g = gcdU(a, b)
+            let (value, ok) = safeLcm(a, b)
+            if !ok {
+                return 11
+            }
+            let f64est = lcmF64Estimate(a, b, g)
+            let f32est = lcmF32Estimate(a, b, g)
+            if floatGap(f64est, value as f64) > 0.0000001 {
+                return 11
+            }
+            if floatGap(f32est as f64, value as f64) > 1.0 {
+                return 11
+            }
+        }
+    }
+
+    // 12: array folds — gcdUSet/lcmUSet agree with manual pairwise folds,
+    // and the results satisfy the same divisibility invariants as above.
+    let const setA: uint[] = [4u, 6u, 10u, 14u]
+    let gAll = gcdUSet(setA)
+    let (lAll, lOk) = lcmUSet(setA)
+    if !lOk {
+        return 12
+    }
+    foreach i: uint in 0u, setA.length {
+        if setA[i] % gAll != 0u || lAll % setA[i] != 0u {
+            return 12
+        }
+    }
+    let manualG = gcdU(gcdU(gcdU(4u, 6u), 10u), 14u)
+    if manualG != gAll {
+        return 12
+    }
+    let (step1, ok1) = safeLcm(1u, 4u)
+    let (step2, ok2) = safeLcm(step1, 6u)
+    let (step3, ok3) = safeLcm(step2, 10u)
+    let (step4, ok4) = safeLcm(step3, 14u)
+    if !ok1 || !ok2 || !ok3 || !ok4 || step4 != lAll {
+        return 12
+    }
+
+    // 13: overflow propagates through the array fold — one bad pairwise
+    // step (the same 5e9/5e9+1 pair from check 8) poisons the whole fold.
+    let const setB: uint[] = [3u, 5000000000u, 5000000001u]
+    let (bAll, bOk) = lcmUSet(setB)
+    if bOk || bAll != 0u {
+        return 13
+    }
+
+    return 42
+}

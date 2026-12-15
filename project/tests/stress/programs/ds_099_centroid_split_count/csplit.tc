@@ -1,0 +1,175 @@
+// csplit.tc -- a tiny centroid-split tree over 2D points.
+//
+// buildTree() seeds two poles by walking farthest-point-from-centroid
+// twice (deterministic, no RNG), assigns every point to its nearer pole,
+// and recurses. A collapse guard (all points land on one pole, e.g. every
+// input point identical) falls back to an index-based half split so
+// recursion always shrinks the problem. Every node stores the exact
+// centroid + count of the points beneath it, which gives a real
+// mathematical invariant to check afterward: for any partition of a
+// point set into A and B,
+//     centroid(A u B) == (|A|*centroid(A) + |B|*centroid(B)) / (|A|+|B|)
+// so a correct tree must satisfy that identity at every internal node,
+// and counts must sum exactly from leaves to root.
+
+from std.math import sqrt
+
+type Point = class {
+    let x: f64
+    let y: f64
+    mut fn init(x: f64, y: f64) {
+        this.x = x
+        this.y = y
+    }
+    mut fn distTo(other: Point) -> f64 {
+        let dx = this.x - other.x
+        let dy = this.y - other.y
+        return sqrt(dx * dx + dy * dy)
+    }
+}
+
+type Located = interface {
+    mut fn *centroid() -> Point
+    mut fn size() -> uint
+}
+
+type Node = class Located {
+    let centroidPt: Point
+    let count: uint
+    let left: Node?
+    let right: Node?
+
+    mut fn init(*centroidPt: Point, count: uint, *left: Node?, *right: Node?) {
+        this.centroidPt = centroidPt
+        this.count = count
+        this.left = left
+        this.right = right
+    }
+
+    fn *centroid() -> Point = this.centroidPt
+    fn size() -> uint = this.count
+    fn isLeaf() -> bool = this.left is null && this.right is null
+}
+
+fn computeCentroid(points: Point[]) -> Point {
+    let n = points.length
+    let sx = 0.0
+    let sy = 0.0
+    foreach p in points {
+        sx = sx + p.x
+        sy = sy + p.y
+    }
+    let cnt = n as f64
+    return new Point(sx / cnt, sy / cnt)
+}
+
+fn farthestFrom(*points: Point[], from: Point) -> Point {
+    let best = points[0u]
+    let bestDist = best.distTo(from)
+    foreach p in points {
+        let d = p.distTo(from)
+        if d > bestDist {
+            bestDist = d
+            best = p
+        }
+    }
+    return best
+}
+
+// One Lloyd-style assignment step around two poles. Both output buffers
+// are preallocated at full capacity (`new Point[](n)`), filled only up
+// to their own running counter, then trimmed with slice -- unfilled tail
+// slots are never read.
+fn splitAroundPoles(*points: Point[], poleA: Point, poleB: Point) -> (Point[], Point[]) {
+    let n = points.length
+    let leftBuf: Point[] = new Point[](n, new Point(0.0, 0.0))
+    let rightBuf: Point[] = new Point[](n, new Point(0.0, 0.0))
+    let leftCount = 0u
+    let rightCount = 0u
+    foreach p in points {
+        let da = p.distTo(poleA)
+        let db = p.distTo(poleB)
+        if da <= db {
+            leftBuf[leftCount] = p
+            leftCount = leftCount + 1u
+        } else {
+            rightBuf[rightCount] = p
+            rightCount = rightCount + 1u
+        }
+    }
+    return (leftBuf.slice(0u, leftCount), rightBuf.slice(0u, rightCount))
+}
+
+fn buildTree(points: Point[], leafCap: uint) -> Node? {
+    let n = points.length
+    if n == 0u { return null }
+    let c = computeCentroid(points)
+    if n <= leafCap { return new Node(c, n, null, null) }
+
+    let poleA = farthestFrom(points, c)
+    let poleB = farthestFrom(points, poleA)
+    let (leftPts, rightPts) = splitAroundPoles(points, poleA, poleB)
+
+    if leftPts.length == 0u || rightPts.length == 0u {
+        // Collapse: every point landed on one pole (poleA == poleB).
+        // Fall back to an index half split so recursion still shrinks.
+        let mid = n / 2u
+        let a = points.slice(0u, mid)
+        let b = points.slice(mid, n)
+        return new Node(c, n, buildTree(a, leafCap), buildTree(b, leafCap))
+    }
+    return new Node(c, n, buildTree(leftPts, leafCap), buildTree(rightPts, leafCap))
+}
+
+fn totalCount(node: Node?) -> uint {
+    if node is null { return 0u }
+    return node!.count
+}
+
+// Every leaf respects the cap; every internal count equals the sum of
+// its children's counts, all the way down.
+fn verifyCounts(node: Node?, leafCap: uint) -> bool {
+    if node is null { return true }
+    let n = node!
+    if n.isLeaf() { return n.count > 0u && n.count <= leafCap }
+    let l = n.left
+    let r = n.right
+    if l is null || r is null { return false }
+    if n.count != l!.count + r!.count { return false }
+    if !verifyCounts(n.left, leafCap) { return false }
+    return verifyCounts(n.right, leafCap)
+}
+
+// The centroid-decomposition identity, checked at every internal node.
+fn verifyCentroidDecomposition(node: Node?, eps: f64) -> bool {
+    if node is null { return true }
+    let n = node!
+    if n.isLeaf() { return true }
+    let l = n.left!
+    let r = n.right!
+    let lc = l.count as f64
+    let rc = r.count as f64
+    let total = lc + rc
+    let wx = (l.centroidPt.x * lc + r.centroidPt.x * rc) / total
+    let wy = (l.centroidPt.y * lc + r.centroidPt.y * rc) / total
+    let expected = new Point(wx, wy)
+    let err = expected.distTo(n.centroidPt)
+    if err > eps { return false }
+    if !verifyCentroidDecomposition(n.left, eps) { return false }
+    return verifyCentroidDecomposition(n.right, eps)
+}
+
+// Descends toward whichever leaf's centroid is nearer `target`; null
+// only for an empty tree.
+fn nearestLeafCentroid(*node: Node?, target: Point) -> Point? {
+    if node is null { return null }
+    let n = node!
+    if n.isLeaf() { return n.centroidPt }
+    let lBest = nearestLeafCentroid(n.left, target)
+    let rBest = nearestLeafCentroid(n.right, target)
+    if lBest is null { return rBest }
+    if rBest is null { return lBest }
+    let ld = lBest!.distTo(target)
+    let rd = rBest!.distTo(target)
+    return if ld <= rd => lBest else rBest
+}

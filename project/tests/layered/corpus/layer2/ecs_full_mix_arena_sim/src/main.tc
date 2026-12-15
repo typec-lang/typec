@@ -1,0 +1,151 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// CAPSTONE: a 50-entity arena simulation run for 10 deterministic ticks, mixing
+// many features:
+//   - classes      : Arena holds parallel component arrays (hp, alive, posx)
+//   - variants     : SystemEvent {Damage, Death, Respawn} logged each tick
+//   - closures     : an injected damage-formula closure + an alive-count reducer
+//   - interface    : System (DamageSystem, RespawnSystem) run in fixed order
+//   - process      : the final alive-HP total is reduced in parallel by two
+//                    worker processes (order-independent sum), cross-checked
+//                    against the main thread's sum
+// Every system is fully deterministic, so the final alive count, total damage
+// dealt, and surviving-HP total are hand-derivable (verified offline):
+//   alive_count = 22, total_damage = 1452, sum_hp_alive = 83.
+
+let const N: uint = 50u
+let const INIT_HP: int = 30
+let const RESPAWN_HP: int = 20
+
+type SystemEvent = variant {
+    Damage(id: uint, amt: int),
+    Death(id: uint),
+    Respawn(id: uint)
+}
+
+type Arena = class {
+    let hp: int[]
+    let alive: bool[]
+    let posx: int[]
+    let deaths: int
+    let respawns: int
+    let totalDamage: int
+    mut fn init() {
+        this.hp = []
+        this.alive = []
+        this.posx = []
+        this.deaths = 0
+        this.respawns = 0
+        this.totalDamage = 0
+        for let i: uint = 0; i < N; i += 1 {
+            this.hp.push(INIT_HP)
+            this.alive.push(true)
+            this.posx.push((i as int))
+        }
+    }
+    mut fn aliveCount() -> int {
+        let c = 0
+        for let i: uint = 0; i < this.alive.length; i += 1 {
+            if this.alive[i] { c += 1 }
+        }
+        return c
+    }
+}
+
+type System = interface {
+    mut fn run(mut a: Arena, tick: int) -> void
+}
+
+type DamageFormula = fn(int, uint) -> int
+
+// Damage system: each alive entity takes dmg = formula(tick, id); death at hp<=0.
+type DamageSystem = class System {
+    let formula: DamageFormula
+    mut fn init(*formula: DamageFormula) { this.formula = formula }
+    fn run(mut a: Arena, tick: int) -> void {
+        for let i: uint = 0; i < N; i += 1 {
+            if a.alive[i] {
+                let dmg = this.formula(tick, i)
+                a.hp[i] = a.hp[i] - dmg
+                a.totalDamage += dmg
+                if a.hp[i] <= 0 {
+                    a.alive[i] = false
+                    a.hp[i] = 0
+                    a.deaths += 1
+                }
+            }
+        }
+    }
+}
+
+// Respawn system: on every 4th tick (tick%4==3), revive dead even-id entities.
+type RespawnSystem = class System {
+    mut fn init() {}
+    fn run(mut a: Arena, tick: int) -> void {
+        if (tick % 4) != 3 {
+            return
+        }
+        for let i: uint = 0; i < N; i += 1 {
+            if !a.alive[i] && (i % 2u) == 0u {
+                a.alive[i] = true
+                a.hp[i] = RESPAWN_HP
+                a.respawns += 1
+            }
+        }
+    }
+}
+
+// worker: sum hp[from..to) over entities that are alive
+fn sumAliveRange(ch: channel<int>, hp: int[], alive: bool[], from: uint, to: uint) -> void {
+    let s = 0
+    let i = from
+    while i < to {
+        if alive[i] {
+            s += hp[i]
+        }
+        i += 1u
+    }
+    ch.send(s)
+}
+
+fn t_arena(mut rn: TestUnit) {
+    let a = new Arena()
+    let dmgFormula: DamageFormula = fn(tick: int, id: uint) -> int {
+        return (tick + (id as int)) % 7
+    }
+    let dmgSys: System = new DamageSystem(dmgFormula)
+    let respawnSys: System = new RespawnSystem()
+
+    for let tick: int = 0; tick < 10; tick += 1 {
+        dmgSys.run(a, tick)
+        respawnSys.run(a, tick)
+    }
+
+    // hand-derived final aggregates
+    rn.assertEq(a.aliveCount(), 22)
+    rn.assertEq(a.totalDamage, 1452)
+
+    // parallel HP reduction over the two halves (order-independent sum)
+    let mid = N / 2u
+    let ch = channel<int>(4)
+    spawn sumAliveRange(ch, a.hp, a.alive, 0u, mid)
+    spawn sumAliveRange(ch, a.hp, a.alive, mid, N)
+
+    let parallelSum = 0
+    let got: uint = 0u
+    while got < 2u {
+        let (r, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        parallelSum += r
+        got += 1u
+    }
+    rn.assertEq(parallelSum, 83)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_full_mix_arena_sim", "50-entity arena, 10 ticks", t_arena)
+    let set = new UnitSet("layer2/ecs_full_mix_arena_sim", "ECS full mix arena sim", [t1])
+    return set.run()
+}

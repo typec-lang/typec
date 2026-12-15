@@ -1,0 +1,151 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status (buffered producer
+// handshake + explicit-status drain), select-statement with a default arm
+// as an empty-channel probe. Three priority producers (High/Med/Low) fully
+// buffer their output and are fully awaited before draining starts, so the
+// drain is a pure function of committed data. select cannot express strict
+// priority (it arbitrates arbitrarily among ready cases), so the drain
+// itself uses an explicit highest-nonempty-first probe -- deterministic
+// precisely because production has already finished by the time it runs.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from priolib import Task, foldCost, producer, PRIO_LOW, PRIO_MEDIUM, PRIO_HIGH, PRIO_NONE
+
+fn main() -> int {
+    let const highCount: uint = 5u
+    let const medCount: uint = 8u
+    let const lowCount: uint = 6u
+    let const total: uint = highCount + medCount + lowCount
+
+    let const highBase: uint = 0u
+    let const medBase: uint = highCount
+    let const lowBase: uint = highCount + medCount
+
+    // Sequential ground truth per level, plus a split/merge invariant
+    // (summing three adjacent ranges == summing their union).
+    let const expectedHigh: uint = foldCost(highBase, highCount)
+    let const expectedMed: uint = foldCost(medBase, medCount)
+    let const expectedLow: uint = foldCost(lowBase, lowCount)
+    let const expectedTotal: uint = foldCost(0u, total)
+    if expectedHigh + expectedMed + expectedLow != expectedTotal {
+        return 1
+    }
+
+    let chHigh: channel<Task> = channel<Task>(highCount)
+    let chMed: channel<Task> = channel<Task>(medCount)
+    let chLow: channel<Task> = channel<Task>(lowCount)
+    let ctrlHigh: channel<bool> = channel<bool>(1u)
+    let ctrlMed: channel<bool> = channel<bool>(1u)
+    let ctrlLow: channel<bool> = channel<bool>(1u)
+
+    let pHigh = spawn producer(PRIO_HIGH, highBase, highCount, chHigh.getSender(), ctrlHigh.getReceiver())
+    let pMed = spawn producer(PRIO_MEDIUM, medBase, medCount, chMed.getSender(), ctrlMed.getReceiver())
+    let pLow = spawn producer(PRIO_LOW, lowBase, lowCount, chLow.getSender(), ctrlLow.getReceiver())
+
+    // Every producer is still parked on ctrl.recv(), so all three task
+    // channels are provably empty: a select-statement default-poll must
+    // always fall through to default here, no matter how it is scheduled.
+    let const pollRounds: uint = 4u
+    let prePollHits: uint = 0u
+    foreach round: uint in 0u, pollRounds {
+        select {
+            h << chHigh { return 2 }
+            m << chMed { return 3 }
+            l << chLow { return 4 }
+            _ { prePollHits = prePollHits + 1u }
+        }
+    }
+    if prePollHits != pollRounds {
+        return 5
+    }
+
+    // Explicit send-with-status: release every producer's start gate.
+    let gH: ChannelStatus = ctrlHigh.send(true)
+    let gM: ChannelStatus = ctrlMed.send(true)
+    let gL: ChannelStatus = ctrlLow.send(true)
+    if gH != ChannelStatus.Ok || gM != ChannelStatus.Ok || gL != ChannelStatus.Ok {
+        return 6
+    }
+
+    // Await every producer -- the real sync point. All output is now
+    // committed and buffered, so the drain below races nothing.
+    let (rH, stH) = pHigh.await()
+    let (rM, stM) = pMed.await()
+    let (rL, stL) = pLow.await()
+    if stH != ProcessStatus.Ok || stM != ProcessStatus.Ok || stL != ProcessStatus.Ok {
+        return 7
+    }
+    if rH.sent != highCount || rM.sent != medCount || rL.sent != lowCount {
+        return 8
+    }
+    if rH.sendFailures != 0u || rM.sendFailures != 0u || rL.sendFailures != 0u {
+        return 9
+    }
+    if !rH.gotGo || !rM.gotGo || !rL.gotGo {
+        return 10
+    }
+    if rH.totalCost != expectedHigh || rM.totalCost != expectedMed || rL.totalCost != expectedLow {
+        return 11
+    }
+
+    // Strict priority drain: High fully first, then Medium, then Low.
+    // Each recv is checked explicitly against ChannelStatus.Ok.
+    let processed: uint = 0u
+    let drainedCost: uint = 0u
+    let lastPriority: byte = PRIO_NONE
+    let monotoneOk: bool = true
+    let remainingHigh: uint = highCount
+    let remainingMed: uint = medCount
+    let remainingLow: uint = lowCount
+
+    while processed < total {
+        let t: Task = {id: 0u, priority: PRIO_NONE, cost: 0u}
+        let gotOne: bool = false
+        if remainingHigh > 0u {
+            let (v, st) = chHigh.recv()
+            if st != ChannelStatus.Ok { return 12 }
+            t = v
+            remainingHigh = remainingHigh - 1u
+            gotOne = true
+        } else if remainingMed > 0u {
+            let (v, st) = chMed.recv()
+            if st != ChannelStatus.Ok { return 13 }
+            t = v
+            remainingMed = remainingMed - 1u
+            gotOne = true
+        } else if remainingLow > 0u {
+            let (v, st) = chLow.recv()
+            if st != ChannelStatus.Ok { return 14 }
+            t = v
+            remainingLow = remainingLow - 1u
+            gotOne = true
+        }
+        if !gotOne {
+            return 15
+        }
+
+        // Priority must never increase from one pulled task to the next.
+        if t.priority > lastPriority {
+            monotoneOk = false
+        }
+        lastPriority = t.priority
+        drainedCost = drainedCost + t.cost
+        processed = processed + 1u
+    }
+
+    if !monotoneOk {
+        return 16
+    }
+    if drainedCost != expectedTotal {
+        return 17
+    }
+
+    // Explicit recv-with-status: after close, a drained closed channel
+    // must report Closed rather than Ok/Empty.
+    chHigh.close()
+    let (drainVal, drainStatus) = chHigh.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 18
+    }
+
+    return 42
+}

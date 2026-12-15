@@ -1,0 +1,164 @@
+// Reusable three-stage order-processing pipeline: source (generate raw
+// orders) -> transform (apply tiered discount, forwarding downstream while
+// also fanning in a periodic checkpoint control stream via select) ->
+// aggregate (fold into revenue/min/max/tier-count stats).
+from std.concurrent.primitives import ChannelStatus
+
+// A freshly generated order, before any pricing rule has been applied.
+type RawOrder = struct {
+    id: uint,
+    qty: uint,
+    unitPrice: uint
+}
+
+// An order after the transform stage has priced it.
+type LineItem = struct {
+    id: uint,
+    qty: uint,
+    unitPrice: uint,
+    lineTotal: uint,
+    tier: uint
+}
+
+// Folded batch statistics — the shape both the sequential ground truth and
+// the aggregate stage produce, so they can be compared field by field.
+type BatchReport = struct {
+    count: uint,
+    revenue: uint,
+    maxLine: uint,
+    minLine: uint,
+    tierCounts: uint[]
+}
+
+// What the aggregate stage hands back through await(): its BatchReport
+// fields plus whether every recv along the way reported ChannelStatus.Ok.
+type AggregateResult = struct {
+    count: uint,
+    revenue: uint,
+    maxLine: uint,
+    minLine: uint,
+    tierCounts: uint[],
+    okAll: bool
+}
+
+// What the transform stage hands back through await(): how many data items
+// and checkpoint markers it consumed, the value of the last checkpoint
+// marker it saw, and how many downstream sends failed.
+type TransformResult = struct {
+    received: uint,
+    checkpointsSeen: uint,
+    lastMark: uint,
+    sendFailures: uint
+}
+
+// Deterministic per-index order generator (small, bounded ranges so pricing
+// stays well clear of overflow).
+fn genOrder(i: uint) -> RawOrder {
+    let qty: uint = (i * 3u + 2u) % 12u + 1u
+    let unitPrice: uint = (i * 7u + 5u) % 50u + 10u
+    return {id: i, qty: qty, unitPrice: unitPrice}
+}
+
+// Tiered discount rule: bigger orders get a bigger percentage off.
+fn discountTier(qty: uint) -> uint = if qty >= 10u => 2u else if qty >= 5u => 1u else 0u
+
+fn discountPct(tier: uint) -> uint = if tier == 2u => 20u else if tier == 1u => 10u else 0u
+
+fn computeLineTotal(qty: uint, unitPrice: uint, tier: uint) -> uint {
+    return qty * unitPrice * (100u - discountPct(tier)) / 100u
+}
+
+// Sequential ground truth: fold `count` generated-and-priced orders into a
+// BatchReport directly, with no concurrency involved at all. Used from main
+// as the oracle the pipeline's own aggregate result must match.
+fn computeGroundTruth(count: uint) -> BatchReport {
+    let revenue: uint = 0u
+    let maxLine: uint = 0u
+    let minLine: uint = 1000000000u
+    let tierCounts: uint[] = [0u, 0u, 0u]
+    foreach i: uint in 0u, count {
+        let o = genOrder(i)
+        let tier = discountTier(o.qty)
+        let lt = computeLineTotal(o.qty, o.unitPrice, tier)
+        revenue = revenue + lt
+        if lt > maxLine { maxLine = lt }
+        if lt < minLine { minLine = lt }
+        tierCounts[tier] = tierCounts[tier] + 1u
+    }
+    return {count: count, revenue: revenue, maxLine: maxLine, minLine: minLine, tierCounts: tierCounts}
+}
+
+// Stage 1: source process. Generates `count` raw orders and streams them
+// over `dataOut`. Every `checkpointEvery` orders it also drops a checkpoint
+// marker (the running count) on `ctrlOut`, a second, independent stream the
+// transform stage fans in via select. Both channels are sized by the caller
+// to hold every message the source will ever send, so the source never
+// blocks on the pace of the transform stage.
+fn sourceStage(count: uint, checkpointEvery: uint, dataOut: sender<RawOrder>, ctrlOut: sender<uint>) -> bool {
+    let allOk = true
+    foreach i: uint in 0u, count {
+        let o = genOrder(i)
+        let st = dataOut.send(o)
+        if st != ChannelStatus.Ok { allOk = false }
+        if (i + 1u) % checkpointEvery == 0u {
+            let cst = ctrlOut.send(i + 1u)
+            if cst != ChannelStatus.Ok { allOk = false }
+        }
+    }
+    return allOk
+}
+
+// Stage 2: transform process. Fans in two independent streams from the
+// source via select — priced data items and checkpoint markers — until it
+// has consumed exactly `count` of the former and `checkpointCount` of the
+// latter. Each channel preserves its own FIFO order regardless of which arm
+// select happens to service first, so the set of data items forwarded
+// downstream and the final checkpoint marker observed are both independent
+// of scheduling: only the interleaving of *when* each is processed can
+// vary, never *what* is processed.
+fn transformStage(dataIn: receiver<RawOrder>, ctrlIn: receiver<uint>, count: uint, checkpointCount: uint, out: sender<LineItem>) -> TransformResult {
+    let received: uint = 0u
+    let checkpointsSeen: uint = 0u
+    let lastMark: uint = 0u
+    let sendFailures: uint = 0u
+    while received < count || checkpointsSeen < checkpointCount {
+        select {
+            order << dataIn {
+                let tier = discountTier(order.qty)
+                let lt = computeLineTotal(order.qty, order.unitPrice, tier)
+                let st = out.send({id: order.id, qty: order.qty, unitPrice: order.unitPrice, lineTotal: lt, tier: tier})
+                if st != ChannelStatus.Ok { sendFailures = sendFailures + 1u }
+                received = received + 1u
+            }
+            mark << ctrlIn {
+                checkpointsSeen = checkpointsSeen + 1u
+                lastMark = mark
+            }
+        }
+    }
+    return {received: received, checkpointsSeen: checkpointsSeen, lastMark: lastMark, sendFailures: sendFailures}
+}
+
+// Stage 3: aggregate process. Drains exactly `count` already-priced line
+// items and folds them into revenue/min/max/tier-count statistics — a
+// commutative, associative fold over the stream, so it is independent of
+// the arrival order the earlier select-driven stage produced.
+fn aggregateStage(itemsIn: receiver<LineItem>, count: uint) -> AggregateResult {
+    let revenue: uint = 0u
+    let maxLine: uint = 0u
+    let minLine: uint = 1000000000u
+    let tierCounts: uint[] = [0u, 0u, 0u]
+    let okAll = true
+    let i: uint = 0u
+    while i < count {
+        let (item, st) = itemsIn.recv()
+        if st != ChannelStatus.Ok { okAll = false }
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        revenue = revenue + item.lineTotal
+        if item.lineTotal > maxLine { maxLine = item.lineTotal }
+        if item.lineTotal < minLine { minLine = item.lineTotal }
+        tierCounts[item.tier] = tierCounts[item.tier] + 1u
+        i = i + 1u
+    }
+    return {count: count, revenue: revenue, maxLine: maxLine, minLine: minLine, tierCounts: tierCounts, okAll: okAll}
+}

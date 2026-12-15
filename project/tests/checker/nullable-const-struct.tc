@@ -1,0 +1,331 @@
+// Inline: a non-`mut` struct parameter is immutable all the way down, and a nullable struct
+// (`P?`) is no exception. What is read out of it — `p`, `p!`, `p.inner`, `p.items[i]`,
+// either side of `??` — can only be bound with `let const` (TCE195), and a write through
+// `p!` is TCE191. A scalar read out of it is a copy and stays free.
+type In = struct { x: int }
+type P = struct { x: int, inner: In, items: In[], nums: int[] }
+type Pair = struct { a: P?, b: P }
+
+fn mk() -> P = { x: 1, inner: { x: 2 }, items: [{ x: 3 }], nums: [4] }
+
+// --- direct writes through `!` ----------------------------------------------
+fn writeDenull(p: P?) -> void {
+    /// @Error(TCE30002)
+    p!.x = 7
+    /// @Error(TCE30002)
+    p!.inner.x = 7
+    /// @Error(TCE30002)
+    p!.nums[0] = 7
+    /// @Error(TCE30002)
+    p!.items[0].x = 7
+    /// @Error(TCE30002)
+    p!.x += 1
+}
+
+fn writeNarrowed(p: P?) -> void {
+    if p != null {
+        /// @Error(TCE30002)
+        p.x = 7
+    }
+}
+
+// --- binding to a mutable `let` ---------------------------------------------
+fn bindWhole(p: P?) -> void {
+    let q = p
+}
+
+fn bindDenull(p: P?) -> void {
+    let n = p!
+}
+
+fn bindField(p: P?) -> void {
+    let s = p!.inner
+}
+
+fn bindPlainField(p: P) -> void {
+    let s = p.inner
+}
+
+fn bindElement(p: P) -> void {
+    let a = p.items[0]
+}
+
+fn bindOptionalChain(p: P?) -> void {
+    let s = p?.inner
+}
+
+fn bindCoalesceLeft(p: P?) -> void {
+    let d = mk()
+    let n = p ?? d
+}
+
+fn bindCoalesceRight(o: P?, p: P) -> void {
+    let n = o ?? p
+}
+
+fn bindNested(pr: Pair) -> void {
+    let n = pr.a!
+}
+
+fn bindChain(p: P?) -> void {
+    let const n = p!
+    let m = n
+    /// @Error(TCE30002)
+    n.x = 1
+}
+
+fn bindNarrowed(p: P?) -> void {
+    if p != null {
+        let q = p
+    }
+}
+
+// --- inside control flow, lambdas, generics and classes ----------------------
+fn inLoop(p: P?) -> void {
+    let i = 0
+    while i < 3 {
+        let n = p!
+        i = i + 1
+    }
+    for let j = 0; j < 2; j = j + 1 {
+        /// @Error(TCE30002)
+        p!.x = j
+    }
+}
+
+fn inMatch(p: P?, k: int) -> void {
+    match k {
+        1 {
+            let n = p!
+        }
+        _ {
+            /// @Error(TCE30002)
+            p!.inner.x = 0
+        }
+    }
+}
+
+fn inLambda(p: P?) -> void {
+    let f = fn(q: P?) -> void {
+        let n = q!
+    }
+    let g = fn(q: P?) -> void {
+        /// @Error(TCE30002)
+        q!.x = 1
+    }
+}
+
+fn inGeneric<T>(p: P?, t: T) -> void {
+    let n = p!
+}
+
+type Holder<T> = class {
+    let v: T
+    mut fn init(*v: T) { this.v = v }
+    mut fn take(p: P?) -> void {
+        let n = p!
+        /// @Error(TCE30002)
+        p!.x = 3
+    }
+}
+
+type Keeper = class {
+    let x: int
+    mut fn init(p: P?) {
+        let n = p!
+        this.x = 0
+    }
+}
+
+// --- @NoError guards: the same shapes, written the allowed way ---------------
+/// @NoError
+fn okConst(p: P?) -> int {
+    let const n = p!
+    let const s = p!.inner
+    let const a = p!.items[0]
+    let const w = p
+    return n.x + s.x + a.x
+}
+
+/// @NoError
+fn okRead(p: P?) -> int = p!.x + p!.inner.x + p!.items[0].x
+
+/// @NoError
+fn okScalarCopy(p: P?) -> int {
+    let v = p!.x
+    v = 5
+    let w = p!.inner.x
+    w += 1
+    return v + w
+}
+
+/// @NoError
+fn okMut(mut p: P?) -> void {
+    let n = p!
+    n.x = 7
+    p!.inner.x = 7
+    p!.nums[0] = 7
+    let q = p
+}
+
+/// @NoError
+fn okMutPlain(mut p: P) -> void {
+    let s = p.inner
+    s.x = 1
+    let a = p.items[0]
+    a.x = 1
+}
+
+/// @NoError
+fn okLocal() -> int {
+    let p: P? = mk()
+    let n = p!
+    n.x = 7
+    let s = n.inner
+    s.x = 1
+    return n.x
+}
+
+/// @NoError
+fn okCoalesceMutable(p: P?) -> int {
+    let d = mk()
+    let const n = p ?? d
+    return n.x
+}
+
+/// @NoError
+fn okLambda(p: P?) -> void {
+    let f = fn(mut q: P?) -> void {
+        let n = q!
+        n.x = 1
+    }
+    let g = fn(q: P?) -> int {
+        let const n = q!
+        return n.x
+    }
+}
+
+// --- destructuring, casts and branch expressions -----------------------------
+fn destructStruct(p: P?) -> void {
+    let {inner} = p!
+}
+
+fn destructRest(p: P) -> void {
+    let {x, ...rest} = p
+}
+
+fn destructArray(p: P) -> void {
+    let [first] = p.items
+}
+
+fn viaCast(p: P?) -> void {
+    let q = p! as P
+}
+
+fn viaIf(p: P?, c: bool) -> void {
+    let q = if c => p!.inner else p!.inner
+}
+
+fn viaMatch(p: P?, k: int) -> void {
+    let q = match k { 0 => p!, _ => p! }
+}
+
+/// @NoError
+fn okDestructScalars(p: P?) -> int {
+    let {x} = p!
+    let {x: ix} = p!.inner
+    let const {inner} = p!
+    return x + ix + inner.x
+}
+
+/// @NoError
+fn okBranchScalar(p: P?, c: bool) -> int {
+    let v = if c => p!.x else 0
+    let w = match v { 0 => p!.inner.x, _ => 1 }
+    return v + w
+}
+
+// --- no declared return type: the return-type inference walk sees the same rule ---
+fn inferredDirect(p: P?) {
+    /// @Error(TCE30002)
+    p!.x = 7
+}
+
+fn inferredValue(p: P?) = do {
+    /// @Error(TCE30002)
+    p!.inner.x = 1
+    return p!.x
+}
+
+type Inferred = class {
+    mut fn init() { }
+    mut fn m(p: P?) {
+        /// @Error(TCE30002)
+        p!.x = 1
+    }
+}
+
+// --- a `let const` nullable struct local -------------------------------------
+fn constLocal() -> void {
+    let const q: P? = mk()
+    /// @Error(TCE30002)
+    q!.x = 1
+    /// @Error(TCE30002)
+    q!.inner.x = 1
+    /// @Error(TCE30002)
+    q!.nums[0] = 1
+    /// @Error(TCE30002)
+    q!.x += 1
+    let r = q!
+}
+
+// --- same-shape guards for the positions above --------------------------------
+/// @NoError
+fn okLoopMatch(mut p: P?, k: int) -> int {
+    let i = 0
+    while i < 2 {
+        let n = p!
+        n.x = i
+        p!.items[0].x = i
+        p!.x += 1
+        i = i + 1
+    }
+    match k {
+        1 {
+            let const n = p!
+            return n.x
+        }
+        _ {
+            p!.inner.x = 0
+        }
+    }
+    return 0
+}
+
+/// @NoError
+fn okGeneric<T>(mut p: P?, t: T) -> void {
+    let n = p!
+    n.x = 1
+}
+
+/// @NoError
+fn okInferred(mut p: P?, n: int) {
+    p!.x = n
+}
+
+type OkHolder<T> = class {
+    let v: T
+    mut fn init(*v: T, mut p: P?) {
+        this.v = v
+        let n = p!
+        n.x = 1
+    }
+    /// @NoError
+    fn put(mut p: P?) -> void {
+        p!.x = 3
+        let n = p!
+        n.inner.x = 4
+    }
+}
+
+fn main() -> int { return 0 }

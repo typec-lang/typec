@@ -1,0 +1,142 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+from model import Task, TaskKind, Query, taskValue, kindWeight
+from store import Store
+from scheduler import TaskHeap, Scheduler
+from parser import parseBatch, parseTask
+from ui import View, KindCountView, TotalCostView
+
+// mix3_full_app_taskboard_dense_frame — REPRO of a frame-pressure VM crash.
+//
+// This is the SAME six-module taskboard app as the GREEN
+// tests/layer3/mix3_full_app_taskboard, but with ALL assertions packed into a
+// SINGLE monolithic driver function `t_full`. That single dense frame crashes
+// the VM:
+//
+//   typev: uncaught exception (reg N = 0x70000...xx)
+//   typev: process crashed (exit_status=1)
+//
+// The compile is CLEAN; the crash is at run time, BEFORE/while the first unit
+// runs. Deterministic 3/3.
+//
+// BISECTION (each axis isolated, all in a unique temp module dir):
+//   * Each PIECE in isolation is GREEN: parse alone; heap+scheduler+processes
+//     alone; the order-comparison loop + total alone; the full set of store
+//     queries (Found/NotFound + LRU hitCount) alone; the 4 views alone.
+//   * Splitting the monolith into 4 lean t_* drivers (one UnitSet, one module)
+//     STILL crashes once the module also contains the `ui` module's two
+//     View-implementing classes + a full 7-assert t_views AND a full 5-assert
+//     t_parse — i.e. the trigger is WHOLE-MODULE register/codegen pressure, not
+//     a single fat frame. The very same `t_query` body that crashes with the
+//     full sibling drivers present is GREEN when it is the only driver and the
+//     `ui` import/classes are removed.
+//   * A SECOND, distinct manifestation: factoring board setup into a helper
+//     `fn runBoard(mut store: Store<uint>) -> Scheduler` that returns a Scheduler
+//     ALIASING the caller's `store`, then calling `store.query(...)` (variant
+//     downcasts) in the caller, ALSO crashes the query driver — even split out.
+//
+// So this is the documented "register-pressure under accumulated call-frame /
+// whole-module pressure corrupts a value / crashes" family (sibling of
+// db_versioned_records, fsm_two_machines_compose, ecs_world_serialize_roundtrip,
+// sim_generic_history_buffer, db_table_distinct, and the FORI/FORL window-slot
+// clobber). Crash register varies run-to-run (reg 1/2/5/6/15), every piece is
+// correct in isolation — strong evidence of a reg-alloc / live-value mis-save
+// rather than a logic bug.
+//
+// WORKAROUND (shipped GREEN test): split assertions across SEVERAL lean t_*
+// drivers, build heap/store/scheduler INLINE in each (no shared helper that
+// returns a store-aliasing class), and keep the parse driver lean (drop the
+// redundant per-field asserts). That keeps the module under the pressure
+// threshold while preserving every required assertion + full feature density.
+//
+// Features mixed (maximal): structs + variants + generics + classes + interfaces
+// + impls + processes + coroutine + closures + heap + Result-style error path +
+// cross-file linking + cross-file monomorphization.
+
+fn buildTasks() -> Task[] {
+    let specs: string[] = [
+        "1,5,4,0",
+        "2,2,3,1",
+        "3,8,5,2",
+        "4,1,10,0",
+        "5,9,2,1",
+        "6,3,6,2",
+        "7,7,1,0",
+        "8,4,8,1",
+        "9,6,7,2",
+        "10,10,9,0"
+    ]
+    return parseBatch(specs)
+}
+
+// MONOLITHIC driver — performs parse + scheduler-run + order loop + all queries
+// + views in ONE frame. This is what crashes.
+fn t_full(mut rn: TestUnit) {
+    let tasks = buildTasks()
+    rn.assertEq<uint>(tasks.length, 10u)
+
+    let t6 = parseTask("6,3,6,2")
+    rn.assertEq<uint>(t6.id, 6u)
+    rn.assertEq<uint>(t6.prio, 3u)
+    rn.assertEq<uint>(t6.cost, 6u)
+    rn.assertEq<uint>(t6.kind, 2u)
+    rn.assertEq<uint>(taskValue(t6), 18u)
+
+    let heap = new TaskHeap()
+    let i = 0u
+    while i < tasks.length {
+        heap.push(tasks[i])
+        i = i + 1u
+    }
+    rn.assertEq<uint>(heap.size(), 10u)
+
+    let store = new Store<uint>(4u)
+    let sch = new Scheduler(heap, store)
+    sch.run()
+
+    rn.assertEq<uint>(sch.orderLen(), 10u)
+    let expected: uint[] = [4u, 2u, 6u, 8u, 1u, 9u, 7u, 3u, 5u, 10u]
+    let k = 0u
+    while k < 10u {
+        rn.assertEq<uint>(sch.orderAt(k), expected[k])
+        k = k + 1u
+    }
+    rn.assertEq<uint>(sch.total, 104u)
+    rn.assertEq<uint>(store.size(), 10u)
+
+    let q6 = store.query(6u)
+    rn.assertEq(q6 is Query.Found, true)
+    let f6 = (q6 as? Query.Found)!
+    rn.assertEq<uint>(f6.value, 18u)
+    let q6b = store.query(6u)
+    rn.assertEq(q6b is Query.Found, true)
+    let q4 = store.query(4u)
+    let f4 = (q4 as? Query.Found)!
+    rn.assertEq<uint>(f4.value, 10u)
+    let qMiss = store.query(99u)
+    rn.assertEq(qMiss is Query.NotFound, true)
+    let nf = (qMiss as? Query.NotFound)!
+    rn.assertEq<uint>(nf.id, 99u)
+    rn.assertEq<uint>(store.hitCount(), 1u)
+
+    let isBuild = fn(t: const Task) -> bool { return t.kind == 0u }
+    let isTest = fn(t: const Task) -> bool { return t.kind == 1u }
+    let isDeploy = fn(t: const Task) -> bool { return t.kind == 2u }
+    let vBuild: View = new KindCountView("build", isBuild)
+    let vTest: View = new KindCountView("test", isTest)
+    let vDeploy: View = new KindCountView("deploy", isDeploy)
+    let vCost: View = new TotalCostView()
+    rn.assertEq<string>(vBuild.render(tasks), "build=4")
+    rn.assertEq<string>(vTest.render(tasks), "test=3")
+    rn.assertEq<string>(vDeploy.render(tasks), "deploy=3")
+    rn.assertEq<string>(vCost.render(tasks), "cost=55")
+    rn.assertEq<uint>(kindWeight(0u), 1u)
+    rn.assertEq<uint>(kindWeight(1u), 2u)
+    rn.assertEq<uint>(kindWeight(2u), 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("taskboard-full", "monolithic dense-frame repro", t_full)
+    let set = new UnitSet("layer3/mix3_full_app_taskboard_dense_frame", "dense-frame crash repro", [t1])
+    return set.run()
+}

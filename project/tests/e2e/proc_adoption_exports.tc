@@ -1,0 +1,53 @@
+//@exit 42
+// A three-generation chain around a message built by the grandchild. The
+// grandchild builds a class object in a message builder, sends it to the root
+// through a channel and dies; the message storage stays with the channel while
+// the grandchild's package queues on the child, whose remaining code is
+// straight-line, so the package is adopted on the child's own death path and
+// travels to the root inside the child's package. The loop after the receive
+// allocates on every pass, so under the GC-stress re-run collections run before
+// the final read — a message storage dropped with its sender leaves the object
+// unreadable. The sanitizer build is the second net: it poisons a freed package,
+// so a drain that touches one reports.
+
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+type Box = class {
+    let v: uint
+    mut fn init(v: uint) {
+        this.v = v
+    }
+}
+
+fn grand(ch: channel<Box>) -> uint {
+    let warm: uint = 0
+    foreach i: uint in 0, 1000, 1 {
+        warm = warm + i
+    }
+    with ch.send { return new Box(42u) }
+    return 1u + (warm & 0u)
+}
+
+fn child(*ch: channel<Box>) -> uint {
+    let g = spawn grand(ch)
+    let pad: uint = g.pid()
+    let (gv, gs) = g.await()
+    let tag = "c" + pad
+    if gs != ProcessStatus.Ok { throw "status not Ok" }
+    return gv + tag.length()
+}
+
+fn main() -> uint {
+    let ch: channel<Box> = channel<Box>(1u)
+    let c = spawn child(ch)
+    let cpad: uint = c.pid()
+    let (cv, cs) = c.await()
+    let (box, st) = ch.recv()
+    let sink: uint = 0
+    foreach i: uint in 0, 2000, 1 {
+        let t = "a" + i
+        sink = sink + t.length()
+    }
+    if cs != ProcessStatus.Ok { throw "status not Ok" }
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    return box.v + (sink & 0u) + (cv & 0u) + (cpad & 0u)
+}

@@ -1,0 +1,64 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Throughput stress: a producer pushes 1000 items into a bounded channel; an
+// intermediate stage forwards each (possibly transforming) to a second channel;
+// a sink counts and sums. The count must be exactly 1000 and the sum the closed
+// form -- both independent of scheduling because there's a single linear path.
+// Mix: processes/channels (the spine) + a forwarding stage + closed-form assert
+// + recursion (none) + structs (none).
+
+fn producer(out: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        out.send(i)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn forward(inp: channel<uint>, out: channel<uint>) -> void {
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(v)
+        }
+    }
+    out.close()
+}
+
+fn t_throughput_count_1000(mut rn: TestUnit) {
+    let a = channel<uint>(8)
+    let b = channel<uint>(8)
+    let n: uint = 1000u
+
+    spawn producer(a, n)
+    spawn forward(a, b)
+
+    let count: uint = 0u
+    let sum: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = b.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            count = count + 1u
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            sum = sum + v
+        }
+    }
+    rn.assertEq(count, 1000u)
+    // sum 1..1000 = 1000*1001/2 = 500500
+    rn.assertEq(sum, 500500u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("throughput-count-1000", "push 1000 items through a pipeline", t_throughput_count_1000)
+    let set = new UnitSet("layer2/pipe_throughput_count_1000", "pipe throughput count 1000", [t1])
+    return set.run()
+}

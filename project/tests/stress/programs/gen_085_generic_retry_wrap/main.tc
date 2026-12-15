@@ -1,0 +1,88 @@
+//@exit 42
+// gen_085_generic_retry_wrap
+// Features: generic functions (driveRetry<T,E>, scaledBackoff<T>), a
+// generic class (RetryBudget<T>), explicit AND inferred instantiation of
+// both the generic functions and the generic class, and a union
+// constraint (T: int | uint) on scaledBackoff.
+//
+// See mylib.tc for a note on overload dispatch, which the
+// scaledBackoff checks below deliberately exercise (harmlessly, by
+// construction) since a union constraint is a required feature here.
+
+from mylib import Outcome, RetryBudget, driveRetry, scaledBackoff
+
+// Deterministic flaky ops: outcome depends only on the attempt index, no
+// wall-clock and no randomness.
+fn intOpFixedFail(attempt: uint) -> Outcome<int, string> {
+    if attempt < 2u {
+        return Outcome.Err("transient failure #" + attempt)
+    }
+    return Outcome.Ok(100)
+}
+
+fn strOpFixedFail(attempt: uint) -> Outcome<string, uint> {
+    if attempt < 1u {
+        return Outcome.Err(404u)
+    }
+    return Outcome.Ok("payload-ready")
+}
+
+fn alwaysFail(attempt: uint) -> Outcome<int, string> {
+    return Outcome.Err("permanent failure #" + attempt)
+}
+
+fn main() -> int {
+    // Checks 1-4: explicit instantiation of both RetryBudget<int> and
+    // driveRetry<int, string>; op succeeds on the third attempt (index 2).
+    let budget1 = new RetryBudget<int>(5u, -1)
+    let outcome1 = driveRetry<int, string>(budget1, intOpFixedFail, "never attempted")
+    let ok1 = match outcome1 {
+        Outcome.Ok(v) => v == 100,
+        Outcome.Err(_) => false
+    }
+    if !ok1 { return 1 }
+    if budget1.spent() != 3u { return 2 }
+    if !budget1.landed { return 3 }
+    if budget1.value != 100 { return 4 }
+
+    // Checks 5-6: inferred instantiation -- RetryBudget<T> infers T=string
+    // from the fallback arg, driveRetry infers T/E from budget2 and
+    // strOpFixedFail's signature. Different payload/error types than above.
+    let budget2 = new RetryBudget(3u, "")
+    let outcome2 = driveRetry(budget2, strOpFixedFail, 0u)
+    let ok2 = match outcome2 {
+        Outcome.Ok(v) => v == "payload-ready",
+        Outcome.Err(_) => false
+    }
+    if !ok2 { return 5 }
+    if budget2.spent() != 2u { return 6 }
+
+    // Checks 7-9: budget exhaustion -- an always-failing op must make
+    // driveRetry give up after exactly `capacity` attempts, reporting Err.
+    let budget3 = new RetryBudget<int>(3u, -1)
+    let outcome3 = driveRetry<int, string>(budget3, alwaysFail, "never attempted")
+    let exhausted = match outcome3 {
+        Outcome.Ok(_) => false,
+        Outcome.Err(_) => true
+    }
+    if !exhausted { return 7 }
+    if budget3.spent() != 3u { return 8 }
+    if budget3.landed { return 9 }
+
+    // Checks 10-13: union-constrained scaledBackoff<T: int | uint>, both
+    // explicit and inferred, capped and uncapped, for both constraint
+    // members. Expected values follow delay = base * 2^attempt, capped.
+    let dUintExplicit: uint = scaledBackoff<uint>(2u, 4u, 40u)   // 2*16=32, cap 40 -> 32
+    if dUintExplicit != 32u { return 10 }
+
+    let dIntInferred = scaledBackoff(3, 3u, 100)                 // 3*8=24, cap 100 -> 24
+    if dIntInferred != 24 { return 11 }
+
+    let dUintCapped = scaledBackoff(5u, 6u, 50u)                 // 5*64=320, cap 50 -> 50
+    if dUintCapped != 50u { return 12 }
+
+    let dIntCappedExplicit: int = scaledBackoff<int>(5, 6u, 50)  // 320, cap 50 -> 50
+    if dIntCappedExplicit != 50 { return 13 }
+
+    return 42
+}

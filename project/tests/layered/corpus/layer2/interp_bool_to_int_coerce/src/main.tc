@@ -1,0 +1,125 @@
+from std.testing.test import TestUnit, UnitSet
+
+// An interpreter for a small mixed-type language whose Value is Int or Bool.
+// A ToInt node coerces a boolean expression to an integer (true->1, false->0),
+// and a ToBool node coerces an int to a boolean (0->false, else true). This lets
+// boolean predicates feed into arithmetic. The evaluator returns a Value variant;
+// helpers unwrap. Mixes: variants (Expr AST + Value), recursion (eval), match,
+// classes-free, closures (a predicate counter via env-free reduce over children).
+
+type Value = variant {
+    Int(v: int),
+    Bool(b: bool)
+}
+
+type Expr = variant {
+    Num(v: int),
+    BoolLit(b: bool),
+    Add(a: Expr, b: Expr),
+    Lt(a: Expr, b: Expr),       // -> Bool
+    And(a: Expr, b: Expr),      // -> Bool
+    Not(a: Expr),               // -> Bool
+    ToInt(a: Expr),             // Bool -> Int (1/0)
+    ToBool(a: Expr)             // Int -> Bool (0->false else true)
+}
+
+fn asInt(v: Value) -> int {
+    if v is Value.Int { return (v as? Value.Int)!.v }
+    // Bool: coerce true->1 false->0
+    let b = (v as? Value.Bool)!.b
+    return if b => 1 else 0
+}
+
+fn asBool(v: Value) -> bool {
+    if v is Value.Bool { return (v as? Value.Bool)!.b }
+    // Int: 0 -> false, else true
+    let i = (v as? Value.Int)!.v
+    return i != 0
+}
+
+fn eval(e: Expr) -> Value {
+    if e is Expr.Num {
+        let n = (e as? Expr.Num)!.v
+        return Value.Int(n)
+    }
+    if e is Expr.BoolLit {
+        let b = (e as? Expr.BoolLit)!.b
+        return Value.Bool(b)
+    }
+    if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        let l = asInt(eval(a.a))
+        let r = asInt(eval(a.b))
+        return Value.Int(l + r)
+    }
+    if e is Expr.Lt {
+        let a = (e as? Expr.Lt)!
+        let l = asInt(eval(a.a))
+        let r = asInt(eval(a.b))
+        return Value.Bool(l < r)
+    }
+    if e is Expr.And {
+        let a = (e as? Expr.And)!
+        let l = asBool(eval(a.a))
+        let r = asBool(eval(a.b))
+        return Value.Bool(l && r)
+    }
+    if e is Expr.Not {
+        let a = (e as? Expr.Not)!
+        let l = asBool(eval(a.a))
+        return Value.Bool(!l)
+    }
+    if e is Expr.ToInt {
+        let a = (e as? Expr.ToInt)!
+        let bv = asBool(eval(a.a))
+        return Value.Int(if bv => 1 else 0)
+    }
+    // ToBool
+    let a = (e as? Expr.ToBool)!
+    let iv = asInt(eval(a.a))
+    return Value.Bool(iv != 0)
+}
+
+fn evalInt(e: Expr) -> int { return asInt(eval(e)) }
+fn evalBool(e: Expr) -> bool { return asBool(eval(e)) }
+
+fn t_coerce(mut rn: TestUnit) {
+    // ToInt(true) == 1, ToInt(false) == 0
+    rn.assertEq(evalInt(Expr.ToInt(Expr.BoolLit(true))), 1)
+    rn.assertEq(evalInt(Expr.ToInt(Expr.BoolLit(false))), 0)
+
+    // ToInt(3 < 5) == 1 ; ToInt(5 < 3) == 0
+    rn.assertEq(evalInt(Expr.ToInt(Expr.Lt(Expr.Num(3), Expr.Num(5)))), 1)
+    rn.assertEq(evalInt(Expr.ToInt(Expr.Lt(Expr.Num(5), Expr.Num(3)))), 0)
+
+    // arithmetic feeding off booleans: (a<b) + (b<c) + (c<10) where a=1,b=2,c=3
+    //   = ToInt summed via Add of three ToInt nodes -> 1+1+1 = 3
+    let prog: Expr = Expr.Add(
+        Expr.Add(
+            Expr.ToInt(Expr.Lt(Expr.Num(1), Expr.Num(2))),
+            Expr.ToInt(Expr.Lt(Expr.Num(2), Expr.Num(3)))
+        ),
+        Expr.ToInt(Expr.Lt(Expr.Num(3), Expr.Num(10)))
+    )
+    rn.assertEq(evalInt(prog), 3)
+
+    // ToBool(0)==false, ToBool(5)==true, ToBool(Add(0,0))==false
+    rn.assertEq(evalBool(Expr.ToBool(Expr.Num(0))), false)
+    rn.assertEq(evalBool(Expr.ToBool(Expr.Num(5))), true)
+    rn.assertEq(evalBool(Expr.ToBool(Expr.Add(Expr.Num(0), Expr.Num(0)))), false)
+
+    // And / Not chains
+    rn.assertEq(evalBool(Expr.And(Expr.BoolLit(true), Expr.Not(Expr.BoolLit(false)))), true)
+    rn.assertEq(evalBool(Expr.And(Expr.BoolLit(true), Expr.BoolLit(false))), false)
+
+    // round-trip: ToInt(ToBool(7)) == 1
+    rn.assertEq(evalInt(Expr.ToInt(Expr.ToBool(Expr.Num(7)))), 1)
+    // ToInt(ToBool(0)) == 0
+    rn.assertEq(evalInt(Expr.ToInt(Expr.ToBool(Expr.Num(0)))), 0)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-bool-coerce", "bool<->int coercion", t_coerce)
+    let set = new UnitSet("layer2/interp_bool_to_int_coerce", "Bool to int coerce", [t1])
+    return set.run()
+}

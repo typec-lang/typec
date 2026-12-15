@@ -1,0 +1,56 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Map-reduce over strings. Each worker uppercases its assigned word and ships a
+// (key, upper) struct on the results channel. The reducer collects all results
+// into a slot array indexed by key, then concatenates the uppercased words in
+// ascending key order. Concatenation order is deterministic (by key), independent
+// of arrival order. Mix: processes/channels + string ops (toUpperCase) + structs
+// (Item payload) + arrays (slot table).
+
+type Item = {
+    key: uint,
+    value: string,
+}
+
+fn mapper(out: channel<Item>, key: uint, word: string) -> void {
+    let it: Item = {key, value: word.toUpperCase()}
+    out.send(it)
+}
+
+fn t_map_reduce_strings(mut rn: TestUnit) {
+    let out = channel<Item>(8)
+    // keys 0..3 assigned out of natural order to stress sort-by-key
+    spawn mapper(out, 2u, "cherry")
+    spawn mapper(out, 0u, "apple")
+    spawn mapper(out, 3u, "date")
+    spawn mapper(out, 1u, "banana")
+
+    // slot table: 4 keys
+    let slots: string[] = ["", "", "", ""]
+    let got: uint = 0u
+    while got < 4u {
+        let (it, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        slots[it.key] = it.value
+        got = got + 1u
+    }
+
+    // concat in ascending key order -> deterministic
+    let acc: string = ""
+    let i: uint = 0u
+    while i < 4u {
+        acc = acc + slots[i]
+        i = i + 1u
+    }
+    rn.assertEq(acc, "APPLEBANANACHERRYDATE")
+    rn.assertEq(slots[0u], "APPLE")
+    rn.assertEq(slots[3u], "DATE")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("map-reduce-strings", "workers uppercase, reducer concats by key", t_map_reduce_strings)
+    let set = new UnitSet("layer2/pipe_map_reduce_strings", "pipe map reduce strings", [t1])
+    return set.run()
+}

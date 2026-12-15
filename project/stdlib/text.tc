@@ -1,0 +1,215 @@
+// std.text — string building, parsing, and the few formatting helpers the
+// native string prototype does NOT already provide.
+//
+// The native `STR`-backed string prototype already covers the bulk of string
+// work — substring/split/indexOf/trim/toUpperCase/repeat/reverse/contains/
+// startsWith/endsWith/padStart/padEnd/toInt/toUInt/toFloat/isNumeric/etc. This
+// module deliberately does NOT shadow any of that surface; it only ADDS:
+//   * StringBuilder        — the perf-critical gap (looped `+` concat is O(n^2))
+//   * parseInt/parseUint/parseFloat/parseBool — safe, Result-returning parsers
+//   * join / lines         — convenience orderings over native primitives
+//   * padStart / padEnd    — free-function form with a default fill argument
+//
+// Imported like everything else:
+//     from std.text import StringBuilder, parseInt, join
+//
+// Note: the native string prototype ALREADY provides
+// `startsWith`/`endsWith` (as methods), so the free-function `startsWith`/`endsWith`
+// free-function helpers are intentionally OMITTED here — use `s.startsWith(p)`.
+
+from std.common import Result
+from std.core import ToString
+
+// --- StringBuilder --------------------------------------------------------
+
+// Mutable, growable string accumulator. Avoids the O(n^2) cost of building a
+// string with repeated `+` concatenation by collecting the pieces in a backing
+// `string[]` and joining them once, lazily, in `toString()`.
+//
+type StringBuilder = class ToString {
+    let parts: string[]
+
+    mut fn init() {
+        this.parts = []
+    }
+
+    // initialCapacity is a hint; the backing array grows on demand, so we
+    // simply pre-size it. (Reserving capacity avoids early reallocations.)
+    mut fn init(initialCapacity: uint) {
+        this.parts = new string[](initialCapacity, "")
+        // new string[](n) yields a length-n array of empty slots; reset to a
+        // genuinely empty builder so length()/toString() start at zero.
+        this.parts.resize(0u)
+    }
+
+    // Fluent appenders — each returns `Self` so calls chain:
+    //     sb.append("a").append("b").appendLine("c")
+
+    mut fn *append(s: string) -> Self {
+        this.parts.push(s)
+        return this
+    }
+
+    mut fn *appendLine(s: string) -> Self {
+        this.parts.push(s)
+        this.parts.push("\n")
+        return this
+    }
+
+    // Numeric appends rely on `+`'s native auto-coercion of non-string RHS to
+    // string ("" + v), which the prototype implements for int/uint/f64.
+    mut fn *appendInt(v: int) -> Self {
+        this.parts.push("" + v)
+        return this
+    }
+
+    mut fn *appendUint(v: uint) -> Self {
+        this.parts.push("" + v)
+        return this
+    }
+
+    mut fn *appendFloat(v: f64) -> Self {
+        this.parts.push("" + v)
+        return this
+    }
+
+    // STDLIB-TODO(appendChar): there is no native codepoint -> string primitive.
+    // The native prototype exposes `charCodeAt` (string -> codepoint) but no
+    // inverse (`fromCharCode` / codepoint -> string). Until such a helper exists
+    // (FFI `fromCodepoint(uint) -> string` or a native STR op), appendChar
+    // cannot be implemented correctly for non-ASCII, so it is left as a no-op
+    // placeholder that preserves the fluent contract. DO NOT rely on it yet.
+    fn *appendChar(codepoint: uint) -> Self {
+        // intentionally no-op pending a codepoint->string primitive (see above)
+        return this
+    }
+
+    // Reports the total length (in codepoints) of the joined
+    // result without materializing it twice.
+    fn length() -> uint {
+        let total: uint = 0u
+        foreach part in this.parts {
+            total = total + part.length()
+        }
+        return total
+    }
+
+    mut fn clear() -> void {
+        this.parts.resize(0u)
+    }
+
+    // Joins all accumulated pieces. The native
+    // `string.join(parts)` does the single allocation.
+    fn toString() -> string {
+        return "".join(this.parts)
+    }
+}
+
+// --- Parsing (Result-returning) ------------------------------------------
+
+// The native `.toInt()`/`.toUInt()`/`.toFloat()` are unchecked (saturate / throw
+// on malformed input). These are the safe forms: they validate first and return
+// `Result.Err(message)` rather than failing, so callers can recover.
+
+// Parses a base-10 signed integer, allowing an optional leading '+' or '-'.
+fn parseInt(s: string) -> Result<int, string> {
+    if s.isEmpty() {
+        return Result.Err("invalid int: empty string")
+    }
+    let digits = s
+    if s.startsWith("-") || s.startsWith("+") {
+        digits = s.substring(1u, s.length())
+    }
+    if digits.isEmpty() || !digits.isNumeric() {
+        return Result.Err("invalid int: " + s)
+    }
+    return Result.Ok(s.toInt())
+}
+
+// Parses a base-10 unsigned integer. A leading sign is rejected.
+fn parseUint(s: string) -> Result<uint, string> {
+    if s.isEmpty() || !s.isNumeric() {
+        return Result.Err("invalid uint: " + s)
+    }
+    return Result.Ok(s.toUInt())
+}
+
+// Parses a floating-point value: optional sign, digits, an optional single '.'
+// with a fractional part. (No exponent form in the first cut — see TODO below.)
+fn parseFloat(s: string) -> Result<f64, string> {
+    if s.isEmpty() {
+        return Result.Err("invalid float: empty string")
+    }
+    let body = s
+    if s.startsWith("-") || s.startsWith("+") {
+        body = s.substring(1u, s.length())
+    }
+    if body.isEmpty() {
+        return Result.Err("invalid float: " + s)
+    }
+    // Split on the decimal point: at most one dot, both sides numeric.
+    let dotCount: uint = body.count(".")
+    if dotCount == 0u {
+        if !body.isNumeric() {
+            return Result.Err("invalid float: " + s)
+        }
+        return Result.Ok(s.toFloat())
+    }
+    if dotCount > 1u {
+        return Result.Err("invalid float: " + s)
+    }
+    let idx: uint = body.indexOf(".")
+    let intPart = body.substring(0u, idx)
+    let fracPart = body.substring(idx + 1u, body.length())
+    // ".5" / "5." are accepted as long as the non-empty side is numeric and the
+    // empty side stays empty (a lone "." is rejected).
+    if intPart.isEmpty() && fracPart.isEmpty() {
+        return Result.Err("invalid float: " + s)
+    }
+    if !intPart.isEmpty() && !intPart.isNumeric() {
+        return Result.Err("invalid float: " + s)
+    }
+    if !fracPart.isEmpty() && !fracPart.isNumeric() {
+        return Result.Err("invalid float: " + s)
+    }
+    // STDLIB-TODO(parseFloat): scientific notation ("1e10", "2.5e-3") is NOT
+    // accepted yet — the validator above rejects the 'e'. Extend once a
+    // dedicated FFI float parser lands.
+    return Result.Ok(s.toFloat())
+}
+
+// Parses a boolean: exactly "true" or "false" (case-sensitive).
+fn parseBool(s: string) -> Result<bool, string> {
+    if s == "true" {
+        return Result.Ok(true)
+    }
+    if s == "false" {
+        return Result.Ok(false)
+    }
+    return Result.Err("invalid bool: " + s)
+}
+
+// --- Helpers not on the native prototype ---------------------------------
+
+// Joins `parts` with `sep` between elements. (Native `string.join(parts)` is
+// receiver-as-separator; this is the more natural argument ordering.)
+fn join(parts: string[], sep: string) -> string {
+    return sep.join(parts)
+}
+
+// Left-pads `s` with `fill` until it reaches `width` codepoints. Thin
+// free-function wrapper over the native `padStart` method, exposed here so
+// `std.text` offers the (s, width, fill) shape.
+fn padStart(s: string, width: uint, fill: string) -> string {
+    return s.padStart(width, fill)
+}
+
+// Right-pads `s` with `fill` until it reaches `width` codepoints.
+fn padEnd(s: string, width: uint, fill: string) -> string {
+    return s.padEnd(width, fill)
+}
+
+// Splits `s` into its lines (delegates to the native line splitter).
+fn lines(s: string) -> string[] {
+    return s.splitByLines()
+}

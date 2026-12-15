@@ -1,0 +1,105 @@
+//@exit 42
+// Features: variant w/ payload ctors (DocState, DocEvent), match expression
+// (nested transition table + field extractors), match statement
+// (WorkflowAudit.record), is-checks, as! narrowing, sibling import.
+// Theme: document approval workflow. Drives a document through
+// Draft -> InReview -> Rejected -> (Revise) -> Draft -> InReview ->
+// Approved -> Published -> Archived, exercising invalid (no-op)
+// transitions along the way, checking the algebraic invariant that
+// `revision` only changes on Rejected+Revise, and cross-checking the
+// full history against a match-statement-driven audit tally.
+from workflow import DocState, DocEvent, applyEvent, statusLabel, revisionOf, authorOf, isTerminal, approverOf, rejectionReasonOf, WorkflowAudit
+
+fn main() -> int {
+    // ---- initial draft -------------------------------------------------
+    let doc: DocState = DocState.Draft("alice", 1u)
+    if statusLabel(doc) != "draft" { return 1 }
+    if revisionOf(doc) != 1u { return 2 }
+    if isTerminal(doc) { return 3 }
+
+    let authorDraft = authorOf(doc)
+    if authorDraft == null { return 4 }
+    if authorDraft! != "alice" { return 5 }
+
+    // ---- invalid transition on Draft: Approve is not accepted here ----
+    // (no reviewer has ever seen it) -> no-op, state unchanged
+    let docAfterBadApprove = applyEvent(doc, DocEvent.Approve("bob"))
+    if statusLabel(docAfterBadApprove) != "draft" { return 6 }
+    if revisionOf(docAfterBadApprove) != revisionOf(doc) { return 7 }
+
+    // ---- submit for review ----------------------------------------------
+    let inReview = applyEvent(doc, DocEvent.SubmitForReview("carol"))
+    if statusLabel(inReview) != "in_review" { return 8 }
+    if revisionOf(inReview) != 1u { return 9 }   // revision unaffected by review submission
+
+    let authorInReview = authorOf(inReview)
+    if authorInReview == null { return 10 }
+    if authorInReview! != "alice" { return 11 }
+
+    // ---- reject with a reason --------------------------------------------
+    let rejected = applyEvent(inReview, DocEvent.Reject("carol", "needs more detail"))
+    if statusLabel(rejected) != "rejected" { return 12 }
+    if !(rejected is DocState.Rejected) { return 13 }
+
+    let reason = rejectionReasonOf(rejected)
+    if reason == null { return 14 }
+    if reason! != "needs more detail" { return 15 }
+    if approverOf(rejected) != null { return 16 }   // approverOf only narrows Approved, not Rejected
+
+    // ---- revise: bumps revision, returns to draft ------------------------
+    let revised = applyEvent(rejected, DocEvent.Revise("alice"))
+    if statusLabel(revised) != "draft" { return 17 }
+    if revisionOf(revised) != revisionOf(doc) + 1u { return 18 }   // the ONE revision-changing step
+
+    // ---- resubmit + approve --------------------------------------------
+    let inReview2 = applyEvent(revised, DocEvent.SubmitForReview("dave"))
+    if statusLabel(inReview2) != "in_review" { return 19 }
+
+    let approved = applyEvent(inReview2, DocEvent.Approve("dave"))
+    if statusLabel(approved) != "approved" { return 20 }
+    if !(approved is DocState.Approved) { return 21 }
+
+    let approverName = approverOf(approved)
+    if approverName == null { return 22 }
+    if approverName! != "dave" { return 23 }
+    if revisionOf(approved) != revisionOf(revised) { return 24 }   // approval preserves revision
+
+    // ---- publish ----------------------------------------------------------
+    let published = applyEvent(approved, DocEvent.Publish())
+    if statusLabel(published) != "published" { return 25 }
+    if !isTerminal(published) { return 26 }
+
+    // ---- invalid transition on Published: SubmitForReview is a no-op ----
+    let stillPublished = applyEvent(published, DocEvent.SubmitForReview("eve"))
+    if statusLabel(stillPublished) != "published" { return 27 }
+
+    // ---- archive ------------------------------------------------------------
+    let archived = applyEvent(published, DocEvent.Archive("superseded"))
+    if statusLabel(archived) != "archived" { return 28 }
+    if !isTerminal(archived) { return 29 }
+    if authorOf(archived) != null { return 30 }   // Archived carries no author
+    if revisionOf(archived) != revisionOf(published) { return 31 }
+
+    // ---- full-history replay, cross-checked via match-STATEMENT tally ---
+    let audit = new WorkflowAudit()
+    audit.record(doc)
+    audit.record(docAfterBadApprove)
+    audit.record(inReview)
+    audit.record(rejected)
+    audit.record(revised)
+    audit.record(inReview2)
+    audit.record(approved)
+    audit.record(published)
+    audit.record(stillPublished)
+    audit.record(archived)
+
+    if audit.total() != 10u { return 32 }
+    if audit.draftVisits != 3u { return 33 }      // doc, docAfterBadApprove, revised
+    if audit.reviewVisits != 2u { return 34 }     // inReview, inReview2
+    if audit.rejectedVisits != 1u { return 35 }
+    if audit.approvedVisits != 1u { return 36 }
+    if audit.publishedVisits != 2u { return 37 }  // published, stillPublished
+    if audit.archivedVisits != 1u { return 38 }
+
+    return 42
+}

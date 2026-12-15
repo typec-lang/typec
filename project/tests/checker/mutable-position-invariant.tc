@@ -1,0 +1,63 @@
+// Inline: structural width-subtyping is INVARIANT in a mutable position.
+//
+// Narrowing an array element or a struct field creates an ALIAS to writable storage, and a
+// write through the narrow view is misread by every wide reader:
+//     let smalls: Small[] = bigs;  smalls[0] = {a: 2};  bigs[0].b   // field is not there
+// typec and the Langium reference both used to accept that, and the bytecode both produced
+// crashed (`typev: illegal access: null dereference`). Java's array-covariance hole — Java
+// and C# keep covariance plus a runtime store check, TypeScript keeps it unchecked and
+// survives by ERASING. We compile to a real colored slot layout, so that trade does not
+// carry over.
+type Big   = struct { a: int, b: string }
+type Small = struct { a: int }
+type HolderBig   = struct { inner: Big }
+type HolderSmall = struct { inner: Small }
+type BoxOf<T>  = class { let v: T  mut fn init(v: T) { this.v = v }  mut fn get() -> T { return this.v } }
+type Wrap<T>   = variant { Ok(v: T), Err(e: string) }
+
+// A GENERIC ARGUMENT is a mutable position too — the same hole one level up, found while
+// implementing. The reference accepts both of these and the second one exits 255.
+//     fn poison(mut r: Wrap<Small>) { if r is Wrap.Ok { r.v = {a: 2} } }
+//     let mut rb: Wrap<Big> = Wrap.Ok(big);  poison(rb);  rb.v.b     // field is gone
+// The one exception is `never`: it marks a slot inference could not fill (`Result.Ok(1)`
+// says nothing about `E`), and since no value can ever occupy it, widening it is safe.
+// That exception is what makes partial inference usable — see variant-ctor-types.tc.
+fn takesBoxSmall(b: BoxOf<Small>) -> int { return b.get().a }
+fn takesWrapSmall(w: Wrap<Small>) -> int { return 0 }
+
+fn main() -> int {
+    let big: Big = {a: 1, b: "hi"}
+
+    // depth 0 is untouched — this is the common, sound case
+    let ok: Small = big
+
+    // array element: a mutable position
+    let bigs: Big[] = [{a: 1, b: "hi"}]
+    /// @Error(TCE30001)
+    let smalls: Small[] = bigs
+
+    // struct field: also a mutable position
+    let hb: HolderBig = {inner: {a: 1, b: "hi"}}
+    /// @Error(TCE30001)
+    let hs: HolderSmall = hb
+
+    // no cast widens a writable array
+    /// @Error(TCE09027)
+    let forced = bigs as? Small[]
+
+    // an IMMUTABLE position stays covariant: rebinding a nullable does not write through
+    let nb: Big? = {a: 1, b: "hi"}
+    let ns: Small? = nb
+
+    // a generic argument of a CLASS
+    let boxBig = new BoxOf<Big>(big)
+    /// @Error(TCE30001)
+    let leaked = takesBoxSmall(boxBig)
+
+    // ...and of a VARIANT — variant payloads are writable, so covariance is unsound here too
+    let wrapBig: Wrap<Big> = Wrap.Ok(big)
+    /// @Error(TCE30001)
+    let leaked2 = takesWrapSmall(wrapBig)
+
+    return ok.a
+}

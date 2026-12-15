@@ -1,0 +1,253 @@
+// parser.tc — a recursive-descent arithmetic-expression parser that
+// reports failures through Result<T, E> instead of silently recovering:
+// tokenize() never drops input (an unrecognized character becomes a
+// first-class Token.Bad payload instead of being skipped), and every
+// grammar rule threads Result<Expr, ParseError> by hand so a lexical or
+// syntactic failure anywhere propagates to the caller instead of being
+// papered over with a dummy node. Evaluation is a second, independent
+// Result pipeline (Result<int, EvalError>) that reports division by
+// zero instead of trapping.
+
+from std.common import Result
+
+type Token = variant {
+    Num(value: int), Plus(), Minus(), Star(), Slash(),
+    LParen(), RParen(), End(), Bad(ch: string)
+}
+
+type Expr = variant {
+    Num(value: int),
+    Add(lhs: Expr, rhs: Expr),
+    Sub(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr),
+    Div(lhs: Expr, rhs: Expr),
+    Neg(operand: Expr)
+}
+
+type ParseError = variant {
+    UnexpectedEnd(),
+    UnexpectedToken(pos: uint, found: string),
+    BadChar(pos: uint, ch: string)
+}
+
+type EvalError = variant {
+    DivByZero()
+}
+
+fn isDigit(code: uint) -> bool = code >= 48u && code <= 57u
+fn isSpace(code: uint) -> bool = code == 32u || code == 9u
+
+// match STATEMENT — symbol dispatch. Unlike a silent-skip lexer, the
+// default arm turns an unrecognized character into a first-class Bad
+// token instead of dropping it, so a bad character is always observable
+// downstream (either as a direct ParseError.BadChar, or, if it merely
+// trails valid input, as an UnexpectedToken).
+fn tokenize(src: string) -> Token[] {
+    let tokens: Token[] = []
+    let len = src.length()
+    let pos: uint = 0u
+    while pos < len {
+        let code = src.charCodeAt(pos)
+        if isSpace(code) {
+            pos = pos + 1u
+        } else if isDigit(code) {
+            let start = pos
+            while pos < len && isDigit(src.charCodeAt(pos)) {
+                pos = pos + 1u
+            }
+            tokens.push(Token.Num(src.substring(start, pos).toInt()))
+        } else {
+            match src.substring(pos, pos + 1u) {
+                "+" { tokens.push(Token.Plus()) }
+                "-" { tokens.push(Token.Minus()) }
+                "*" { tokens.push(Token.Star()) }
+                "/" { tokens.push(Token.Slash()) }
+                "(" { tokens.push(Token.LParen()) }
+                ")" { tokens.push(Token.RParen()) }
+                _ { tokens.push(Token.Bad(src.substring(pos, pos + 1u))) }
+            }
+            pos = pos + 1u
+        }
+    }
+    tokens.push(Token.End())
+    return tokens
+}
+
+// match EXPRESSION — human-readable token description, used to build
+// ParseError payloads.
+fn describeToken(t: Token) -> string = match t {
+    Token.Num(value) => "number " + value,
+    Token.Plus() => "'+'",
+    Token.Minus() => "'-'",
+    Token.Star() => "'*'",
+    Token.Slash() => "'/'",
+    Token.LParen() => "'('",
+    Token.RParen() => "')'",
+    Token.End() => "end of input",
+    Token.Bad(ch) => "bad character '" + ch + "'"
+}
+
+fn describeParseError(e: ParseError) -> string = match e {
+    ParseError.UnexpectedEnd() => "unexpected end of input",
+    ParseError.UnexpectedToken(pos, found) => "unexpected " + found + " at " + pos,
+    ParseError.BadChar(pos, ch) => "bad character '" + ch + "' at " + pos
+}
+
+// Recursive-descent parser carrying a token cursor. Every grammar rule
+// returns Result<Expr, ParseError> — is-checks + as! narrowing thread
+// success/failure through the recursion by hand (Type-C has no
+// exceptions), which is the point of this stress program.
+type Parser = class {
+    let tokens: Token[]
+    let pos: uint
+
+    mut fn init(*tokens: Token[]) {
+        this.tokens = tokens
+        this.pos = 0u
+    }
+
+    fn currentPos() -> uint = this.pos
+    fn *peek() -> Token = this.tokens[this.pos]
+
+    mut fn *advance() -> Token {
+        let t = this.tokens[this.pos]
+        this.pos = this.pos + 1u
+        return t
+    }
+
+    mut fn parseExpr() -> Result<Expr, ParseError> {
+        let leftR = this.parseTerm()
+        if leftR is Result.Err { return leftR }
+        let node = (leftR as? Result.Ok)!.value
+        while true {
+            let t = this.peek()
+            if t is Token.Plus {
+                this.advance()
+                let rightR = this.parseTerm()
+                if rightR is Result.Err { return rightR }
+                node = Expr.Add(node, (rightR as? Result.Ok)!.value)
+            } else if t is Token.Minus {
+                this.advance()
+                let rightR = this.parseTerm()
+                if rightR is Result.Err { return rightR }
+                node = Expr.Sub(node, (rightR as? Result.Ok)!.value)
+            } else {
+                break
+            }
+        }
+        return Result.Ok(node)
+    }
+
+    mut fn parseTerm() -> Result<Expr, ParseError> {
+        let leftR = this.parseUnary()
+        if leftR is Result.Err { return leftR }
+        let node = (leftR as? Result.Ok)!.value
+        while true {
+            let t = this.peek()
+            if t is Token.Star {
+                this.advance()
+                let rightR = this.parseUnary()
+                if rightR is Result.Err { return rightR }
+                node = Expr.Mul(node, (rightR as? Result.Ok)!.value)
+            } else if t is Token.Slash {
+                this.advance()
+                let rightR = this.parseUnary()
+                if rightR is Result.Err { return rightR }
+                node = Expr.Div(node, (rightR as? Result.Ok)!.value)
+            } else {
+                break
+            }
+        }
+        return Result.Ok(node)
+    }
+
+    mut fn parseUnary() -> Result<Expr, ParseError> {
+        if this.peek() is Token.Minus {
+            this.advance()
+            let r = this.parseUnary()
+            if r is Result.Err { return r }
+            return Result.Ok(Expr.Neg((r as? Result.Ok)!.value))
+        }
+        return this.parsePrimary()
+    }
+
+    mut fn parsePrimary() -> Result<Expr, ParseError> {
+        let startPos = this.pos
+        let t = this.advance()
+        if t is Token.Num {
+            return Result.Ok(Expr.Num((t as? Token.Num)!.value))
+        }
+        if t is Token.LParen {
+            let inner = this.parseExpr()
+            if inner is Result.Err { return inner }
+            let closeT = this.advance()
+            if !(closeT is Token.RParen) {
+                return Result.Err(ParseError.UnexpectedToken(startPos, describeToken(closeT)))
+            }
+            return inner
+        }
+        if t is Token.End {
+            return Result.Err(ParseError.UnexpectedEnd())
+        }
+        if t is Token.Bad {
+            return Result.Err(ParseError.BadChar(startPos, (t as? Token.Bad)!.ch))
+        }
+        return Result.Err(ParseError.UnexpectedToken(startPos, describeToken(t)))
+    }
+}
+
+// Top-level entry: parse, then require the whole input was consumed —
+// trailing garbage after a valid expression is itself a ParseError.
+fn parse(src: string) -> Result<Expr, ParseError> {
+    let p = new Parser(tokenize(src))
+    let result = p.parseExpr()
+    if result is Result.Err { return result }
+    let trailing = p.peek()
+    if !(trailing is Token.End) {
+        return Result.Err(ParseError.UnexpectedToken(p.currentPos(), describeToken(trailing)))
+    }
+    return result
+}
+
+// ---- evaluation: an independent Result pipeline (division-by-zero) ------
+
+fn combine(*a: Result<int, EvalError>, *b: Result<int, EvalError>, op: fn(int, int) -> int) -> Result<int, EvalError> {
+    if a is Result.Err { return a }
+    if b is Result.Err { return b }
+    return Result.Ok(op((a as? Result.Ok)!.value, (b as? Result.Ok)!.value))
+}
+
+fn divide(*a: Result<int, EvalError>, *b: Result<int, EvalError>) -> Result<int, EvalError> {
+    if a is Result.Err { return a }
+    if b is Result.Err { return b }
+    let bv = (b as? Result.Ok)!.value
+    if bv == 0 { return Result.Err(EvalError.DivByZero()) }
+    return Result.Ok((a as? Result.Ok)!.value / bv)
+}
+
+fn negate(*a: Result<int, EvalError>) -> Result<int, EvalError> {
+    if a is Result.Err { return a }
+    return Result.Ok(-(a as? Result.Ok)!.value)
+}
+
+// match EXPRESSION — recursive evaluator, one Result-propagating helper
+// call per arm.
+fn eval(e: Expr) -> Result<int, EvalError> = match e {
+    Expr.Num(value) => Result.Ok(value),
+    Expr.Add(lhs, rhs) => combine(eval(lhs), eval(rhs), fn(a: int, b: int) -> int = a + b),
+    Expr.Sub(lhs, rhs) => combine(eval(lhs), eval(rhs), fn(a: int, b: int) -> int = a - b),
+    Expr.Mul(lhs, rhs) => combine(eval(lhs), eval(rhs), fn(a: int, b: int) -> int = a * b),
+    Expr.Div(lhs, rhs) => divide(eval(lhs), eval(rhs)),
+    Expr.Neg(operand) => negate(eval(operand))
+}
+
+// Structural invariant used by main to cross-check parse shape without
+// relying on magic numbers alone.
+fn nodeCount(e: Expr) -> uint = match e {
+    Expr.Num(_) => 1u,
+    Expr.Add(lhs, rhs) => 1u + nodeCount(lhs) + nodeCount(rhs),
+    Expr.Sub(lhs, rhs) => 1u + nodeCount(lhs) + nodeCount(rhs),
+    Expr.Mul(lhs, rhs) => 1u + nodeCount(lhs) + nodeCount(rhs),
+    Expr.Div(lhs, rhs) => 1u + nodeCount(lhs) + nodeCount(rhs),
+    Expr.Neg(operand) => 1u + nodeCount(operand)
+}

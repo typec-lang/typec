@@ -1,0 +1,167 @@
+// radixtrie.tc — a binary (radix-2) trie over the bits of a byte-sized key,
+// used as a longest-prefix-match (LPM) table in the style of an IP routing
+// table: entries are (prefixBits, prefixLen) pairs, and bestMatch(key)
+// returns the value of the MOST SPECIFIC (longest) stored prefix whose top
+// `prefixLen` bits equal the corresponding top bits of `key`.
+//
+// Each node preallocates a fixed 2-wide child array (new Node?[](2u)),
+// indexed by the next bit consumed from the key (0 or 1), and carries its
+// own hasValue/value pair directly instead of a nullable primitive field.
+// bestMatch() walks root-to-leaf, remembering the deepest node with
+// hasValue==true along the way, so it never needs to backtrack.
+
+let const KEY_BITS: uint = 8u
+
+type LpmEntry = class {
+    let prefix: uint
+    let prefixLen: uint
+    let value: int
+
+    mut fn init(prefix: uint, prefixLen: uint, value: int) {
+        this.prefix = prefix
+        this.prefixLen = prefixLen
+        this.value = value
+    }
+}
+
+type PrefixTable = interface {
+    mut fn insertPrefix(prefix: uint, prefixLen: uint, value: int) -> bool
+    mut fn bestMatch(key: uint) -> LpmEntry?
+    mut fn findExact(prefix: uint, prefixLen: uint) -> LpmEntry?
+    mut fn count() -> uint
+}
+
+// Zeros out every bit of `key` below position `len` (counted from the MSB
+// of an 8-bit key), so two prefixes that agree on their first `len` bits
+// always compare equal regardless of what sits in the low bits.
+local fn maskToLen(key: uint, len: uint) -> uint {
+    if len == 0u {
+        return 0u
+    }
+    if len >= KEY_BITS {
+        return key
+    }
+    let shift = KEY_BITS - len
+    return (key >> shift) << shift
+}
+
+type Node = class {
+    let children: Node?[]
+    let hasValue: bool
+    let value: int
+
+    mut fn init() {
+        this.children = new Node?[](2u, null)
+        this.hasValue = false
+        this.value = 0
+    }
+
+    mut fn setValue(v: int) -> void {
+        this.hasValue = true
+        this.value = v
+    }
+}
+
+type RadixTrie = class PrefixTable {
+    let root: Node
+    let entries: uint
+
+    mut fn init() {
+        this.root = new Node()
+        this.entries = 0u
+    }
+
+    fn count() -> uint = this.entries
+
+    // Inserts (or overwrites) the value stored at prefix/prefixLen.
+    // Returns true iff this created a brand new stored prefix (count grew).
+    mut fn insertPrefix(prefix: uint, prefixLen: uint, value: int) -> bool {
+        let node = this.root
+        let level = 0u
+        while level < prefixLen {
+            let shift = KEY_BITS - 1u - level
+            let bit = (prefix >> shift) & 1u
+            let child = node.children[bit]
+            if child == null {
+                let created = new Node()
+                node.children[bit] = created
+                node = created
+            } else {
+                node = child!
+            }
+            level = level + 1u
+        }
+        let wasNew = !node.hasValue
+        node.setValue(value)
+        if wasNew {
+            this.entries = this.entries + 1u
+        }
+        return wasNew
+    }
+
+    // Longest-prefix-match: the value of the deepest stored prefix whose
+    // bits agree with `key` from the top. null if no stored prefix matches
+    // at all (not even the zero-length default route).
+    fn bestMatch(key: uint) -> LpmEntry? {
+        let bestLen = 0u
+        let bestValue = 0
+        let found = false
+
+        if this.root.hasValue {
+            found = true
+            bestValue = this.root.value
+        }
+
+        let cur: Node? = this.root
+        let level = 0u
+        while level < KEY_BITS {
+            if cur == null {
+                break
+            }
+            let curNode = cur!
+            let shift = KEY_BITS - 1u - level
+            let bit = (key >> shift) & 1u
+            cur = curNode.children[bit]
+            level = level + 1u
+            if cur != null {
+                let nextNode = cur!
+                if nextNode.hasValue {
+                    found = true
+                    bestLen = level
+                    bestValue = nextNode.value
+                }
+            }
+        }
+
+        if !found {
+            return null
+        }
+        return new LpmEntry(maskToLen(key, bestLen), bestLen, bestValue)
+    }
+
+    // Exact lookup: only hits if prefix/prefixLen was itself inserted as a
+    // stored entry (unlike bestMatch, this never falls back to a shorter
+    // covering prefix).
+    fn findExact(prefix: uint, prefixLen: uint) -> LpmEntry? {
+        let cur: Node? = this.root
+        let level = 0u
+        while level < prefixLen {
+            if cur == null {
+                return null
+            }
+            let curNode = cur!
+            let shift = KEY_BITS - 1u - level
+            let bit = (prefix >> shift) & 1u
+            cur = curNode.children[bit]
+            level = level + 1u
+        }
+        if cur == null {
+            return null
+        }
+        let node = cur!
+        if !node.hasValue {
+            return null
+        }
+        return new LpmEntry(maskToLen(prefix, prefixLen), prefixLen, node.value)
+    }
+}

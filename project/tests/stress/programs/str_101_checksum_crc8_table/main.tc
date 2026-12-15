@@ -1,0 +1,73 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// CRC-8 checksum (poly 0x07) built as a 256-entry lookup table and applied
+// to ":"-delimited packet strings. Checks: table-vs-naive cross-check over
+// a battery of payloads, hex-digit round trip over all 256 byte values,
+// a cat-vs-literal purity check, packet build/parse round trips, tamper
+// (corruption) detection, and payload-charset validation.
+from crc8lib import Packet, buildCrc8Table, crc8Bytes, crc8Naive, crc8String, byteToHex, hexToByte, isValidPayload, buildPacket, parsePacket, packetHeader, verifyPacket
+
+fn main() -> int {
+    let table = buildCrc8Table()
+    if table.length != 256u { return 1 }
+    if table[0u] != 0u { return 1 }   // input 0 through 8 zero-shifts stays 0
+
+    // 1. Table-driven CRC must agree with an independent bit-by-bit
+    // reference implementation for every payload below (empty string
+    // included: zero iterations on both sides must still agree at 0).
+    let payloads: string[] = [
+        "", "a", "HELLO_WORLD", "Type_C_2026", "checksum_test",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "x_y_z_123", "____"
+    ]
+    foreach p in payloads {
+        let data = p.bytes()
+        if crc8Bytes(data, table) != crc8Naive(data) { return 2 }
+    }
+
+    // 2. Hex digit round trip: byteToHex/hexToByte must invert each other
+    // for every possible byte value, not just a hand-picked few.
+    foreach v: uint in 0u, 256u {
+        if hexToByte(byteToHex(v)) != v { return 3 }
+    }
+
+    // 3. Building the same payload two different ways — a literal vs. a
+    // chain of .cat() calls — must produce identical text and therefore
+    // an identical checksum: a purity check on crc8String itself.
+    let viaLiteral: string = "checksum_test"
+    let viaCat: string = "checksum".cat("_").cat("test")
+    if viaLiteral != viaCat { return 4 }
+    if crc8String(viaLiteral, table) != crc8String(viaCat, table) { return 4 }
+
+    // 4. Packet build/parse round trip for a battery of (seq, payload)
+    // pairs, plus an independently-recovered header must reassemble the
+    // exact original packet text.
+    let seqs: uint[] = [1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u]
+    foreach i: uint in 0u, payloads.length {
+        if payloads[i] == "" { continue }   // packets need a non-empty payload
+        let pkt = buildPacket(seqs[i], payloads[i], table)
+        let parsed = parsePacket(pkt)
+        if parsed.seq != seqs[i] || parsed.payload != payloads[i] { return 5 }
+        if !verifyPacket(pkt, table) { return 6 }
+        if packetHeader(pkt) + ":" + parsed.crc != pkt { return 7 }
+        if !isValidPayload(payloads[i]) { return 8 }
+    }
+
+    // 5. Corruption detection: two payloads with (checked) different
+    // checksums, stitched into a packet whose checksum belongs to the
+    // OTHER payload. verifyPacket must reject it.
+    let a = "checksum_test"
+    let b = "HELLO_WORLD"
+    let crcA = crc8String(a, table)
+    let crcB = crc8String(b, table)
+    if crcA == crcB { return 9 }   // precondition for this concrete pair
+    let tampered = "9:" + b + ":" + byteToHex(crcA)
+    if verifyPacket(tampered, table) { return 10 }
+
+    // 6. Payload-charset validation: rejects disallowed characters, still
+    // accepts a genuinely valid payload.
+    if isValidPayload("bad payload") { return 11 }
+    if isValidPayload("bad:payload") { return 11 }
+    if !isValidPayload("still_valid_123") { return 11 }
+
+    return 42
+}

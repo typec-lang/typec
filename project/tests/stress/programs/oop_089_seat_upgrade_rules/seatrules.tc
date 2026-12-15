@@ -1,0 +1,167 @@
+// seatrules.tc — airline seat-upgrade scoring engine.
+//
+// LoyaltyRule and FareClassRule are nominally distinct classes that both
+// host the same Weighted(weight) impl bundle (bundle reuse across unrelated
+// classes). CompanionRule has its own fields, no bundle. All three
+// implement UpgradeRule structurally, so UpgradeEngine scores/ranks
+// passengers purely through interface dispatch.
+
+type FareClass = "economy" | "premium" | "business"
+
+type Passenger = class {
+    let name: string
+    let loyaltyTier: uint
+    let fareClass: FareClass
+    let hasCompanion: bool
+
+    mut fn init(name: string, loyaltyTier: uint, fareClass: FareClass, hasCompanion: bool) {
+        this.name = name
+        this.loyaltyTier = loyaltyTier
+        this.fareClass = fareClass
+        this.hasCompanion = hasCompanion
+    }
+}
+
+fn fareRank(f: FareClass) -> int {
+    return match f {
+        "economy" => 0,
+        "premium" => 1,
+        "business" => 2,
+        _ => 0
+    }
+}
+
+type UpgradeRule = interface {
+    fn ruleName() -> string
+    fn points(p: Passenger) -> int
+}
+
+// Linear weight * units scoring, reused verbatim by two unrelated classes.
+type Weighted = impl (weight: int) {
+    fn weightedScore(units: int) -> int = this.weight * units
+}
+
+// The running numbers kept for LoyaltyRule as a whole: main creates one and hands it to every LoyaltyRule.
+type LoyaltyRuleStats = class {
+    let instancesCreated: uint = 0u
+}
+
+type LoyaltyRule = class UpgradeRule {
+    let weight: int
+    impl Weighted(weight)
+
+    mut fn init(mut loyaltyRuleStats: LoyaltyRuleStats, weight: int) {
+        this.weight = weight
+        loyaltyRuleStats.instancesCreated = loyaltyRuleStats.instancesCreated + 1u
+    }
+
+    fn ruleName() -> string = "loyalty"
+    fn points(p: Passenger) -> int = this.weightedScore(p.loyaltyTier as int)
+}
+
+// The running numbers kept for FareClassRule as a whole: main creates one and hands it to every FareClassRule.
+type FareClassRuleStats = class {
+    let instancesCreated: uint = 0u
+}
+
+type FareClassRule = class UpgradeRule {
+    let weight: int
+    impl Weighted(weight)
+
+    mut fn init(mut fareClassRuleStats: FareClassRuleStats, weight: int) {
+        this.weight = weight
+        fareClassRuleStats.instancesCreated = fareClassRuleStats.instancesCreated + 1u
+    }
+
+    fn ruleName() -> string = "fareclass"
+    fn points(p: Passenger) -> int = this.weightedScore(fareRank(p.fareClass))
+}
+
+// The running numbers kept for CompanionRule as a whole: main creates one and hands it to every CompanionRule.
+type CompanionRuleStats = class {
+    let instancesCreated: uint = 0u
+}
+
+// Traveling solo is prioritized (one seat needed); a companion costs a
+// penalty since the pair needs two adjacent seats. No impl bundle.
+type CompanionRule = class UpgradeRule {
+    let soloBonus: int
+    let companionPenalty: int
+
+    mut fn init(mut companionRuleStats: CompanionRuleStats, soloBonus: int, companionPenalty: int) {
+        this.soloBonus = soloBonus
+        this.companionPenalty = companionPenalty
+        companionRuleStats.instancesCreated = companionRuleStats.instancesCreated + 1u
+    }
+
+    fn ruleName() -> string = "companion"
+    fn points(p: Passenger) -> int = if p.hasCompanion => -this.companionPenalty else this.soloBonus
+}
+
+// The running numbers kept for UpgradeEngine as a whole: main creates one and hands it to the code that uses it.
+type UpgradeEngineStats = class {
+    let totalEvaluations: uint = 0u
+    let totalUpgradesGranted: uint = 0u
+}
+
+type UpgradeEngine = class {
+    static fn scorePassenger(mut upgradeEngineStats: UpgradeEngineStats, p: Passenger, rules: UpgradeRule[]) -> int {
+        upgradeEngineStats.totalEvaluations = upgradeEngineStats.totalEvaluations + 1u
+        let total = 0
+        foreach r in rules {
+            total = total + r.points(p)
+        }
+        return total
+    }
+
+    // Grants up to `seats` upgrades to passengers scoring >= minScore,
+    // ranked by score descending (stable tie-break on original order).
+    static fn grantUpgrades(mut upgradeEngineStats: UpgradeEngineStats, passengers: Passenger[], rules: UpgradeRule[], seats: uint, minScore: int) -> string[] {
+        let n: uint = passengers.length
+        let scores: int[] = new int[](n, 0)
+        let i: uint = 0u
+        while i < n {
+            scores[i] = UpgradeEngine.scorePassenger(upgradeEngineStats, passengers[i], rules)
+            i = i + 1u
+        }
+
+        let order: uint[] = new uint[](n, 0u)
+        i = 0u
+        while i < n {
+            order[i] = i
+            i = i + 1u
+        }
+
+        let a: uint = 0u
+        while a < n {
+            let best: uint = a
+            let b: uint = a + 1u
+            while b < n {
+                if scores[order[b]] > scores[order[best]] {
+                    best = b
+                }
+                b = b + 1u
+            }
+            if best != a {
+                let tmp: uint = order[a]
+                order[a] = order[best]
+                order[best] = tmp
+            }
+            a = a + 1u
+        }
+
+        let granted: string[] = []
+        let grantedCount: uint = 0u
+        i = 0u
+        while i < n && grantedCount < seats {
+            let idx: uint = order[i]
+            if scores[idx] >= minScore {
+                granted.push(passengers[idx].name)
+                grantedCount = grantedCount + 1u
+                upgradeEngineStats.totalUpgradesGranted = upgradeEngineStats.totalUpgradesGranted + 1u
+            }
+            i = i + 1u
+        }
+        return granted
+    }
+}

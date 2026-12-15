@@ -1,0 +1,88 @@
+// relgamma.tc — relativistic kinematics library: Lorentz factors, relativistic
+// velocity addition, and a constant-proper-acceleration ("relativistic
+// rocket") trajectory integrator. Natural units throughout: c = 1, so speeds
+// are dimensionless fractions of light speed and times/positions are in
+// units of the light-crossing time — the standard convention in relativity
+// texts, kept here to avoid mixing 1e8-scale and O(1)-scale quantities.
+from std.math import sqrt, log
+
+// --- Lorentz factor table ---
+
+type GammaRow = struct { beta: f64, gamma: f64 }
+
+fn lorentzGamma(beta: f64) -> f64 = 1.0 / sqrt(1.0 - beta * beta)
+
+fn buildGammaTable(betas: f64[]) -> GammaRow[] {
+    let table: GammaRow[] = []
+    foreach b in betas {
+        table.push({beta: b, gamma: lorentzGamma(b)})
+    }
+    return table
+}
+
+// --- Relativistic (Einstein) velocity addition, c = 1 ---
+
+fn velocityAdd(u: f64, v: f64) -> f64 = (u + v) / (1.0 + u * v)
+
+// Inverse hyperbolic sine — needed for the proper-time closed form below.
+fn asinh(x: f64) -> f64 = log(x + sqrt(x * x + 1.0))
+
+// --- Constant proper-acceleration trajectory (the "relativistic rocket") ---
+//
+// A rocket firing at constant PROPER acceleration `a` (felt on board) obeys,
+// in the launch frame, dv/dt = a * (1 - v^2)^(3/2) — the coordinate
+// acceleration is the proper acceleration divided by gamma^3. This ODE has
+// an exact closed form, used below to validate the step-by-step simulation:
+//   v(t)     = a*t / sqrt(1 + (a*t)^2)
+//   gamma(t) = sqrt(1 + (a*t)^2)
+//   x(t)     = (sqrt(1 + (a*t)^2) - 1) / a
+//   tau(t)   = asinh(a*t) / a            (proper time elapsed on board)
+
+type RocketState = struct { t: f64, v: f64, x: f64, tau: f64 }
+
+fn coordAccel(a: f64, v: f64) -> f64 {
+    let oneMinusV2 = 1.0 - v * v
+    return a * oneMinusV2 * sqrt(oneMinusV2)
+}
+
+fn stepRocket(a: f64, dt: f64, s: RocketState) -> RocketState {
+    let gamma = 1.0 / sqrt(1.0 - s.v * s.v)
+    let nv = s.v + coordAccel(a, s.v) * dt
+    let nx = s.x + s.v * dt
+    let ntau = s.tau + dt / gamma
+    return {t: s.t + dt, v: nv, x: nx, tau: ntau}
+}
+
+type RocketRun = struct {
+    finalV: f64,
+    finalX: f64,
+    finalTau: f64,
+    monotonicV: bool,
+    everSuperluminal: bool
+}
+
+fn simulateRocket(a: f64, dt: f64, steps: uint) -> RocketRun {
+    let s: RocketState = {t: 0.0, v: 0.0, x: 0.0, tau: 0.0}
+    let monotonicV = true
+    let everSuperluminal = false
+    foreach i: uint in 0u, steps {
+        let ns = stepRocket(a, dt, s)
+        if ns.v <= s.v { monotonicV = false }
+        if ns.v >= 1.0 { everSuperluminal = true }
+        s = ns
+    }
+    return {
+        finalV: s.v,
+        finalX: s.x,
+        finalTau: s.tau,
+        monotonicV: monotonicV,
+        everSuperluminal: everSuperluminal
+    }
+}
+
+// --- Closed-form predictions, for cross-checking the simulation ---
+
+fn closedFormV(a: f64, t: f64) -> f64 = a * t / sqrt(1.0 + (a * t) * (a * t))
+fn closedFormGamma(a: f64, t: f64) -> f64 = sqrt(1.0 + (a * t) * (a * t))
+fn closedFormX(a: f64, t: f64) -> f64 = (sqrt(1.0 + (a * t) * (a * t)) - 1.0) / a
+fn closedFormTau(a: f64, t: f64) -> f64 = asinh(a * t) / a

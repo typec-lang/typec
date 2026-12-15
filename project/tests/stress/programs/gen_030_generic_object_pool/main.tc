@@ -1,0 +1,134 @@
+//@exit 42
+// Features: generic class Pool<T> (slot-based object pool, explicit
+// instantiation as Pool<Resource> and Pool<int>) plus standalone generic
+// functions acquireMany<T> / releaseAll<T> (explicit AND inferred
+// instantiation) and a union-constrained generic function
+// totalWeight<T: int | uint> dispatching to per-type overloads (costOf).
+// Checks are structural invariants over the pool's own acquire/release
+// bookkeeping (freeCount/usedCount/acquireCount/releaseCount) and
+// closed-form sums of the pooled values, not hardcoded magic outputs.
+// Domain: a fixed-capacity object pool for Resource handles (and, in a
+// second monomorphization, plain int counters).
+from pool import Pool, acquireMany, releaseAll, totalWeight
+
+type Resource = class {
+    let id: uint
+    let priority: int
+    let touches: uint
+
+    mut fn init(id: uint, priority: int) {
+        this.id = id
+        this.priority = priority
+        this.touches = 0u
+    }
+
+    mut fn touch() -> void {
+        this.touches += 1u
+    }
+}
+
+fn makeResource(i: uint) -> Resource = new Resource(i, (i as int) * 3 + 1)
+fn makeCounter(i: uint) -> int = i as int
+
+fn main() -> int {
+    let capacity = 5u
+    let pool = new Pool<Resource>(capacity, makeResource)
+
+    // 1: fresh pool starts fully free
+    if pool.freeCount() != capacity || pool.usedCount() != 0u { return 1 }
+
+    // 2-4: explicit generic-function instantiation; acquiring from an
+    // empty pool must walk the free list in index order
+    let batch1 = acquireMany<Resource>(pool, 3u)
+    if batch1.length != 3u { return 2 }
+    foreach idx, v in batch1 {
+        if v != idx { return 3 }
+    }
+    if pool.freeCount() != 2u || pool.usedCount() != 3u { return 4 }
+
+    // 5-6: reference semantics — get(idx) returns the SAME object each
+    // time, so mutating it through one handle is visible through another
+    foreach idx in batch1 {
+        let r = pool.get(idx)
+        if r.id != idx { return 5 }
+        r.touch()
+    }
+    foreach idx in batch1 {
+        let r2 = pool.get(idx)
+        if r2.touches != 1u { return 6 }
+    }
+
+    // 7-8: union-constrained totalWeight<T: int | uint> checked against
+    // closed-form sums of the acquired resources' ids and priorities
+    let ids: uint[] = []
+    let priorities: int[] = []
+    foreach idx in batch1 {
+        let r3 = pool.get(idx)
+        ids.push(r3.id)
+        priorities.push(r3.priority)
+    }
+    let n = batch1.length
+    let idSum: uint = (n * (n - 1u)) / 2u
+    let idWeight = totalWeight<uint>(ids)
+    if idWeight != (idSum as int) * 3 { return 7 }
+
+    let prioritySum = 3 * (idSum as int) + (n as int)
+    let priorityWeight = totalWeight(priorities)
+    if priorityWeight != prioritySum * 2 { return 8 }
+
+    // 9-10: releaseAll (inferred) with a duplicate index must not
+    // double-count the second, already-free release of the same slot
+    let releasedDup = releaseAll(pool, [0u, 0u, 2u])
+    if releasedDup != 2u { return 9 }
+    if pool.freeCount() != 4u || pool.usedCount() != 1u { return 10 }
+
+    // 11-13: inferred acquireMany reuses the lowest free index
+    let batch2 = acquireMany(pool, 1u)
+    if batch2.length != 1u { return 11 }
+    if batch2[0u] != 0u { return 12 }
+    if pool.freeCount() != 3u || pool.usedCount() != 2u { return 13 }
+
+    // 14-15: over-request is rejected atomically — no partial acquisition
+    let overflowBatch = acquireMany<Resource>(pool, 4u)
+    if overflowBatch.length != 0u { return 14 }
+    if pool.freeCount() != 3u { return 15 }
+
+    // 16-17: explicit releaseAll drains everything still held
+    let releasedFinal = releaseAll<Resource>(pool, [0u, 1u])
+    if releasedFinal != 2u { return 16 }
+    if pool.freeCount() != capacity || pool.usedCount() != 0u { return 17 }
+
+    // 18-19: lifetime bookkeeping is an algebraic sum of every successful
+    // acquire()/release() call the pool ever made
+    if pool.acquireCount != 4u { return 18 }
+    if pool.releaseCount != 4u { return 19 }
+
+    // ---- second monomorphization: Pool<int> ----
+    let counterPool = new Pool<int>(4u, makeCounter)
+    if counterPool.freeCount() != 4u { return 20 }
+
+    let cbatch = acquireMany<int>(counterPool, 4u)
+    if cbatch.length != 4u { return 21 }
+    if counterPool.freeCount() != 0u { return 22 }
+
+    let counters: int[] = []
+    foreach idx in cbatch {
+        counters.push(counterPool.get(idx))
+    }
+    foreach idx, v in counters {
+        if v != (idx as int) { return 23 }
+    }
+
+    let csum: uint = (cbatch.length * (cbatch.length - 1u)) / 2u
+    let counterWeight = totalWeight(counters)
+    if counterWeight != (csum as int) * 2 { return 24 }
+
+    let releasedCounters = releaseAll(counterPool, cbatch)
+    if releasedCounters != 4u { return 25 }
+    if counterPool.freeCount() != 4u { return 26 }
+
+    if counterPool.acquireCount != 4u { return 27 }
+    if counterPool.releaseCount != 4u { return 28 }
+
+    return 42
+}

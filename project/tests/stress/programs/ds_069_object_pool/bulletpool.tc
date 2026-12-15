@@ -1,0 +1,175 @@
+// bulletpool.tc — fixed-capacity slab pool for Bullet actors. Slots are
+// preallocated ONCE via new Bullet[](capacity) plus a parallel
+// new uint[](capacity) LIFO free-stack (most-recently-released slot reused
+// first); acquire/release never allocate a new Bullet, always reusing the
+// object already living in that slot. tick() advances every live bullet
+// and auto-recycles any whose ttl just expired, via the same free-stack
+// path release() uses.
+
+type Poolable = interface {
+    mut fn reset() -> void
+    fn isAlive() -> bool
+}
+
+type Bullet = class Poolable {
+    let id: uint
+    let x: int
+    let y: int
+    let vx: int
+    let vy: int
+    let ttl: uint
+    let alive: bool
+
+    mut fn init(id: uint) {
+        this.id = id
+        this.x = 0
+        this.y = 0
+        this.vx = 0
+        this.vy = 0
+        this.ttl = 0u
+        this.alive = false
+    }
+
+    // (Re)activates this slot's bullet in place.
+    mut fn spawn(x: int, y: int, vx: int, vy: int, ttl: uint) -> void {
+        this.x = x
+        this.y = y
+        this.vx = vx
+        this.vy = vy
+        this.ttl = ttl
+        this.alive = true
+    }
+
+    // Moves by (vx, vy), then decays ttl. A bullet with ttl == T dies on
+    // exactly its T-th step() call (position still moves on that call).
+    mut fn step() -> void {
+        if !this.alive { return }
+        this.x += this.vx
+        this.y += this.vy
+        if this.ttl <= 1u {
+            this.alive = false
+            this.ttl = 0u
+        } else {
+            this.ttl -= 1u
+        }
+    }
+
+    mut fn reset() -> void {
+        this.alive = false
+        this.ttl = 0u
+        this.x = 0
+        this.y = 0
+        this.vx = 0
+        this.vy = 0
+    }
+
+    fn isAlive() -> bool = this.alive
+}
+
+type BulletPool = class {
+    let slots: Bullet[]
+    let capacity: uint
+    let freeStack: uint[]
+    let freeTop: uint
+    let spawnCount: uint
+    let recycleCount: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.slots = new Bullet[](capacity, new Bullet(0u))
+        this.freeStack = new uint[](capacity, 0u)
+        foreach i: uint in 0u, capacity {
+            this.slots[i] = new Bullet(i)
+            this.freeStack[i] = (capacity - 1u) - i
+        }
+        this.freeTop = capacity
+        this.spawnCount = 0u
+        this.recycleCount = 0u
+    }
+
+    // Returns the acquired Bullet, or null if every slot is in use.
+    mut fn *acquire(x: int, y: int, vx: int, vy: int, ttl: uint) -> Bullet? {
+        if this.freeTop == 0u {
+            return null
+        }
+        this.freeTop -= 1u
+        let idx = this.freeStack[this.freeTop]
+        let b = this.slots[idx]
+        b.spawn(x, y, vx, vy, ttl)
+        this.spawnCount += 1u
+        return b
+    }
+
+    // False for an out-of-range or already-free idx (no double-count).
+    mut fn release(idx: uint) -> bool {
+        if idx >= this.capacity {
+            return false
+        }
+        let b = this.slots[idx]
+        if !b.isAlive() {
+            return false
+        }
+        b.reset()
+        this.freeStack[this.freeTop] = idx
+        this.freeTop += 1u
+        this.recycleCount += 1u
+        return true
+    }
+
+    // Nullable-return: null on an out-of-range index.
+    fn *get(idx: uint) -> Bullet? {
+        if idx >= this.capacity {
+            return null
+        }
+        return this.slots[idx]
+    }
+
+    fn activeCount() -> uint = this.capacity - this.freeTop
+
+    // Steps every live bullet once; returns how many expired this tick.
+    mut fn tick() -> uint {
+        let expired = 0u
+        foreach i: uint in 0u, this.capacity {
+            let b = this.slots[i]
+            if b.isAlive() {
+                b.step()
+                if !b.isAlive() {
+                    this.freeStack[this.freeTop] = i
+                    this.freeTop += 1u
+                    this.recycleCount += 1u
+                    expired += 1u
+                }
+            }
+        }
+        return expired
+    }
+}
+
+// Fills up to `n` slots with a deterministic ramp: bullet k spawns at
+// (k*10, 0), velocity (k+1, -k), ttl (k+2). Returns the id acquired at
+// each step (== k on a fresh pool). An entry of pool.capacity marks a
+// failed acquisition (pool was full).
+fn spawnWave(mut pool: BulletPool, n: uint) -> uint[] {
+    let ids: uint[] = new uint[](n, 0u)
+    foreach k: uint in 0u, n {
+        let vx = (k as int) + 1
+        let vy = -(k as int)
+        let ttl = k + 2u
+        let bOpt = pool.acquire((k as int) * 10, 0, vx, vy, ttl)
+        if bOpt is null {
+            ids[k] = pool.capacity
+        } else {
+            ids[k] = bOpt!.id
+        }
+    }
+    return ids
+}
+
+// Advances the pool `steps` ticks; returns total bullets auto-recycled.
+fn runTicks(mut pool: BulletPool, steps: uint) -> uint {
+    let total = 0u
+    foreach s: uint in 0u, steps {
+        total += pool.tick()
+    }
+    return total
+}

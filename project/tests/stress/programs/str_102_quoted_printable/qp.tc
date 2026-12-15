@@ -1,0 +1,171 @@
+// qp.tc — Quoted-Printable (RFC 2045 §6.7 style) codec + a tiny MIME-ish
+// "Content-Length" header wrapper around it.
+//
+// Domain note: there is no native codepoint -> string inverse in this
+// toolchain (only charCodeAt goes string -> code; the reverse needs a lookup
+// table), so — mirroring std.encoding's documented approach for the same
+// problem — the escaped/reconstructed byte space is kept within visible
+// ASCII (0x20..0x7E) plus tab. That is exactly the byte range QP is actually
+// used for (email body text), so it's not a contrived restriction.
+
+// Hex digits (uppercase, per RFC 2045's convention for the "=XX" escape).
+let local const HEX_DIGITS: string = "0123456789ABCDEF"
+
+// Decimal digits, for the uint <-> string helper below.
+let local const DIGITS: string = "0123456789"
+
+// Printable-ASCII table indexed by (byteValue - 0x20): index 0 == ' ' (0x20)
+// .. index 94 == '~' (0x7E). Used both to classify a character's byte value
+// (via indexOf) and to reconstruct a character from a decoded byte value
+// (via substring) — the two directions share one table by construction.
+let local const ASCII_TABLE: string =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+// Native indexOf's "not found" sentinel (max uint).
+let local const NOT_FOUND: uint = 0u - 1u
+
+// Classify a single character: its byte value (meaningless when unsafe and
+// not found in the table) and whether it may appear literally in QP output.
+// Tab and space are always safe; every other visible-ASCII byte is safe
+// EXCEPT '=' itself, which must always be self-escaped.
+local fn classify(ch: string) -> (uint, bool) {
+    if ch == "\t" {
+        return (0x09u, true)
+    }
+    let idx: uint = ASCII_TABLE.indexOf(ch)
+    if idx == NOT_FOUND {
+        return (0u, false)
+    }
+    let code: uint = 0x20u + idx
+    return (code, code != 0x3Du)
+}
+
+// Nibble (0..15) -> uppercase hex digit.
+local fn hexNibble(n: uint) -> string = HEX_DIGITS.substring(n, n + 1u)
+
+// Byte (0..255) -> its 2-char uppercase hex string, e.g. 61u -> "3D".
+local fn hexByte(code: uint) -> string {
+    let hi: uint = (code >> 4u) & 0xFu
+    let lo: uint = code & 0xFu
+    return hexNibble(hi).cat(hexNibble(lo))
+}
+
+// Hex digit char ('0'-'9','A'-'F','a'-'f') -> its 0..15 value, or NOT_FOUND.
+local fn hexDigitValue(c: string) -> uint = HEX_DIGITS.indexOf(c.toUpperCase())
+
+// Visible-ASCII byte (0x20..0x7E) -> its 1-char string.
+local fn byteToChar(code: uint) -> string {
+    let idx: uint = code - 0x20u
+    return ASCII_TABLE.substring(idx, idx + 1u)
+}
+
+// Encode: every unsafe byte becomes "=" + 2 hex digits; everything else
+// passes through unchanged. Exercises charAt (per-char scan) + cat (result
+// building) + indexOf (via classify).
+fn encodeQP(input: string) -> string {
+    let const n: uint = input.length()
+    let result: string = ""
+    foreach i: uint in 0u, n {
+        let ch: string = input.charAt(i)
+        let (code, safe) = classify(ch)
+        if safe {
+            result = result.cat(ch)
+        } else {
+            result = result.cat("=").cat(hexByte(code))
+        }
+    }
+    return result
+}
+
+// Decode: reverses encodeQP. Exercises charAt (scan) + substring (2-hex
+// extraction) + indexOf (hex digit lookup, via hexDigitValue).
+fn decodeQP(input: string) -> string {
+    let const n: uint = input.length()
+    let result: string = ""
+    let i: uint = 0u
+    while i < n {
+        let ch: string = input.charAt(i)
+        if ch == "=" {
+            let hexPair: string = input.substring(i + 1u, i + 3u)
+            let hi: uint = hexDigitValue(hexPair.substring(0u, 1u))
+            let lo: uint = hexDigitValue(hexPair.substring(1u, 2u))
+            let code: uint = (hi << 4u) | lo
+            result = result.cat(byteToChar(code))
+            i = i + 3u
+        } else {
+            result = result.cat(ch)
+            i = i + 1u
+        }
+    }
+    return result
+}
+
+// Decimal uint -> string. Builds through a string[] scratch buffer (least
+// significant digit first via push) then folds it back to front (string
+// arrays + cat).
+fn uintToString(value: uint) -> string {
+    if value == 0u {
+        return "0"
+    }
+    let digits: string[] = []
+    let v: uint = value
+    while v > 0u {
+        let d: uint = v % 10u
+        digits.push(DIGITS.substring(d, d + 1u))
+        v = v / 10u
+    }
+    let result: string = ""
+    let k: uint = digits.length
+    while k > 0u {
+        k = k - 1u
+        result = result.cat(digits[k])
+    }
+    return result
+}
+
+// Wrap an encoded body in a tiny MIME-style header block:
+//
+//     Content-Length: <n>
+//     Content-Transfer-Encoding: quoted-printable
+//
+//     <encoded body>
+fn encodeMessage(input: string) -> string {
+    let const body: string = encodeQP(input)
+    let const header: string =
+        "Content-Length: ".cat(uintToString(input.length())).cat("\n")
+         .cat("Content-Transfer-Encoding: quoted-printable\n\n")
+    return header.cat(body)
+}
+
+// Parse a message built by encodeMessage back into (decodedBody, headerOk).
+// headerOk is true only if a Content-Length header was found AND its value
+// (parsed via toInt) matches the actual decoded body length. Exercises split
+// (header lines) + indexOf (":" search) + substring (key/value slicing) +
+// toInt (header value parse).
+fn decodeMessage(message: string) -> (string, bool) {
+    let sepIdx: uint = message.indexOf("\n\n")
+    if sepIdx == NOT_FOUND {
+        return ("", false)
+    }
+    let headerBlock: string = message.substring(0u, sepIdx)
+    let body: string = message.substring(sepIdx + 2u, message.length())
+
+    let lines: string[] = headerBlock.split("\n")
+    let expectedLen: uint = 0u
+    let foundLen: bool = false
+    foreach line in lines {
+        let colonIdx: uint = line.indexOf(": ")
+        if colonIdx != NOT_FOUND {
+            let key: string = line.substring(0u, colonIdx)
+            let value: string = line.substring(colonIdx + 2u, line.length())
+            if key == "Content-Length" {
+                expectedLen = value.toInt() as uint
+                foundLen = true
+            }
+        }
+    }
+
+    let decodedBody: string = decodeQP(body)
+    let ok: bool = foundLen && (decodedBody.length() == expectedLen)
+    return (decodedBody, ok)
+}

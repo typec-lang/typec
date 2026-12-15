@@ -1,0 +1,68 @@
+//@exit 42
+// GC: argument DELIVERY into a suspended coroutine (CORO_SET_ARG) — the
+// SET_ARG twin of gc_coro_locals' yield hazard. A
+// suspended coroutine gone black is gen-skipped by minors; an argument
+// written raw into its regfile between traversals has no root but the
+// black container. Today's compiler evaluates every argument before the
+// first SET_ARG, so the window is latent from compiled TypeC — the VM
+// barrier exists so the invariant never depends on that scheduling. This
+// program exercises the delivery path hard anyway: an AGED (old, black)
+// coroutine takes two string arguments per resume, the second built by a
+// churn-heavy helper so collections run inside the argument window, and
+// the coroutine itself content-compares the pair — a swept-and-recycled
+// first argument breaks the equality (or trips ASan in that lane).
+cfn taker(a: string, b: string) -> uint {
+    let cur = a
+    let other = b
+    let n = 0u
+    while n < 100000u {
+        if cur != other { yield 111111u }
+        let (na, nb) = yield cur.length()
+        cur = na
+        other = nb
+        n = n + 1u
+    }
+    return 0u
+}
+
+fn churn(n: uint) -> uint {
+    let acc = 0u
+    let i = 0u
+    while i < n {
+        let s = "noise" + i + "x"
+        acc = acc + s.length()
+        i = i + 1u
+    }
+    return acc
+}
+
+// Rebuilds the same content as the call site's first argument, with heavy
+// allocation FIRST — the churn sits between the two argument values.
+fn twin(i: uint) -> string {
+    let junk = churn(300u)
+    if junk == 0u { return "impossible" }
+    return "k_" + i + "_" + (i * 7u)
+}
+
+fn main() -> int {
+    let c = coro taker
+    // age the coroutine across several collections before its first resume:
+    // CREATED long ago + surviving marks = the black-container precondition
+    let aged = churn(4000u)
+    if aged == 0u { return 9 }
+    let rounds = 150u
+    let total = 0u
+    let i = 0u
+    while i < rounds {
+        let got = c("k_" + i + "_" + (i * 7u), twin(i)) as uint
+        if got == 111111u { return 6 }
+        let expect = ("k_" + i + "_" + (i * 7u)).length()
+        if got != expect { return 7 }
+        total = total + got
+        let junk = churn(150u)
+        if junk == 0u { return 8 }
+        i = i + 1u
+    }
+    if total == 0u { return 5 }
+    return 42
+}

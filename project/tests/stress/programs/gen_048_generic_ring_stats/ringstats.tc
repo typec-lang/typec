@@ -1,0 +1,120 @@
+// ringstats.tc — Ring<T>: fixed-capacity circular buffer with
+// overwrite-oldest semantics, plus union-constrained numeric statistics
+// (sum/min/max/mean) over the live window and a merge of two independent
+// window summaries. Ring<T>'s methods never call each other via
+// this.method(...) — a known codegen limitation for generic classes —
+// each method inlines whatever it needs.
+
+type Ring<T> = class {
+    let buf: T[]
+    let head: uint
+    let tail: uint
+    let count: uint
+    let cap: uint
+
+    mut fn init(capacity: uint) {
+        this.cap = capacity
+        this.buf = []
+        this.head = 0u
+        this.tail = 0u
+        this.count = 0u
+    }
+
+    fn size() -> uint = this.count
+    fn capacity() -> uint = this.cap
+    fn *at(i: uint) -> T = this.buf[(this.head + i) % this.cap]
+
+    // Overwrites the oldest element when full; returns true iff evicted.
+    mut fn push(*v: T) -> bool {
+        let wasFull = this.count == this.cap
+        if wasFull {
+            this.head = (this.head + 1u) % this.cap
+        } else {
+            this.count = this.count + 1u
+        }
+        if this.tail < this.buf.length { this.buf[this.tail] = v } else { this.buf.push(v) }
+        this.tail = (this.tail + 1u) % this.cap
+        return wasFull
+    }
+
+    mut fn *pop() -> T? {
+        if this.count == 0u { return null }
+        let v = this.buf[this.head]
+        this.head = (this.head + 1u) % this.cap
+        this.count = this.count - 1u
+        return v
+    }
+}
+
+// Explicit-instantiation-friendly factory (no value arg to infer T from).
+fn makeRing<T>(capacity: uint) -> Ring<T> = new Ring<T>(capacity)
+
+// Pushes every element of arr, oldest-first; returns eviction count.
+fn loadRing<T>(mut r: Ring<T>, *arr: T[]) -> uint {
+    let evictions: uint = 0u
+    foreach v in arr {
+        if r.push(v) { evictions = evictions + 1u }
+    }
+    return evictions
+}
+
+// T is inferred from `arr` here, never given explicitly by the caller.
+fn ringFromArray<T>(*arr: T[], capacity: uint) -> Ring<T> {
+    let r = makeRing<T>(capacity)
+    loadRing(r, arr)
+    return r
+}
+
+// Non-destructive oldest-to-newest snapshot of the live window.
+fn snapshot<T>(*r: Ring<T>) -> T[] {
+    let n = r.size()
+    let out: T[] = []
+    let i: uint = 0u
+    while i < n {
+        out.push(r.at(i))
+        i = i + 1u
+    }
+    return out
+}
+
+// --- union-constrained numeric statistics over a ring's live window ----
+
+type Stats<T> = struct { count: uint, sum: T, min: T, max: T, mean: f64 }
+
+// Overloaded per-type dispatch targets — a raw operator cannot apply to a
+// union-constrained type parameter directly.
+local fn addVal(a: int, b: int) -> int = a + b
+local fn addVal(a: uint, b: uint) -> uint = a + b
+local fn ltVal(a: int, b: int) -> bool = a < b
+local fn ltVal(a: uint, b: uint) -> bool = a < b
+local fn gtVal(a: int, b: int) -> bool = a > b
+local fn gtVal(a: uint, b: uint) -> bool = a > b
+local fn asF64(a: int) -> f64 = a as f64
+local fn asF64(a: uint) -> f64 = a as f64
+
+// Single-pass summary of a ring's live window. Assumes a non-empty ring.
+fn ringStats<T: int | uint>(*r: Ring<T>) -> Stats<T> {
+    let arr = snapshot(r)
+    let total: T = arr[0u]
+    let lo: T = arr[0u]
+    let hi: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        total = addVal(total, arr[i])
+        if ltVal(arr[i], lo) { lo = arr[i] }
+        if gtVal(arr[i], hi) { hi = arr[i] }
+        i = i + 1u
+    }
+    let n = arr.length
+    return {count: n, sum: total, min: lo, max: hi, mean: asF64(total) / (n as f64)}
+}
+
+// Combines two independent window summaries as if their windows had been
+// concatenated into one.
+fn mergeStats<T: int | uint>(mut *a: Stats<T>, mut *b: Stats<T>) -> Stats<T> {
+    let n = a.count + b.count
+    let total = addVal(a.sum, b.sum)
+    let lo = if ltVal(a.min, b.min) => a.min else b.min
+    let hi = if gtVal(a.max, b.max) => a.max else b.max
+    return {count: n, sum: total, min: lo, max: hi, mean: asF64(total) / (n as f64)}
+}

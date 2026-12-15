@@ -1,0 +1,104 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+// Theme: a tiny SQL WHERE-clause AST (Value + Expr variants, row evaluator,
+// column collector). Checks are algebraic/structural: the tree's node count
+// and depth are verified against hand-derived values for the exact shape
+// built below, the AST evaluator is cross-checked row-by-row against an
+// independently written boolean formula, and the tree shape is walked with
+// is/as! narrowing.
+from whereast import Value, Expr, Row, eval, asBool, collectColumns, countNodes,
+    treeDepth, makeRow, directPredicate, directNotCityNYC
+
+fn main() -> int {
+    // top  ==  age > 18 AND (city = "NYC" OR active = true)
+    //
+    //            And
+    //           /   \
+    //        Cmp(>)   Or
+    //        /  \    /  \
+    //      Col  Lit Cmp(=) Cmp(=)
+    //     age   18  /  \    /  \
+    //             Col  Lit Col  Lit
+    //            city NYC active true
+    let top: Expr = Expr.And(
+        Expr.Cmp(">", Expr.Col("age"), Expr.Lit(Value.IntVal(18))),
+        Expr.Or(
+            Expr.Cmp("=", Expr.Col("city"), Expr.Lit(Value.StrVal("NYC"))),
+            Expr.Cmp("=", Expr.Col("active"), Expr.Lit(Value.BoolVal(true)))
+        )
+    )
+
+    // Structural invariants for the exact tree built above:
+    //   nodes: And(1) + Cmp>(1+Col+Lit=3) + Or(1 + Cmp=(3) + Cmp=(3)) = 11
+    //   depth: And -> Or -> Cmp= -> {Col,Lit}  == 4
+    if countNodes(top) != 11 { return 1 }
+    if treeDepth(top) != 4 { return 2 }
+
+    // is-checks on the root: `top` was built as an And node, never an Or.
+    if !(top is Expr.And) { return 3 }
+    if top is Expr.Or { return 4 }
+
+    // Row-by-row cross-check: the AST evaluator must agree with an
+    // independently written direct boolean formula over the same inputs.
+    let ages: int[] = [20, 15, 30, 40, 18]
+    let cities: string[] = ["NYC", "LA", "LA", "SF", "NYC"]
+    let actives: bool[] = [false, true, true, false, false]
+
+    let matchCount: int = 0
+    foreach idx, age in ages {
+        let city = cities[idx]
+        let active = actives[idx]
+        let row: Row = makeRow(age, city, active)
+
+        let astResult = asBool(eval(top, row))
+        let directResult = directPredicate(age, city, active)
+        if astResult != directResult { return 5 }
+        if astResult {
+            matchCount = matchCount + 1
+        }
+    }
+    // With the five rows above exactly two satisfy the predicate (rows 0
+    // and 2) — an algebraic check on the aggregate, not just per-row.
+    if matchCount != 2 { return 6 }
+
+    // Column collector: walking `top` must yield exactly the three distinct
+    // column names referenced, in first-encountered order.
+    let cols: string[] = []
+    collectColumns(top, cols)
+    if cols.length != 3u { return 7 }
+    if cols[0u] != "age" { return 8 }
+    if cols[1u] != "city" { return 9 }
+    if cols[2u] != "active" { return 10 }
+
+    // Shape-walk the tree with is/as! narrowing: root is And, whose left
+    // child is a Cmp(">") over Col("age") and Lit(IntVal(18)).
+    let andNode = (top as? Expr.And)!
+    if !(andNode.l is Expr.Cmp) { return 11 }
+    let cmpNode = (andNode.l as? Expr.Cmp)!
+    if cmpNode.op != ">" { return 12 }
+    if !(cmpNode.l is Expr.Col) { return 13 }
+    let colNode = (cmpNode.l as? Expr.Col)!
+    if colNode.name != "age" { return 14 }
+    if !(cmpNode.r is Expr.Lit) { return 15 }
+    let litNode = (cmpNode.r as? Expr.Lit)!
+    if !(litNode.v is Value.IntVal) { return 16 }
+    let intVal = (litNode.v as? Value.IntVal)!
+    if intVal.v != 18 { return 17 }
+
+    // A second, independent tree exercising Not — cross-checked the same
+    // way against a hand-written direct formula.
+    let notExpr: Expr = Expr.Not(Expr.Cmp("=", Expr.Col("city"), Expr.Lit(Value.StrVal("NYC"))))
+    if countNodes(notExpr) != 4 { return 18 }
+    if treeDepth(notExpr) != 3 { return 19 }
+    if !(notExpr is Expr.Not) { return 20 }
+
+    foreach city in cities {
+        let row: Row = makeRow(0, city, false)
+        let astResult = asBool(eval(notExpr, row))
+        let directResult = directNotCityNYC(city)
+        if astResult != directResult { return 21 }
+    }
+
+    return 42
+}

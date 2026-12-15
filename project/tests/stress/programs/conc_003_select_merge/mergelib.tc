@@ -1,0 +1,75 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One streamed piece of a shard's checksum, tagged with its origin worker
+// and its sequence number within that worker's stream.
+type Chunk = struct {
+    worker: uint,
+    seq: uint,
+    checksum: uint
+}
+
+// What a shard worker hands back through await(): the sum of every chunk it
+// streamed, how many chunks it actually sent, how many of those sends
+// reported a non-Ok status, and whether its start gate was received cleanly.
+type ShardResult = struct {
+    total: uint,
+    chunksSent: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Deterministic per-index mixing function (Knuth multiplicative hashing +
+// xor-shift fold). No randomness, no time-of-day -- same input always
+// produces the same output, which is what lets the merge stage's result be
+// checked bit-for-bit against a purely sequential computation.
+fn mixValue(x: uint) -> uint {
+    let a: uint = x * 2654435761u
+    let b: uint = a ^ (a >> 15u)
+    return b & 0xFFFFFu
+}
+
+// Fold a half-open index range [start, start + count) into one checksum by
+// summing mixValue() over every index. Addition over uint is commutative and
+// associative even under wraparound, so this fold gives the same result no
+// matter how the range is chopped into pieces and recombined -- the
+// invariant the whole select-merge in main.tc relies on.
+fn foldRange(start: uint, count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + mixValue(start + i)
+    }
+    return acc
+}
+
+// A shard worker. Waits for a start signal on `ctrl` (an explicit
+// recv-with-status), then splits its assigned range [start, start+shardSize)
+// into `numChunks` contiguous pieces (as evenly as the division allows),
+// folds each piece independently, and streams one Chunk per piece over
+// `out` -- each send's status is checked explicitly. The worker's own total
+// (sum of the chunks it sent) is returned via await() as an independent
+// cross-check against whatever the channel-side merge in main.tc computes.
+fn shardWorker(id: uint, start: uint, shardSize: uint, numChunks: uint, out: sender<Chunk>, ctrl: receiver<bool>) -> ShardResult {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let base: uint = shardSize / numChunks
+    let extra: uint = shardSize % numChunks
+    let cursor: uint = start
+    let total: uint = 0u
+    let sendFailures: uint = 0u
+
+    foreach c: uint in 0u, numChunks {
+        let thisCount: uint = if c < extra => base + 1u else base
+        let partial: uint = foldRange(cursor, thisCount)
+        total = total + partial
+
+        let st: ChannelStatus = out.send({worker: id, seq: c, checksum: partial})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+
+        cursor = cursor + thisCount
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {total: total, chunksSent: numChunks, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

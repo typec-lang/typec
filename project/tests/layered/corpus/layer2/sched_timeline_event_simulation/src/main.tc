@@ -1,0 +1,142 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Discrete-event simulation. Events are popped from a min-heap keyed by their
+// scheduled time. Processing an event may schedule FUTURE events (a generator
+// process emits Arrival events; each Arrival schedules a Departure at time+service).
+// The sim advances the clock to each event's time. We assert the final clock value
+// and the count of departures processed. Mix: generic min-heap (Heap<Event>),
+// variant (Event kinds), closure comparator, class (Sim), recursion-free loop.
+// Determinism: events at equal times break ties by a monotonic sequence number.
+
+type Event = struct {
+    time: uint,
+    seq: uint,
+    kind: uint    // 0 = Arrival, 1 = Departure
+}
+
+fn mkEvent(time: uint, seq: uint, kind: uint) -> Event {
+    let e: Event = {time: time, seq: seq, kind: kind}
+    return e
+}
+
+type Heap = class {
+    let data: Event[]
+    let less: fn(Event, Event) -> bool
+    mut fn init(*less: fn(Event, Event) -> bool) {
+        this.data = []
+        this.less = less
+    }
+    fn size() -> uint = this.data.length
+    mut fn push(mut *v: Event) -> void {
+        this.data.push(v)
+        let i: uint = this.data.length - 1u
+        let going = true
+        while going {
+            if i == 0u {
+                going = false
+            } else {
+                let parent = (i - 1u) / 2u
+                if this.less(this.data[i], this.data[parent]) {
+                    let tmp = this.data[i]
+                    this.data[i] = this.data[parent]
+                    this.data[parent] = tmp
+                    i = parent
+                } else {
+                    going = false
+                }
+            }
+        }
+    }
+    mut fn *popMin() -> Event {
+        let top = this.data[0u]
+        let last = this.data.pop()
+        if this.data.length > 0u {
+            this.data[0u] = last
+            let i: uint = 0u
+            let n: uint = this.data.length
+            let going = true
+            while going {
+                let l = 2u * i + 1u
+                let r = 2u * i + 2u
+                let smallest = i
+                if (l < n) && this.less(this.data[l], this.data[smallest]) {
+                    smallest = l
+                }
+                if (r < n) && this.less(this.data[r], this.data[smallest]) {
+                    smallest = r
+                }
+                if smallest != i {
+                    let tmp = this.data[i]
+                    this.data[i] = this.data[smallest]
+                    this.data[smallest] = tmp
+                    i = smallest
+                } else {
+                    going = false
+                }
+            }
+        }
+        return top
+    }
+}
+
+type Sim = class {
+    let clock: uint
+    let departures: uint
+    let nextSeq: uint
+    mut fn init() {
+        this.clock = 0u
+        this.departures = 0u
+        this.nextSeq = 0u
+    }
+    mut fn advance(t: uint) -> void {
+        this.clock = t
+    }
+}
+
+fn t_des(mut rn: TestUnit) {
+    let cmp = fn(a: Event, b: Event) -> bool {
+        if a.time != b.time {
+            return a.time < b.time
+        }
+        return a.seq < b.seq
+    }
+    let h = new Heap(cmp)
+    let sim = new Sim()
+
+    // schedule 3 arrivals at t=1,3,5 (seq 0,1,2)
+    h.push(mkEvent(1u, 0u, 0u))
+    h.push(mkEvent(3u, 1u, 0u))
+    h.push(mkEvent(5u, 2u, 0u))
+    sim.nextSeq = 3u
+    let service: uint = 4u   // each arrival departs service units later
+
+    while h.size() > 0u {
+        let e = h.popMin()
+        sim.advance(e.time)
+        if e.kind == 0u {
+            // arrival -> schedule a departure at time+service
+            let dep = mkEvent(e.time + service, sim.nextSeq, 1u)
+            sim.nextSeq = sim.nextSeq + 1u
+            h.push(dep)
+        } else {
+            sim.departures = sim.departures + 1u
+        }
+    }
+
+    // hand trace of clock progression (sorted by (time,seq)):
+    // arrivals: t1,t3,t5 -> schedule departures at t5,t7,t9
+    // event order by time: A1(1),A3(3),D@5(seq3),A5(5),D@7(seq4),D@9(seq5)
+    //   note D@5 seq3 vs A5 seq2: t=5 tie -> seq2(A5) before seq3(D)? A5 was pushed
+    //   with seq2 at setup, D@5 pushed with seq3. tie at t=5 -> A5(seq2) first.
+    // corrected order at t=5: A5(seq2) then D@5(seq3).
+    // final processed event has the largest time = 9 (D from A5: 5+4).
+    rn.assertEq(sim.clock, 9u)
+    rn.assertEq(sim.departures, 3u)
+    rn.assertEq(h.size(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-des-event-heap", "discrete-event sim final clock", t_des)
+    let set = new UnitSet("layer2/sched_timeline_event_simulation", "Discrete-event sim", [t1])
+    return set.run()
+}

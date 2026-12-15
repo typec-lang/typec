@@ -1,0 +1,52 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A ring of 4 processes wired by channels: node k receives a token on inCh,
+// adds its weight to the token's accumulator, and forwards it on outCh. Main
+// injects the token at node 0 and receives the fully-circulated token off the
+// last hop. Because the token traverses a single fixed path (one token, one
+// circuit), the accumulated sum is fully deterministic. Mix: processes/channels
+// + structs (Token) + a fixed topology + recursion (none).
+
+type Token = {
+    acc: uint,
+    hops: uint,
+}
+
+fn ringNode(inCh: channel<Token>, outCh: channel<Token>, weight: uint) -> void {
+    let (tok, st) = inCh.recv()
+    if st == ChannelStatus.Ok {
+        tok.acc = tok.acc + weight
+        tok.hops = tok.hops + 1u
+        outCh.send(tok)
+    }
+}
+
+fn t_ring_of_processes(mut rn: TestUnit) {
+    let c0 = channel<Token>(1)
+    let c1 = channel<Token>(1)
+    let c2 = channel<Token>(1)
+    let c3 = channel<Token>(1)
+    let cOut = channel<Token>(1)
+
+    // ring: c0 -> node0 -> c1 -> node1 -> c2 -> node2 -> c3 -> node3 -> cOut
+    spawn ringNode(c0, c1, 10u)
+    spawn ringNode(c1, c2, 20u)
+    spawn ringNode(c2, c3, 30u)
+    spawn ringNode(c3, cOut, 40u)
+
+    let start: Token = {acc: 0u, hops: 0u}
+    c0.send(start)
+
+    let (fin, st) = cOut.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(fin.acc, 100u)   // 10+20+30+40
+    rn.assertEq(fin.hops, 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ring-of-processes", "token circulates a 4-process ring once", t_ring_of_processes)
+    let set = new UnitSet("layer2/pipe_ring_of_processes", "pipe ring of processes", [t1])
+    return set.run()
+}

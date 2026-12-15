@@ -1,0 +1,76 @@
+// Ordered calls preserve the unmarked parameter obligation when writable inputs alias.
+// Independent aliases still use the warning policy; unknown overlap alone produces no warning.
+type P = struct { x: int }
+type W = struct { p: P }
+type O = struct { w: W }
+fn storeFirst(*s: P, mut a: W, mut b: W) { a.p = s b.p.x = 1 }
+fn writeFirst(*s: P, mut a: W, mut b: W) { b.p.x = 1 a.p = s }
+fn badOwn() { let p: P = {x:0} let w: W = {p:{x:0}} storeFirst(p,w,w) } /// @Error(TCE30002)
+fn goodOwn() { let p: P = {x:0} let w: W = {p:{x:0}} writeFirst(p,w,w) } /// @NoError
+fn badNested(p: P) { let w: W = {p:{x:0}} let a: O = {w:w} let b: O = {w:w} storeFirst(p,a.w,b.w) } /// @Error(TCE30002)
+fn nestedStore(*s: P, mut a: O, mut b: O) { a.w.p = s b.w.p.x = 1 }
+fn nestedWrite(*s: P, mut a: O, mut b: O) { b.w.p.x = 1 a.w.p = s }
+fn badNestedInside(p: P) { let w: W = {p:{x:0}} let a: O = {w:w} let b: O = {w:w} nestedStore(p,a,b) } /// @Error(TCE30002)
+fn goodNestedInside(p: P) { let w: W = {p:{x:0}} let a: O = {w:w} let b: O = {w:w} nestedWrite(p,a,b) } /// @NoError
+fn relay(*s: P, mut a: W, mut b: W) { storeFirst(s,a,b) }
+fn relayGood(*s: P, mut a: W, mut b: W) { writeFirst(s,a,b) }
+fn badRelay(p: P) { let w: W = {p:{x:0}} relay(p,w,w) } /// @Error(TCE30002)
+fn goodRelay(p: P) { let w: W = {p:{x:0}} relayGood(p,w,w) } /// @NoError
+fn branchStore(*s: P, mut a: W, mut b: W, flag: bool) { if flag { a.p = s } b.p.x = 1 }
+fn badBranch(p: P, flag: bool) { let w: W = {p:{x:0}} branchStore(p,w,w,flag) } /// @Error(TCE30002)
+fn loopStore(*s: P, mut a: W, mut b: W, flag: bool) { while flag { a.p = s b.p.x = 1 } }
+fn badLoop(p: P, flag: bool) { let w: W = {p:{x:0}} loopStore(p,w,w,flag) } /// @Error(TCE30002)
+fn newField(*s: P, mut a: O, mut b: O) { a.w = {p:{x:0}} b.w.p = s a.w.p.x = 1 }
+fn badNewField(*p: P, mut a: O) { newField(p,a,a) } /// @Error(TCE30002)
+fn splitField(*s: P, mut a: O, mut b: O) { a.w = {p:{x:0}} b.w.p = s a.w.p.x = 1 }
+fn goodSplitField(p: P) { let w: W = {p:{x:0}} let a: O = {w:w} let b: O = {w:w} splitField(p,a,b) } /// @NoError
+fn scalarSet(mut a: P, b: P) { a.x = b.x + 1 }
+fn overlapWarning() { let p: P = {x:0} scalarSet(p,p) } /// @Warn(TCW30802)
+fn indices(mut ps: P[], i: uint, j: uint) { scalarSet(ps[i],ps[j]) } /// @NoWarn(TCW30802)
+fn callback(*s: P, mut a: W, mut b: W) { let f = storeFirst f(s,a,b) }
+fn badCallback(p: P) { let w: W = {p:{x:0}} callback(p,w,w) } /// @Error(TCE30002)
+fn disjointRelay() { let p: P = {x:0} let a: W = {p:{x:0}} let b: W = {p:{x:0}} relay(p,a,b) } /// @NoError
+fn indicesStore(*p: P, mut ws: W[], i: uint, j: uint) { storeFirst(p,ws[i],ws[j]) }
+fn badIndices() { let p: P = {x:0} let w: W = {p:{x:0}} indicesStore(p,[w,w],0u,1u) } /// @Error(TCE30002)
+fn escape(run: fn(fn(*P, mut W, mut W) -> void) -> void) { run(storeFirst) } /// @Error(TCE30002)
+fn escapeGood(run: fn(fn(*P, mut W, mut W) -> void) -> void) { run(writeFirst) } /// @NoError
+fn returnFn() -> fn(*P, mut W, mut W) -> void = storeFirst
+fn escapeFactory(run: fn(fn() -> fn(*P, mut W, mut W) -> void) -> void) { run(returnFn) } /// @Error(TCE30002)
+fn returnFactory() -> fn() -> fn(*P, mut W, mut W) -> void = returnFn
+fn escapeFactoryTwice(run: fn(fn() -> fn() -> fn(*P, mut W, mut W) -> void) -> void) { run(returnFactory) } /// @Error(TCE30002)
+fn knownFactoryDisjoint() { let f = returnFn() let p: P = {x:0} let a: W = {p:{x:0}} let b: W = {p:{x:0}} f(p,a,b) } /// @NoError
+fn knownFactoryAliases() { let f = returnFn() let p: P = {x:0} let a: W = {p:{x:0}} f(p,a,a) } /// @Error(TCE30002)
+type Factory = interface { fn get() -> fn(*P, mut W, mut W) -> void }
+type Maker = class Factory { mut fn init() {} fn get() -> fn(*P, mut W, mut W) -> void = storeFirst }
+fn interfaceFactory(run: fn(Factory) -> void) { run(new Maker()) } /// @Error(TCE30002)
+fn returnedInterface() -> Factory = new Maker()
+fn escapeInterfaceFactory(run: fn(fn() -> Factory) -> void) { run(returnedInterface) } /// @Error(TCE30002)
+fn knownInterfaceFactory() { let m = new Maker() let f = m.get() let p: P = {x:0} let a: W = {p:{x:0}} let b: W = {p:{x:0}} f(p,a,b) } /// @NoError
+fn arrayStore(*s: P, mut a: W[], mut b: W[]) { a[0u].p = s b[0u].p.x = 1 }
+fn arrayAliases(p: P) { let a: W[] = [{p:{x:0}}] arrayStore(p,a,a) } /// @Error(TCE30002)
+fn arraySharedElements(p: P) { let w: W = {p:{x:0}} let a: W[] = [w] let b: W[] = [w] arrayStore(p,a,b) } /// @Error(TCE30002)
+fn arrayDisjointElements(p: P) { let a: W[] = [{p:{x:0}}] let b: W[] = [{p:{x:0}}] arrayStore(p,a,b) } /// @NoError
+type RW = class {
+ let p: P
+ mut fn init() { this.p = {x:0} }
+ mut fn store(*s: P, mut b: RW) { this.p = s b.p.x = 1 }
+ mut fn write(*s: P, mut b: RW) { b.p.x = 1 this.p = s }
+}
+fn receiverAlias(p: P) { let a = new RW() a.store(p,a) } /// @Error(TCE30002)
+fn receiverWriteFirst(p: P) { let a = new RW() a.write(p,a) } /// @NoError
+fn unknownReceiver(run: fn(mut RW) -> void) { run(new RW()) } /// @Error(TCE30002)
+fn recur(*s: P, mut a: W, mut b: W, n: int) -> void { if n > 0 { recur(s,a,b,n-1) } else { a.p = s b.p.x = 1 } }
+fn recursiveAlias(p: P) { let a: W = {p:{x:0}} recur(p,a,a,1) } /// @Error(TCE30002)
+fn recursiveDisjoint(p: P) { let a: W = {p:{x:0}} let b: W = {p:{x:0}} recur(p,a,b,1) } /// @NoError
+fn relayFunction(f: fn(*P, mut W, mut W) -> void, *p: P, mut a: W, mut b: W) { f(p,a,b) }
+fn passedFunctionAlias(p: P) { let a: W = {p:{x:0}} relayFunction(storeFirst,p,a,a) } /// @Error(TCE30002)
+fn passedFunctionApart(p: P) { let a: W = {p:{x:0}} let b: W = {p:{x:0}} relayFunction(storeFirst,p,a,b) } /// @NoError
+type FunctionBox = struct { f: fn(*P, mut W, mut W) -> void }
+fn storedFunction(run: fn(FunctionBox) -> void) { let box: FunctionBox = {f:storeFirst} run(box) } /// @Error(TCE30002)
+type InheritedFactory = interface Factory {}
+fn inheritedFactory(run: fn(InheritedFactory) -> void) { run(new Maker()) } /// @Error(TCE30002)
+type Plain = struct { n: int }
+type ScalarFirst = struct { scalar: int, w: W, unrelated: Plain }
+fn scalarFirstStore(*s: P, mut a: ScalarFirst, mut b: O) { a.w.p = s b.w.p.x = 1 }
+fn scalarFirstAlias(p: P) { let w: W = {p:{x:0}} let a: ScalarFirst = {scalar:0,w:w,unrelated:{n:0}} let b: O = {w:w} scalarFirstStore(p,a,b) } /// @Error(TCE30002)
+fn scalarFirstApart(p: P) { let a: ScalarFirst = {scalar:0,w:{p:{x:0}},unrelated:{n:0}} let b: O = {w:{p:{x:0}}} scalarFirstStore(p,a,b) } /// @NoError

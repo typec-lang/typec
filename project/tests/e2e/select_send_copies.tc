@@ -1,0 +1,82 @@
+// A select send arm copies its value like send does (spec 3.10.3): a struct with a string
+// field and a string sent to another process through a winning arm arrive intact after the
+// sender changes and drops its own value and runs a collection; a losing arm's copy is
+// dropped; an arm on a closed channel is never taken and leaves the value in the sender.
+//@exit 42
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+type Msg = struct { id: int, text: string, note: string? }
+
+fn churn(n: int) -> int {
+    let s = 0
+    let i = 0
+    while i < n { let t = "garbage " + i  s = s + t.length() as int  i = i + 1 }
+    return s
+}
+
+fn consumer(rx: receiver<Msg>, names: receiver<string>, done: sender<int>) -> int {
+    let bad = 0
+    let (m, t1) = rx.recv()
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    let w = churn(2000)                                 // the sender has moved on by now
+    if m.id != 7 || m.text != "seven" || m.note != null { bad = bad + 1 }
+    let (n, t2) = names.recv()
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if n != "name-one" { bad = bad + 2 }
+    let (m2, t3) = rx.recv()
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if m2.id != 8 || m2.text != "eight" || m2.note == null || m2.note != "n" { bad = bad + 4 }
+    let s = done.send(bad)
+    return 0
+}
+
+fn main() -> int {
+    let ch = channel<Msg>(0u)
+    let names = channel<string>(0u)
+    let done = channel<int>(1u)
+    let nobody = channel<int>(0u)
+    let p = spawn consumer(ch.getReceiver(), names.getReceiver(), done.getSender())
+    let m: Msg = {id: 7, text: "sev" + "en", note: null}
+    select {
+        ch >> m { }
+        nobody >> 1 { }
+    }
+    m.text = "changed"                                 // the sender's own value, after the arm
+    m.id = 0
+    let g = churn(3000)
+    let name = "name-" + "one"
+    select {
+        names >> name { }
+        nobody >> 1 { }
+    }
+    name = "other"
+    let g2 = churn(3000)
+    let m2: Msg = {id: 8, text: "eight", note: "n"}
+    select {
+        ch >> m2 { }
+        nobody >> 1 { }
+    }
+    let (bad, st) = done.recv()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    let (x, ps) = p.await()
+    if ps != ProcessStatus.Ok { throw "status not Ok" }
+    if bad != 0 { return bad }
+
+    let full = channel<Msg>(0u)                         // nobody receives: the arm loses
+    let ready = channel<int>(1u)
+    let s = ready.send(1)
+    let lost = 0
+    select {
+        full >> m2 { lost = 1 }
+        v << ready { }
+    }
+    if lost != 0 { return 10 }
+    if m2.text != "eight" { return 11 }
+
+    let closed = channel<Msg>(1u)                       // closed: never selected
+    closed.close()
+    let r = select { closed >> m2 => 1, _ => 0 }
+    if r != 0 { return 12 }
+    if m2.id != 8 || m2.text != "eight" { return 13 }
+    return 42
+}

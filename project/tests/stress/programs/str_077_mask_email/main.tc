@@ -1,0 +1,109 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Email-mask self-check: verifies the validator accepts/rejects the right
+// shapes, that two fully hand-computed masks match byte-for-byte (covering
+// both the "long enough to split" and "too short" branches of the masker),
+// that masking always preserves the email's total length, that the TLD
+// (last domain label) always survives unmasked, that malformed policy
+// strings fall back safely, that a policy's "KEEP:N" round-trips through
+// toInt back to N for a whole range of N, and — the deepest check — that
+// for a battery of (email, keep) combinations the masked localPart part's
+// visible/starred structure matches what the split-point arithmetic
+// predicts, without just re-running the library's own algorithm.
+from emaillib import isValidEmail, maskEmail, splitEmail, parseMaskPolicy, countChar
+
+fn main() -> int {
+    // 1. validator accepts well-formed addresses.
+    let goodEmails: string[] = ["user@example.com", "a.b+c@sub.example.co.uk", "x@y.io", "root@localhost.dev"]
+    foreach e in goodEmails {
+        if !isValidEmail(e) { return 1 }
+    }
+
+    // 2. validator rejects each specific malformed shape, and maskEmail
+    // reports the same verdict via its "invalid" sentinel.
+    let badEmails: string[] = ["not-an-email", "two@at@signs.com", "@nodomain.com", "user@", "user@nodot", "us er@example.com", "user@ex ample.com", "user@domain..com", ""]
+    foreach e in badEmails {
+        if isValidEmail(e) { return 2 }
+        if maskEmail(e, "KEEP:2") != "invalid" { return 2 }
+    }
+
+    // 3. two fully hand-computed masks, checked byte-for-byte: the first
+    // exercises the "long enough" split (prefix + stars + suffix on both
+    // the localPart part and a domain label), the second the "too short"
+    // fallback (only the first character survives).
+    if maskEmail("jonathan@example.com", "KEEP:2") != "jo****an@ex***le.com" { return 3 }
+    if maskEmail("ab@cd.io", "KEEP:1") != "a*@c*.io" { return 3 }
+
+    // 4. malformed policy strings all fall back to the default (KEEP:1),
+    // which is distinguishable from every other tested keep value below.
+    if parseMaskPolicy("garbage") != 1u { return 4 }
+    if parseMaskPolicy("KEEP:abc") != 1u { return 4 }
+    if parseMaskPolicy("KEEP:1:2") != 1u { return 4 }
+    if parseMaskPolicy("KEEP:") != 1u { return 4 }
+
+    // 5. a well-formed "KEEP:N" round-trips through toInt back to N, for
+    // every N in a small range.
+    let i: uint = 0u
+    while i < 6u {
+        let policy = "KEEP:" + (i as int)
+        if parseMaskPolicy(policy) != i { return 5 }
+        i = i + 1u
+    }
+
+    // 6. countChar sanity: the helper the validator relies on to enforce
+    // "exactly one @" behaves as a plain occurrence counter.
+    if countChar("a@b@c", "@") != 2u { return 6 }
+    if countChar("hello", "@") != 0u { return 6 }
+    if countChar("aaaa", "a") != 4u { return 6 }
+
+    // 7. across a battery of valid emails and keep levels: masking always
+    // preserves total length, and the domain's last label (the TLD)
+    // survives completely unmasked at the tail of the output.
+    let emails: string[] = ["jonathan@example.com", "ab@cd.io", "a@b.co", "x@y.io", "first.last@mail.example.org", "root@localhost.dev"]
+    let keeps: uint[] = [0u, 1u, 2u, 3u]
+    foreach email in emails {
+        let (localPart, domain) = splitEmail(email)
+        let labels = domain.split(".")
+        let tld = labels[labels.length - 1u]
+        foreach keep in keeps {
+            let policy = "KEEP:" + (keep as int)
+            let masked = maskEmail(email, policy)
+            if masked.length() != email.length() { return 7 }
+            let tldStart = masked.length() - tld.length()
+            if masked.substring(tldStart, masked.length()) != tld { return 7 }
+        }
+    }
+
+    // 8. the deepest check: for the same battery, re-derive (independently
+    // of maskEmail's own code path) what the masked LOCAL part's structure
+    // must be from the split-point arithmetic alone, and compare.
+    foreach email in emails {
+        let (localPart, _) = splitEmail(email)
+        let localLen = localPart.length()
+        foreach keep in keeps {
+            let policy = "KEEP:" + (keep as int)
+            let masked = maskEmail(email, policy)
+            let at = masked.indexOf("@")
+            let maskedLocal = masked.substring(0u, at)
+            if maskedLocal.length() != localLen { return 8 }
+            if keep * 2u >= localLen {
+                // too-short: a single-character part is masked entirely;
+                // anything longer keeps just its first character.
+                if localLen == 1u {
+                    if maskedLocal != "*" { return 8 }
+                } else {
+                    if maskedLocal.charAt(0u) != localPart.charAt(0u) { return 8 }
+                    if countChar(maskedLocal, "*") != localLen - 1u { return 8 }
+                }
+            } else {
+                // long enough: the first and last `keep` characters must
+                // be untouched, and exactly the middle is starred.
+                if maskedLocal.substring(0u, keep) != localPart.substring(0u, keep) { return 8 }
+                if maskedLocal.substring(localLen - keep, localLen) != localPart.substring(localLen - keep, localLen) { return 8 }
+                if countChar(maskedLocal, "*") != localLen - keep - keep { return 8 }
+            }
+        }
+    }
+
+    return 42
+}

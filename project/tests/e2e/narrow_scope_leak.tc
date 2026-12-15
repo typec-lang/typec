@@ -1,0 +1,85 @@
+//@exit 42
+// Regression guard: an EARLY-EXIT narrowing (`if x == null { return }` ⇒ x is non-null
+// below) must stop at the end of its enclosing BLOCK.
+//
+// ROOT CAUSE: that narrowing is deliberately persistent — it has to outlive the `if` to be
+// useful — but nothing ever unwound it, so it leaked out of the block. Two consequences:
+//   1. into the SIBLING branch: `if c { if x != null { return } } else { … }` left `x`
+//      narrowed to the NULL type inside the else, and
+//   2. past the enclosing `if` entirely, poisoning the rest of the function.
+// A later `x!` then typed as neither class nor struct, so the member read lowered to
+// `struct_get` with field index -1 and returned garbage for EVERY field — which is why
+// both `key` and `value` came back as the same bogus pointer-shaped value.
+//
+// The checker's own narrowing was correct; only its LIFETIME was wrong. Restores are now
+// last-in-first-out too, since one symbol can be snapshotted more than once.
+type Entry = class {
+    let key: int
+    let value: int
+    mut fn init(k: int, v: int) {
+        this.key = k
+        this.value = v
+    }
+}
+
+fn find(*arr: Entry?[], n: uint, k: int) -> Entry? {
+    let i = 0u
+    while i < n {
+        let slot = arr[i]
+        if slot != null {
+            let e = slot!
+            if e.key == k { return e }
+        }
+        i = i + 1u
+    }
+    return null
+}
+
+fn main() -> int {
+    let arr = new Entry?[](4u, null)
+    arr[0u] = new Entry(0, 100)
+    arr[1u] = new Entry(1, 101)
+
+    // (1) leak into the SIBLING branch: the then-branch's early exit must not narrow `got`
+    //     for the else-branch that follows it
+    foreach i: uint in 0u, 2u {
+        let got = find(arr, 2u, i as int)
+        if i == 99u {
+            if got != null { return 1 }
+        } else {
+            if got == null { return 2 }
+            let e = got!
+            if e.key != i as int { return 3 }
+            if e.value != 100 + i as int { return 4 }
+        }
+    }
+
+    // (2) leak PAST the enclosing `if`: the inner early exit must not survive the outer if
+    let g = find(arr, 2u, 0)
+    if false {
+        if g != null { return 5 }
+    }
+    if g == null { return 6 }
+    let e2 = g!
+    if e2.key != 0 { return 7 }
+    if e2.value != 100 { return 8 }
+
+    // (3) the narrowing must still WORK for the rest of its own block — that is the whole
+    //     point of making it persistent, so guard it doesn't get over-scoped away
+    let h = find(arr, 2u, 1)
+    if h == null { return 9 }
+    if h.key != 1 { return 10 }             // no `!` needed: still narrowed here
+    if h.value != 101 { return 11 }
+    let h2 = h!                             // and the explicit denull still types correctly
+    if h2.value != 101 { return 12 }
+
+    // (4) a nested block's narrowing must not escape to the outer block
+    let k = find(arr, 2u, 0)
+    if true {
+        if k == null { return 13 }
+        if k.value != 100 { return 14 }     // narrowed inside this block
+    }
+    if k == null { return 15 }              // must still be checkable as nullable out here
+    if k!.value != 100 { return 16 }
+    return 42
+}

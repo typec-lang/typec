@@ -1,0 +1,94 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Stack (bump) allocator: a single offset pointer bumps up on alloc and rewinds on
+// pop. Frees MUST be LIFO — popping to a saved marker frees everything allocated
+// after it. Over-allocation past capacity returns a Result Err. Assert the marker
+// rewind frees exactly the LIFO suffix, and that reuse hands back the same offsets.
+// Mix: class (StackAllocator), variant (BumpResult), enum (no), recursion-free.
+
+type BumpResult = variant {
+    At(offset: uint),
+    Overflow()
+}
+
+type StackAllocator = class {
+    let top: uint        // current bump offset
+    let cap: uint
+    mut fn init(cap: uint) {
+        this.top = 0u
+        this.cap = cap
+    }
+    fn used() -> uint = this.top
+    fn marker() -> uint = this.top
+    mut fn alloc(size: uint) -> BumpResult {
+        if (this.top + size) > this.cap {
+            return BumpResult.Overflow()
+        }
+        let off = this.top
+        this.top = this.top + size
+        return BumpResult.At(off)
+    }
+    // rewind frees everything above the marker (LIFO bulk free)
+    mut fn rewind(mark: uint) -> void {
+        this.top = mark
+    }
+    mut fn reset() -> void {
+        this.top = 0u
+    }
+}
+
+fn atOf(r: BumpResult) -> int {
+    if r is BumpResult.At {
+        let a = (r as? BumpResult.At)!
+        return a.offset as int
+    }
+    return -1
+}
+
+fn t_stack(mut rn: TestUnit) {
+    let sa = new StackAllocator(64u)
+    rn.assertEq(sa.used(), 0u)
+
+    let r0 = sa.alloc(8u)    // [0,8)   top=8
+    let mark = sa.marker()   // 8
+    let r1 = sa.alloc(16u)   // [8,24)  top=24
+    let r2 = sa.alloc(4u)    // [24,28) top=28
+    rn.assertEq(atOf(r0), 0)
+    rn.assertEq(atOf(r1), 8)
+    rn.assertEq(atOf(r2), 24)
+    rn.assertEq(sa.used(), 28u)
+
+    // rewind to the marker frees r1 and r2 (the LIFO suffix), keeps r0
+    sa.rewind(mark)
+    rn.assertEq(sa.used(), 8u)
+
+    // re-allocating after rewind reuses the freed region: next alloc starts at 8 again
+    let r3 = sa.alloc(10u)
+    rn.assertEq(atOf(r3), 8)
+    rn.assertEq(sa.used(), 18u)
+
+    // overflow past capacity -> Overflow, top unchanged
+    let r4 = sa.alloc(100u)
+    rn.assertEq(r4 is BumpResult.Overflow, true)
+    rn.assertEq(sa.used(), 18u)
+
+    // exact-fit: 64-18 = 46 remaining; alloc 46 -> ok at offset 18, top=64
+    let r5 = sa.alloc(46u)
+    rn.assertEq(atOf(r5), 18)
+    rn.assertEq(sa.used(), 64u)
+    // any further alloc overflows
+    let r6 = sa.alloc(1u)
+    rn.assertEq(r6 is BumpResult.Overflow, true)
+
+    // reset frees everything
+    sa.reset()
+    rn.assertEq(sa.used(), 0u)
+    let r7 = sa.alloc(5u)
+    rn.assertEq(atOf(r7), 0)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-stack-allocator-lifo", "LIFO bump/rewind", t_stack)
+    let set = new UnitSet("layer2/sched_stack_allocator_lifo", "Stack allocator", [t1])
+    return set.run()
+}

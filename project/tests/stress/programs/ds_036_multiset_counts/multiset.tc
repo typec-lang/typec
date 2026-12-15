@@ -1,0 +1,172 @@
+// multiset.tc — an integer multiset (bag) backed by a separate-chaining
+// hash table over int keys, each node carrying a running count. Supports
+// bag algebra (add / removeUpTo, used by main.tc to build an intersection
+// bag by min-of-counts) plus a nullable "mode" query.
+
+type Bag = interface {
+    mut fn add(key: int, delta: uint) -> void
+    mut fn count(key: int) -> uint
+    mut fn size() -> uint
+    mut fn distinctSize() -> uint
+}
+
+type Entry = class {
+    let key: int
+    let cnt: uint
+    let next: Entry?
+
+    mut fn init(key: int, cnt: uint) {
+        this.key = key
+        this.cnt = cnt
+        this.next = null
+    }
+}
+
+type Multiset = class Bag {
+    let buckets: Entry?[]
+    let bucketCap: uint
+    let distinct: uint
+    let total: uint
+
+    mut fn init(initialCap: uint) {
+        let c = if initialCap == 0u => 1u else initialCap
+        this.bucketCap = c
+        this.buckets = new Entry?[](c, null)
+        this.distinct = 0u
+        this.total = 0u
+    }
+
+    mut fn hashOf(key: int) -> uint = (key as uint) * 2654435761u
+
+    // Doubles bucket count; entries are relinked, not recreated.
+    mut fn resize() -> void {
+        let newCap = this.bucketCap * 2u + 1u
+        let newBuckets: Entry?[] = new Entry?[](newCap, null)
+        let i = 0u
+        while i < this.bucketCap {
+            let cur = this.buckets[i]
+            while cur != null {
+                let e = cur!
+                let rest = e.next
+                let idx = this.hashOf(e.key) % newCap
+                e.next = newBuckets[idx]
+                newBuckets[idx] = e
+                cur = rest
+            }
+            i = i + 1u
+        }
+        this.buckets = newBuckets
+        this.bucketCap = newCap
+    }
+
+    mut fn add(key: int, delta: uint) -> void {
+        if delta == 0u { return }
+        let idx = this.hashOf(key) % this.bucketCap
+        let cur = this.buckets[idx]
+        while cur != null {
+            let e = cur!
+            if e.key == key {
+                e.cnt = e.cnt + delta
+                this.total = this.total + delta
+                return
+            }
+            cur = e.next
+        }
+        if (this.distinct + 1u) * 4u > this.bucketCap * 3u {
+            this.resize()
+            idx = this.hashOf(key) % this.bucketCap
+        }
+        let node = new Entry(key, delta)
+        node.next = this.buckets[idx]
+        this.buckets[idx] = node
+        this.distinct = this.distinct + 1u
+        this.total = this.total + delta
+    }
+
+    // Removes up to `delta` copies of key, dropping the entry entirely
+    // once its count reaches 0. Returns how many copies were removed.
+    mut fn removeUpTo(key: int, delta: uint) -> uint {
+        let idx = this.hashOf(key) % this.bucketCap
+        let cur = this.buckets[idx]
+        let prev: Entry? = null
+        while cur != null {
+            let e = cur!
+            if e.key == key {
+                let removed = if delta > e.cnt => e.cnt else delta
+                e.cnt = e.cnt - removed
+                this.total = this.total - removed
+                if e.cnt == 0u {
+                    if prev == null {
+                        this.buckets[idx] = e.next
+                    } else {
+                        let p = prev!
+                        p.next = e.next
+                    }
+                    this.distinct = this.distinct - 1u
+                }
+                return removed
+            }
+            prev = cur
+            cur = e.next
+        }
+        return 0u
+    }
+
+    mut fn count(key: int) -> uint {
+        let idx = this.hashOf(key) % this.bucketCap
+        let cur = this.buckets[idx]
+        while cur != null {
+            let e = cur!
+            if e.key == key { return e.cnt }
+            cur = e.next
+        }
+        return 0u
+    }
+
+    fn size() -> uint = this.total
+    fn distinctSize() -> uint = this.distinct
+    fn bucketCount() -> uint = this.bucketCap
+
+    // Mode of the bag: the key with the highest count, smallest key
+    // breaking ties. Null on an empty bag.
+    mut fn mostCommon() -> int? {
+        if this.distinct == 0u { return null }
+        let bestKey = 0
+        let bestCnt = 0u
+        let seen = false
+        let i = 0u
+        while i < this.bucketCap {
+            let cur = this.buckets[i]
+            while cur != null {
+                let e = cur!
+                if !seen || e.cnt > bestCnt || (e.cnt == bestCnt && e.key < bestKey) {
+                    bestKey = e.key
+                    bestCnt = e.cnt
+                    seen = true
+                }
+                cur = e.next
+            }
+            i = i + 1u
+        }
+        return bestKey
+    }
+
+    // Independent recount by walking every chain — cross-checks that
+    // `distinct`/`total` bookkeeping never drifted from reality.
+    mut fn stats() -> (uint, uint) {
+        let d = 0u
+        let t = 0u
+        let i = 0u
+        while i < this.bucketCap {
+            let cur = this.buckets[i]
+            while cur != null {
+                let e = cur!
+                d = d + 1u
+                t = t + e.cnt
+                cur = e.next
+            }
+            i = i + 1u
+        }
+        return (d, t)
+    }
+}

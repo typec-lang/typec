@@ -1,0 +1,120 @@
+// b64codec.tc — a hand-rolled, standard-alphabet Base64 codec (RFC 4648,
+// with '=' padding) operating directly on byte[]. No FFI, no native
+// toBase64/fromBase64 calls here — every bit-shuffle is explicit so the
+// codec is a genuine unit of logic main.tc can cross-check against the
+// native string prototype's toBase64()/fromBase64() as an independent
+// ground truth.
+
+from std.common import Result
+
+let const B64_ALPHABET: string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+let const B64_PAD: string = "="
+
+// Encode an arbitrary byte array to a standard padded Base64 string.
+fn encodeBase64(data: byte[]) -> string {
+    let n: uint = data.length
+    let parts: string[] = []
+    let i: uint = 0u
+    while i + 3u <= n {
+        let triple: uint = ((data[i] as uint) << 16u) | ((data[i + 1u] as uint) << 8u) | (data[i + 2u] as uint)
+        parts.push(B64_ALPHABET[(triple >> 18u) & 0x3Fu])
+        parts.push(B64_ALPHABET[(triple >> 12u) & 0x3Fu])
+        parts.push(B64_ALPHABET[(triple >> 6u) & 0x3Fu])
+        parts.push(B64_ALPHABET[triple & 0x3Fu])
+        i = i + 3u
+    }
+    let remaining: uint = n - i
+    if remaining == 1u {
+        let triple: uint = (data[i] as uint) << 16u
+        parts.push(B64_ALPHABET[(triple >> 18u) & 0x3Fu])
+        parts.push(B64_ALPHABET[(triple >> 12u) & 0x3Fu])
+        parts.push(B64_PAD)
+        parts.push(B64_PAD)
+    } else if remaining == 2u {
+        let triple: uint = ((data[i] as uint) << 16u) | ((data[i + 1u] as uint) << 8u)
+        parts.push(B64_ALPHABET[(triple >> 18u) & 0x3Fu])
+        parts.push(B64_ALPHABET[(triple >> 12u) & 0x3Fu])
+        parts.push(B64_ALPHABET[(triple >> 6u) & 0x3Fu])
+        parts.push(B64_PAD)
+    }
+    return "".join(parts)
+}
+
+// Decode a standard padded Base64 string back to bytes. Err on malformed
+// input (bad length, out-of-alphabet character).
+fn decodeBase64(s: string) -> Result<byte[], string> {
+    let len: uint = s.length()
+    if len == 0u {
+        return Result.Ok(new byte[](0u, 0))
+    }
+    if len % 4u != 0u {
+        return Result.Err("base64 length not a multiple of 4")
+    }
+    let padCount: uint = 0u
+    if s[len - 1u] == B64_PAD {
+        padCount = padCount + 1u
+    }
+    if s[len - 2u] == B64_PAD {
+        padCount = padCount + 1u
+    }
+    let outLen: uint = (len / 4u) * 3u - padCount
+    let out: byte[] = new byte[](outLen, 0)
+    let outIdx: uint = 0u
+    let i: uint = 0u
+    while i < len {
+        let c2 = s[i + 2u]
+        let c3 = s[i + 3u]
+        let v0: uint = B64_ALPHABET.indexOf(s[i])
+        let v1: uint = B64_ALPHABET.indexOf(s[i + 1u])
+        let v2: uint = if c2 == B64_PAD => 0u else B64_ALPHABET.indexOf(c2)
+        let v3: uint = if c3 == B64_PAD => 0u else B64_ALPHABET.indexOf(c3)
+        if v0 >= 64u || v1 >= 64u || v2 >= 64u || v3 >= 64u {
+            return Result.Err("base64 character out of alphabet")
+        }
+        let triple: uint = ((v0 << 18u) | (v1 << 12u) | (v2 << 6u) | v3)
+        out[outIdx] = ((triple >> 16u) & 0xFFu) as byte
+        outIdx = outIdx + 1u
+        if c2 != B64_PAD {
+            out[outIdx] = ((triple >> 8u) & 0xFFu) as byte
+            outIdx = outIdx + 1u
+        }
+        if c3 != B64_PAD {
+            out[outIdx] = (triple & 0xFFu) as byte
+            outIdx = outIdx + 1u
+        }
+        i = i + 4u
+    }
+    return Result.Ok(out)
+}
+
+// The RFC 4648 padded length for n input bytes: ceil(n/3) * 4.
+fn expectedEncodedLength(n: uint) -> uint = ((n + 2u) / 3u) * 4u
+
+// Deterministic pseudo-random-looking byte generator (pure function of
+// seed and index — no clock, no unseeded randomness) used to build test
+// vectors that exercise the full byte range and all three padding cases.
+fn genByte(seed: uint, i: uint) -> byte = ((seed * 2654435761u + i * 97u + 13u) % 256u) as byte
+
+fn genBytes(seed: uint, n: uint) -> byte[] {
+    let out: byte[] = new byte[](n, 0)
+    foreach i: uint in 0u, n {
+        out[i] = genByte(seed, i)
+    }
+    return out
+}
+
+fn bytesEqual(a: byte[], b: byte[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let n: uint = a.length
+    let i: uint = 0u
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}

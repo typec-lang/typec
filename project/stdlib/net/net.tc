@@ -1,0 +1,315 @@
+// std.net.net — barebone networking.
+//
+// Wraps the general-purpose primitives of the `_ffi/stdsocket` binding —
+// TCP client + listener, UDP — as classes returning `Result<T, int>`, where
+// the int error is the FFI's negative errno / -1 sentinel.
+//
+//     from net.net import connectTcp, listenPort, TcpConn, UdpSocket
+//
+// Barebone by intent: no HTTP, no TLS, no WebSocket, no connection pools.
+//
+// Sockets are non-blocking at the FFI layer but auto-suspend the calling
+// process until ready, so from Type-C they read as blocking. The FFI's
+// (ip, port) tuples are surfaced as `Endpoint` / `Datagram` structs (tuples
+// can't be field/variable types in Type-C).
+//
+// STDLIB-TODO (barebone boundary): the FFI perf/protocol extras stay
+// UNWRAPPED in the FFI tier — `tcp_stream_recv`/`tcp_stream_release` (zero-copy
+// kernel buffer ring), `socket_read_send` (fused recv->send),
+// `count_http_terminators`, `socket_ws_accept` (HTTP/WebSocket helpers). They
+// belong to a future std.http / std.ws, not base net.
+//
+// STDLIB-TODO (Unix domain sockets): `socket_unix`, `socket_unix_bind`,
+// `socket_unix_connect`, `socket_has_unix` are left unwrapped in this first cut
+// (open: whether to expose Unix in the barebone surface at all). Add
+// hasUnixSockets()/connectUnix()/listenUnix() over TcpConn/TcpListener later.
+
+from std.common import Result, Option, Status
+from std._ffi.stdsocket import socket
+
+// Binary buffers are byte[] here and in the socket externs they reach.
+
+// --- Address --------------------------------------------------------
+// Kept in net.tc (rather than a separate net/address.tc) so Endpoint and the
+// IPv4 helpers export from the same `net.net` surface as the socket types.
+
+// IPv4 address (host byte order) + port. Plain value struct — passed/returned
+// by value; the FFI's (ip, port) tuples are surfaced through this.
+type Endpoint = struct {
+    ip: uint,
+    port: uint
+}
+
+// INADDR_ANY — bind to all interfaces.
+let const ANY_ADDR: uint = 0u
+
+// Parse an IPv4 string into a host-byte-order uint. The FFI returns 0 on
+// invalid input; since 0 is also the legitimate ANY_ADDR ("0.0.0.0"), this
+// helper treats 0 as None — callers that want ANY_ADDR should use ANY_ADDR
+// directly rather than parsing "0.0.0.0".
+fn parseIPv4(s: string) -> Option<uint> {
+    let raw = socket.parse_ipv4(s)
+    return if raw == 0u => Option.None() else Option.Some(raw)
+}
+
+// Format a host-byte-order IPv4 uint as "a.b.c.d".
+fn ipv4ToString(ip: uint) -> string {
+    let a = (ip >> 24u) & 0xFFu
+    let b = (ip >> 16u) & 0xFFu
+    let c = (ip >> 8u) & 0xFFu
+    let d = ip & 0xFFu
+    return "" + a + "." + b + "." + c + "." + d
+}
+
+// Build an Endpoint from a host string + port; None if the host is unparseable.
+fn endpoint(host: string, port: uint) -> Option<Endpoint> {
+    let parsed = parseIPv4(host)
+    return match parsed {
+        Option.Some(ip) => Option.Some<Endpoint>({ip: ip, port: port} as Endpoint),
+        Option.None() => Option.None<Endpoint>()
+    }
+}
+
+// --- TCP --------------------------------------------------------------------
+
+// STDLIB-TODO: TcpConn is specced as `class Reader, Writer` over the
+// std.fs Reader/Writer interfaces, so std.io streaming helpers (copy, buffered
+// reads, line iteration) compose on it. std.fs is a parallel/later batch, so we
+// DO NOT import those interfaces yet and declare TcpConn as a plain class.
+// Structurally it already matches (read/write/flush/close exist below). Once
+// std.fs lands, change `class` -> `class Reader, Writer` (no method changes).
+type TcpConn = class {
+    // Underlying socket file descriptor.
+    let fd: int
+
+    mut fn init(fd: int) {
+        this.fd = fd
+    }
+
+    // Read up to `len` bytes into `buf`. Returns the byte count (0 = peer
+    // closed an orderly connection), or the negative errno on failure.
+    fn read(mut buf: byte[], len: uint) -> Result<uint, int> {
+        let n = socket.socket_read(this.fd, buf, len)
+        return if n < 0 => Result.Err(n) else Result.Ok(n as uint)
+    }
+
+    // Write up to `len` bytes from `buf`. Returns the byte count actually
+    // written (may be less than `len`), or the negative errno on failure.
+    fn write(buf: byte[], len: uint) -> Result<uint, int> {
+        let n = socket.socket_write(this.fd, buf, len)
+        return if n < 0 => Result.Err(n) else Result.Ok(n as uint)
+    }
+
+    // Write the entire buffer, looping over short writes until all bytes are
+    // sent. Returns Status.Done() on full success, or the negative errno on
+    // failure.
+    fn writeAll(buf: byte[]) -> Status<int> {
+        let total = buf.length
+        let written = 0u
+        while written < total {
+            let remaining = total - written
+            // socket_write writes from the front of the buffer; slice off the
+            // already-written prefix so the next write starts where we left off.
+            let chunk = buf.slice(written, total)
+            let n = socket.socket_write(this.fd, chunk, remaining)
+            if n < 0 {
+                return Status.Failed(n)
+            }
+            if n == 0 {
+                // No progress and no error — treat as a closed peer.
+                return Status.Failed(0)
+            }
+            written = written + (n as uint)
+        }
+        return Status.Done()
+    }
+
+    // No userspace buffering — writes go straight to the socket. Present so the
+    // Writer contract holds structurally.
+    mut fn flush() -> void {
+        // nothing to flush
+    }
+
+    mut fn close() -> void {
+        socket.socket_close(this.fd)
+    }
+
+    // Remote peer address (wraps socket_getpeername's (ip, port) tuple).
+    fn peer() -> Endpoint {
+        let (ip, port) = socket.socket_getpeername(this.fd)
+        return {ip: ip, port: port}
+    }
+
+    // Local address (wraps socket_getsockname's (ip, port) tuple).
+    fn localAddr() -> Endpoint {
+        let (ip, port) = socket.socket_getsockname(this.fd)
+        return {ip: ip, port: port}
+    }
+
+    // Shut down part of the connection: 0 = stop reading, 1 = stop writing,
+    // 2 = stop both.
+    fn shutdown(how: uint) -> Status<int> {
+        let r = socket.socket_shutdown(this.fd, how as int)
+        return if r < 0 => Status.Failed(r) else Status.Done()
+    }
+
+    // TCP_NODELAY (setopt option 3).
+    fn setNoDelay(on: bool) -> Status<int> {
+        let v = if on => 1 else 0
+        let r = socket.socket_setopt(this.fd, 3, v)
+        return if r < 0 => Status.Failed(r) else Status.Done()
+    }
+
+    // SO_KEEPALIVE (setopt option 2).
+    fn setKeepAlive(on: bool) -> Status<int> {
+        let v = if on => 1 else 0
+        let r = socket.socket_setopt(this.fd, 2, v)
+        return if r < 0 => Status.Failed(r) else Status.Done()
+    }
+}
+
+// A listening TCP socket.
+type TcpListener = class {
+    let fd: int
+
+    mut fn init(fd: int) {
+        this.fd = fd
+    }
+
+    // Accept the next incoming connection. Suspends until a client connects.
+    fn accept() -> Result<TcpConn, int> {
+        let clientFd = socket.socket_accept(this.fd)
+        return if clientFd < 0 => Result.Err(clientFd)
+            else Result.Ok(new TcpConn(clientFd))
+    }
+
+    // Local bound address (useful after binding to port 0 for an OS-assigned
+    // port). Not pure per spec — listener identity may change underneath.
+    fn localAddr() -> Endpoint {
+        let (ip, port) = socket.socket_getsockname(this.fd)
+        return {ip: ip, port: port}
+    }
+
+    mut fn close() -> void {
+        socket.socket_close(this.fd)
+    }
+}
+
+// --- TCP entry points -------------------------------------------------------
+
+// Connect to a remote TCP endpoint. Suspends until the connection is
+// established. Returns the connected TcpConn, or the negative errno on failure.
+fn connectTcp(addr: Endpoint) -> Result<TcpConn, int> {
+    let fd = socket.socket_tcp()
+    if fd < 0 {
+        return Result.Err(fd)
+    }
+    let rc = socket.socket_connect(fd, addr.ip, addr.port)
+    if rc < 0 {
+        socket.socket_close(fd)
+        return Result.Err(rc)
+    }
+    return Result.Ok(new TcpConn(fd))
+}
+
+// Resolve a host string then connect. Returns Err(-1) if the host is
+// unparseable (no DNS in the barebone cut — IPv4 literals only).
+fn connectHost(host: string, port: uint) -> Result<TcpConn, int> {
+    let parsed = parseIPv4(host)
+    return match parsed {
+        Option.Some(ip) => connectTcp({ip: ip, port: port}),
+        Option.None() => Result.Err(-1)
+    }
+}
+
+// Bind + listen on an endpoint. Returns the listening socket, or the negative
+// errno on failure.
+fn listenTcp(addr: Endpoint, backlog: uint) -> Result<TcpListener, int> {
+    let fd = socket.socket_tcp()
+    if fd < 0 {
+        return Result.Err(fd)
+    }
+    let b = socket.socket_bind(fd, addr.ip, addr.port)
+    if b < 0 {
+        socket.socket_close(fd)
+        return Result.Err(b)
+    }
+    let l = socket.socket_listen(fd, backlog as int)
+    if l < 0 {
+        socket.socket_close(fd)
+        return Result.Err(l)
+    }
+    return Result.Ok(new TcpListener(fd))
+}
+
+// Listen on a port across all interfaces (binds ANY_ADDR).
+fn listenPort(port: uint, backlog: uint) -> Result<TcpListener, int> {
+    return listenTcp({ip: ANY_ADDR, port: port}, backlog)
+}
+
+// --- UDP --------------------------------------------------------------------
+
+// A received datagram: the sender's endpoint plus how many bytes were read
+// into the caller's buffer.
+//
+// NOTE: this field was designed as `from`, but `from` is a RESERVED
+// keyword in Type-C (import syntax) and cannot be a struct field name. Renamed
+// to `source`.
+type Datagram = struct {
+    source: Endpoint,
+    len: uint
+}
+
+type UdpSocket = class {
+    let fd: int
+
+    mut fn init(fd: int) {
+        this.fd = fd
+    }
+
+    // Send a datagram to `dest`. Returns bytes sent, or the negative errno.
+    fn sendTo(buf: byte[], len: uint, dest: Endpoint) -> Result<uint, int> {
+        let n = socket.socket_sendto(this.fd, buf, len, dest.ip, dest.port)
+        return if n < 0 => Result.Err(n) else Result.Ok(n as uint)
+    }
+
+    // Receive a datagram into `buf` (up to `len` bytes). Suspends until data
+    // arrives. Returns the sender endpoint + byte count, or the negative errno.
+    fn recvFrom(mut buf: byte[], len: uint) -> Result<Datagram, int> {
+        let (n, ip, port) = socket.socket_recvfrom(this.fd, buf, len)
+        if n < 0 {
+            return Result.Err(n)
+        }
+        let dg: Datagram = {source: {ip: ip, port: port}, len: n as uint}
+        return Result.Ok(dg)
+    }
+
+    fn localAddr() -> Endpoint {
+        let (ip, port) = socket.socket_getsockname(this.fd)
+        return {ip: ip, port: port}
+    }
+
+    mut fn close() -> void {
+        socket.socket_close(this.fd)
+    }
+}
+
+// Bind a UDP socket to an endpoint. Returns the bound socket, or the negative
+// errno on failure.
+fn bindUdp(addr: Endpoint) -> Result<UdpSocket, int> {
+    let fd = socket.socket_udp()
+    if fd < 0 {
+        return Result.Err(fd)
+    }
+    let b = socket.socket_bind(fd, addr.ip, addr.port)
+    if b < 0 {
+        socket.socket_close(fd)
+        return Result.Err(b)
+    }
+    return Result.Ok(new UdpSocket(fd))
+}
+
+// Bind a UDP socket to a port across all interfaces (binds ANY_ADDR).
+fn bindUdpPort(port: uint) -> Result<UdpSocket, int> {
+    return bindUdp({ip: ANY_ADDR, port: port})
+}

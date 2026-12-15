@@ -1,0 +1,264 @@
+// Spec 3.7: a call through an interface has its declared permissions ("Pure receivers and
+// interfaces"), and separation is established by evidence ("Separation is established by evidence
+// and is never assumed"). Spec 3.7.2: "Covering the implementations settles what a contract leaves
+// open. It does not replace a declared permission".
+type St = struct { n: int }
+
+// A receiver that is not `pure` may write all it reaches: a back reference from it to an object
+// that holds the argument makes the argument reachable. Objects made here, with no back
+// reference, are apart.
+type Visitor = interface {
+    mut fn visit(o: Kid) -> void
+    fn see(o: Kid) -> int
+}
+type Kid = class Visitor {
+    let n: int
+    let up: Top?
+    mut fn init() { this.n = 0  this.up = null }
+    mut fn visit(o: Kid) -> void {}
+    fn see(o: Kid) -> int = o.n
+}
+type Top = class { let kids: Kid[]  mut fn init() { this.kids = [] } }
+fn visitOther(mut v: Visitor, o: Kid) { v.visit(o) }                /// @NoError
+fn seeOther(v: Visitor, o: Kid) -> int = v.see(o)                   /// @NoError
+fn siblingsApart() {
+    let t = new Top()
+    let a = new Kid()
+    let b = new Kid()
+    t.kids.push(a)
+    t.kids.push(b)
+    visitOther(a, b)                                                /// @NoError
+}
+fn siblingsBack() -> int {
+    let t = new Top()
+    let a = new Kid()
+    let b = new Kid()
+    t.kids.push(a)
+    t.kids.push(b)
+    a.up = t
+    /// @NoWarn(TCW30802)
+    visitOther(a, b)
+    return seeOther(a, b)                                           /// @NoError
+}
+// Two elements of one array may be one object.
+fn twoKids(mut t: Top) { visitOther(t.kids[0u], t.kids[1u]) }       // @NoWarn(TCW30802)
+fn twoKidsPure(mut t: Top) -> int = seeOther(t.kids[0u], t.kids[1u])   /// @NoError
+
+// A result is new where every class that answers the call gives back an object it made (3.7.1),
+// with what that object holds: one that holds itself is not apart from its own contents.
+type Node = class {
+    let n: int
+    let kids: Node?[]
+    mut fn init() { this.n = 0  this.kids = [] }
+}
+fn setN(mut a: Node, b: Node) -> void { a.n = b.n }
+type MakerA = interface { mut fn make() -> Node }
+type PlainA = class MakerA {
+    mut fn init() {}
+    fn make() -> Node { let a = new Node()  a.kids.push(new Node())  return a }
+}
+type MakerB = interface { mut fn makeB() -> Node }
+type PlainB = class MakerB {
+    mut fn init() {}
+    fn makeB() -> Node { let a = new Node()  a.kids.push(new Node())  return a }
+}
+type LoopB = class MakerB {
+    mut fn init() {}
+    fn makeB() -> Node { let a = new Node()  a.kids.push(a)  return a }
+}
+fn madeApart(mut m: MakerA) {
+    let r = m.make()
+    setN(r, r.kids[0u]!)                                            /// @NoError
+}
+fn madeHoldsItself(mut m: MakerB) {
+    let r = m.makeB()
+    /// @NoWarn(TCW30802)
+    setN(r, r.kids[0u]!)
+}
+
+// What the classes that answer a call keep settles where the `mut` argument may be afterwards: one
+// that stores the argument inside itself, or no class at all, leaves no proof that a child is not
+// the node.
+type FillA = interface { mut fn fill(mut n: Node) -> void }
+type QuietA = class FillA {
+    mut fn init() {}
+    fn fill(mut n: Node) -> void { n.n = 2 }
+}
+type FillB = interface { mut fn fillB(mut n: Node) -> void }
+type QuietB = class FillB {
+    mut fn init() {}
+    fn fillB(mut n: Node) -> void { n.n = 2 }
+}
+type LoopFill = class FillB {
+    mut fn init() {}
+    fn fillB(mut n: Node) -> void { n.kids[0u] = n }
+}
+type FillNone = interface { mut fn fillNone(mut n: Node) -> void }
+fn filledApart(mut f: FillA) {
+    let t = new Node()
+    t.kids.push(new Node())
+    f.fill(t)
+    setN(t, t.kids[0u]!)                                            /// @NoError
+}
+fn filledIntoItself(mut f: FillB) {
+    let t = new Node()
+    t.kids.push(new Node())
+    f.fillB(t)
+    /// @NoWarn(TCW30802)
+    setN(t, t.kids[0u]!)
+}
+fn filledByNoClass(mut f: FillNone) {
+    let t = new Node()
+    t.kids.push(new Node())
+    f.fillNone(t)
+    /// @NoWarn(TCW30802)
+    setN(t, t.kids[0u]!)
+}
+
+// An element given to the receiver before is reachable from it; another made object is not.
+type Job = struct { id: int }
+type Sched = interface { mut fn submit(*j: Job) -> void }
+type ListSched = class Sched {
+    let jobs: Job[]
+    mut fn init() { this.jobs = [] }
+    mut fn submit(*j: Job) -> void { this.jobs.push(j) }
+}
+fn build() -> Job[] { let js: Job[] = [{id: 1}, {id: 2}]  return js }
+fn submitTwice(mut s: Sched) {
+    let jobs = build()
+    s.submit(jobs[0u])                                              /// @NoError
+    s.submit(jobs[0u])                                              // @NoWarn(TCW30802)
+}
+fn submitOther(mut s: Sched) {
+    let jobs = build()
+    s.submit(jobs[0u])                                              /// @NoError
+    s.submit({id: 3})                                               /// @NoError
+}
+
+// A generic interface: the type given at the call is evidence. A value that holds no object is
+// apart from all the receiver reaches.
+type Store<T> = interface {
+    mut fn put(*v: T) -> void
+    fn peek(v: T) -> int
+}
+type Box<T> = class Store<T> {
+    let item: T?
+    mut fn init() { this.item = null }
+    mut fn put(*v: T) -> void { this.item = v }
+    fn peek(v: T) -> int = 0
+}
+type Cell<T> = class {
+    let s: Store<T>
+    let v: T
+    mut fn init(mut *s: Store<T>, *v: T) { this.s = s  this.v = v }
+}
+type Rec = class { let k: int  mut fn init() { this.k = 0 } }
+fn putTo<T>(mut s: Store<T>, *v: T) -> void { s.put(v) }             /// @NoError
+fn peekOwn<T>(mut c: Cell<T>) -> int = c.s.peek(c.v)                /// @NoError
+fn putOwnInt(mut c: Cell<int>) { putTo<int>(c.s, c.v) }             /// @NoError
+fn putOwnRec(mut *c: Cell<Rec>) { putTo<Rec>(c.s, c.v) }             // @NoWarn(TCW30802)
+fn putNewRec(mut c: Cell<Rec>) { putTo<Rec>(c.s, new Rec()) }       /// @NoError
+// An interface method that is not `pure` may write all its receiver reaches, the elements it took
+// before included, and nothing shows that two elements of an array are different objects: giving
+// the elements one by one is refused through the interface. The concrete class, a `mut` parameter,
+// one single call and an object made in each round are accepted.
+type Coll = interface { mut fn take(*x: St) -> void }
+type CollM = interface { mut fn takeM(mut *x: St) -> void }
+type Bin = class Coll {
+    let items: St[]
+    mut fn init() { this.items = [] }
+    mut fn take(*x: St) -> void { this.items.push(x) }
+}
+type BinM = class CollM {
+    let items: St[]
+    mut fn init() { this.items = [] }
+    mut fn takeM(mut *x: St) -> void { this.items.push(x) }
+}
+fn mkAll() -> St[] = [{n: 1}, {n: 2}, {n: 3}]
+fn elementsWhile() {
+    let xs = mkAll()
+    let c: Coll = new Bin()
+    let i: uint = 0u
+    while i < xs.length {
+        c.take(xs[i])                                               // @NoWarn(TCW30802)
+        i = i + 1u
+    }
+}
+fn elementsForeach() {
+    let xs = mkAll()
+    let c: Coll = new Bin()
+    foreach x in xs { c.take(x) }                                   // @NoWarn(TCW30802)
+}
+fn elementsConcrete() {
+    let xs = mkAll()
+    let c = new Bin()
+    foreach x in xs { c.take(x) }                                   /// @NoError
+}
+fn elementsMut() {
+    let xs = mkAll()
+    let c: CollM = new BinM()
+    foreach x in xs { c.takeM(x) }                                  /// @NoError
+}
+fn elementOnce() {
+    let xs = mkAll()
+    let c: Coll = new Bin()
+    c.take(xs[0u])                                                  /// @NoError
+}
+
+// An object a `let` binds to an allocation of this round, a struct or array literal, a `new` or a
+// value its callee made, is apart from what the receiver took in earlier rounds ("A new allocation
+// has distinct identity"), until it is stored or given. What it holds is not apart.
+type Wrap = struct { inner: St }
+type Pool = interface { mut fn put1(*x: St) -> void  mut fn putW(*w: Wrap) -> void  mut fn putA(*a: St[]) -> void }
+type PoolC = class Pool {
+    let items: St[]
+    let ws: Wrap[]
+    let arrs: St[][]
+    mut fn init() { this.items = []  this.ws = []  this.arrs = [] }
+    mut fn put1(*x: St) -> void { this.items.push(x) }
+    mut fn putW(*w: Wrap) -> void { this.ws.push(w) }
+    mut fn putA(*a: St[]) -> void { this.arrs.push(a) }
+}
+fn mkOne(k: int) -> St { let r: St = {n: k}  return r }
+fn literalEachRound(mut c: Coll) {
+    foreach k in [1, 2, 3] {
+        let fresh: St = {n: k}
+        c.take(fresh)                                               /// @NoError
+    }
+}
+fn madeEachRound(mut p: Pool) {
+    foreach k in [1, 2, 3] {
+        let m = mkOne(k)
+        p.put1(m)                                                   /// @NoError
+        let a: St[] = []
+        p.putA(a)                                                   /// @NoError
+    }
+}
+fn literalTwice(mut p: Pool) {
+    foreach k in [1, 2] {
+        let fresh: St = {n: k}
+        p.put1(fresh)                                               /// @NoError
+        p.put1(fresh)                                               // @NoWarn(TCW30802)
+    }
+}
+fn literalBeforeLoop(mut p: Pool) {
+    let fresh: St = {n: 0}
+    foreach k in [1, 2] { p.put1(fresh) }                           // @NoWarn(TCW30802)
+}
+fn literalHoldsElement(mut p: Pool) {
+    let xs: St[] = [{n: 1}]
+    p.put1(xs[0u])
+    foreach k in [1, 2] {
+        let w: Wrap = {inner: xs[0u]}
+        p.putW(w)                                                   // @NoWarn(TCW30802)
+    }
+}
+fn arrayHoldsTaken(mut p: Pool) {
+    let q: St = {n: 1}
+    p.put1(q)
+    foreach k in [1, 2] {
+        let a: St[] = [q]
+        p.putA(a)                                                   // @NoWarn(TCW30802)
+    }
+}
+fn main() -> int = 0

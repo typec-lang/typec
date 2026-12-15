@@ -1,0 +1,91 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Generic ring buffer of events with overwrite-on-full semantics. An ECS event
+// log keeps only the last K events; older ones are overwritten. Push more than
+// capacity and assert the exact retained set (and order, reading from oldest).
+// Mix: generics (RingBuffer<T>), variants (Event), structs payload, match.
+
+type Event = variant {
+    Spawn(id: uint),
+    Damage(id: uint, amt: int),
+    Death(id: uint)
+}
+
+type RingBuffer<T> = class {
+    let buf: T[]
+    let cap: uint
+    let head: uint     // next write position
+    let count: uint    // number of valid entries (<= cap)
+    mut fn init(cap: uint, *fill: T) {
+        this.cap = cap
+        this.head = 0u
+        this.count = 0u
+        this.buf = []
+        for let i: uint = 0; i < cap; i += 1 {
+            this.buf.push(fill)
+        }
+    }
+    mut fn push(*v: T) -> void {
+        this.buf[this.head] = v
+        this.head = (this.head + 1u) % this.cap
+        if this.count < this.cap {
+            this.count += 1u
+        }
+    }
+    // read i-th oldest retained element (0 = oldest)
+    fn *at(i: uint) -> T {
+        let start = (this.head + this.cap - this.count) % this.cap
+        let idx = (start + i) % this.cap
+        return this.buf[idx]
+    }
+    mut fn size() -> uint { return this.count }
+}
+
+fn eventId(e: Event) -> uint {
+    match e {
+        Event.Spawn(id) { return id }
+        Event.Damage(id, amt) { return id }
+        Event.Death(id) { return id }
+    }
+}
+
+fn t_ring(mut rn: TestUnit) {
+    let rb = new RingBuffer<Event>(3u, Event.Spawn(0u))
+    // push 5 events; cap 3 -> last 3 retained
+    rb.push(Event.Spawn(1u))
+    rb.push(Event.Damage(2u, 10))
+    rb.push(Event.Death(3u))
+    rb.push(Event.Spawn(4u))      // overwrites Spawn(1)
+    rb.push(Event.Damage(5u, 20)) // overwrites Damage(2)
+
+    rn.assertEq(rb.size(), 3u)
+    // retained oldest->newest: Death(3), Spawn(4), Damage(5)
+    rn.assertEq(eventId(rb.at(0u)), 3u)
+    rn.assertEq(eventId(rb.at(1u)), 4u)
+    rn.assertEq(eventId(rb.at(2u)), 5u)
+
+    // verify the newest is a Damage(5,20)
+    let newest = rb.at(2u)
+    let dmg = 0
+    if newest is Event.Damage {
+        let d = (newest as? Event.Damage)!
+        dmg = d.amt
+    }
+    rn.assertEq(dmg, 20)
+}
+
+fn t_underfull(mut rn: TestUnit) {
+    let rb = new RingBuffer<uint>(4u, 0u)
+    rb.push(7u)
+    rb.push(8u)
+    rn.assertEq(rb.size(), 2u)
+    rn.assertEq(rb.at(0u), 7u)
+    rn.assertEq(rb.at(1u), 8u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_generic_ringbuffer_events", "overwrite on full", t_ring)
+    let t2 = new TestUnit("ecs_ringbuffer_underfull", "under capacity", t_underfull)
+    let set = new UnitSet("layer2/ecs_generic_ringbuffer_events", "ECS generic ring buffer events", [t1, t2])
+    return set.run()
+}

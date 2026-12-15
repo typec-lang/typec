@@ -1,0 +1,217 @@
+// optres.tc — a small Option<T>/Result<T,E> combinator library, plus a
+// tiny config-validation pipeline built on top of it.
+//
+// The combinators are ordinary generic functions (map / andThen / orElse /
+// filter / conversions) that chain without ever null-checking or
+// pattern-matching by hand at the call site. `forceGet` demonstrates the
+// is-check + as! narrowing idiom directly on a variant. `buildProfile`
+// nests nested closures three deep through `andThenResult`, which is the
+// actual point of a combinator library: composition.
+
+type Option<T> = variant {
+    Some(value: T),
+    None()
+}
+
+type Result<T, E> = variant {
+    Ok(value: T),
+    Err(error: E)
+}
+
+// ---- Option combinators ------------------------------------------------
+
+fn mapOpt<T, U>(o: Option<T>, f: fn(T) -> U) -> Option<U> {
+    return match o {
+        Option.Some(v) => Option.Some(f(v)),
+        Option.None() => Option.None()
+    }
+}
+
+fn andThenOpt<T, U>(o: Option<T>, f: fn(T) -> Option<U>) -> Option<U> {
+    return match o {
+        Option.Some(v) => f(v),
+        Option.None() => Option.None()
+    }
+}
+
+fn orElseOpt<T>(*o: Option<T>, alt: fn() -> Option<T>) -> Option<T> {
+    return match o {
+        Option.Some(v) => Option.Some(v),
+        Option.None() => alt()
+    }
+}
+
+fn unwrapOr<T>(*o: Option<T>, *fallback: T) -> T {
+    return match o {
+        Option.Some(v) => v,
+        Option.None() => fallback
+    }
+}
+
+// Match STATEMENT form (block bodies, no `=>`) — the twin of the match
+// EXPRESSIONS used everywhere else in this file.
+fn filterOpt<T>(*o: Option<T>, pred: fn(T) -> bool) -> Option<T> {
+    match o {
+        Option.Some(v) {
+            if pred(v) { return o }
+            return Option.None()
+        }
+        Option.None() {
+            return Option.None()
+        }
+    }
+}
+
+fn isSome<T>(o: Option<T>) -> bool = o is Option.Some
+fn isNone<T>(o: Option<T>) -> bool = o is Option.None
+
+// is-check + as! narrowing: caller already trusts the is-check, so the
+// Some branch narrows the variant directly instead of matching.
+fn forceGet<T>(*o: Option<T>, *fallback: T) -> T {
+    if o is Option.Some {
+        return (o as? Option.Some)!.value
+    }
+    return fallback
+}
+
+// ---- Result combinators -------------------------------------------------
+
+fn mapResult<T, U, E>(r: Result<T, E>, f: fn(T) -> U) -> Result<U, E> {
+    return match r {
+        Result.Ok(v) => Result.Ok(f(v)),
+        Result.Err(e) => Result.Err(e)
+    }
+}
+
+fn mapErr<T, E, F>(*r: Result<T, E>, f: fn(E) -> F) -> Result<T, F> {
+    return match r {
+        Result.Ok(v) => Result.Ok(v),
+        Result.Err(e) => Result.Err(f(e))
+    }
+}
+
+fn andThenResult<T, U, E>(r: Result<T, E>, mut f: fn(T) -> Result<U, E>) -> Result<U, E> {
+    return match r {
+        Result.Ok(v) => f(v),
+        Result.Err(e) => Result.Err(e)
+    }
+}
+
+fn unwrapOrResult<T, E>(*r: Result<T, E>, *fallback: T) -> T {
+    return match r {
+        Result.Ok(v) => v,
+        Result.Err(_) => fallback
+    }
+}
+
+fn isOk<T, E>(r: Result<T, E>) -> bool = r is Result.Ok
+fn isErr<T, E>(r: Result<T, E>) -> bool = r is Result.Err
+
+// ---- conversions ---------------------------------------------------------
+
+fn optionToResult<T, E>(o: Option<T>, err: E) -> Result<T, E> {
+    return match o {
+        Option.Some(v) => Result.Ok(v),
+        Option.None() => Result.Err(err)
+    }
+}
+
+fn resultToOption<T, E>(*r: Result<T, E>) -> Option<T> {
+    return match r {
+        Result.Ok(v) => Option.Some(v),
+        Result.Err(_) => Option.None()
+    }
+}
+
+// ---- domain: a tiny config-validation pipeline ---------------------------
+
+type ConfigEntry = struct {
+    key: string,
+    value: string
+}
+
+type UserProfile = struct {
+    username: string,
+    age: uint,
+    email: string
+}
+
+fn lookup(cfg: ConfigEntry[], key: string) -> Option<string> {
+    foreach entry in cfg {
+        if entry.key == key { return Option.Some(entry.value) }
+    }
+    return Option.None()
+}
+
+fn parseUint(s: string, label: string) -> Result<uint, string> {
+    if !s.isNumeric() { return Result.Err(label + ": not numeric") }
+    return Result.Ok(s.toInt() as uint)
+}
+
+fn checkAgeRange(age: uint) -> Result<uint, string> {
+    if age > 150u { return Result.Err("age: out of range") }
+    return Result.Ok(age)
+}
+
+fn parseUsername(s: string) -> Result<string, string> {
+    if s.isEmpty() { return Result.Err("username: empty") }
+    if s.length() > 16u { return Result.Err("username: too long") }
+    return Result.Ok(s)
+}
+
+fn parseEmail(s: string) -> Result<string, string> {
+    if !s.contains("@") { return Result.Err("email: missing @") }
+    return Result.Ok(s)
+}
+
+fn parseAge(s: string) -> Result<uint, string> {
+    return andThenResult(parseUint(s, "age"), checkAgeRange)
+}
+
+// Three independent lookups, each routed through optionToResult then
+// through its own validator, chained via andThenResult so the first
+// failure short-circuits the rest. Nests a closure three deep — the
+// whole reason a combinator library like this exists.
+fn buildProfile(cfg: ConfigEntry[]) -> Result<UserProfile, string> {
+    let unameR = andThenResult(optionToResult(lookup(cfg, "username"), "missing username"), parseUsername)
+    return andThenResult(unameR, fn(username: string) -> Result<UserProfile, string> {
+        let ageR = andThenResult(optionToResult(lookup(cfg, "age"), "missing age"), parseAge)
+        return andThenResult(ageR, fn(age: uint) -> Result<UserProfile, string> {
+            let emailR = andThenResult(optionToResult(lookup(cfg, "email"), "missing email"), parseEmail)
+            return mapResult(emailR, fn(email: string) -> UserProfile = {username, age, email})
+        })
+    })
+}
+
+// Batch parse: tally successes/failures via a match STATEMENT, summing
+// the valid ones. Returns (okCount, badCount, sum).
+fn tallyScores(raw: string[]) -> (uint, uint, int) {
+    let ok = 0u
+    let bad = 0u
+    let sum = 0
+    foreach s in raw {
+        let r = parseUint(s, "score")
+        match r {
+            Result.Ok(v) {
+                ok = ok + 1u
+                sum = sum + (v as int)
+            }
+            Result.Err(_) {
+                bad = bad + 1u
+            }
+        }
+    }
+    return (ok, bad, sum)
+}
+
+fn safeDiv(a: int, b: int) -> Option<int> {
+    if b == 0 { return Option.None() }
+    return Option.Some(a / b)
+}
+
+fn describeDiv(a: int, b: int) -> string {
+    return match safeDiv(a, b) {
+        Option.Some(v) => "quotient=" + v,
+        Option.None() => "undefined"
+    }
+}

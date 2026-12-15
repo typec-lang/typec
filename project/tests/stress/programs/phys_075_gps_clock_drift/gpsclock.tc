@@ -1,0 +1,88 @@
+// gpsclock.tc — GPS receiver clock-bias simulation. A receiver oscillator
+// free-runs with a constant fractional frequency offset (driftRate),
+// accumulating clock bias linearly over time. Periodically, several
+// satellites' pseudorange residuals are combined (elevation-weighted, since
+// low-elevation signals suffer more multipath/atmospheric delay) into a
+// single "fix", and a first-order proportional controller steers the local
+// clock toward it — the feedback shape real GPS-disciplined oscillators use.
+from std.math import sin, PI
+
+type ClockState = struct { time: f64, bias: f64, driftRate: f64 }
+type SatGeom = struct { elevationDeg: f64, biasError: f64 }
+type Fix = struct { estBias: f64, totalWeight: f64 }
+
+// Elevation-dependent observation weight: weight ~ sin(elevation)^2, the
+// standard GNSS elevation-weighting model (near the horizon, signals pick
+// up far more multipath and tropospheric delay than overhead ones).
+fn satWeight(geom: SatGeom) -> f64 {
+    let rad = geom.elevationDeg * PI / 180.0
+    let s = sin(rad)
+    return s * s
+}
+
+// Weighted combination of several satellites' bias residuals into one fix.
+fn weightedFix(obs: SatGeom[]) -> Fix {
+    let wsum = 0.0
+    let bsum = 0.0
+    foreach o in obs {
+        let w = satWeight(o)
+        wsum = wsum + w
+        bsum = bsum + w * o.biasError
+    }
+    return {estBias: bsum / wsum, totalWeight: wsum}
+}
+
+// Unweighted average, for comparison against the weighted fix.
+fn naiveFix(obs: SatGeom[]) -> Fix {
+    let bsum = 0.0
+    let cnt = obs.length
+    foreach o in obs {
+        bsum = bsum + o.biasError
+    }
+    return {estBias: bsum / (cnt as f64), totalWeight: cnt as f64}
+}
+
+// One tick of free oscillator drift: bias grows linearly with the
+// (constant) fractional-frequency offset driftRate.
+fn freeRun(state: ClockState, dt: f64) -> ClockState {
+    return {time: state.time + dt, bias: state.bias + state.driftRate * dt, driftRate: state.driftRate}
+}
+
+// One proportional clock-discipline correction toward a fix. Stable iff
+// 0 < gain < 2 (standard first-order feedback loop stability bound).
+fn disciplineStep(state: ClockState, fix: Fix, gain: f64) -> ClockState {
+    let corrected = state.bias - gain * (state.bias - fix.estBias)
+    return {time: state.time, bias: corrected, driftRate: state.driftRate}
+}
+
+// Runs n free-running ticks with no correction at all.
+fn simulateFree(state: ClockState, dt: f64, n: uint) -> ClockState {
+    let st: ClockState = {time: state.time, bias: state.bias, driftRate: state.driftRate}
+    foreach i: uint in 0u, n, 1u {
+        st = freeRun(st, dt)
+    }
+    return st
+}
+
+// Runs n free-running ticks, applying one discipline correction toward
+// `fix` every `syncInterval` ticks (a periodic GPS time-sync pulse).
+fn simulateDisciplined(state: ClockState, dt: f64, n: uint, fix: Fix, gain: f64, syncInterval: uint) -> ClockState {
+    let st: ClockState = {time: state.time, bias: state.bias, driftRate: state.driftRate}
+    foreach i: uint in 0u, n, 1u {
+        st = freeRun(st, dt)
+        if (i + 1u) % syncInterval == 0u {
+            st = disciplineStep(st, fix, gain)
+        }
+    }
+    return st
+}
+
+// Repeats a discipline correction (no free drift in between) `cycles`
+// times — used to probe steady-state convergence and gain stability.
+fn repeatDiscipline(state: ClockState, fix: Fix, gain: f64, cycles: uint) -> ClockState {
+    let st: ClockState = {time: state.time, bias: state.bias, driftRate: state.driftRate}
+    foreach i: uint in 0u, cycles, 1u {
+        st = disciplineStep(st, fix, gain)
+    }
+    return st
+}

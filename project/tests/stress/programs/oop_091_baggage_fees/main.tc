@@ -1,0 +1,141 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a FarePolicy-typed
+// variable and a FarePolicy[] array), per-class stats objects
+// (passengersCharged / totalRevenue, independent per class), and one impl
+// bundle (FeeMath) reused verbatim by three nominally distinct fare
+// classes. Checks favor algebraic/structural invariants (zero-at-boundary,
+// linear scaling, additivity, cross-checking against an independently
+// written formula) over magic constants.
+from mylib import FarePolicy, EconomyFare, BusinessFare, FirstFare, totalQuoted, chargeAll, cheapestFare, describeFare, EconomyFareStats, BusinessFareStats, FirstFareStats
+
+// Independently re-derived fee formula (does NOT call into FeeMath), used
+// only to cross-check that the impl bundle's arithmetic agrees with a
+// second, separately written implementation.
+fn expectedFee(freeBagAllow: uint, freeWeightAllow: uint, bagFeeRate: uint, weightFeeRate: uint, bagCount: uint, weightKg: uint) -> uint {
+    let bagPart = if bagCount > freeBagAllow => (bagCount - freeBagAllow) * bagFeeRate else 0u
+    let weightPart = if weightKg > freeWeightAllow => (weightKg - freeWeightAllow) * weightFeeRate else 0u
+    return bagPart + weightPart
+}
+
+fn main() -> int {
+    let economyFareStats = new EconomyFareStats()
+    let businessFareStats = new BusinessFareStats()
+    let firstFareStats = new FirstFareStats()
+    let e1 = new EconomyFare(economyFareStats)
+    let e2 = new EconomyFare(economyFareStats)
+    let b1 = new BusinessFare(businessFareStats)
+    let f1 = new FirstFare(firstFareStats)
+
+    let policies: FarePolicy[] = [e1, e2, b1, f1]
+
+    // 1: zero fee exactly at each class's own allowance boundary
+    foreach p in policies {
+        if p.quote(p.freeBags(), p.freeWeightKg()) != 0u { return 1 }
+    }
+
+    // 2: bag-only scaling — k extra bags cost exactly k * extraBagFee
+    foreach p in policies {
+        foreach k: uint in 0u, 4u {
+            if p.quote(p.freeBags() + k, p.freeWeightKg()) != k * p.extraBagFee() { return 2 }
+        }
+    }
+
+    // 3: weight-only scaling — w extra kg cost exactly w * overweightRate
+    foreach p in policies {
+        foreach w: uint in 0u, 3u {
+            let extraKg = w * 4u
+            if p.quote(p.freeBags(), p.freeWeightKg() + extraKg) != extraKg * p.overweightRate() { return 3 }
+        }
+    }
+
+    // 4: additivity — the bag-only and weight-only components always sum
+    //    to the combined quote, for every class and a spread of inputs
+    foreach p in policies {
+        foreach bagCount: uint in 0u, 6u {
+            foreach wStep: uint in 0u, 3u {
+                let weightKg = p.freeWeightKg() + wStep * 5u
+                let combined = p.quote(bagCount, weightKg)
+                let bagPart = p.quote(bagCount, p.freeWeightKg())
+                let weightPart = p.quote(p.freeBags(), weightKg)
+                if combined != bagPart + weightPart { return 4 }
+            }
+        }
+    }
+
+    // 5: cross-check the impl bundle against an independently written formula
+    if e1.quote(3u, 30u) != expectedFee(e1.freeBags(), e1.freeWeightKg(), e1.extraBagFee(), e1.overweightRate(), 3u, 30u) { return 5 }
+    if b1.quote(4u, 40u) != expectedFee(b1.freeBags(), b1.freeWeightKg(), b1.extraBagFee(), b1.overweightRate(), 4u, 40u) { return 6 }
+    if f1.quote(5u, 50u) != expectedFee(f1.freeBags(), f1.freeWeightKg(), f1.extraBagFee(), f1.overweightRate(), 5u, 50u) { return 7 }
+
+    // 6: ledgers start at zero, independent per class
+    if economyFareStats.passengersCharged != 0u { return 8 }
+    if businessFareStats.passengersCharged != 0u { return 9 }
+    if firstFareStats.passengersCharged != 0u { return 10 }
+    if economyFareStats.totalRevenue != 0u { return 11 }
+    if businessFareStats.totalRevenue != 0u { return 12 }
+    if firstFareStats.totalRevenue != 0u { return 13 }
+
+    // 7: charge a realistic mixed itinerary through the interface array —
+    //    quoting and charging must agree on the total (no drift/double count)
+    let bagCounts: uint[] = [3u, 1u, 4u, 3u]
+    let weightsKg: uint[] = [30u, 20u, 40u, 32u]
+
+    let preTotal = totalQuoted(policies, bagCounts, weightsKg)
+    let collected = chargeAll(policies, bagCounts, weightsKg)
+    if collected != preTotal { return 14 }
+
+    // 8: per-class ledgers reflect exactly who got routed to them
+    if economyFareStats.passengersCharged != 2u { return 15 }
+    if businessFareStats.passengersCharged != 1u { return 16 }
+    if firstFareStats.passengersCharged != 1u { return 17 }
+
+    let expectedEconomy = expectedFee(e1.freeBags(), e1.freeWeightKg(), e1.extraBagFee(), e1.overweightRate(), 3u, 30u) + expectedFee(e2.freeBags(), e2.freeWeightKg(), e2.extraBagFee(), e2.overweightRate(), 1u, 20u)
+    if economyFareStats.totalRevenue != expectedEconomy { return 18 }
+
+    let expectedBusiness = expectedFee(b1.freeBags(), b1.freeWeightKg(), b1.extraBagFee(), b1.overweightRate(), 4u, 40u)
+    if businessFareStats.totalRevenue != expectedBusiness { return 19 }
+
+    if firstFareStats.totalRevenue != 0u { return 20 }   // f1's itinerary lands exactly on its own allowance
+
+    // 9: conservation — the sum of per-class ledgers equals total collected
+    let ledgerSum = economyFareStats.totalRevenue + businessFareStats.totalRevenue + firstFareStats.totalRevenue
+    if ledgerSum != collected { return 21 }
+
+    // 10: interface dispatch through a single FarePolicy-typed handle
+    let handle: FarePolicy = b1
+    if handle.className() != "Business" { return 22 }
+    if handle.quote(2u, 32u) != 0u { return 23 }
+
+    // 11: cheapest-fare scan through the interface array, cross-checked by
+    //     an independent manual scan over the same array
+    let bc = 5u
+    let wk = 35u
+    let cheapest = cheapestFare(policies, bc, wk)
+    let manualBestFee = policies[0u].quote(bc, wk)
+    let manualBest = policies[0u]
+    foreach idx, p in policies {
+        if idx == 0u { continue }
+        let fee = p.quote(bc, wk)
+        if fee < manualBestFee {
+            manualBestFee = fee
+            manualBest = p
+        }
+    }
+    if cheapest.quote(bc, wk) != manualBestFee { return 24 }
+    if cheapest.className() != manualBest.className() { return 25 }
+
+    // 12: describeFare formats exactly the same concatenation a caller
+    //     would build by hand from the interface alone
+    let desc = describeFare(f1, 3u, 32u)
+    let expectedDesc = f1.className() + ": " + 3u + " bag(s) " + 32u + "kg -> fee " + f1.quote(3u, 32u)
+    if desc != expectedDesc { return 26 }
+
+    // 13: quote() is a pure read — repeated calls agree and never touch
+    //     the ledger
+    let firstQuote = e1.quote(3u, 30u)
+    let secondQuote = e1.quote(3u, 30u)
+    if firstQuote != secondQuote { return 27 }
+    if economyFareStats.passengersCharged != 2u { return 28 }
+
+    return 42
+}

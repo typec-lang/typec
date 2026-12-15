@@ -1,0 +1,130 @@
+// wheel.tc — a single-level timing wheel ("time wheel lite"): the classic
+// O(1)-amortized timer structure (Linux kernel timers / Netty's
+// HashedWheelTimer, minus the hierarchy). `size` buckets arranged in a
+// circle; a cursor advances one bucket per tick(). Scheduling a timer with
+// delay `d` drops it into bucket `(cursor + d) % size` tagged with
+// `rounds = (d - 1) / size` — the number of full extra trips around the
+// wheel it must still sit through. Each tick() decrements the rounds of
+// everything left in the newly-current bucket and fires (removes) anything
+// that reaches rounds == 0, so a delay far larger than `size` still costs
+// only one bucket-scan per tick, never a wheel-wide scan.
+
+type Scheduler = interface {
+    mut fn schedule(delay: uint, id: uint) -> void
+    mut fn tick() -> uint[]
+    mut fn pendingCount() -> uint
+}
+
+// One scheduled timer sitting in a bucket. `rounds` counts additional full
+// wheel revolutions still owed before this entry is actually due.
+type TimerEntry = class {
+    let id: uint
+    let rounds: uint
+
+    mut fn init(id: uint, rounds: uint) {
+        this.id = id
+        this.rounds = rounds
+    }
+}
+
+// A wheel slot: an unordered-arrival, insertion-ordered list of timers that
+// currently resolve to this slot index.
+type Bucket = class {
+    let entries: TimerEntry[]
+
+    mut fn init() {
+        this.entries = []
+    }
+
+    mut fn add(*e: TimerEntry) -> void {
+        this.entries.push(e)
+    }
+
+    fn count() -> uint = this.entries.length
+
+    // One wheel pass over this bucket: entries at rounds == 0 are due now
+    // and get removed (returned, in original insertion order); everything
+    // else owes one fewer round and stays. Rebuilds `entries` in place so
+    // repeated drains never re-scan already-fired timers.
+    mut fn drain() -> uint[] {
+        let fired: uint[] = []
+        let remaining: TimerEntry[] = []
+        foreach e in this.entries {
+            if e.rounds == 0u {
+                fired.push(e.id)
+            } else {
+                e.rounds = e.rounds - 1u
+                remaining.push(e)
+            }
+        }
+        this.entries = remaining
+        return fired
+    }
+
+    // Id of the first (insertion-order) entry that is due *this* pass,
+    // without removing anything — null if nothing in the bucket has
+    // reached rounds == 0 yet. This is exactly what drain() would fire
+    // first if called right now, so it doubles as a same-pass prediction.
+    mut fn peekDue() -> uint? {
+        foreach e in this.entries {
+            if e.rounds == 0u {
+                return e.id
+            }
+        }
+        return null
+    }
+}
+
+type TimeWheel = class Scheduler {
+    let slots: Bucket[]
+    let size: uint
+    let cursor: uint
+    let scheduled: uint     // live count, kept in sync by schedule()/tick()
+
+    mut fn init(size: uint) {
+        let n = if size == 0u => 1u else size
+        this.size = n
+        this.slots = new Bucket[](n, new Bucket())
+        let i = 0u
+        while i < n {
+            this.slots[i] = new Bucket()
+            i = i + 1u
+        }
+        this.cursor = 0u
+        this.scheduled = 0u
+    }
+
+    // delay == 0u is folded up to 1u: "fires on the very next tick" is the
+    // shortest meaningful delay this wheel can express.
+    mut fn schedule(delay: uint, id: uint) -> void {
+        let d = if delay == 0u => 1u else delay
+        let slotIdx = (this.cursor + d) % this.size
+        let rounds = (d - 1u) / this.size
+        this.slots[slotIdx].add(new TimerEntry(id, rounds))
+        this.scheduled = this.scheduled + 1u
+    }
+
+    mut fn tick() -> uint[] {
+        this.cursor = (this.cursor + 1u) % this.size
+        let fired = this.slots[this.cursor].drain()
+        this.scheduled = this.scheduled - fired.length
+        return fired
+    }
+
+    fn pendingCount() -> uint = this.scheduled
+
+    // Id of whatever will fire on the *next* tick() call, without mutating
+    // anything — null if that bucket currently holds nothing at rounds == 0.
+    mut fn peekNextFire() -> uint? {
+        let nextSlot = (this.cursor + 1u) % this.size
+        return this.slots[nextSlot].peekDue()
+    }
+
+    // Raw entry count sitting `offset` slots ahead of the cursor (0 = the
+    // bucket just drained). Used to cross-check `scheduled` against the
+    // wheel's own storage independently of tick()/schedule() bookkeeping.
+    mut fn bucketSize(offset: uint) -> uint {
+        let idx = (this.cursor + offset) % this.size
+        return this.slots[idx].count()
+    }
+}

@@ -1,0 +1,95 @@
+// Inline: narrowing follows NESTED ACCESS PATHS, not just locals and `this.<field>`.
+//
+// `if o.inner.s != null { o.inner.s.length() }` used to demand a `!`, because the binder gave
+// reference ids only to plain bindings and `this.<field>`. Paths are now interned by
+// (parent ref, field name), so every prefix has its own id and `o.inner.s` is trackable.
+//
+//
+// The narrowing is the easy half. The load-bearing half is INVALIDATION, and all three rules
+// below are exercised because each one, left out, produces code that type-checks and then
+// dereferences null:
+//
+//   1. writing a PREFIX      — `o.inner = other` must forget `o.inner.s`
+//   2. writing the SAME FIELD — `x.s = null` must forget `….s` on every type x can alias,
+//                              because structs and classes are reference-assigned
+//   3. a CALL that may write — the callee holds the same object even when the root is a local.
+//                              (Plain local BINDINGS survive: a callee cannot reach this frame's
+//                              variables.)
+//
+// What these rules leave standing is pinned in effect-precision.tc.
+type Inner  = struct { s: string? }
+type Outer  = struct { inner: Inner }
+type Svc    = class { mut fn init() {}  mut fn wipe(mut i: Inner) -> void { i.s = null } }
+
+fn sink(mut i: Inner) -> void { i.s = null }
+
+// the feature: three levels deep, no `!` needed
+fn narrows(o: Outer) -> uint {
+    if o.inner.s != null { return o.inner.s.length() }
+    return 0u
+}
+
+fn prefixWrite(mut o: Outer, mut other: Inner) -> uint {
+    if o.inner.s != null {
+        o.inner = other
+        /// @Error(TCE09014)
+        return o.inner.s.length()
+    }
+    return 0u
+}
+
+fn aliasWrite(o: Outer, mut x: Inner) -> uint {
+    if o.inner.s != null {
+        x.s = null              // x may be the very object o.inner names
+        /// @Error(TCE09014)
+        return o.inner.s.length()
+    }
+    return 0u
+}
+
+fn freeCall(mut o: Outer) -> uint {
+    if o.inner.s != null {
+        sink(o.inner)
+        /// @Error(TCE09014)
+        return o.inner.s.length()
+    }
+    return 0u
+}
+
+fn methodCall(mut o: Outer, sv: Svc) -> uint {
+    if o.inner.s != null {
+        sv.wipe(o.inner)
+        /// @Error(TCE09014)
+        return o.inner.s.length()
+    }
+    return 0u
+}
+
+// a plain local is NOT invalidated by a call — nothing a callee does reaches this frame
+fn localSurvivesCall(mut o: Outer, s: string?) -> uint {
+    if s != null {
+        sink(o.inner)
+        return s.length()
+    }
+    return 0u
+}
+
+type Holder = class {
+    let o: Outer
+    mut fn init(mut o: Outer) { this.o = o }
+
+    // nested through `this` as well
+    mut fn viaThis() -> uint {
+        if this.o.inner.s != null { return this.o.inner.s.length() }
+        return 0u
+    }
+
+    mut fn viaThisInvalidated(mut other: Inner) -> uint {
+        if this.o.inner.s != null {
+            this.o.inner = other
+            /// @Error(TCE09014)
+            return this.o.inner.s.length()
+        }
+        return 0u
+    }
+}

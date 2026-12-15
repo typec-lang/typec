@@ -1,0 +1,153 @@
+// piecetable.tc — piece-table-lite: an insert-only piece table over two
+// backing buffers (the immutable `original` text and an append-only
+// `added` buffer holding every inserted string, back to back). The logical
+// document is an ordered list of Piece{source, start, len} slices into one
+// buffer or the other, so an edit never copies the untouched parts of the
+// document — it only splices the piece list. A parallel `offsets` array
+// (rebuilt after every edit, preallocated with `new uint[](n)`) caches the
+// cumulative logical start of each piece so lookups don't re-sum from the
+// front every time.
+
+type PieceSource = enum as byte {
+    Original,
+    Added
+}
+
+type Piece = struct {
+    source: PieceSource,
+    start: uint,
+    len: uint
+}
+
+type TextBuffer = interface {
+    fn size() -> uint
+    mut fn charAt(pos: uint) -> string?
+    mut fn content() -> string
+}
+
+type PieceTable = class TextBuffer {
+    let original: string
+    let added: string
+    let pieces: Piece[]
+    let offsets: uint[]
+    let total: uint
+
+    mut fn init(original: string) {
+        this.original = original
+        this.added = ""
+        let n = original.length()
+        if n > 0u {
+            this.pieces = [{source: PieceSource.Original, start: 0u, len: n}]
+            this.offsets = [0u]
+        } else {
+            this.pieces = []
+            this.offsets = []
+        }
+        this.total = n
+    }
+
+    // Recomputes cumulative logical offsets for every piece, and refreshes
+    // the cached total length. O(pieceCount); called after every edit.
+    mut fn reindex() -> void {
+        let n = this.pieces.length
+        let offs: uint[] = new uint[](n, 0u)
+        let acc = 0u
+        foreach idx, p in this.pieces {
+            offs[idx] = acc
+            acc = acc + p.len
+        }
+        this.offsets = offs
+        this.total = acc
+    }
+
+    fn size() -> uint = this.total
+
+    fn pieceCount() -> uint = this.pieces.length
+
+    // Locates which piece a logical position falls in; null if out of range.
+    mut fn locate(pos: uint) -> uint? {
+        if pos >= this.total {
+            return null
+        }
+        let n = this.pieces.length
+        let i = 0u
+        while i < n {
+            let p = this.pieces[i]
+            if pos < this.offsets[i] + p.len {
+                return i
+            }
+            i = i + 1u
+        }
+        return null
+    }
+
+    mut fn charAt(pos: uint) -> string? {
+        let found = this.locate(pos)
+        if found == null {
+            return null
+        }
+        let idx: uint = found!
+        let p = this.pieces[idx]
+        let localOff = pos - this.offsets[idx]
+        let src = if p.source == PieceSource.Original => this.original else this.added
+        return src.substring(p.start + localOff, p.start + localOff + 1u)
+    }
+
+    // Splices `text` into the logical document at `pos` (0..size()).
+    // Splits at most one existing piece into two, and inserts one new
+    // piece pointing at the tail of the append-only `added` buffer.
+    mut fn insert(pos: uint, text: string) -> void {
+        let insLen = text.length()
+        if insLen == 0u {
+            return
+        }
+        let addStart = this.added.length()
+        this.added = this.added.cat(text)
+        let fresh: Piece = {source: PieceSource.Added, start: addStart, len: insLen}
+
+        if pos >= this.total {
+            this.pieces.push(fresh)
+            this.reindex()
+            return
+        }
+
+        let idx: uint = this.locate(pos)!
+        let p = this.pieces[idx]
+        let localOff = pos - this.offsets[idx]
+
+        let rebuilt: Piece[] = []
+        let i = 0u
+        while i < idx {
+            rebuilt.push(this.pieces[i])
+            i = i + 1u
+        }
+        if localOff > 0u {
+            rebuilt.push({source: p.source, start: p.start, len: localOff})
+        }
+        rebuilt.push(fresh)
+        if localOff < p.len {
+            rebuilt.push({source: p.source, start: p.start + localOff, len: p.len - localOff})
+        }
+        i = idx + 1u
+        while i < this.pieces.length {
+            rebuilt.push(this.pieces[i])
+            i = i + 1u
+        }
+
+        this.pieces = rebuilt
+        this.reindex()
+    }
+
+    // Rebuilds the whole logical string. The chunk buffer is preallocated
+    // to the exact piece count (new string[](n), no growth), filled once,
+    // then joined once.
+    mut fn content() -> string {
+        let n = this.pieces.length
+        let parts: string[] = new string[](n, "")
+        foreach idx, p in this.pieces {
+            let src = if p.source == PieceSource.Original => this.original else this.added
+            parts[idx] = src.substring(p.start, p.start + p.len)
+        }
+        return "".join(parts)
+    }
+}

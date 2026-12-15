@@ -1,0 +1,87 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// db_query_pipeline_processes — split a table scan across 2 worker processes that
+// each count rows matching a WHERE predicate over a slice, then reduce the partial
+// counts. The aggregate (a sum of counts) is order-independent. Features:
+// processes/channels (the spine), structs (Row), generics-free table, recursion-free
+// scan, deterministic hand-derived total.
+
+type Row = struct {
+    id: uint,
+    cat: uint,   // category 0..3
+    val: uint
+}
+
+fn mkRow(id: uint, cat: uint, val: uint) -> Row {
+    return {id: id, cat: cat, val: val}
+}
+
+// worker: count rows in [start,end) whose val >= threshold AND cat == wantCat
+fn countMatches(rows: Row[], start: uint, end: uint, threshold: uint, wantCat: uint) -> uint {
+    let c: uint = 0u
+    let i: uint = start
+    while i < end {
+        let r = rows[i]
+        if r.val >= threshold && r.cat == wantCat {
+            c = c + 1u
+        }
+        i = i + 1u
+    }
+    return c
+}
+
+fn t_query_pipeline(mut rn: TestUnit) {
+    // 10 rows; cat in {0,1}; val ascending 10,20,...,100
+    let rows: Row[] = [
+        mkRow(0u, 0u, 10u),
+        mkRow(1u, 1u, 20u),
+        mkRow(2u, 0u, 30u),
+        mkRow(3u, 1u, 40u),
+        mkRow(4u, 0u, 50u),
+        mkRow(5u, 1u, 60u),
+        mkRow(6u, 0u, 70u),
+        mkRow(7u, 1u, 80u),
+        mkRow(8u, 0u, 90u),
+        mkRow(9u, 1u, 100u)
+    ]
+    let n: uint = rows.length
+
+    // WHERE val >= 30 AND cat == 1 over the full table, split into two halves.
+    // cat==1 rows: ids 1,3,5,7,9 with vals 20,40,60,80,100.
+    // val>=30 of those: 40,60,80,100 -> 4 matches total.
+    let p0 = spawn countMatches(rows, 0u, 5u, 30u, 1u)
+    let p1 = spawn countMatches(rows, 5u, n, 30u, 1u)
+
+    let total: uint = 0u
+    let (c0, st0) = p0.await()
+    rn.assertEq(st0 == ProcessStatus.Ok, true)
+    if st0 != ProcessStatus.Ok { throw "status not Ok" }
+    total = total + c0
+    let (c1, st1) = p1.await()
+    rn.assertEq(st1 == ProcessStatus.Ok, true)
+    if st1 != ProcessStatus.Ok { throw "status not Ok" }
+    total = total + c1
+
+    rn.assertEq(total, 4u)
+
+    // a second query: cat == 0 AND val >= 50 -> ids 4,6,8 vals 50,70,90 -> 3
+    let q0 = spawn countMatches(rows, 0u, 5u, 50u, 0u)
+    let q1 = spawn countMatches(rows, 5u, n, 50u, 0u)
+    let total2: uint = 0u
+    let (d0, sd0) = q0.await()
+    rn.assertEq(sd0 == ProcessStatus.Ok, true)
+    if sd0 != ProcessStatus.Ok { throw "status not Ok" }
+    total2 = total2 + d0
+    let (d1, sd1) = q1.await()
+    rn.assertEq(sd1 == ProcessStatus.Ok, true)
+    if sd1 != ProcessStatus.Ok { throw "status not Ok" }
+    total2 = total2 + d1
+    rn.assertEq(total2, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-query-pipeline-processes", "2 processes count WHERE matches, reduce", t_query_pipeline)
+    let set = new UnitSet("layer2/db_query_pipeline_processes", "Query pipeline processes", [t1])
+    return set.run()
+}

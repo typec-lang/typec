@@ -1,0 +1,256 @@
+// std.random — coroutine-backed PRNG + UUID + NanoID generation.
+//
+// `Random` is a type alias for `fn() -> uint` — any zero-arg callable that
+// produces a uint works: a coroutine, a lambda, or a user-defined function.
+// A called coroutine satisfies this naturally, so rngNew() drops into any
+// API that takes a Random without wrapping.
+//
+//     from std.random import rngNew, rngNewSeeded, nextRange, shuffle, choice
+//     from std.random import uuid4, uuid5, uuid7
+//     from std.random import nanoid, nanoidSize, nanoidCustom
+//
+// Seeding: clock + OS pid so two processes spawned at the same
+// nanosecond get different streams (see rngSeed()).
+//
+// UUID: v4 (random), v5 (SHA-1 namespace), v7 (time-ordered + random).
+// All pure Type-C over stdcrypto + stdsys.
+//
+// NanoID: URL-safe cryptographically secure IDs via stdrandom FFI.
+
+from std.common import Option
+from std._ffi.stdsys import sys
+from std._ffi.stdcrypto import crypto
+from std._ffi.stdrandom import rng as _nanoid
+
+// ------------------------------------------------------------------ //
+// Random type                                                          //
+// ------------------------------------------------------------------ //
+
+// Any zero-arg function returning uint is a valid random source — call it like rng().
+type Random = fn() -> uint
+
+// ------------------------------------------------------------------ //
+// Seed                                                                 //
+// ------------------------------------------------------------------ //
+
+// Mix monotonic clock + process id into a unique per-process seed.
+// Golden ratio constant (Knuth multiplicative hash) decorrelates processes
+// spawned at the same nanosecond.
+local fn rngSeed() -> uint {
+    let t = sys.sys_monotonic_nanos()
+    let p = sys.sys_pid()
+    let mixed = t ^ (p * 0x9E3779B97F4A7C15u)
+    return if mixed == 0u => 0x9E3779B97F4A7C15u else mixed
+}
+
+// ------------------------------------------------------------------ //
+// Core coroutine generator (xorshift64)                               //
+// ------------------------------------------------------------------ //
+
+// Build a zero-arg coroutine with seed captured at construction time.
+local fn makeRng(seed: uint) -> coro() -> uint {
+    let s = if seed == 0u => 0x9E3779B97F4A7C15u else seed
+    return coro cfn() -> uint {
+        let state = s
+        while true {
+            state = state ^ (state << 13u)
+            state = state ^ (state >> 7u)
+            state = state ^ (state << 17u)
+            yield state
+        }
+    }
+}
+
+// ------------------------------------------------------------------ //
+// Public constructors                                                  //
+// ------------------------------------------------------------------ //
+
+// Self-seeded from clock + pid — unique per process.
+fn rngNew() -> coro() -> uint = makeRng(rngSeed())
+
+// Reproducible: same seed -> same stream. Zero is remapped internally.
+fn rngNewSeeded(seed: uint) -> coro() -> uint = makeRng(seed)
+
+// ------------------------------------------------------------------ //
+// Free helpers over Random                                             //
+// ------------------------------------------------------------------ //
+
+// Uniform draw in [lo, hi). Returns lo if range is empty/inverted.
+fn nextRange(rng: Random, lo: uint, hi: uint) -> uint {
+    if hi <= lo {
+        return lo
+    }
+    return lo + (rng() % (hi - lo))
+}
+
+// [0.0, 1.0) — 53-bit mantissa precision via upper bits of uint.
+fn nextFloat(rng: Random) -> f64 {
+    return (rng() >> 11u) as f64 / 9007199254740992.0
+}
+
+// Fair coin off the low bit.
+fn nextBool(rng: Random) -> bool {
+    return rng() % 2u == 0u
+}
+
+// Fisher-Yates shuffle in place.
+fn shuffle<T>(rng: Random, mut arr: T[]) -> void {
+    let n = arr.length
+    if n < 2u {
+        return
+    }
+    let i = n - 1u
+    while i > 0u {
+        let j = nextRange(rng, 0u, i + 1u)
+        let tmp = arr[i]
+        arr[i] = arr[j]
+        arr[j] = tmp
+        i = i - 1u
+    }
+}
+
+// Pick a uniformly-random element, or None on an empty array.
+fn choice<T>(rng: Random, *arr: T[]) -> Option<T> {
+    let n = arr.length
+    if n == 0u {
+        return Option.None()
+    }
+    return Option.Some(arr[nextRange(rng, 0u, n)])
+}
+
+// ------------------------------------------------------------------ //
+// UUID helpers                                                         //
+// ------------------------------------------------------------------ //
+
+// Nibble to hex char.
+local fn hexChar(n: uint) -> string {
+    if n < 10u {
+        return "" + (n as int)
+    }
+    return match n {
+        10u => "a",
+        11u => "b",
+        12u => "c",
+        13u => "d",
+        14u => "e",
+        _ => "f"
+    }
+}
+
+// Format a byte[] as a lowercase hex string.
+local fn bytesToHex(b: byte[]) -> string {
+    let s = ""
+    foreach i: uint in 0u, b.length {
+        let v = b[i] as uint
+        s = s + hexChar(v >> 4u) + hexChar(v & 0xFu)
+    }
+    return s
+}
+
+// Format 16 bytes as xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.
+local fn formatUUID(b: byte[]) -> string {
+    let h = bytesToHex(b)
+    return h.substring(0u, 8u) + "-" +
+         h.substring(8u, 12u) + "-" +
+         h.substring(12u, 16u) + "-" +
+         h.substring(16u, 20u) + "-" +
+         h.substring(20u, 32u)
+}
+
+// UUID v4 — 122 random bits. Uses CSPRNG from stdcrypto.
+fn uuid4() -> string {
+    let b = crypto.crypto_random_bytes(16u)!
+    // version 4: high nibble of byte 6 = 0100
+    b[6u] = (((b[6u] as uint) & 0x0Fu) | 0x40u) as byte
+    // variant 10xx: high two bits of byte 8
+    b[8u] = (((b[8u] as uint) & 0x3Fu) | 0x80u) as byte
+    return formatUUID(b)
+}
+
+// UUID v5 — SHA-1(ns_bytes + name). Deterministic.
+// ns: 16-byte UUID as byte[] (use the standard namespace UUID constants).
+// name: arbitrary string input.
+fn uuid5(ns: byte[], name: string) -> string {
+    let nameBytes = name.bytes()
+    let total = ns.length + nameBytes.length
+    let input = new byte[](total, 0)
+    foreach i: uint in 0u, ns.length {
+        input[i] = ns[i]
+    }
+    foreach i: uint in 0u, nameBytes.length {
+        input[ns.length + i] = nameBytes[i]
+    }
+    let hash = crypto.crypto_sha1(input)
+    let b = hash.slice(0u, 16u)
+    // version 5: high nibble of byte 6 = 0101
+    b[6u] = (((b[6u] as uint) & 0x0Fu) | 0x50u) as byte
+    // variant 10xx
+    b[8u] = (((b[8u] as uint) & 0x3Fu) | 0x80u) as byte
+    return formatUUID(b)
+}
+
+// UUID v7 — Unix timestamp (ms) in the high 48 bits + random low bits.
+// Lexicographically sortable by creation time — ideal for DB primary keys.
+fn uuid7() -> string {
+    let b = crypto.crypto_random_bytes(16u)!
+
+    // Wall-clock in milliseconds
+    let nanos = sys.sys_wallclock_nanos()
+    let ms = nanos / 1000000u
+
+    // Bytes 0-5: 48-bit millisecond timestamp (big-endian)
+    b[0u] = ((ms >> 40u) & 0xFFu) as byte
+    b[1u] = ((ms >> 32u) & 0xFFu) as byte
+    b[2u] = ((ms >> 24u) & 0xFFu) as byte
+    b[3u] = ((ms >> 16u) & 0xFFu) as byte
+    b[4u] = ((ms >> 8u)  & 0xFFu) as byte
+    b[5u] = (ms          & 0xFFu) as byte
+
+    // version 7: high nibble of byte 6 = 0111
+    b[6u] = (((b[6u] as uint) & 0x0Fu) | 0x70u) as byte
+    // variant 10xx
+    b[8u] = (((b[8u] as uint) & 0x3Fu) | 0x80u) as byte
+
+    return formatUUID(b)
+}
+
+// Standard UUID namespace constants (RFC 4122).
+// Use with uuid5() for deterministic namespace-based UUIDs.
+let const UUID_NAMESPACE_DNS: byte[] = [
+    0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1,
+    0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8
+]
+let const UUID_NAMESPACE_URL: byte[] = [
+    0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1,
+    0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8
+]
+let const UUID_NAMESPACE_OID: byte[] = [
+    0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1,
+    0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8
+]
+
+// ------------------------------------------------------------------ //
+// NanoID — URL-safe cryptographically secure IDs                      //
+// ------------------------------------------------------------------ //
+
+// Generate a 21-character URL-safe secure ID (default alphabet: -_0-9a-zA-Z).
+// 21 chars = ~126 bits of randomness. Returns "" on catastrophic RNG failure.
+fn nanoid() -> string {
+    let id = _nanoid.nanoid_simple()
+    return if id != null => id! else ""
+}
+
+// Generate a URL-safe secure ID of custom length.
+// Returns "" on failure or invalid size.
+fn nanoidSize(size: uint) -> string {
+    let id = _nanoid.nanoid_generate(size)
+    return if id != null => id! else ""
+}
+
+// Generate a secure ID from a custom alphabet and size.
+// alphabet must be non-empty and <= 256 unique characters.
+// Returns "" on failure.
+fn nanoidCustom(alphabet: string, size: uint) -> string {
+    let id = _nanoid.nanoid_custom(alphabet, size)
+    return if id != null => id! else ""
+}

@@ -1,0 +1,101 @@
+//@exit 42
+// phys_028_adiabatic_process — the reversible adiabatic (Q=0) process for an
+// ideal gas: Poisson's law P*V^gamma = const and T*V^(gamma-1) = const.
+// Builds gas states from first principles (pressure is always DERIVED from
+// n, t, v via the ideal gas law, never chosen independently), verifies the
+// closed-form adiabatic relations are algebraically consistent with the
+// ideal gas law, checks that an adiabatic expansion cools and depressurizes
+// a gas MORE than the isothermal counterpart would (steeper P-V curve),
+// then quasi-statically simulates an adiabatic expansion and its exact
+// reverse compression, cross-checking the closed-form work integral, the
+// first law of thermodynamics (Q=0 => deltaU = -W), and the reversibility
+// of a quasi-static adiabatic round trip.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from gas import GasState, AdiabaticSummary, R, pressureOf, makeState, cvMolar, adiabaticInvariant, stateAtVolume, simulateAdiabatic
+from std.math import pow, absF
+
+fn main() -> int {
+    let const n = 1.5
+    let const t0 = 300.0
+    let const v0 = 0.02
+    let const v1 = 0.05
+    let const gamma = 1.4    // diatomic ideal gas (air-like)
+
+    let s0: GasState = makeState(n, t0, v0)
+
+    // check 1: makeState's derived pressure matches pressureOf directly
+    if absF(s0.p - pressureOf(n, t0, v0)) > 1e-12 { return 1 }
+
+    // check 2: s0 satisfies the ideal gas law exactly
+    if absF(s0.p * s0.v - n * R * t0) > 1e-6 { return 2 }
+
+    // --- closed-form adiabatic endpoint via Poisson's relations ---
+    let const ratio = v0 / v1
+    let const t1Closed = t0 * pow(ratio, gamma - 1.0)
+    let const p1Closed = s0.p * pow(ratio, gamma)
+    let s1: GasState = makeState(n, t1Closed, v1)
+
+    // check 3: the closed-form pressure relation P1 = P0*(V0/V1)^gamma is
+    // consistent with re-deriving pressure from (n, t1Closed, v1) via the
+    // plain ideal gas law — the two routes to P1 must agree
+    if absF(s1.p - p1Closed) > 1e-6 { return 3 }
+
+    // check 4: Poisson's invariant P*V^gamma is the same at both endpoints
+    if absF(adiabaticInvariant(s0, gamma) - p1Closed * pow(v1, gamma)) > 1e-6 { return 4 }
+
+    // check 5: an adiabatic expansion cools the gas (gamma > 1, v1 > v0)
+    if t1Closed >= t0 { return 5 }
+
+    // check 6: the adiabatic endpoint pressure is strictly lower than the
+    // isothermal endpoint pressure at the same volume ratio (the adiabat is
+    // steeper than the isotherm in P-V space, since gamma > 1)
+    let const p1Isothermal = s0.p * ratio
+    if p1Closed >= p1Isothermal { return 6 }
+
+    // --- simulate the adiabatic expansion v0 -> v1 ---
+    let const steps: uint = 6000u
+    let expand: AdiabaticSummary = simulateAdiabatic(n, t0, v0, v1, gamma, steps)
+
+    // check 7/8/9: pressure fell every step, the Poisson invariant never
+    // drifted, and drift stayed at floating-point noise level
+    if !expand.pressureMonotone { return 7 }
+    if !expand.invariantHeld { return 8 }
+    if expand.maxInvariantDrift > 1e-9 { return 9 }
+
+    // check 10: the simulated endpoint matches the closed-form state
+    if absF(expand.finalState.p - s1.p) > 1e-6 { return 10 }
+    if absF(expand.finalState.t - t1Closed) > 1e-6 { return 10 }
+
+    // check 11: numerically-integrated work matches the closed-form
+    // adiabatic work integral, to high relative precision
+    let relErrExpand = absF(expand.workNumeric - expand.workAnalytic) / absF(expand.workAnalytic)
+    if relErrExpand > 1e-6 { return 11 }
+
+    // check 12: first law of thermodynamics — with Q=0, the internal energy
+    // drop exactly equals the work done BY the gas (deltaU = -W)
+    if absF(expand.deltaU + expand.workNumeric) > 1e-3 { return 12 }
+
+    // --- simulate the exact reverse: compress v1 -> v0 at the same path ---
+    let compress: AdiabaticSummary = simulateAdiabatic(n, t1Closed, v1, v0, gamma, steps)
+
+    // check 13/14: pressure rose every step of the compression, invariant held
+    if !compress.pressureMonotone { return 13 }
+    if !compress.invariantHeld { return 14 }
+
+    // check 15/16: reversibility — a quasi-static adiabatic round trip
+    // returns exactly to the starting pressure, volume, and temperature
+    if absF(compress.finalState.p - s0.p) > 1e-6 { return 15 }
+    if absF(compress.finalState.v - v0) > 1e-9 { return 15 }
+    if absF(compress.finalState.t - t0) > 1e-6 { return 16 }
+
+    // check 17: the compression's work is the negative of the expansion's
+    // work (same path, opposite direction — no dissipation)
+    let relErrRoundtrip = absF(compress.workNumeric + expand.workNumeric) / absF(expand.workNumeric)
+    if relErrRoundtrip > 1e-6 { return 17 }
+
+    // check 18: likewise the internal energy change of the compression
+    // exactly undoes that of the expansion
+    if absF(compress.deltaU + expand.deltaU) > 1e-3 { return 18 }
+
+    return 42
+}

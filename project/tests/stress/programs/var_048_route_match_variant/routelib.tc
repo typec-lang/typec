@@ -1,0 +1,167 @@
+// routelib.tc — a tiny HTTP-style path router over a closed Segment variant.
+//
+// A route pattern like "/users/:id/posts/*" is parsed into a Segment[]:
+// literal path pieces, named ":param" captures, and a trailing "*"
+// wildcard. matchRoute() walks a pattern's segments against a request
+// path's parts, producing a MatchResult (Matched with captured params +
+// a literal-match count used as a specificity score, or NotMatched).
+// resolveRoute() scans a whole route table and keeps the highest-scoring
+// match — the router equivalent of "most specific route wins".
+
+type Segment = variant {
+    Literal(text: string),
+    Param(name: string),
+    Wildcard()
+}
+
+type ParamKV = struct {
+    name: string,
+    value: string
+}
+
+type MatchResult = variant {
+    Matched(params: ParamKV[], literalCount: uint),
+    NotMatched()
+}
+
+type RouteEntry = struct {
+    pattern: string,
+    segments: Segment[]
+}
+
+// Splits a path on '/' and drops empty pieces (handles leading/trailing
+// slashes uniformly, e.g. "/a/b/" and "a/b" both become ["a", "b"]).
+fn splitPath(path: string) -> string[] {
+    let raw = path.split("/")
+    let out: string[] = []
+    foreach part in raw {
+        if !part.isEmpty() {
+            out.push(part)
+        }
+    }
+    return out
+}
+
+// Parses a route pattern into segments: "*" -> Wildcard, ":name" -> Param,
+// anything else -> Literal.
+fn parsePattern(pattern: string) -> Segment[] {
+    let parts = splitPath(pattern)
+    let segs: Segment[] = []
+    foreach part in parts {
+        if part == "*" {
+            segs.push(Segment.Wildcard())
+        } else if part.length() > 0u && part.substring(0u, 1u) == ":" {
+            segs.push(Segment.Param(part.substring(1u, part.length())))
+        } else {
+            segs.push(Segment.Literal(part))
+        }
+    }
+    return segs
+}
+
+// Type guard: narrows a Segment to Segment.Param at call sites that check it.
+fn isParamSegment(seg: Segment) -> seg is Segment.Param {
+    return seg is Segment.Param
+}
+
+// Tallies segment kinds via a match STATEMENT (each arm mutates a counter;
+// no value flows directly out of the match itself).
+fn tallySegments(segments: Segment[]) -> (uint, uint, uint) {
+    let lit: uint = 0u
+    let par: uint = 0u
+    let wild: uint = 0u
+    foreach seg in segments {
+        match seg {
+            Segment.Literal(_) {
+                lit = lit + 1u
+            }
+            Segment.Param(_) {
+                par = par + 1u
+            }
+            Segment.Wildcard() {
+                wild = wild + 1u
+            }
+        }
+    }
+    return (lit, par, wild)
+}
+
+// Matches a parsed pattern's segments against a request path's parts.
+// A Wildcard segment always matches the remainder of the path (and must
+// therefore be last to have any effect). literalCount tracks how many
+// Literal segments matched, used by resolveRoute() as a specificity score.
+fn matchRoute(segments: Segment[], pathParts: string[]) -> MatchResult {
+    let params: ParamKV[] = []
+    let literalCount: uint = 0u
+    let segLen: uint = segments.length
+    let pathLen: uint = pathParts.length
+    let i: uint = 0u
+    while i < segLen {
+        let seg = segments[i]
+        if seg is Segment.Wildcard {
+            return MatchResult.Matched(params, literalCount)
+        }
+        if i >= pathLen {
+            return MatchResult.NotMatched()
+        }
+        let part = pathParts[i]
+        if seg is Segment.Literal {
+            let litSeg = (seg as? Segment.Literal)!
+            if litSeg.text != part {
+                return MatchResult.NotMatched()
+            }
+            literalCount = literalCount + 1u
+        } else if seg is Segment.Param {
+            let paramSeg = (seg as? Segment.Param)!
+            params.push({name: paramSeg.name, value: part})
+        }
+        i = i + 1u
+    }
+    if pathLen > segLen {
+        return MatchResult.NotMatched()
+    }
+    return MatchResult.Matched(params, literalCount)
+}
+
+fn buildRouteTable(patterns: string[]) -> RouteEntry[] {
+    let table: RouteEntry[] = []
+    foreach p in patterns {
+        table.push({pattern: p, segments: parsePattern(p)})
+    }
+    return table
+}
+
+// Scans the whole table and keeps the match with the highest literalCount
+// (most specific route wins). Returns NotMatched() if nothing matches.
+fn resolveRoute(table: RouteEntry[], path: string) -> MatchResult {
+    let pathParts = splitPath(path)
+    let best: MatchResult = MatchResult.NotMatched()
+    let bestScore: uint = 0u
+    let bestSet: bool = false
+    foreach entry in table {
+        let result = matchRoute(entry.segments, pathParts)
+        if result is MatchResult.Matched {
+            let m = (result as? MatchResult.Matched)!
+            if !bestSet || m.literalCount > bestScore {
+                best = result
+                bestScore = m.literalCount
+                bestSet = true
+            }
+        }
+    }
+    return best
+}
+
+fn paramsToString(params: ParamKV[]) -> string {
+    let out = ""
+    foreach p in params {
+        out = out + p.name + "=" + p.value + ";"
+    }
+    return out
+}
+
+// Match EXPRESSION: builds a one-line description of a MatchResult.
+fn describeMatch(result: MatchResult) -> string = match result {
+    MatchResult.Matched(params, literalCount) => "matched:" + literalCount + ":" + paramsToString(params),
+    MatchResult.NotMatched() => "no-match"
+}

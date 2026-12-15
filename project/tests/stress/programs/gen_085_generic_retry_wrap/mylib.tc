@@ -1,0 +1,124 @@
+// mylib.tc -- a generic retry-with-backoff toolkit:
+//   - Outcome<T, E>: a two-arm result variant (deliberately our own name so
+//     it never collides with any stdlib Result).
+//   - RetryBudget<T>: a generic class tracking how many attempts have been
+//     spent against a fixed capacity, remembering the payload once one
+//     lands. chargeAttempt() and remaining() both go through this.spent(),
+//     so the class exercises sibling-method dispatch on a generic instance.
+//   - driveRetry<T, E>: the generic retry driver, calls `op` with the
+//     0-based attempt index until it succeeds or the budget is exhausted.
+//   - scaledBackoff<T: int | uint>: a union-constrained doubling-backoff
+//     calculator that dispatches to per-type overloads of backoffStep.
+
+type Outcome<T, E> = variant {
+    Ok(value: T),
+    Err(error: E)
+}
+
+type RetryBudget<T> = class {
+    let capacity: uint
+    let used: uint
+    let value: T
+    let landed: bool
+
+    mut fn init(capacity: uint, *fallback: T) {
+        this.capacity = capacity
+        this.used = 0u
+        this.value = fallback
+        this.landed = false
+    }
+
+    // Reserves one attempt if the budget allows it. Returns false once the
+    // capacity is exhausted (no attempt is charged in that case).
+    mut fn chargeAttempt() -> bool {
+        if this.remaining() == 0u {
+            return false
+        }
+        this.used = this.used + 1u
+        return true
+    }
+
+    // Reads its own spend through this.spent() rather than the field, so the
+    // budget arithmetic is a sibling-method call inside a generic class.
+    mut fn remaining() -> uint {
+        if this.spent() >= this.capacity {
+            return 0u
+        }
+        return this.capacity - this.spent()
+    }
+
+    mut fn land(*v: T) -> void {
+        this.value = v
+        this.landed = true
+    }
+
+    fn spent() -> uint = this.used
+}
+
+// Calls `op` with the 0-based attempt index, up to `budget.capacity` times,
+// stopping at the first Ok. `giveUpError` is the value reported if the
+// budget grants zero attempts (capacity 0); otherwise the last real Err
+// from `op` is what gets reported once the budget is exhausted.
+fn driveRetry<T, E>(mut budget: RetryBudget<T>, op: fn(uint) -> Outcome<T, E>, mut *giveUpError: E) -> Outcome<T, E> {
+    let lastErr: E = giveUpError
+    while budget.chargeAttempt() {
+        let attemptIndex = budget.spent() - 1u
+        let outcome = op(attemptIndex)
+        match outcome {
+            Outcome.Ok(v) {
+                budget.land(v)
+                return Outcome.Ok(v)
+            }
+            Outcome.Err(e) {
+                lastErr = e
+            }
+        }
+    }
+    return Outcome.Err(lastErr)
+}
+
+// Per-type doubling backoff: delay = base * 2^attempt, capped at `cap`.
+// Two overloads (int / uint) are the dispatch target for the union-
+// constrained wrapper below. Multiplication is used instead of `<<` since
+// shift binds looser than a C programmer expects in Type-C -- staying
+// unambiguous is easy here and costs nothing.
+fn backoffStep(base: int, attempt: uint, cap: int) -> int {
+    let delay: int = base
+    let i: uint = 0u
+    while i < attempt {
+        delay = delay * 2
+        i = i + 1u
+    }
+    if delay > cap {
+        return cap
+    }
+    return delay
+}
+
+fn backoffStep(base: uint, attempt: uint, cap: uint) -> uint {
+    let delay: uint = base
+    let i: uint = 0u
+    while i < attempt {
+        delay = delay * 2u
+        i = i + 1u
+    }
+    if delay > cap {
+        return cap
+    }
+    return delay
+}
+
+// Union-constrained: valid for T = int or T = uint, each monomorphization
+// meant to dispatch to the matching overload above.
+//
+// NOTE: overload resolution
+// inside a union-constrained generic body binds once, at generic-check
+// time, to the textually-first overload (`int`), and is never re-resolved
+// per monomorphization -- so the T = uint instantiation may also run
+// through the int arithmetic path. Kept deliberately, because a union
+// constraint is a required feature of this program and this is the
+// documented idiom for it; every caller uses small, non-negative base/cap
+// values so int and uint doubling arithmetic agree bit-for-bit no matter
+// which overload actually executes, keeping the self-checks in main.tc
+// valid either way.
+fn scaledBackoff<T: int | uint>(base: T, attempt: uint, cap: T) -> T = backoffStep(base, attempt, cap)

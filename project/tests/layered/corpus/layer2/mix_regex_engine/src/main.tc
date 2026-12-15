@@ -1,0 +1,203 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_regex_engine — pattern AST (variant) + recursive backtracking matcher +
+// closure char-classes. We build small regex ASTs directly (Lit, Any, Class,
+// Star, Plus, Seq, Alt) and match them against inputs with a recursive matcher
+// that returns the set of possible end positions. Char classes are closures
+// (fn(string)->bool). Asserts are hand-derived match/no-match results.
+
+type Re = variant {
+    Lit(ch: string),
+    Class(name: string),          // a named char-class, resolved via a closure table
+    Any(),
+    Star(inner: Re),
+    Plus(inner: Re),
+    Seq(a: Re, b: Re),
+    Alt(a: Re, b: Re)
+}
+
+// char-class resolver: name -> predicate closure
+type Classes = class {
+    let names: string[]
+    let preds: (fn(string) -> bool)[]
+    mut fn init() {
+        this.names = []
+        this.preds = []
+    }
+    mut fn add(name: string, *p: fn(string) -> bool) -> void {
+        this.names.push(name)
+        this.preds.push(p)
+    }
+    fn test(name: string, ch: string) -> bool {
+        let i: uint = 0u
+        while i < this.names.length {
+            if this.names[i] == name {
+                let p = this.preds[i]
+                return p(ch)
+            }
+            i = i + 1u
+        }
+        return false
+    }
+}
+
+// recursive matcher: given the regex, the input, and a start position, return
+// all positions reachable after matching the regex (an int[] of end positions).
+fn matchAt(re: Re, s: string, pos: uint, cls: Classes) -> uint[] {
+    let outs: uint[] = []
+    if re is Re.Lit {
+        let lit = (re as? Re.Lit)!
+        if pos < s.length() {
+            let ch = s.substring(pos, pos + 1u)
+            if ch == lit.ch {
+                outs.push(pos + 1u)
+            }
+        }
+        return outs
+    }
+    if re is Re.Any {
+        if pos < s.length() {
+            outs.push(pos + 1u)
+        }
+        return outs
+    }
+    if re is Re.Class {
+        let c = (re as? Re.Class)!
+        if pos < s.length() {
+            let ch = s.substring(pos, pos + 1u)
+            if cls.test(c.name, ch) {
+                outs.push(pos + 1u)
+            }
+        }
+        return outs
+    }
+    if re is Re.Seq {
+        let sq = (re as? Re.Seq)!
+        let mids = matchAt(sq.a, s, pos, cls)
+        let i: uint = 0u
+        while i < mids.length {
+            let ends = matchAt(sq.b, s, mids[i], cls)
+            let j: uint = 0u
+            while j < ends.length {
+                if outs.contains(ends[j]) == false {
+                    outs.push(ends[j])
+                }
+                j = j + 1u
+            }
+            i = i + 1u
+        }
+        return outs
+    }
+    if re is Re.Alt {
+        let al = (re as? Re.Alt)!
+        let ea = matchAt(al.a, s, pos, cls)
+        let eb = matchAt(al.b, s, pos, cls)
+        let i: uint = 0u
+        while i < ea.length {
+            outs.push(ea[i])
+            i = i + 1u
+        }
+        i = 0u
+        while i < eb.length {
+            if outs.contains(eb[i]) == false {
+                outs.push(eb[i])
+            }
+            i = i + 1u
+        }
+        return outs
+    }
+    if re is Re.Star {
+        let st = (re as? Re.Star)!
+        // zero matches: pos itself
+        outs.push(pos)
+        // greedily expand: BFS over reachable positions
+        let frontier: uint[] = [pos]
+        let fi: uint = 0u
+        while fi < frontier.length {
+            let p = frontier[fi]
+            let nexts = matchAt(st.inner, s, p, cls)
+            let k: uint = 0u
+            while k < nexts.length {
+                let np = nexts[k]
+                if outs.contains(np) == false {
+                    outs.push(np)
+                    frontier.push(np)
+                }
+                k = k + 1u
+            }
+            fi = fi + 1u
+        }
+        return outs
+    }
+    // Plus == inner Seq Star(inner)
+    let pl = (re as? Re.Plus)!
+    let firsts = matchAt(pl.inner, s, pos, cls)
+    let starInner: Re = Re.Star(pl.inner)
+    let i: uint = 0u
+    while i < firsts.length {
+        let ends = matchAt(starInner, s, firsts[i], cls)
+        let j: uint = 0u
+        while j < ends.length {
+            if outs.contains(ends[j]) == false {
+                outs.push(ends[j])
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+    return outs
+}
+
+// full match: does the regex match the entire string?
+fn fullMatch(re: Re, s: string, cls: Classes) -> bool {
+    let ends = matchAt(re, s, 0u, cls)
+    let i: uint = 0u
+    while i < ends.length {
+        if ends[i] == s.length() {
+            return true
+        }
+        i = i + 1u
+    }
+    return false
+}
+
+fn t_regex(mut rn: TestUnit) {
+    let cls = new Classes()
+    let isDigit = fn(c: string) -> bool {
+        return c == "0" || c == "1" || c == "2" || c == "3" || c == "4" ||
+               c == "5" || c == "6" || c == "7" || c == "8" || c == "9"
+    }
+    let isA = fn(c: string) -> bool { return c == "a" }
+    cls.add("digit", isDigit)
+    cls.add("a", isA)
+
+    // pattern: a*b  (Seq(Star(Lit a), Lit b))
+    let pat1: Re = Re.Seq(Re.Star(Re.Lit("a")), Re.Lit("b"))
+    rn.assertEq(fullMatch(pat1, "b", cls), true)
+    rn.assertEq(fullMatch(pat1, "aaab", cls), true)
+    rn.assertEq(fullMatch(pat1, "aaa", cls), false)
+    rn.assertEq(fullMatch(pat1, "ba", cls), false)
+
+    // pattern: (a|b)c  (Seq(Alt(Lit a, Lit b), Lit c))
+    let pat2: Re = Re.Seq(Re.Alt(Re.Lit("a"), Re.Lit("b")), Re.Lit("c"))
+    rn.assertEq(fullMatch(pat2, "ac", cls), true)
+    rn.assertEq(fullMatch(pat2, "bc", cls), true)
+    rn.assertEq(fullMatch(pat2, "cc", cls), false)
+
+    // pattern: [digit]+  (Plus(Class digit))
+    let pat3: Re = Re.Plus(Re.Class("digit"))
+    rn.assertEq(fullMatch(pat3, "12345", cls), true)
+    rn.assertEq(fullMatch(pat3, "", cls), false)
+    rn.assertEq(fullMatch(pat3, "12a", cls), false)
+
+    // pattern: a.b  (Seq(Seq(Lit a, Any), Lit b)) -> a, any, b
+    let pat4: Re = Re.Seq(Re.Seq(Re.Lit("a"), Re.Any()), Re.Lit("b"))
+    rn.assertEq(fullMatch(pat4, "axb", cls), true)
+    rn.assertEq(fullMatch(pat4, "ab", cls), false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-regex-engine", "variant AST+recursive matcher+closure classes", t_regex)
+    let set = new UnitSet("layer2/mix_regex_engine", "regex engine kitchen sink", [t1])
+    return set.run()
+}

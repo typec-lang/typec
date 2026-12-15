@@ -1,0 +1,193 @@
+//@exit 42
+// ffi_005_file_append_chunks — build a segment file by appending deterministic
+// framed "chunks" to it in two phases: first one-at-a-time through the
+// high-level std.fs.appendText (open+append+close per call, like a naive
+// log shipper), then a second batch through the raw std.fs.File class with
+// an explicit seek-to-end + File.write (a single open spanning several
+// writes, like a long-lived writer). After every phase-1 append the on-disk
+// size is checked against a pure (no-I/O) re-derivation, so growth is
+// verified frame-by-frame, not just at the end. The two writer styles must
+// still hand back one coherent, gap-free, in-order chunk stream, cross-read
+// through two independent APIs (module-level readText vs File.readText).
+//
+// Features: std.fs.fs (mkdir/exists/isDir/stat/remove), std.fs
+// (open/File.seek/File.write/File.close/File.readText/appendText/readText),
+// std.os (os.cwd), std.time (time.monotonic Instant ordering), Result/Status
+// pattern matching, sibling library import.
+
+from chunks import Chunk, genChunk, encodeFrame, expectedTotalBytes,
+    decodeFrames, chunksEqualArr, framesWellFormed
+from std.fs.fs import fs, open, File, RDONLY, WRONLY, SEEK_END, appendText, readText
+from std.os import os
+from std.time import time
+from std.common import Result, Status
+
+fn main() -> int {
+    let dir = "./ffi005_chunks"
+    let path = dir + "/segment.dat"
+    let failCode = 0
+
+    // 1. Clean slate: neither the directory nor the file may pre-exist.
+    if fs.exists(dir) || fs.exists(path) {
+        failCode = 1
+    }
+
+    // 2. Create the working directory.
+    if failCode == 0 {
+        match fs.mkdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+        if failCode == 0 && (!fs.exists(dir) || !fs.isDir(dir)) {
+            failCode = 2
+        }
+    }
+
+    // 3. Phase 1: append chunks 0..n1-1 one at a time via std.fs.appendText.
+    // After each single append, the file's on-disk size must match the
+    // pure (no-I/O) expected total for exactly that many frames — this
+    // catches both under- and over-writes at every step, not just the end.
+    let const n1: uint = 6u
+    if failCode == 0 {
+        let seq: uint = 0u
+        while seq < n1 && failCode == 0 {
+            let chunk = genChunk(seq)
+            match appendText(path, encodeFrame(chunk)) {
+                Status.Done() { }
+                Status.Failed(_) { failCode = 3 }
+            }
+            if failCode == 0 {
+                let sizeOk = match fs.stat(path) {
+                    Result.Ok(info) => info.size == expectedTotalBytes(seq + 1u),
+                    Result.Err(_) => false
+                }
+                if !sizeOk {
+                    failCode = 4
+                }
+            }
+            seq = seq + 1u
+        }
+    }
+
+    // 4. Phase 2: append chunks n1..n1+n2-1 through the raw File class —
+    // one open, an explicit seek-to-end, then several writes, then close.
+    // Bracket it with two monotonic instants: the second must never be
+    // before the first (std.time genuinely exercised, not just imported).
+    let const n2: uint = 4u
+    if failCode == 0 {
+        let tBefore = time.monotonic()
+        match open(path, WRONLY) {
+            Result.Ok(f) {
+                let seekOk = match f.seek(0, SEEK_END) {
+                    Result.Ok(_) => true,
+                    Result.Err(_) => false
+                }
+                let allOk = true
+                if seekOk {
+                    let seq: uint = n1
+                    while seq < n1 + n2 {
+                        let chunk = genChunk(seq)
+                        let data = encodeFrame(chunk).bytes()
+                        match f.write(data, data.length) {
+                            Result.Ok(_) { }
+                            Result.Err(_) { allOk = false }
+                        }
+                        seq = seq + 1u
+                    }
+                }
+                f.close()
+                if !seekOk || !allOk {
+                    failCode = 5
+                }
+            }
+            Result.Err(_) { failCode = 5 }
+        }
+        let tAfter = time.monotonic()
+        if failCode == 0 && tAfter.nanos < tBefore.nanos {
+            failCode = 5
+        }
+    }
+
+    let const total: uint = n1 + n2
+
+    // 5. Final on-disk size matches the pure expectation for all `total`
+    // frames written across both phases.
+    if failCode == 0 {
+        let sizeOk = match fs.stat(path) {
+            Result.Ok(info) => info.size == expectedTotalBytes(total),
+            Result.Err(_) => false
+        }
+        if !sizeOk {
+            failCode = 6
+        }
+    }
+
+    // 6. Read back via the module-level readText(): must decode to exactly
+    // `total` well-formed, in-order, self-consistent chunks.
+    let viaModuleRead: Chunk[] = []
+    if failCode == 0 {
+        match readText(path) {
+            Result.Ok(text) {
+                viaModuleRead = decodeFrames(text)
+            }
+            Result.Err(_) { failCode = 7 }
+        }
+        if failCode == 0 && (viaModuleRead.length != total || !framesWellFormed(viaModuleRead)) {
+            failCode = 7
+        }
+    }
+
+    // 7. Independent cross-check: open the same file fresh and read it back
+    // through the File class's own readText() method. Both APIs must agree
+    // on the exact same decoded chunk stream.
+    if failCode == 0 {
+        match open(path, RDONLY) {
+            Result.Ok(f) {
+                let viaClassRead: Chunk[] = match f.readText() {
+                    Result.Ok(text) => decodeFrames(text),
+                    Result.Err(_) => []
+                }
+                f.close()
+                if !chunksEqualArr(viaClassRead, viaModuleRead) {
+                    failCode = 8
+                }
+            }
+            Result.Err(_) { failCode = 8 }
+        }
+    }
+
+    // 8. std.os sanity: cwd is non-empty and stable across two calls.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 9
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    if fs.exists(path) {
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(dir) {
+        match fs.remove(dir) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 10
+    }
+    if failCode == 0 && (fs.exists(path) || fs.exists(dir)) {
+        failCode = 11
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

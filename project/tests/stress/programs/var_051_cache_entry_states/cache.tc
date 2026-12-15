@@ -1,0 +1,151 @@
+// cache.tc — a cache-entry lifecycle modeled as an explicit state variant.
+// Each slot in a fixed-capacity cache holds exactly one CacheEntry<int>:
+// Empty, Valid(value, version), Stale(value, version), or Evicted(reason).
+// put/markStale/refresh/evict move a slot through this state machine:
+//
+//   Empty  --put-->        Valid(v, 1)
+//   Valid  --markStale-->  Stale(v, ver)              (same value/version)
+//   Stale  --refresh-->    Valid(newV, ver+1)
+//   Stale  --put-->        Valid(newV, ver+1)
+//   any    --evict-->      Evicted(reason)
+//   Evicted --put-->       Valid(v, 1)                 (version resets)
+//
+// markStale on a non-Valid slot and refresh on a non-Stale slot are no-ops
+// (return false), so callers can probe the state machine safely.
+
+type CacheEntry<T> = variant {
+    Empty(),
+    Valid(value: T, version: uint),
+    Stale(value: T, version: uint),
+    Evicted(reason: string)
+}
+
+type Cache = class {
+    let slots: CacheEntry<int>[]
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.slots = []
+        foreach i: uint in 0u, capacity {
+            this.slots.push(CacheEntry.Empty())
+        }
+    }
+
+    // match expression: Empty/Evicted start fresh at version 1;
+    // Valid/Stale bump the version and replace the value.
+    mut fn put(slot: uint, value: int) -> void {
+        let current = this.slots[slot]
+        let next: CacheEntry<int> = match current {
+            CacheEntry.Empty() => CacheEntry.Valid(value, 1u),
+            CacheEntry.Evicted(_) => CacheEntry.Valid(value, 1u),
+            CacheEntry.Valid(_, version) => CacheEntry.Valid(value, version + 1u),
+            CacheEntry.Stale(_, version) => CacheEntry.Valid(value, version + 1u)
+        }
+        this.slots[slot] = next
+    }
+
+    // is-check + as! narrowing: Valid -> Stale, same value/version kept.
+    // No-op (false) on any other state.
+    mut fn markStale(slot: uint) -> bool {
+        let current = this.slots[slot]
+        if current is CacheEntry.Valid {
+            let valid = (current as? CacheEntry.Valid)!
+            this.slots[slot] = CacheEntry.Stale(valid.value, valid.version)
+            return true
+        }
+        return false
+    }
+
+    // is-check + as! narrowing: Stale -> Valid(newValue, version+1).
+    // No-op (false) on any other state.
+    mut fn refresh(slot: uint, value: int) -> bool {
+        let current = this.slots[slot]
+        if current is CacheEntry.Stale {
+            let stale = (current as? CacheEntry.Stale)!
+            this.slots[slot] = CacheEntry.Valid(value, stale.version + 1u)
+            return true
+        }
+        return false
+    }
+
+    // Any state -> Evicted(reason).
+    mut fn evict(slot: uint, reason: string) -> void {
+        this.slots[slot] = CacheEntry.Evicted(reason)
+    }
+
+    fn *get(slot: uint) -> CacheEntry<int> = this.slots[slot]
+
+    // match expression: version carried by Valid/Stale, 0 elsewhere.
+    mut fn versionOf(slot: uint) -> uint {
+        return match this.slots[slot] {
+            CacheEntry.Valid(_, version) => version,
+            CacheEntry.Stale(_, version) => version,
+            _ => 0u
+        }
+    }
+
+    // match expression: value carried by Valid/Stale, 0 elsewhere.
+    mut fn valueOf(slot: uint) -> int {
+        return match this.slots[slot] {
+            CacheEntry.Valid(value, _) => value,
+            CacheEntry.Stale(value, _) => value,
+            _ => 0
+        }
+    }
+
+    // match expression: exhaustive human-readable rendering of a slot.
+    mut fn describe(slot: uint) -> string {
+        return match this.slots[slot] {
+            CacheEntry.Empty() => "empty",
+            CacheEntry.Valid(value, version) => "valid:" + value + ":" + version,
+            CacheEntry.Stale(value, version) => "stale:" + value + ":" + version,
+            CacheEntry.Evicted(reason) => "evicted:" + reason
+        }
+    }
+
+    mut fn versionSum() -> uint {
+        let sum: uint = 0u
+        foreach i: uint in 0u, this.capacity {
+            sum = sum + this.versionOf(i)
+        }
+        return sum
+    }
+
+    mut fn valueSum() -> int {
+        let sum: int = 0
+        foreach i: uint in 0u, this.capacity {
+            sum = sum + this.valueOf(i)
+        }
+        return sum
+    }
+
+    // match statement — histogram of slot states across the whole cache.
+    // (side-effecting counters, no per-arm return: sidesteps any
+    // match-statement return-path-completeness ambiguity.)
+    mut fn countStates() -> (uint, uint, uint, uint) {
+        let emptyN: uint = 0u
+        let validN: uint = 0u
+        let staleN: uint = 0u
+        let evictedN: uint = 0u
+        foreach i: uint in 0u, this.capacity {
+            let entry = this.slots[i]
+            match entry {
+                CacheEntry.Empty() { emptyN = emptyN + 1u }
+                CacheEntry.Valid(value, version) { validN = validN + 1u }
+                CacheEntry.Stale(value, version) { staleN = staleN + 1u }
+                CacheEntry.Evicted(reason) { evictedN = evictedN + 1u }
+            }
+        }
+        return (emptyN, validN, staleN, evictedN)
+    }
+
+    // is-check: how many slots currently hold a fresh (Valid) value.
+    mut fn freshCount() -> uint {
+        let n: uint = 0u
+        foreach i: uint in 0u, this.capacity {
+            if this.slots[i] is CacheEntry.Valid { n = n + 1u }
+        }
+        return n
+    }
+}

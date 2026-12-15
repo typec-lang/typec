@@ -1,0 +1,243 @@
+//@exit 42
+// ffi_006_file_stat_size — create files of deterministically distinct
+// sizes under a scratch directory, then check std.fs.fs.stat() against a
+// pure (no-I/O) size formula from the library: per-file size, aggregate
+// count/total/max (folded via a library summarizer), directory vs. file
+// isDir flags, a TRUNCATE-driven shrink (rewrite the largest file smaller
+// and confirm the on-disk size actually drops rather than leaving the old
+// tail dangling past the new write), a File-class fd-based size() cross-
+// check against the path-based fs.stat() size, mtime monotonicity across
+// sequential writes bracketed by std.time.monotonic, and the
+// stat-after-remove error path.
+//
+// Features: std.fs (fs.mkdir/exists/isDir/stat/remove, open/File.size/
+// File.writeText/File.close, WRONLY|CREATE|TRUNCATE|RDONLY, writeText),
+// std.os (os.cwd), std.time (time.monotonic), Result/Status pattern
+// matching, sibling library import.
+
+from statlib import genContent, expectedSize, closedFormTotal, summarize,
+    nonDecreasing, StatSummary
+from std.fs.fs import fs, open, File, writeText, WRONLY, CREATE, TRUNCATE, RDONLY
+from std.os import os
+from std.time import time
+from std.common import Result, Status
+
+fn main() -> int {
+    let dir = "./ffi006_stats"
+    let const n: uint = 5u
+    let failCode = 0
+
+    // 1. Clean slate.
+    if fs.exists(dir) {
+        failCode = 1
+    }
+
+    // 2. Working directory must exist and report as a directory, both via
+    // the boolean helpers and via stat().
+    if failCode == 0 {
+        match fs.mkdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+        if failCode == 0 && (!fs.exists(dir) || !fs.isDir(dir)) {
+            failCode = 2
+        }
+    }
+    if failCode == 0 {
+        match fs.stat(dir) {
+            Result.Ok(info) {
+                if !info.isDir {
+                    failCode = 3
+                }
+            }
+            Result.Err(_) { failCode = 3 }
+        }
+    }
+
+    // 3. Create n files of distinct, formula-derived sizes; stat each one
+    // right after writing and cross-check against two independent
+    // expectations: the pure formula and the in-memory content's own byte
+    // length. Bracket the whole loop with monotonic instants.
+    let paths: string[] = []
+    let actualSizes: uint[] = []
+    let mtimes: uint[] = []
+    let tBefore = time.monotonic()
+    if failCode == 0 {
+        let i: uint = 0u
+        while i < n && failCode == 0 {
+            let path = dir + "/f" + i + ".txt"
+            let content = genContent(i)
+            match writeText(path, content) {
+                Status.Done() { paths.push(path) }
+                Status.Failed(_) { failCode = 4 }
+            }
+            if failCode == 0 {
+                match fs.stat(path) {
+                    Result.Ok(info) {
+                        if info.isDir || info.size != expectedSize(i) || info.size != content.bytesLength() {
+                            failCode = 5
+                        }
+                        else {
+                            actualSizes.push(info.size)
+                            mtimes.push(info.modifiedAt)
+                        }
+                    }
+                    Result.Err(_) { failCode = 5 }
+                }
+            }
+            i = i + 1u
+        }
+    }
+    let tAfter = time.monotonic()
+    if failCode == 0 && tAfter.nanos < tBefore.nanos {
+        failCode = 6
+    }
+
+    // 4. mtimes across sequential writes must never go backwards.
+    if failCode == 0 && !nonDecreasing(mtimes) {
+        failCode = 7
+    }
+
+    // 5. Aggregate stats fold to the closed-form total and to the last
+    // (largest) file, since genContent grows with index.
+    if failCode == 0 {
+        let summary = summarize(actualSizes)
+        if summary.count != n || summary.totalSize != closedFormTotal(n) || summary.maxSize != expectedSize(n - 1u) {
+            failCode = 8
+        }
+    }
+
+    let lastPath = if paths.length > 0u => paths[paths.length - 1u] else ""
+
+    // 6. Cross-check: File.size() (fd-based) must agree with fs.stat()'s
+    // path-based size for the same file.
+    if failCode == 0 {
+        match open(lastPath, RDONLY) {
+            Result.Ok(f) {
+                let szOk = match f.size() {
+                    Result.Ok(sz) => sz == expectedSize(n - 1u),
+                    Result.Err(_) => false
+                }
+                f.close()
+                if !szOk {
+                    failCode = 9
+                }
+            }
+            Result.Err(_) { failCode = 9 }
+        }
+    }
+
+    // 7. Shrink the largest file via an explicit TRUNCATE open + write.
+    if failCode == 0 {
+        let shrunk = genContent(0u)
+        let writeOk = false
+        match open(lastPath, WRONLY | CREATE | TRUNCATE) {
+            Result.Ok(f) {
+                match f.writeText(shrunk) {
+                    Result.Ok(_) { writeOk = true }
+                    Result.Err(_) { }
+                }
+                f.close()
+            }
+            Result.Err(_) { }
+        }
+        if !writeOk {
+            failCode = 10
+        }
+    }
+
+    // 8. The on-disk size must drop to exactly the new (smaller) content's
+    // size — proving the old tail was discarded, not left dangling past
+    // the new write.
+    if failCode == 0 {
+        let shrunkSizeOk = match fs.stat(lastPath) {
+            Result.Ok(info) => info.size == expectedSize(0u) && !info.isDir,
+            Result.Err(_) => false
+        }
+        if !shrunkSizeOk {
+            failCode = 11
+        }
+    }
+
+    // 9. Recompute the aggregate from a fresh rescan of every path (not the
+    // cached actualSizes) — it must equal the pure post-shrink expectation:
+    // the original closed-form total with the last file's contribution
+    // swapped from its old size to its new (shrunk) size.
+    if failCode == 0 {
+        let freshSizes: uint[] = []
+        let scanOk = true
+        foreach p in paths {
+            match fs.stat(p) {
+                Result.Ok(info) { freshSizes.push(info.size) }
+                Result.Err(_) { scanOk = false }
+            }
+        }
+        if !scanOk {
+            failCode = 12
+        }
+        else {
+            let freshSummary = summarize(freshSizes)
+            let expectedTotal = closedFormTotal(n) - expectedSize(n - 1u) + expectedSize(0u)
+            if freshSummary.totalSize != expectedTotal {
+                failCode = 13
+            }
+        }
+    }
+
+    // 10. Remove one file; existence check and stat() must both reflect it.
+    if failCode == 0 && paths.length > 0u {
+        let removedPath = paths[0u]
+        match fs.remove(removedPath) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 14 }
+        }
+        if failCode == 0 {
+            if fs.exists(removedPath) {
+                failCode = 15
+            }
+            else {
+                match fs.stat(removedPath) {
+                    Result.Ok(_) { failCode = 15 }
+                    Result.Err(_) { }
+                }
+            }
+        }
+    }
+
+    // 11. std.os sanity: cwd is non-empty and stable across two calls.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 16
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    foreach p in paths {
+        if fs.exists(p) {
+            match fs.remove(p) {
+                Status.Done() { }
+                Status.Failed(_) { cleanupOk = false }
+            }
+        }
+    }
+    if fs.exists(dir) {
+        match fs.remove(dir) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 17
+    }
+    if failCode == 0 && fs.exists(dir) {
+        failCode = 18
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

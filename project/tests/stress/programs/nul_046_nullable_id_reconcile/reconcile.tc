@@ -1,0 +1,176 @@
+// reconcile.tc — reconcile records from two independent sources ("loc"
+// and "remote") matched by integer id, where individual fields
+// (balance/verified/priority) may each independently be missing on either
+// side, or a whole record may be missing from one side entirely. Exercises
+// nullable BASIC types (int?/f64?/bool?), `??`, `!`, `?.` chains, and
+// explicit null-checks where BOTH branches do real, distinct work.
+
+type Record = struct {
+    id: int,
+    balance: f64?,
+    verified: bool?,
+    priority: int?
+}
+
+type Merged = struct {
+    id: int,
+    balance: f64,
+    verified: bool?,
+    priority: int,
+    conflict: bool
+}
+
+// Reconcile two nullable balances. Missing on one side -> take the other
+// verbatim. Present on both, within tolerance -> average. Present on both
+// but too far apart -> unresolved (null); the caller decides the fallback.
+fn reconcileBalance(loc: f64?, remote: f64?, tolerance: f64) -> f64? {
+    if loc == null {
+        if remote == null {
+            return null
+        } else {
+            return remote!
+        }
+    } else {
+        if remote == null {
+            return loc!
+        } else {
+            let a = loc!
+            let b = remote!
+            let diff = if a >= b => a - b else b - a
+            if diff <= tolerance {
+                return (a + b) / 2.0
+            } else {
+                return null
+            }
+        }
+    }
+}
+
+// Reconcile two nullable verification flags: both known -> logical AND
+// (both sources must agree it's verified); only one known -> take it as-is;
+// neither known -> unresolved (null).
+fn reconcileVerified(loc: bool?, remote: bool?) -> bool? {
+    if loc == null {
+        if remote == null {
+            return null
+        } else {
+            return remote!
+        }
+    } else {
+        if remote == null {
+            return loc!
+        } else {
+            return loc! && remote!
+        }
+    }
+}
+
+// Pure `??` ladder: loc wins, then remote, then a hard fallback.
+fn reconcilePriority(loc: int?, remote: int?, fallback: int) -> int = loc ?? remote ?? fallback
+
+// Scan for a record by id; null if this source has no record with that id.
+fn findById(*records: Record[], id: int) -> Record? {
+    foreach r in records {
+        if r.id == id {
+            return r
+        }
+    }
+    return null
+}
+
+// Two-level `?.` chain: array -> Record? (lookup) -> f64? (field), flattened
+// by `??` to a hard default.
+fn balanceOrZero(records: Record[], id: int) -> f64 = findById(records, id)?.balance ?? 0.0
+
+fn verifiedOrFalse(records: Record[], id: int) -> bool = findById(records, id)?.verified ?? false
+
+// Reconcile the record for one id across both sources. Whole-record absence
+// on either side is a null check with both branches doing real work: the
+// `?.` reads below yield null for every field of the missing side, and the
+// per-field reconcilers above then see exactly one side present.
+fn mergeOne(loc: Record?, remote: Record?, id: int, tolerance: f64, fallback: int) -> Merged {
+    let lBal = loc?.balance
+    let rBal = remote?.balance
+    let lVer = loc?.verified
+    let rVer = remote?.verified
+    let lPri = loc?.priority
+    let rPri = remote?.priority
+
+    let mergedBalRaw = reconcileBalance(lBal, rBal, tolerance)
+    let bothPresent = lBal != null && rBal != null
+    let conflict = mergedBalRaw == null && bothPresent
+    let finalBalance = mergedBalRaw ?? 0.0
+    let finalVerified = reconcileVerified(lVer, rVer)
+    let finalPriority = reconcilePriority(lPri, rPri, fallback)
+
+    return {id: id, balance: finalBalance, verified: finalVerified, priority: finalPriority, conflict: conflict}
+}
+
+// Union of ids appearing in either source, in first-seen order.
+fn collectIds(a: Record[], b: Record[]) -> int[] {
+    let ids: int[] = []
+    foreach r in a {
+        if !ids.contains(r.id) {
+            ids.push(r.id)
+        }
+    }
+    foreach r in b {
+        if !ids.contains(r.id) {
+            ids.push(r.id)
+        }
+    }
+    return ids
+}
+
+fn reconcileLedgers(a: Record[], b: Record[], tolerance: f64, fallback: int) -> Merged[] {
+    let ids = collectIds(a, b)
+    let out: Merged[] = []
+    foreach id in ids {
+        let loc = findById(a, id)
+        let remote = findById(b, id)
+        out.push(mergeOne(loc, remote, id, tolerance, fallback))
+    }
+    return out
+}
+
+fn sumBalances(merged: Merged[]) -> f64 {
+    let total = 0.0
+    foreach m in merged {
+        total = total + m.balance
+    }
+    return total
+}
+
+fn countConflicts(merged: Merged[]) -> int {
+    let c = 0
+    foreach m in merged {
+        if m.conflict {
+            c = c + 1
+        }
+    }
+    return c
+}
+
+// Verified-true count; unresolved (null) and verified-false both skip.
+fn countVerifiedTrue(merged: Merged[]) -> int {
+    let c = 0
+    foreach m in merged {
+        if m.verified == null {
+            // unresolved -- neither side agreed on a value, don't count it
+        } else {
+            if m.verified! {
+                c = c + 1
+            }
+        }
+    }
+    return c
+}
+
+fn findMerged(*merged: Merged[], id: int) -> Merged? {
+    foreach m in merged {
+        if m.id == id {
+            return m
+        }
+    }
+    return null
+}

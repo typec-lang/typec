@@ -1,0 +1,169 @@
+// battle.tc — a small turn-by-turn battle action resolver.
+// Actions (Attack/Guard/Heal/Item) fold over a Combatant to produce a new
+// Combatant plus an Outcome describing what happened. Guard halves the next
+// Attack's damage and is consumed by it; Heal/Item potions are capped at
+// maxHp; a bomb Item pierces guard; an already-fainted combatant absorbs
+// every further action as a no-op Fainted(0, 0) echo. No randomness — pure
+// deterministic folds, safe to replay and re-check.
+
+type Action = variant {
+    Attack(power: uint),
+    Guard(),
+    Heal(amount: uint),
+    Item(name: string, potency: uint)
+}
+
+type Outcome = variant {
+    Damage(amount: uint),
+    Healed(amount: uint),
+    Blocked(raw: uint, dealt: uint),
+    Guarded(),
+    Fainted(dealt: uint, overkill: uint)
+}
+
+type Combatant = struct {
+    hp: uint,
+    maxHp: uint,
+    guarding: bool
+}
+
+let const GUARD_DIVISOR: uint = 2u
+
+fn newCombatant(maxHp: uint) -> Combatant = {hp: maxHp, maxHp: maxHp, guarding: false}
+
+fn isFainted(c: Combatant) -> bool = c.hp == 0u
+
+// Core resolver: apply one Action to a Combatant, returning the next
+// Combatant and the Outcome it produced. A combatant already at 0 hp
+// absorbs everything (including a fresh Guard) as a zero-effect Fainted.
+fn resolveAction(*c: Combatant, action: Action) -> (Combatant, Outcome) {
+    if c.hp == 0u {
+        return (c, Outcome.Fainted(0u, 0u))
+    }
+    if action is Action.Guard {
+        let next: Combatant = {hp: c.hp, maxHp: c.maxHp, guarding: true}
+        return (next, Outcome.Guarded())
+    }
+    if action is Action.Attack {
+        let a = (action as? Action.Attack)!
+        let landed = if c.guarding => a.power / GUARD_DIVISOR else a.power
+        if landed >= c.hp {
+            let dealt = c.hp
+            let overkill = landed - c.hp
+            let next: Combatant = {hp: 0u, maxHp: c.maxHp, guarding: false}
+            return (next, Outcome.Fainted(dealt, overkill))
+        }
+        let next: Combatant = {hp: c.hp - landed, maxHp: c.maxHp, guarding: false}
+        if c.guarding {
+            return (next, Outcome.Blocked(a.power, landed))
+        }
+        return (next, Outcome.Damage(landed))
+    }
+    if action is Action.Heal {
+        let h = (action as? Action.Heal)!
+        let capped = c.maxHp - c.hp
+        let healed = if h.amount > capped => capped else h.amount
+        let next: Combatant = {hp: c.hp + healed, maxHp: c.maxHp, guarding: c.guarding}
+        return (next, Outcome.Healed(healed))
+    }
+    // Remaining constructor: Item(name, potency). "potion" heals (capped,
+    // like Heal); "bomb" deals flat damage that pierces guard; any other
+    // name is a dud (no-op, reported as Healed(0)).
+    let it = (action as? Action.Item)!
+    if it.name == "potion" {
+        let capped = c.maxHp - c.hp
+        let healed = if it.potency > capped => capped else it.potency
+        let next: Combatant = {hp: c.hp + healed, maxHp: c.maxHp, guarding: c.guarding}
+        return (next, Outcome.Healed(healed))
+    }
+    if it.name == "bomb" {
+        let landed = it.potency
+        if landed >= c.hp {
+            let dealt = c.hp
+            let overkill = landed - c.hp
+            let next: Combatant = {hp: 0u, maxHp: c.maxHp, guarding: false}
+            return (next, Outcome.Fainted(dealt, overkill))
+        }
+        let next: Combatant = {hp: c.hp - landed, maxHp: c.maxHp, guarding: c.guarding}
+        return (next, Outcome.Damage(landed))
+    }
+    let next: Combatant = {hp: c.hp, maxHp: c.maxHp, guarding: c.guarding}
+    return (next, Outcome.Healed(0u))
+}
+
+// Replay a whole action queue, recording the outcome of every step.
+fn resolveSequence(mut *start: Combatant, actions: Action[]) -> (Combatant, Outcome[]) {
+    let c = start
+    let outcomes: Outcome[] = []
+    foreach action in actions {
+        let (nc, oc) = resolveAction(c, action)
+        c = nc
+        outcomes.push(oc)
+    }
+    return (c, outcomes)
+}
+
+// match expression — exhaustive rendering of a single outcome.
+fn labelOutcome(o: Outcome) -> string {
+    return match o {
+        Outcome.Damage(amount) => "damage:" + amount,
+        Outcome.Healed(amount) => "healed:" + amount,
+        Outcome.Blocked(raw, dealt) => "blocked:" + dealt,
+        Outcome.Guarded() => "guarded",
+        Outcome.Fainted(dealt, overkill) => "fainted:" + overkill
+    }
+}
+
+// match expression — hp-reducing amount attributable to one outcome.
+fn effectiveDamage(o: Outcome) -> uint {
+    return match o {
+        Outcome.Damage(amount) => amount,
+        Outcome.Blocked(raw, dealt) => dealt,
+        Outcome.Fainted(dealt, overkill) => dealt,
+        Outcome.Healed(amount) => 0u,
+        Outcome.Guarded() => 0u
+    }
+}
+
+// match expression — hp-restoring amount attributable to one outcome.
+fn effectiveHeal(o: Outcome) -> uint {
+    return match o {
+        Outcome.Healed(amount) => amount,
+        _ => 0u
+    }
+}
+
+fn totalDamage(outcomes: Outcome[]) -> uint {
+    let total: uint = 0u
+    foreach o in outcomes {
+        total = total + effectiveDamage(o)
+    }
+    return total
+}
+
+fn totalHealing(outcomes: Outcome[]) -> uint {
+    let total: uint = 0u
+    foreach o in outcomes {
+        total = total + effectiveHeal(o)
+    }
+    return total
+}
+
+// match statement — side-effecting tally over a whole outcome history.
+fn tallyOutcomes(outcomes: Outcome[]) -> (uint, uint, uint, uint, uint) {
+    let dmgN: uint = 0u
+    let healN: uint = 0u
+    let blockN: uint = 0u
+    let guardN: uint = 0u
+    let faintN: uint = 0u
+    foreach o in outcomes {
+        match o {
+            Outcome.Damage(amount) { dmgN = dmgN + 1u }
+            Outcome.Healed(amount) { healN = healN + 1u }
+            Outcome.Blocked(raw, dealt) { blockN = blockN + 1u }
+            Outcome.Guarded() { guardN = guardN + 1u }
+            Outcome.Fainted(dealt, overkill) { faintN = faintN + 1u }
+        }
+    }
+    return (dmgN, healN, blockN, guardN, faintN)
+}

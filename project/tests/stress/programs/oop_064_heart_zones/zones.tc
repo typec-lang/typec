@@ -1,0 +1,153 @@
+// zones.tc — heart-rate training-zone classifiers.
+// Two nominally-distinct classes compute the standard 5-zone model via two
+// formulas (Karvonen: % of heart-rate reserve; PercentMax: % of predicted
+// max), both structurally implementing `ZoneClassifier`. `RangeBounds` is
+// an impl bundle reused verbatim by two unrelated classes: `ZoneBand` (one
+// zone's bpm range) and `ReserveWindow` (a profile's plausible bpm range).
+
+type RangeBounds = impl (lo: uint, hi: uint) {
+    mut fn contains(v: uint) -> bool = v >= this.lo && v <= this.hi
+    fn span() -> uint = this.hi - this.lo
+}
+
+type ZoneBand = class {
+    let lo: uint
+    let hi: uint
+    let zoneNum: uint
+    impl RangeBounds(lo, hi)
+    mut fn init(zoneNum: uint, lo: uint, hi: uint) {
+        this.zoneNum = zoneNum
+        this.lo = lo
+        this.hi = hi
+    }
+}
+
+type ReserveWindow = class {
+    let lo: uint
+    let hi: uint
+    impl RangeBounds(lo, hi)
+    mut fn init(lo: uint, hi: uint) {
+        this.lo = lo
+        this.hi = hi
+    }
+}
+
+type ZoneClassifier = interface {
+    mut fn classify(hr: uint) -> uint      // not pure: tallies a per-class call count
+    fn zoneCount() -> uint
+    fn methodName() -> string
+}
+
+// 5 standard zones at 50/60/70/80/90% of `reserve`, offset by `base`.
+// Bands are adjacent: band i's hi is one less than band i+1's lo.
+fn buildBands(base: uint, reserve: uint, top: uint) -> ZoneBand[] {
+    let b0 = base + reserve * 50u / 100u
+    let b1 = base + reserve * 60u / 100u
+    let b2 = base + reserve * 70u / 100u
+    let b3 = base + reserve * 80u / 100u
+    let b4 = base + reserve * 90u / 100u
+    let bands: ZoneBand[] = []
+    bands.push(new ZoneBand(1u, b0, b1 - 1u))
+    bands.push(new ZoneBand(2u, b1, b2 - 1u))
+    bands.push(new ZoneBand(3u, b2, b3 - 1u))
+    bands.push(new ZoneBand(4u, b3, b4 - 1u))
+    bands.push(new ZoneBand(5u, b4, top))
+    return bands
+}
+
+fn classifyIn(bands: ZoneBand[], hr: uint) -> uint {
+    if hr < bands[0u].lo { return 0u }
+    let lastIdx = bands.length - 1u
+    if hr > bands[lastIdx].hi { return 6u }
+    foreach band in bands {
+        if band.contains(hr) { return band.zoneNum }
+    }
+    return 6u
+}
+
+// The running numbers kept for KarvonenProfile as a whole: main creates one and hands it to every KarvonenProfile.
+type KarvonenProfileStats = class {
+    let profileCount: uint = 0u
+    let classifyCalls: uint = 0u
+}
+
+type KarvonenProfile = class ZoneClassifier {
+    let restHr: uint
+    let maxHr: uint
+    let bands: ZoneBand[]
+    let window: ReserveWindow
+    let karvonenProfileStats: KarvonenProfileStats
+
+    mut fn init(mut *karvonenProfileStats: KarvonenProfileStats, restHr: uint, maxHr: uint) {
+        this.karvonenProfileStats = karvonenProfileStats
+        this.restHr = restHr
+        this.maxHr = maxHr
+        this.bands = buildBands(restHr, maxHr - restHr, maxHr)
+        this.window = new ReserveWindow(restHr, maxHr)
+        karvonenProfileStats.profileCount = karvonenProfileStats.profileCount + 1u
+    }
+
+    mut fn classify(hr: uint) -> uint {
+        this.karvonenProfileStats.classifyCalls = this.karvonenProfileStats.classifyCalls + 1u
+        return classifyIn(this.bands, hr)
+    }
+
+    fn zoneCount() -> uint = this.bands.length
+    fn methodName() -> string = "Karvonen"
+    fn restingHr() -> uint = this.restHr
+    fn lowerBound() -> uint = this.bands[0u].lo
+    fn upperBound() -> uint = this.bands[this.bands.length - 1u].hi
+    fn isPlausible(hr: uint) -> bool = this.window.contains(hr)
+}
+
+// The running numbers kept for PercentMaxProfile as a whole: main creates one and hands it to every PercentMaxProfile.
+type PercentMaxProfileStats = class {
+    let profileCount: uint = 0u
+    let classifyCalls: uint = 0u
+}
+
+type PercentMaxProfile = class ZoneClassifier {
+    let age: uint
+    let maxHr: uint
+    let bands: ZoneBand[]
+    let window: ReserveWindow
+    let percentMaxProfileStats: PercentMaxProfileStats
+
+    mut fn init(mut *percentMaxProfileStats: PercentMaxProfileStats, age: uint) {
+        this.percentMaxProfileStats = percentMaxProfileStats
+        this.age = age
+        this.maxHr = 220u - age
+        this.bands = buildBands(0u, this.maxHr, this.maxHr)
+        this.window = new ReserveWindow(this.bands[0u].lo, this.maxHr)
+        percentMaxProfileStats.profileCount = percentMaxProfileStats.profileCount + 1u
+    }
+
+    mut fn classify(hr: uint) -> uint {
+        this.percentMaxProfileStats.classifyCalls = this.percentMaxProfileStats.classifyCalls + 1u
+        return classifyIn(this.bands, hr)
+    }
+
+    fn zoneCount() -> uint = this.bands.length
+    fn methodName() -> string = "PercentMax"
+    fn lowerBound() -> uint = this.bands[0u].lo
+    fn upperBound() -> uint = this.bands[this.bands.length - 1u].hi
+    fn isPlausible(hr: uint) -> bool = this.window.contains(hr)
+}
+
+// -- helpers dispatching purely through the ZoneClassifier interface -----
+
+fn classifyAcross(mut classifiers: ZoneClassifier[], hr: uint) -> uint[] {
+    let out: uint[] = []
+    foreach c in classifiers {
+        out.push(c.classify(hr))
+    }
+    return out
+}
+
+fn totalZoneCount(classifiers: ZoneClassifier[]) -> uint {
+    let total = 0u
+    foreach c in classifiers {
+        total = total + c.zoneCount()
+    }
+    return total
+}

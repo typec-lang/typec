@@ -1,0 +1,174 @@
+// mylib.tc — a chained-hash Index: a key resolves to a value through an
+// OPTIONAL slot index (uint?) walked across a fixed-capacity chain array,
+// so "found" and "not found" are both represented as ordinary nullable
+// values rather than sentinels. Layered stacks several Indexes and
+// resolves a key through parent lookups via `?.`, only bottoming out at a
+// real null once every layer above has been asked and come back empty.
+
+type Index = class {
+    let capacity: uint
+    let buckets: uint
+    let keys: int?[]
+    let values: f64?[]
+    let next: uint?[]
+    let tomb: bool[]
+    let heads: uint?[]
+    let used: uint
+    let live: uint
+
+    mut fn init(capacity: uint, buckets: uint) {
+        this.capacity = capacity
+        this.buckets = buckets
+        this.keys = new int?[](capacity, null)
+        this.values = new f64?[](capacity, null)
+        this.next = new uint?[](capacity, null)
+        this.tomb = new bool[](capacity, false)
+        this.heads = new uint?[](buckets, null)
+        this.used = 0u
+        this.live = 0u
+        // `new T?[](n)` does NOT default nullable-PRIMITIVE elements to null —
+        // that is the language, not a defect, and the reference behaves the same
+        // way. Every slot starts as the zero value with a non-null tag, so a
+        // hash table that means "empty" has to write the nulls itself: without
+        // this loop the first insert into a fresh bucket makes next[0] = 0, a
+        // self-cycle.
+        foreach i: uint in 0u, capacity {
+            this.keys[i] = null
+            this.values[i] = null
+            this.next[i] = null
+        }
+        foreach b: uint in 0u, buckets {
+            this.heads[b] = null
+        }
+    }
+
+    mut fn hashOf(key: int) -> uint {
+        let k = if key < 0 => (-key) as uint else key as uint
+        return k % this.buckets
+    }
+
+    // Optional-index lookup: walk the bucket chain, return the slot index
+    // holding `key` (skipping tombstones), or null if not present.
+    mut fn lookupSlot(key: int) -> uint? {
+        let cur: uint? = this.heads[this.hashOf(key)]
+        while cur != null {
+            let i = cur!
+            let k = this.keys[i]
+            if k != null && k! == key && !this.tomb[i] {
+                return i
+            }
+            cur = this.next[i]
+        }
+        return null
+    }
+
+    // Same walk but ignoring tombstones — tells "never inserted" apart
+    // from "inserted, then removed".
+    mut fn lookupSlotAny(key: int) -> uint? {
+        let cur: uint? = this.heads[this.hashOf(key)]
+        while cur != null {
+            let i = cur!
+            let k = this.keys[i]
+            if k != null && k! == key { return i }
+            cur = this.next[i]
+        }
+        return null
+    }
+
+    mut fn get(key: int) -> f64? {
+        let slot = this.lookupSlot(key)
+        if slot == null { return null } else { return this.values[slot!] }
+    }
+
+    mut fn has(key: int) -> bool = this.lookupSlot(key) != null
+
+    // true: live key, false: known-but-removed key, null: never seen at all.
+    mut fn keyStatus(key: int) -> bool? {
+        let slot = this.lookupSlotAny(key)
+        if slot == null { return null } else { return !this.tomb[slot!] }
+    }
+
+    mut fn insert(key: int, value: f64?) -> bool {
+        if this.lookupSlot(key) != null { return false }
+        if this.used >= this.capacity { return false }
+        let slot = this.used
+        this.used = this.used + 1u
+        this.keys[slot] = key
+        this.values[slot] = value
+        let b = this.hashOf(key)
+        this.next[slot] = this.heads[b]
+        this.heads[b] = slot
+        this.live = this.live + 1u
+        return true
+    }
+
+    mut fn remove(key: int) -> bool {
+        let slot = this.lookupSlot(key)
+        if slot == null {
+            return false
+        } else {
+            this.tomb[slot!] = true
+            this.live = this.live - 1u
+            return true
+        }
+    }
+}
+
+// Safe read by an OPTIONAL slot index — null, out-of-range, or tombstoned
+// all collapse to null. Real logic on both the null and non-null branch.
+fn safeKeyAt(idx: Index, slot: uint?) -> int? {
+    if slot == null {
+        return null
+    } else {
+        let s = slot!
+        if s >= idx.used || idx.tomb[s] { return null }
+        return idx.keys[s]
+    }
+}
+
+fn describeStatus(s: bool?) -> string {
+    if s == null {
+        return "never-seen"
+    } else {
+        if s! { return "active" } else { return "removed" }
+    }
+}
+
+fn sumLive(idx: Index) -> f64 {
+    let total: f64 = 0.0
+    foreach i: uint in 0u, idx.used {
+        if !idx.tomb[i] { total = total + (idx.values[i] ?? 0.0) }
+    }
+    return total
+}
+
+fn average(idx: Index) -> f64? {
+    if idx.live == 0u { return null } else { return sumLive(idx) / (idx.live as f64) }
+}
+
+// Multi-level fallback chain: own lookup first, else walk to the parent
+// layer through `?.` — absent at every level yields null all the way up.
+type Layered = class {
+    let own: Index
+    let parent: Layered?
+
+    mut fn init(*own: Index, *parent: Layered?) {
+        this.own = own
+        this.parent = parent
+    }
+
+    mut fn resolve(key: int) -> f64? {
+        let mine = this.own.get(key)
+        if mine != null { return mine } else { return this.parent?.resolve(key) }
+    }
+
+    mut fn depth() -> uint {
+        if this.parent == null { return 1u } else { return 1u + this.parent!.depth() }
+    }
+}
+
+fn resolveOrDefault(l: Layered, key: int, def: f64) -> f64 = l.resolve(key) ?? def
+
+// Three-hop literal `?.` chain straight into the grandparent layer's own
+// index, bypassing `resolve`'s fallback logic entirely.
+fn grandparentBaseGet(l: Layered, key: int) -> f64? = l.parent?.parent?.own?.get(key)

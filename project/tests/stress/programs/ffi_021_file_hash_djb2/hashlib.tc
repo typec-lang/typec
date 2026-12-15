@@ -1,0 +1,107 @@
+// hashlib.tc — djb2 (Bernstein) hashing built from scratch, deterministic
+// pseudo-content generators (no randomness, no clock), and two independent
+// file-hashing paths (whole-file read vs chunked streaming read) for the
+// ffi_021_file_hash_djb2 stress program.
+//
+// djb2: h0 = 5381, h(i+1) = h(i) * 33 + byte(i). `(h << 5u) + h` is the
+// classic h*33 optimization. uint arithmetic wraps modulo 2^64
+// (two's-complement word arithmetic),
+// which is exactly the modular behavior djb2 relies on.
+//
+// The whole point of exposing djb2Fold(seed, data) instead of only a
+// one-shot djb2Bytes is the algebraic invariant this program leans on:
+//   djb2Fold(djb2Fold(seed, a), b) == djb2Fold(seed, a ++ b)
+// i.e. hashing is a strict left fold over bytes, so splitting a buffer
+// anywhere (in memory, across a file append, across chunked reads) and
+// continuing the fold from the intermediate state must reproduce the
+// same result as hashing the concatenation in one shot.
+
+from std.common import Result
+from std.fs.fs import open, File, RDONLY, readBytes
+
+let const DJB2_SEED: uint = 5381u
+
+// One djb2 mixing step.
+fn djb2Update(h: uint, b: byte) -> uint = ((h << 5u) + h) + (b as uint)
+
+// Fold djb2 over a byte array, continuing from an arbitrary starting state.
+fn djb2Fold(seed: uint, data: byte[]) -> uint {
+    let h = seed
+    foreach b in data {
+        h = djb2Update(h, b)
+    }
+    return h
+}
+
+// One-shot hash from the canonical seed.
+fn djb2Bytes(data: byte[]) -> uint = djb2Fold(DJB2_SEED, data)
+
+fn djb2String(s: string) -> uint = djb2Bytes(s.bytes())
+
+// Deterministic lowercase content generator: byte i is an affine-then-mod
+// mixing of i into 'a'..'z'. Same n always yields the same string.
+fn buildContent(n: uint) -> string {
+    let buf: byte[] = new byte[](n, 0)
+    foreach i: uint in 0u, n {
+        buf[i] = (97u + (i * 7u + 11u) % 26u) as byte
+    }
+    return string(buf)
+}
+
+// A second, structurally distinct deterministic generator (uppercase,
+// different mixing constants) — used both for a second file's content and
+// as an append tail, so it never accidentally shares a prefix with
+// buildContent's output.
+fn buildAltContent(n: uint) -> string {
+    let buf: byte[] = new byte[](n, 0)
+    foreach i: uint in 0u, n {
+        buf[i] = (65u + (i * 5u + 3u) % 26u) as byte
+    }
+    return string(buf)
+}
+
+// Hash an entire file in one shot: read it fully, then fold.
+fn hashFileWhole(path: string) -> Result<uint, int> = match readBytes(path) {
+    Result.Ok(data) => Result.Ok(djb2Bytes(data)),
+    Result.Err(e) => Result.Err(e)
+}
+
+// Hash a file by streaming it through a fixed-size buffer via the raw File
+// class (open/read/close), folding each chunk into a running state. Must
+// equal hashFileWhole() for the same file — main.tc checks that equality.
+fn hashFileChunked(path: string, chunkSize: uint) -> Result<uint, int> {
+    match open(path, RDONLY) {
+        Result.Ok(handle) {
+            let h = DJB2_SEED
+            let buf: byte[] = new byte[](chunkSize, 0)
+            let reading = true
+            let failed = false
+            let errCode = 0
+            while reading {
+                match handle.read(buf, chunkSize) {
+                    Result.Ok(n) {
+                        if n == 0u {
+                            reading = false
+                        } else {
+                            let taken = buf.slice(0u, n)
+                            h = djb2Fold(h, taken)
+                        }
+                    }
+                    Result.Err(e) {
+                        failed = true
+                        errCode = e
+                        reading = false
+                    }
+                }
+            }
+            handle.close()
+            if failed {
+                return Result.Err(errCode)
+            }
+            return Result.Ok(h)
+        }
+        Result.Err(e) {
+            return Result.Err(e)
+        }
+    }
+}

@@ -1,0 +1,185 @@
+// ledger.tc — a tiny event-sourcing library: an append-only Event log
+// that is folded, left-to-right, into a State via applyEvent. There is
+// no mutable "account" object anywhere — state only ever comes from
+// folding a (possibly empty) prefix of events, which is the whole point
+// of event sourcing: the log is the source of truth, state is derived.
+
+type Event = variant {
+    Deposited(amount: int),
+    Withdrawn(amount: int),
+    LimitSet(limit: int),
+    Reset()
+}
+
+type State = struct {
+    balance: int,
+    limit: int,
+    applied: uint,
+    rejected: uint
+}
+
+fn initialState() -> State = {balance: 0, limit: 100, applied: 0u, rejected: 0u}
+
+// The canonical fold step, written with a match STATEMENT (each arm
+// returns the next state). A withdrawal that exceeds either the current
+// per-transaction limit or the current balance is rejected rather than
+// applied — the state is left unchanged except for the rejected counter.
+fn applyEvent(state: State, ev: Event) -> State {
+    match ev {
+        Event.Deposited(amount) {
+            return {balance: state.balance + amount, limit: state.limit, applied: state.applied + 1u, rejected: state.rejected}
+        }
+        Event.Withdrawn(amount) {
+            if amount > state.limit || amount > state.balance {
+                return {balance: state.balance, limit: state.limit, applied: state.applied, rejected: state.rejected + 1u}
+            }
+            return {balance: state.balance - amount, limit: state.limit, applied: state.applied + 1u, rejected: state.rejected}
+        }
+        Event.LimitSet(newLimit) {
+            if newLimit < 0 {
+                return {balance: state.balance, limit: state.limit, applied: state.applied, rejected: state.rejected + 1u}
+            }
+            return {balance: state.balance, limit: newLimit, applied: state.applied + 1u, rejected: state.rejected}
+        }
+        Event.Reset() {
+            return {balance: 0, limit: state.limit, applied: state.applied + 1u, rejected: state.rejected}
+        }
+    }
+}
+
+// Fold the whole log from the canonical initial state.
+fn foldEvents(events: Event[]) -> State {
+    let state = initialState()
+    foreach ev in events {
+        state = applyEvent(state, ev)
+    }
+    return state
+}
+
+// Human-readable per-event description, via a match STATEMENT.
+fn describeEvent(ev: Event) -> string {
+    match ev {
+        Event.Deposited(amount) {
+            return "deposit:" + amount
+        }
+        Event.Withdrawn(amount) {
+            return "withdraw:" + amount
+        }
+        Event.LimitSet(newLimit) {
+            return "limit:" + newLimit
+        }
+        Event.Reset() {
+            return "reset"
+        }
+    }
+}
+
+// Coarse category, via a match EXPRESSION — the twin of describeEvent.
+fn classify(ev: Event) -> string {
+    let category = match ev {
+        Event.Deposited(amount) => "credit",
+        Event.Withdrawn(amount) => "debit",
+        Event.LimitSet(newLimit) => "config",
+        Event.Reset() => "config"
+    }
+    return category
+}
+
+// is-check + as!-narrowing helpers: an independent (non-match) way to
+// pick apart the same variant, used below to cross-check applyEvent's
+// match-based arithmetic against a differently-written implementation.
+fn sumDeposits(events: Event[]) -> int {
+    let total = 0
+    foreach ev in events {
+        if ev is Event.Deposited {
+            let d = (ev as? Event.Deposited)!
+            total = total + d.amount
+        }
+    }
+    return total
+}
+
+fn sumSuccessfulWithdrawals(events: Event[]) -> int {
+    // Mirrors applyEvent's Withdrawn acceptance rule exactly, but reached
+    // via is-checks + as! narrowing instead of match, and tracking its
+    // own running balance/limit rather than reusing State at all.
+    let total = 0
+    let balance = 0
+    let limit = 100
+    foreach ev in events {
+        if ev is Event.Deposited {
+            let d = (ev as? Event.Deposited)!
+            balance = balance + d.amount
+        } else if ev is Event.Withdrawn {
+            let w = (ev as? Event.Withdrawn)!
+            if w.amount <= limit && w.amount <= balance {
+                balance = balance - w.amount
+                total = total + w.amount
+            }
+        } else if ev is Event.LimitSet {
+            let l = (ev as? Event.LimitSet)!
+            if l.limit >= 0 {
+                limit = l.limit
+            }
+        } else if ev is Event.Reset {
+            balance = 0
+        }
+    }
+    return total
+}
+
+// Independent balance recomputation (is-check + as!, no match at all),
+// used purely as a cross-check against foldEvents(events).balance.
+fn simulateBalance(events: Event[]) -> int {
+    let balance = 0
+    let limit = 100
+    foreach ev in events {
+        if ev is Event.Deposited {
+            let d = (ev as? Event.Deposited)!
+            balance = balance + d.amount
+        } else if ev is Event.Withdrawn {
+            let w = (ev as? Event.Withdrawn)!
+            if w.amount <= limit && w.amount <= balance {
+                balance = balance - w.amount
+            }
+        } else if ev is Event.LimitSet {
+            let l = (ev as? Event.LimitSet)!
+            if l.limit >= 0 {
+                limit = l.limit
+            }
+        } else if ev is Event.Reset {
+            balance = 0
+        }
+    }
+    return balance
+}
+
+// Independent rejected-count recomputation, same idiom.
+fn simulateRejected(events: Event[]) -> uint {
+    let rejected = 0u
+    let balance = 0
+    let limit = 100
+    foreach ev in events {
+        if ev is Event.Deposited {
+            let d = (ev as? Event.Deposited)!
+            balance = balance + d.amount
+        } else if ev is Event.Withdrawn {
+            let w = (ev as? Event.Withdrawn)!
+            if w.amount <= limit && w.amount <= balance {
+                balance = balance - w.amount
+            } else {
+                rejected = rejected + 1u
+            }
+        } else if ev is Event.LimitSet {
+            let l = (ev as? Event.LimitSet)!
+            if l.limit >= 0 {
+                limit = l.limit
+            } else {
+                rejected = rejected + 1u
+            }
+        } else if ev is Event.Reset {
+            balance = 0
+        }
+    }
+    return rejected
+}

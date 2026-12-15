@@ -1,0 +1,95 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives a VersionedMap(10) through a hand-traced sequence of put/remove
+// calls and checks real structural invariants of the versioning scheme:
+// getAt() at a historical version must reproduce exactly what get() would
+// have returned at that point in time, tombstones must make a key read
+// null from their version onward while older getAt() snapshots still see
+// the pre-tombstone value, and writes past the preallocated capacity must
+// be true no-ops (version counter does not advance, log does not grow).
+from vmap import VersionedMap
+
+fn main() -> int {
+    let m = new VersionedMap(10u)
+
+    // 1. fresh-map invariants
+    if m.currentVersion() != 0u { return 1 }
+    if m.getCapacity() != 10u { return 2 }
+
+    // 2. three writes: a=10 (v1), b=20 (v2), a=15 (v3, overwrite)
+    let v1 = m.put("a", 10)
+    if v1 != 1u || m.currentVersion() != 1u { return 3 }
+    let v2 = m.put("b", 20)
+    if v2 != 2u { return 4 }
+    let v3 = m.put("a", 15)
+    if v3 != 3u { return 5 }
+
+    // 3. latest value for "a" is the overwrite
+    let ga = m.get("a")
+    if ga == null { return 6 }
+    if ga! != 15 { return 7 }
+
+    // 4. historical snapshot before the overwrite still sees the old value
+    let gaAt1 = m.getAt("a", 1u)
+    if gaAt1 == null { return 8 }
+    if gaAt1! != 10 { return 9 }
+    let gaAt2 = m.getAt("a", 2u)   // v2 touched "b", not "a" -- still 10
+    if gaAt2 == null { return 10 }
+    if gaAt2! != 10 { return 11 }
+
+    // 5. "b" and an unknown key
+    let gb = m.get("b")
+    if gb == null { return 12 }
+    if gb! != 20 { return 13 }
+    if m.get("zzz") != null { return 14 }
+
+    // 6. tombstone "b": live read goes null, history is preserved
+    let removed = m.remove("b")
+    if !removed { return 15 }
+    if m.get("b") != null { return 16 }
+    let gbAtOld = m.getAt("b", 2u)   // snapshot taken before the tombstone
+    if gbAtOld == null { return 17 }
+    if gbAtOld! != 20 { return 18 }
+
+    // 7. removing an absent key is a no-op that reports false
+    if m.remove("zzz") { return 19 }
+
+    // 8. per-key write counts: "a" got 2 puts, "b" got 1 put + 1 tombstone
+    if m.historyCount("a") != 2u { return 20 }
+    if m.historyCount("b") != 2u { return 21 }
+
+    // 9. log used so far: put(a) put(b) put(a) remove(b) = 4 entries,
+    //    leaving exactly 6 free slots out of capacity 10.
+    let capBefore = m.currentVersion()
+    if capBefore != 4u { return 22 }
+
+    foreach i in 0u, 10u {
+        m.put("filler" + i, i as int)
+    }
+    // only the first 6 of those 10 puts fit; the rest are dropped and must
+    // NOT advance the version counter.
+    if m.currentVersion() != capBefore + 6u { return 23 }
+
+    let gf2 = m.get("filler2")
+    if gf2 == null { return 24 }
+    if gf2! != 2 { return 25 }
+    if m.get("filler7") != null { return 26 }         // dropped: never written
+    if m.historyCount("filler0") != 1u { return 27 }   // fit: exactly one entry
+    if m.historyCount("filler9") != 0u { return 28 }   // dropped: zero entries
+
+    // 10. log is now full: a fresh write is a true no-op (version frozen)
+    let frozen = m.currentVersion()
+    let vOverflow = m.put("overflow", 999)
+    if vOverflow != frozen { return 29 }
+    if m.currentVersion() != frozen { return 30 }
+
+    // 11. a full log also refuses removals of still-live keys, and the
+    //     live value is left completely untouched by the failed attempt
+    if m.remove("a") { return 31 }
+    let gaFinal = m.get("a")
+    if gaFinal == null { return 32 }
+    if gaFinal! != 15 { return 33 }
+
+    return 42
+}

@@ -1,0 +1,142 @@
+//@exit 42
+// Features: nullable BASIC types (int?, f64?, bool?), ?? defaulting, ! denull,
+// ?. optional-chain access (incl. 2-level chains through a nested nullable
+// struct field), and explicit null checks with BOTH branches doing real
+// work, over sparse (gappy) sensor-reading data.
+from sparselib import Calibration, SensorSlot, sumAndCount, average, varianceOrNull, longestGap, fillForward, clampOptional, countOutliers, isCalibrated, activeCount, thresholdFor
+
+fn main() -> int {
+    // ---- a sparse reading series with real gaps ---------------------------
+    let readings: f64?[] = [10.0, null, 12.0, null, null, 15.0, 20.0, null, 18.0, null]
+
+    let (sum, count) = sumAndCount(readings)
+    if count != 5u { return 1 }
+    if sum != 75.0 { return 2 }
+
+    let avg = average(readings)
+    if avg == null {
+        return 3
+    } else {
+        if avg! != 15.0 { return 4 }
+    }
+
+    // an all-gap series averages to null; ?? recovers a caller default
+    let allGaps: f64?[] = [null, null, null]
+    if average(allGaps) != null { return 5 }
+    if (average(allGaps) ?? 0.0) != 0.0 { return 6 }
+
+    // longest run of consecutive gaps
+    if longestGap(readings) != 2u { return 7 }
+    if longestGap(allGaps) != 3u { return 8 }
+    let noGaps: f64?[] = [1.0, 2.0, 3.0]
+    if longestGap(noGaps) != 0u { return 9 }
+
+    // carry-forward fill, checked against a structural invariant: every
+    // non-gap position must reproduce its own value, and every gap must
+    // equal the nearest earlier non-gap value.
+    let filled = fillForward(readings, -1.0)
+    if filled.length != readings.length { return 10 }
+    foreach i, r in readings {
+        if r == null {
+            // checked individually below
+        } else {
+            if filled[i] != r! { return 11 }
+        }
+    }
+    if filled[1] != 10.0 { return 12 }
+    if filled[3] != 12.0 { return 13 }
+    if filled[4] != 12.0 { return 14 }
+    if filled[9] != 18.0 { return 15 }
+    let leadingGap: f64?[] = [null, 5.0]
+    let filledLead = fillForward(leadingGap, 1.0)
+    if filledLead[0] != 1.0 || filledLead[1] != 5.0 { return 16 }
+
+    // variance: cross-check the library result against a hand-rolled second
+    // pass over the same non-null values (algebraic self-consistency).
+    let variance = varianceOrNull(readings)
+    if variance == null {
+        return 17
+    } else {
+        let v = variance!
+        let m = avg!
+        let manualAcc = 0.0
+        foreach r in readings {
+            if r == null {
+                // skipped
+            } else {
+                let d = r! - m
+                manualAcc = manualAcc + d * d
+            }
+        }
+        let manual = manualAcc / (count as f64)
+        let diff = v - manual
+        if (if diff < 0.0 => 0.0 - diff else diff) > 1e-9 { return 18 }
+    }
+    let single: f64?[] = [42.0, null, null]
+    if varianceOrNull(single) != null { return 19 }
+
+    // clampOptional: a gap propagates; both in-range directions are checked
+    if clampOptional(null, 0.0, 10.0) != null { return 20 }
+    let clampedHigh = clampOptional(25.0, 0.0, 10.0)
+    if clampedHigh == null {
+        return 21
+    } else {
+        if clampedHigh! != 10.0 { return 22 }
+    }
+    let clampedLow = clampOptional(-5.0, 0.0, 10.0)
+    if clampedLow == null {
+        return 23
+    } else {
+        if clampedLow! != 0.0 { return 24 }
+    }
+
+    // outliers past 20% of the mean: 10.0 and 20.0 deviate by 5.0 (> 3.0);
+    // 12.0 and 18.0 deviate by exactly 3.0, which is NOT past the bound.
+    if countOutliers(readings, avg!, 20) != 2u { return 25 }
+
+    // ---- nullable bool flags: unknown treated as inactive ------------------
+    let flags: bool?[] = [true, null, true, false, null, true, true, null, false, true]
+    if activeCount(flags) != 5u { return 26 }
+    if isCalibrated(null) {
+        return 27
+    } else {
+        // expected: a missing calibration flag reads as false
+    }
+    if !isCalibrated(true) { return 28 }
+
+    // ---- nullable int overrides --------------------------------------------
+    if thresholdFor(null, 20) != 20 { return 29 }
+    if thresholdFor(7, 20) != 7 { return 30 }
+
+    // ---- a sparse rack of SensorSlot?: prototype methods + 2-level ?. chain
+    let calA: Calibration = {offset: 0.5, verified: true}
+    let calB: Calibration? = null
+    let slotA: SensorSlot = {label: "A", calibration: calA, thresholdOverride: null, samples: [1.0, null, 3.0]}
+    let slotB: SensorSlot = {label: "B", calibration: calB, thresholdOverride: 9, samples: [null, null]}
+    let rack: SensorSlot?[] = [slotA, null, slotB]
+
+    // rack[1] is an empty slot: the whole chain short-circuits, ?? recovers
+    if (rack[1]?.avgValue() ?? -1.0) != -1.0 { return 31 }
+
+    let aAvg = rack[0]?.avgValue()
+    if aAvg == null {
+        return 32
+    } else {
+        if aAvg! != 2.0 { return 33 }
+    }
+
+    // 2-level chain: slot -> calibration -> offset, through a nullable field
+    if (rack[0]?.calibration?.offset ?? -9.0) != 0.5 { return 34 }
+    // slotB has no calibration record: chain short-circuits at the middle link
+    if (rack[2]?.calibration?.offset ?? -9.0) != -9.0 { return 35 }
+    // rack[1] is entirely empty: chain short-circuits at the very first link
+    if (rack[1]?.calibration?.offset ?? -9.0) != -9.0 { return 36 }
+
+    if (rack[0]?.effectiveThreshold(15) ?? -1) != 15 { return 37 }
+    if (rack[2]?.effectiveThreshold(15) ?? -1) != 9 { return 38 }
+
+    if (rack[0]?.gapCount() ?? 999u) != 1u { return 39 }
+    if (rack[2]?.gapCount() ?? 999u) != 2u { return 40 }
+
+    return 42
+}

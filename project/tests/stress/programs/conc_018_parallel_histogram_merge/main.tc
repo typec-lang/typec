@@ -1,0 +1,82 @@
+//@exit 42
+// Features: spawn/await (histogram worker pool), channel send/recv with
+// status, select-statement fan-in over two channels, deterministic static
+// partitioning of parallel histogram computation across processes.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from histlib import HistMsg, buildData, buildHistogramSerial, histogramWorker
+
+fn main() -> int {
+    let const dataSize: uint = 21u
+    let const numBuckets: uint = 6u
+    let const bucketWidth: uint = 10u
+    let const numWorkers: uint = 4u
+
+    let data: uint[] = buildData(dataSize)
+
+    // Reference computation done directly (serial, no concurrency) so the
+    // pool's merged histogram can be checked against an independent source
+    // of truth built from the very same data.
+    let (expectedHist, expectedErrors) = buildHistogramSerial(data, numBuckets, bucketWidth)
+
+    let histChan: channel<HistMsg> = channel<HistMsg>(numWorkers)
+    let errorChan: channel<uint> = channel<uint>(dataSize)
+
+    let workers: process<uint>[] = []
+    foreach w: uint in 0u, numWorkers {
+        workers.push(spawn histogramWorker(data, w, numWorkers, numBuckets, bucketWidth, histChan, errorChan))
+    }
+
+    // Fan-in: merge partial histograms and count reported poison samples via
+    // select, until every worker has flushed exactly one HistMsg and every
+    // poison sample has been reported exactly once. Order across the two
+    // channels is irrelevant -- both accumulations are commutative.
+    let globalHist: uint[] = new uint[](numBuckets, 0u)
+    let errorsReceived: uint = 0u
+    let const totalExpected: uint = numWorkers + expectedErrors
+    let totalReceived: uint = 0u
+    while totalReceived < totalExpected {
+        select {
+            msg << histChan {
+                foreach b: uint in 0u, numBuckets {
+                    globalHist[b] = globalHist[b] + msg.counts[b]
+                }
+                totalReceived = totalReceived + 1u
+            }
+            badIdx << errorChan {
+                errorsReceived = errorsReceived + 1u
+                totalReceived = totalReceived + 1u
+            }
+        }
+    }
+
+    foreach b: uint in 0u, numBuckets {
+        if globalHist[b] != expectedHist[b] { return 1 }
+    }
+    if errorsReceived != expectedErrors { return 2 }
+
+    // Structural invariant: every bucket count plus every reported poison
+    // sample accounts for exactly one data index -- nothing lost, nothing
+    // double-counted, regardless of how work interleaved across workers.
+    let coveredByHist: uint = 0u
+    foreach c in globalHist { coveredByHist = coveredByHist + c }
+    if coveredByHist + errorsReceived != dataSize { return 3 }
+
+    // Independent cross-check via await: each worker's own item count
+    // (valid + poison it saw) must sum to the full data set, since the
+    // static partition covers every index exactly once.
+    let awaitedTotal: uint = 0u
+    foreach p in workers {
+        let (owned, status) = p.await()
+        if status != ProcessStatus.Ok { return 4 }
+        awaitedTotal = awaitedTotal + owned
+    }
+    if awaitedTotal != dataSize { return 5 }
+
+    // After close, a receive on a drained, closed channel must report
+    // Closed.
+    histChan.close()
+    let (drainVal, drainStatus) = histChan.recv()
+    if drainStatus != ChannelStatus.Closed { return 6 }
+
+    return 42
+}

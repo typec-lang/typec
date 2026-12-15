@@ -1,0 +1,122 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus, ChannelStatus, Exit, exitOf
+
+// p.notify(tx) delivers one packed Exit on tx at death, or immediately when
+// the target is already dead. Registration reserves a slot on tx; a channel
+// that cannot guarantee one refuses with a status naming the reason —
+// 1 full, 3 closed, 4 unbuffered. Closing tx forfeits the notification: the
+// death drops it and returns the reservation.
+
+fn clean_worker(x: uint) -> uint {
+    return x
+}
+
+fn boom(d: uint) -> uint {
+    return 7u / d
+}
+
+fn parked_worker(gate: channel<uint>) -> void {
+    let (a, b) = gate.recv()
+}
+
+fn t_notify_before_death(mut rn: TestUnit) {
+    let ex = channel<uint>(2u)
+    let p = spawn clean_worker(7u)
+    rn.assertEq(p.notify(ex), 0u)
+    let (v, st) = ex.recv()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    let e = exitOf(v)
+    rn.assertEq(e.crashed == false, true)
+    rn.assertEq(e.code, 0u)
+    rn.assertEq(e.pid == 0u, false)
+    let (r, ps) = p.await()
+    if ps != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(r, 7u)
+}
+
+fn t_notify_after_kill(mut rn: TestUnit) {
+    let gate = channel<uint>(1u)
+    let ex = channel<uint>(2u)
+    let w = spawn parked_worker(gate)
+    w.kill(7u)
+    let (r, ps) = w.await()
+    rn.assertEq(w.notify(ex), 0u)
+    let (v, st) = ex.recv()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    let e = exitOf(v)
+    rn.assertEq(e.crashed == true, true)
+    rn.assertEq(e.code, 7u)
+}
+
+fn t_reserve_refused(mut rn: TestUnit) {
+    let p = spawn clean_worker(1u)
+    let unbuf = channel<uint>()
+    rn.assertEq(p.notify(unbuf), 4u)
+    let full = channel<uint>(1u)
+    let s = full.send(5u)
+    rn.assertEq(p.notify(full), 1u)
+    let (r, ps) = p.await()
+}
+
+fn t_fused_crash_records_exit(mut rn: TestUnit) {
+    let ex = channel<uint>(2u)
+    let p = spawn boom(0u)
+    let (r, s) = p.await()
+    rn.assertEq(p.notify(ex), 0u)
+    let (v, st) = ex.recv()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    let e = exitOf(v)
+    rn.assertEq(e.crashed == true, true)
+    rn.assertEq(e.code, 2u)
+}
+
+fn t_reservation_narrows_sends(mut rn: TestUnit) {
+    let ex = channel<uint>(1u)
+    let p = spawn clean_worker(2u)
+    rn.assertEq(p.notify(ex), 0u)
+    let ts = ex.trySend(9u)
+    rn.assertEq(ts == ChannelStatus.Full, true)
+    let (v, st) = ex.recv()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    let e = exitOf(v)
+    rn.assertEq(e.crashed == false, true)
+    let (r, ps) = p.await()
+}
+
+fn t_close_forfeits_notification(mut rn: TestUnit) {
+    let gate = channel<uint>(1u)
+    let ex = channel<uint>(2u)
+    let w = spawn parked_worker(gate)
+    rn.assertEq(w.notify(ex), 0u)
+    ex.close()
+    w.kill(3u)
+    let (r, ps) = w.await()
+    let (v, st) = ex.recv()
+    rn.assertEq(st == ChannelStatus.Closed, true)
+}
+
+fn t_select_wakes_on_exit(mut rn: TestUnit) {
+    let ex = channel<uint>(2u)
+    let p = spawn clean_worker(3u)
+    rn.assertEq(p.notify(ex), 0u)
+    let got: uint = 1u
+    select {
+        v << ex {
+            got = if exitOf(v).crashed => 1u else 0u
+        }
+    }
+    rn.assertEq(got, 0u)
+    let (r, ps) = p.await()
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("notify-before-death", "registration before death delivers Exit at death", t_notify_before_death)
+    let t2 = new TestUnit("notify-after-kill", "notify on a dead target sends immediately with the kill code", t_notify_after_kill)
+    let t3 = new TestUnit("notify-reserve-refused", "unbuffered and full channels refuse registration", t_reserve_refused)
+    let t4 = new TestUnit("notify-select", "select wakes on the Exit message", t_select_wakes_on_exit)
+    let t5 = new TestUnit("notify-fused-crash", "a fused spawn-await completion still records the crash", t_fused_crash_records_exit)
+    let t6 = new TestUnit("notify-reservation-narrows", "a reservation makes trySend read Full one slot early", t_reservation_narrows_sends)
+    let t7 = new TestUnit("notify-close-forfeits", "closing the exit channel forfeits the notification", t_close_forfeits_notification)
+    let set = new UnitSet("layer2/notify_exit", "death notification on a channel", [t1, t2, t3, t4, t5, t6, t7])
+    return set.run()
+}

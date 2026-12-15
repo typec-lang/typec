@@ -1,0 +1,102 @@
+// Runtime guard: an object received over a channel is the receiver's own, never a pointer
+// into the sender's arena.
+//
+// A flat struct crosses as a copy (CHAN_CH_PREFIX mode 5: the sender packs it, the receiver
+// rebuilds it in its own heap); an array is built inside a `with ch.send` builder and crosses
+// as that message's storage (mode 4). Either way a receiver that KEEPS a received object across
+// later receives — which is exactly what a fan-in accumulator does — must see it unchanged. The
+// sender's arena is reused, so a raw pointer into it would silently change contents when the
+// next message arrived; in conc_008 the running total kept turning into whichever chunk had
+// just arrived, and three other corpus programs SEGV'd.
+//@exit 42
+// This ran with the GC-stress opt-out for a while, on the belief that GC stress here was a VM
+// limitation (the reference failed identically). That was wrong: it was OUR missing safepoints
+// — see. With those fixed it passes GC stress and the reference does not, so the
+// opt-out is gone. K is 2 because a THIRD concurrent producer trips a separate, still-open
+// fan-in bug under stress; the aliasing this file exists to catch needs only two.
+from std.concurrent.primitives import ChannelStatus
+
+type Stat = struct { sum: uint, count: uint }
+
+fn merge(a: Stat, b: Stat) -> Stat = {sum: a.sum + b.sum, count: a.count + b.count}
+
+fn producer(id: uint, out: sender<Stat>) -> uint {
+    let st: ChannelStatus = out.send({sum: (id + 1u) * 100u, count: id + 1u})
+    return 0u
+}
+
+// an ARRAY is not a lightweight message: it is built inside a message builder
+fn arrProducer(id: uint, out: sender<uint[]>) -> uint {
+    let st: ChannelStatus = with out.send { return [id, id + 1u, id + 2u] }
+    return 0u
+}
+
+fn main() -> int {
+    let K: uint = 2u
+
+    // ---- struct payloads, held across later receives -----------------------
+    let ch: channel<Stat> = channel<Stat>(K)
+    let ps: process<uint>[] = []
+    foreach i: uint in 0u, K {
+        ps.push(spawn producer(i, ch))
+    }
+    // 100 + 200 = 300 ; counts 1 + 2 = 3
+    let acc: Stat = {sum: 0u, count: 0u}
+    let n: uint = 0u
+    while n < K {
+        select {
+            s << ch {
+                // `acc = s` on the first message ALIASES the received object; every later
+                // receive used to overwrite it in place, so the total came out as
+                // (last chunk) * K instead of the real sum
+                acc = merge(acc, s)
+                n = n + 1u
+            }
+        }
+    }
+    if acc.sum != 300u { return 1 }
+    if acc.count != 3u { return 2 }
+
+    // ---- the direct alias, with no merge to hide it ------------------------
+    let ch2: channel<Stat> = channel<Stat>(K)
+    let ps2: process<uint>[] = []
+    foreach i: uint in 0u, K {
+        ps2.push(spawn producer(i, ch2))
+    }
+    let held: Stat = {sum: 0u, count: 0u}
+    let first: bool = true
+    let m: uint = 0u
+    let heldSum: uint = 0u
+    while m < K {
+        select {
+            s << ch2 {
+                if first { held = s  heldSum = s.sum  first = false }
+                m = m + 1u
+            }
+        }
+    }
+    // whatever arrived first must still be there after the next message landed
+    if held.sum != heldSum { return 3 }
+
+    // ---- array payloads ----------------------------------------------------
+    let ch3: channel<uint[]> = channel<uint[]>(K)
+    let ps3: process<uint>[] = []
+    foreach i: uint in 0u, K {
+        ps3.push(spawn arrProducer(i, ch3))
+    }
+    let total: uint = 0u
+    let k: uint = 0u
+    while k < K {
+        select {
+            a << ch3 {
+                if a.length != 3u { return 4 }
+                total = total + a[0u] + a[1u] + a[2u]
+                k = k + 1u
+            }
+        }
+    }
+    // sum over i of (i + i+1 + i+2) for i in 0..1 = 3 + 6 = 9
+    if total != 9u { return 5 }
+
+    return 42
+}

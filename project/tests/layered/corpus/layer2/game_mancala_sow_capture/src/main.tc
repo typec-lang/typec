@@ -1,0 +1,139 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Mancala (Kalah) sow + capture: pick up all stones from a pit and sow them one
+// per pit counterclockwise (skipping the opponent's store). If the last stone
+// lands in an empty pit on the player's own side, capture it plus the opposite
+// pit into the player's store. Deterministic boards.
+// Layout (player 0 perspective): pits 0..5 = P0 pits, 6 = P0 store,
+//   7..12 = P1 pits, 13 = P1 store.
+// Mix: class (Mancala), arrays (board), enum (Player), variant (SowResult), helpers.
+
+type Player = enum {
+    P0, P1
+}
+
+type SowResult = variant {
+    Landed(lastPit: uint, captured: uint),
+    ExtraTurn(lastPit: uint)
+}
+
+type Mancala = class {
+    let pits: uint[]   // 14 pits
+    mut fn init(*pits: uint[]) {
+        this.pits = pits
+    }
+    mut fn store(p: Player) -> uint {
+        return if p == Player.P0 => 6u else 13u
+    }
+    mut fn oppStore(p: Player) -> uint {
+        return if p == Player.P0 => 13u else 6u
+    }
+    mut fn ownSide(p: Player, pit: uint) -> bool {
+        if p == Player.P0 {
+            return pit < 6u
+        }
+        return pit >= 7u && pit < 13u
+    }
+    mut fn opposite(pit: uint) -> uint {
+        // pit i (0..5) mirrors 12 - i; pit (7..12) mirrors 12 - i too
+        return 12u - pit
+    }
+    mut fn sow(p: Player, start: uint) -> SowResult {
+        let stones = this.pits[start]
+        this.pits[start] = 0u
+        let cur = start
+        let skip = this.oppStore(p)
+        while stones > 0u {
+            cur = (cur + 1u) % 14u
+            if cur == skip {
+                continue
+            }
+            this.pits[cur] = this.pits[cur] + 1u
+            stones -= 1u
+        }
+        // landed in own store -> extra turn
+        if cur == this.store(p) {
+            return SowResult.ExtraTurn(cur)
+        }
+        // capture rule: last stone in own empty pit (now count 1) -> capture
+        let captured: uint = 0u
+        if this.ownSide(p, cur) && this.pits[cur] == 1u {
+            let opp = this.opposite(cur)
+            captured = this.pits[opp] + 1u   // opposite stones + the landing stone
+            this.pits[opp] = 0u
+            this.pits[cur] = 0u
+            this.pits[this.store(p)] = this.pits[this.store(p)] + captured
+        }
+        return SowResult.Landed(cur, captured)
+    }
+}
+
+fn t_basic_sow(mut rn: TestUnit) {
+    // P0 sows pit 0 with 3 stones -> pits 1,2,3 each +1, last pit 3.
+    // Pit 3 already had 2 stones, so it ends at 3 (not 1) -> NO capture.
+    let pits: uint[] = [3u,0u,0u,2u,0u,0u, 0u, 0u,0u,0u,0u,0u,0u, 0u]
+    let m = new Mancala(pits)
+    let r = m.sow(Player.P0, 0u)
+    if r is SowResult.Landed {
+        let l = (r as? SowResult.Landed)!
+        rn.assertEq(l.lastPit, 3u)
+        rn.assertEq(l.captured, 0u)  // pit 3 ended with 3 stones, not empty -> no capture
+    } else {
+        rn.assertUnreachable()
+    }
+    rn.assertEq(m.pits[1u], 1u)
+    rn.assertEq(m.pits[2u], 1u)
+    rn.assertEq(m.pits[3u], 3u)
+    rn.assertEq(m.pits[0u], 0u)
+}
+
+fn t_extra_turn(mut rn: TestUnit) {
+    // P0 pit 5 with 1 stone -> lands in store (pit 6) -> extra turn
+    let pits: uint[] = [0u,0u,0u,0u,0u,1u, 0u, 0u,0u,0u,0u,0u,0u, 0u]
+    let m = new Mancala(pits)
+    let r = m.sow(Player.P0, 5u)
+    rn.assertEq(r is SowResult.ExtraTurn, true)
+    rn.assertEq(m.pits[6u], 1u)
+}
+
+fn t_capture(mut rn: TestUnit) {
+    // P0 pit 2 has 2 stones -> sow to pit 3 (was 0) and pit 4 (was 0); last pit 4 now 1.
+    // pit 4 opposite is 12 - 4 = 8. Put stones in pit 8 to capture.
+    let pits: uint[] = [0u,0u,2u,0u,0u,0u, 0u, 0u,5u,0u,0u,0u,0u, 0u]
+    let m = new Mancala(pits)
+    let r = m.sow(Player.P0, 2u)
+    if r is SowResult.Landed {
+        let l = (r as? SowResult.Landed)!
+        rn.assertEq(l.lastPit, 4u)
+        rn.assertEq(l.captured, 6u)   // opposite pit 8 had 5 + landing 1 = 6
+    } else {
+        rn.assertUnreachable()
+    }
+    rn.assertEq(m.pits[6u], 6u)   // store got captured stones
+    rn.assertEq(m.pits[8u], 0u)   // opposite cleared
+    rn.assertEq(m.pits[4u], 0u)   // landing pit cleared
+}
+
+fn t_skip_opp_store(mut rn: TestUnit) {
+    // P0 sows from pit 5 with 9 stones; should skip pit 13 (P1 store).
+    // Stones land in 6,7,8,9,10,11,12,0,1 (skipping 13). Last pit = 1.
+    // Pre-fill pit 1 with 5 so it ends at 6 (not empty) -> no capture, store stays 1.
+    let pits: uint[] = [0u,5u,0u,0u,0u,9u, 0u, 0u,0u,0u,0u,0u,0u, 0u]
+    let m = new Mancala(pits)
+    m.sow(Player.P0, 5u)
+    // P1 store (pit 13) must remain 0 (skipped)
+    rn.assertEq(m.pits[13u], 0u)
+    // P0 store (pit 6) got exactly one
+    rn.assertEq(m.pits[6u], 1u)
+    // last landing pit 1 ended at 6 (5 + 1), no capture
+    rn.assertEq(m.pits[1u], 6u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sow", "basic sow", t_basic_sow)
+    let t2 = new TestUnit("extra", "extra turn into store", t_extra_turn)
+    let t3 = new TestUnit("capture", "capture opposite", t_capture)
+    let t4 = new TestUnit("skip", "skip opponent store", t_skip_opp_store)
+    let set = new UnitSet("layer2/game_mancala_sow_capture", "Mancala sow/capture", [t1, t2, t3, t4])
+    return set.run()
+}

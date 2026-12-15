@@ -1,0 +1,102 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A resource manager with a fixed pool of units. Requests come in as a stream;
+// each asks for some units. The manager GRANTS if enough free units remain
+// (decrementing the pool) and DENIES otherwise. Releases return units to the pool.
+// Each request yields a variant Decision (Granted(handle)/Denied(needed,free)).
+// We replay a fixed request/release trace and assert the grant count, deny count,
+// and the specifics of the first denial. Mix: variant (Decision, Op), class
+// (ResourceManager), match-as-if-chains, deterministic.
+
+type Op = variant {
+    Request(rid: uint, units: uint),
+    Release(rid: uint, units: uint)
+}
+
+type Decision = variant {
+    Granted(rid: uint),
+    Denied(rid: uint, needed: uint, free: uint)
+}
+
+type ResourceManager = class {
+    let free: uint
+    let grants: uint
+    let denies: uint
+    mut fn init(total: uint) {
+        this.free = total
+        this.grants = 0u
+        this.denies = 0u
+    }
+    mut fn request(rid: uint, units: uint) -> Decision {
+        if units <= this.free {
+            this.free = this.free - units
+            this.grants = this.grants + 1u
+            return Decision.Granted(rid)
+        }
+        this.denies = this.denies + 1u
+        // bind free to a local before constructing the variant (avoid mutating-arg
+        // ordering pitfalls)
+        let fr = this.free
+        return Decision.Denied(rid, units, fr)
+    }
+    mut fn release(units: uint) -> void {
+        this.free = this.free + units
+    }
+}
+
+fn t_grant_deny(mut rn: TestUnit) {
+    let rm = new ResourceManager(10u)
+    // trace, recorded decisions for requests only:
+    let ops: Op[] = [
+        Op.Request(1u, 4u),   // free10 -> grant, free6
+        Op.Request(2u, 5u),   // free6  -> grant, free1
+        Op.Request(3u, 3u),   // free1  -> DENY (needed3 free1)
+        Op.Release(1u, 4u),   // free1+4 -> free5
+        Op.Request(4u, 3u),   // free5  -> grant, free2
+        Op.Request(5u, 9u)    // free2  -> DENY (needed9 free2)
+    ]
+
+    let firstDenyNeeded: uint = 0u
+    let firstDenyFree: uint = 999u
+    let firstDenyRid: uint = 0u
+    let seenDeny = false
+
+    let i: uint = 0u
+    while i < ops.length {
+        let op = ops[i]
+        if op is Op.Request {
+            let rq = (op as? Op.Request)!
+            let d = rm.request(rq.rid, rq.units)
+            if d is Decision.Denied {
+                if seenDeny == false {
+                    let dd = (d as? Decision.Denied)!
+                    firstDenyRid = dd.rid
+                    firstDenyNeeded = dd.needed
+                    firstDenyFree = dd.free
+                    seenDeny = true
+                }
+            }
+        }
+        if op is Op.Release {
+            let rl = (op as? Op.Release)!
+            rm.release(rl.units)
+        }
+        i = i + 1u
+    }
+
+    rn.assertEq(rm.grants, 3u)   // reqs 1,2,4
+    rn.assertEq(rm.denies, 2u)   // reqs 3,5
+    rn.assertEq(seenDeny, true)
+    // first denial = req 3, needed 3, free 1
+    rn.assertEq(firstDenyRid, 3u)
+    rn.assertEq(firstDenyNeeded, 3u)
+    rn.assertEq(firstDenyFree, 1u)
+    // final free: started 10, -4-5=1, +4=5, -3=2  => 2
+    rn.assertEq(rm.free, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-resource-request-grant", "grant/deny resource requests", t_grant_deny)
+    let set = new UnitSet("layer2/sched_resource_request_grant", "Resource request/grant", [t1])
+    return set.run()
+}

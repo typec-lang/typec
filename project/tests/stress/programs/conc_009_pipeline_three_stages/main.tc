@@ -1,0 +1,81 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select (three-stage
+// process pipeline: source -> transform (select fan-in of a data stream and
+// an independent checkpoint control stream) -> aggregate).
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from pipeline import RawOrder, LineItem, BatchReport, computeGroundTruth, sourceStage, transformStage, aggregateStage
+
+fn main() -> int {
+    let const count: uint = 15u
+    let const checkpointEvery: uint = 5u
+    let const checkpointCount: uint = count / checkpointEvery
+
+    let dataCh: channel<RawOrder> = channel<RawOrder>(count)
+    let ctrlCh: channel<uint> = channel<uint>(checkpointCount)
+    let lineCh: channel<LineItem> = channel<LineItem>(count)
+
+    let pSrc = spawn sourceStage(count, checkpointEvery, dataCh.getSender(), ctrlCh.getSender())
+    let pXform = spawn transformStage(dataCh.getReceiver(), ctrlCh.getReceiver(), count, checkpointCount, lineCh.getSender())
+    let pAgg = spawn aggregateStage(lineCh.getReceiver(), count)
+
+    let (aggResult, stAgg) = pAgg.await()
+    let (xformResult, stXform) = pXform.await()
+    let (srcOk, stSrc) = pSrc.await()
+
+    // Check 1: every stage in the pipeline completed cleanly.
+    if stSrc != ProcessStatus.Ok || stXform != ProcessStatus.Ok || stAgg != ProcessStatus.Ok {
+        return 1
+    }
+
+    // Check 2: the source stage's own sends all reported ChannelStatus.Ok.
+    if !srcOk {
+        return 2
+    }
+
+    // Check 3: the transform stage's select loop drained every data item
+    // and every checkpoint marker, and every downstream forward succeeded.
+    if xformResult.received != count || xformResult.checkpointsSeen != checkpointCount || xformResult.sendFailures != 0u {
+        return 3
+    }
+
+    // Check 4: per-channel FIFO order guarantees the last checkpoint marker
+    // observed is the true final one, no matter how select interleaved the
+    // two streams.
+    if xformResult.lastMark != count {
+        return 4
+    }
+
+    // Check 5: the aggregate stage's own receive statuses were all Ok.
+    if !aggResult.okAll {
+        return 5
+    }
+
+    // Check 6: the aggregate stage's folded totals match an independently
+    // computed, purely sequential ground truth over the same order stream.
+    let gt: BatchReport = computeGroundTruth(count)
+    if aggResult.count != gt.count || aggResult.revenue != gt.revenue {
+        return 6
+    }
+    if aggResult.maxLine != gt.maxLine || aggResult.minLine != gt.minLine {
+        return 7
+    }
+    if aggResult.tierCounts[0u] != gt.tierCounts[0u] || aggResult.tierCounts[1u] != gt.tierCounts[1u] || aggResult.tierCounts[2u] != gt.tierCounts[2u] {
+        return 8
+    }
+
+    // Check 7: structural invariant — every order landed in exactly one
+    // discount tier, so the tier counts must partition the whole batch.
+    if aggResult.tierCounts[0u] + aggResult.tierCounts[1u] + aggResult.tierCounts[2u] != count {
+        return 9
+    }
+
+    // Check 8: post-close probe — draining a closed, now-empty channel
+    // reports Closed rather than Ok/Empty.
+    dataCh.close()
+    let (drainVal, drainStatus) = dataCh.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 10
+    }
+
+    return 42
+}

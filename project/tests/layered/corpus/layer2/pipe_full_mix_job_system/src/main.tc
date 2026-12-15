@@ -1,0 +1,169 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A small JOB SYSTEM mixing the whole pipe_ toolbox:
+//  - a generic TaskQueue<T> class backing the work list,
+//  - variant JobKind { Compute(n) | Hashs(s) | Faulty() } as job descriptors,
+//  - closure job BODIES that turn a descriptor into a numeric contribution,
+//  - a fixed pool of worker PROCESSES, each owning a disjoint slice of the queue
+//    (so every job is executed exactly once -> per-kind totals are deterministic),
+//  - a Result variant Ok(value) / Err() per job; faulty jobs produce Err and are
+//    counted, never contributing to the totals,
+//  - each worker ships a per-worker Report struct (heap-safe flat struct) on a
+//    channel; a COORDINATOR class reduces the reports into per-kind grand totals
+//    and a global failure count.
+// All reductions are sums/counts => order-independent. Mix density: generics,
+// classes, variants (x2), closures, processes/channels, structs, match, interfaces.
+
+type JobKind = variant {
+    Compute(n: uint),     // contributes n*n to the compute total
+    Hashs(s: string),     // contributes s.length() to the hash total
+    Faulty()              // always fails
+}
+
+type Outcome = variant {
+    Ok(value: uint),
+    Err()
+}
+
+// generic task queue backing store
+type TaskQueue<T> = class {
+    let items: T[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn add(*v: T) -> void {
+        this.items.push(v)
+    }
+    mut fn size() -> uint {
+        return this.items.length
+    }
+    fn *at(i: uint) -> T {
+        return this.items[i]
+    }
+}
+
+// per-worker report (flat struct over a channel)
+type Report = {
+    computeTotal: uint,
+    hashTotal: uint,
+    failures: uint
+}
+
+// coordinator reduces reports into grand totals
+type Coordinator = class {
+    let computeTotal: uint
+    let hashTotal: uint
+    let failures: uint
+    mut fn init() {
+        this.computeTotal = 0u
+        this.hashTotal = 0u
+        this.failures = 0u
+    }
+    mut fn absorb(r: Report) -> void {
+        this.computeTotal = this.computeTotal + r.computeTotal
+        this.hashTotal = this.hashTotal + r.hashTotal
+        this.failures = this.failures + r.failures
+    }
+    mut fn compute() -> uint { return this.computeTotal }
+    mut fn hashes() -> uint { return this.hashTotal }
+    mut fn fails() -> uint { return this.failures }
+}
+
+// run a single job descriptor through its closure body, producing an Outcome.
+fn runJob(k: JobKind) -> Outcome {
+    // closure bodies (block form to dodge the bare-capture-returns-0 bug)
+    let computeBody: fn(uint) -> uint = fn(n: uint) -> uint { return n * n }
+    let hashBody: fn(string) -> uint = fn(s: string) -> uint { return s.length() as uint }
+    match k {
+        JobKind.Compute(n) {
+            let v: uint = computeBody(n)
+            return Outcome.Ok(v)
+        }
+        JobKind.Hashs(s) {
+            let v: uint = hashBody(s)
+            return Outcome.Ok(v)
+        }
+        JobKind.Faulty() {
+            return Outcome.Err()
+        }
+    }
+}
+
+// worker processes a disjoint slice [start,end) of the shared queue and reports.
+fn worker(q: TaskQueue<JobKind>, start: uint, end: uint, out: channel<Report>) -> void {
+    let comp: uint = 0u
+    let hsh: uint = 0u
+    let fail: uint = 0u
+    let i: uint = start
+    while i < end {
+        let job = q.at(i)
+        let res = runJob(job)
+        // classify result; faulty jobs (Err) are counted, never summed.
+        if res is Outcome.Ok {
+            let ok = (res as? Outcome.Ok)!
+            // attribute the value back to the kind it came from
+            if job is JobKind.Compute {
+                comp = comp + ok.value
+            } else {
+                hsh = hsh + ok.value
+            }
+        } else {
+            fail = fail + 1u
+        }
+        i = i + 1u
+    }
+    let r: Report = { computeTotal: comp, hashTotal: hsh, failures: fail }
+    out.send(r)
+}
+
+fn t_full_mix_job_system(mut rn: TestUnit) {
+    let q = new TaskQueue<JobKind>()
+    // 12 jobs:
+    //  Compute: 1,2,3,4,5,6  -> squares 1+4+9+16+25+36 = 91
+    //  Hashs: "ab"(2) "cde"(3) "f"(1) "ghij"(4) -> 2+3+1+4 = 10
+    //  Faulty: 2 jobs
+    q.add(JobKind.Compute(1u))
+    q.add(JobKind.Hashs("ab"))
+    q.add(JobKind.Compute(2u))
+    q.add(JobKind.Faulty())
+    q.add(JobKind.Compute(3u))
+    q.add(JobKind.Hashs("cde"))
+    q.add(JobKind.Compute(4u))
+    q.add(JobKind.Hashs("f"))
+    q.add(JobKind.Compute(5u))
+    q.add(JobKind.Faulty())
+    q.add(JobKind.Hashs("ghij"))
+    q.add(JobKind.Compute(6u))
+
+    let n: uint = q.size()
+    rn.assertEq(n, 12u)
+
+    // worker pool of 3, disjoint slices of 4
+    let out = channel<Report>(8)
+    spawn worker(q, 0u, 4u, out)
+    spawn worker(q, 4u, 8u, out)
+    spawn worker(q, 8u, 12u, out)
+
+    let coord = new Coordinator()
+    let got: uint = 0u
+    while got < 3u {
+        let (r, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        coord.absorb(r)
+        got = got + 1u
+    }
+
+    rn.assertEq(coord.compute(), 91u)   // 1+4+9+16+25+36
+    rn.assertEq(coord.hashes(), 10u)    // 2+3+1+4
+    rn.assertEq(coord.fails(), 2u)
+    // total accounted jobs = compute(6) + hash(4) + fail(2) = 12
+    rn.assertEq(coord.compute() + coord.hashes(), 101u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("full-mix-job-system", "job system: generic queue + pool + variants + closures + Result", t_full_mix_job_system)
+    let set = new UnitSet("layer2/pipe_full_mix_job_system", "pipe full mix job system", [t1])
+    return set.run()
+}

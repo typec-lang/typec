@@ -1,0 +1,126 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_rational_arithmetic — exact rational arithmetic. A Rational is a STRUCT
+// { num: int, den: int } with a PROTOTYPE defining `+`, `-`, `*`, `/` operator
+// overloads. Every result is reduced to lowest terms with a sign-normalized
+// denominator using a RECURSIVE Euclidean gcd. A generic fold combines an array of
+// rationals with an injected closure. A process re-derives a reduced sum's numerator
+// (order-independent scalar). Asserts exact reduced fractions.
+//
+// Features: struct + prototype operator overloads (+,-,*,/), recursion (gcd), int
+// arithmetic + sign handling, generics (fold<T>), closures, processes/channel.
+
+fn iabs(x: int) -> int = if x < 0 => -x else x
+
+// recursive Euclidean gcd on non-negative ints
+fn gcdRec(a: int, b: int) -> int {
+    if b == 0 { return a }
+    return gcdRec(b, a % b)
+}
+
+type Rational = struct { num: int, den: int }
+
+// reduce + sign-normalize (den > 0). Free fn because prototype calls it.
+fn reduce(r: Rational) -> Rational {
+    let n = r.num
+    let d = r.den
+    // normalize sign so denominator is positive
+    if d < 0 {
+        n = -n
+        d = -d
+    }
+    if n == 0 {
+        return { num: 0, den: 1 }
+    }
+    let g = gcdRec(iabs(n), iabs(d))
+    return { num: n / g, den: d / g }
+}
+
+prototype Rational {
+    // a/b + c/d = (ad + cb) / (bd)
+    fn +(o: Rational) -> Rational = reduce({ num: this.num * o.den + o.num * this.den, den: this.den * o.den })
+    fn -(o: Rational) -> Rational = reduce({ num: this.num * o.den - o.num * this.den, den: this.den * o.den })
+    fn *(o: Rational) -> Rational = reduce({ num: this.num * o.num, den: this.den * o.den })
+    fn /(o: Rational) -> Rational = reduce({ num: this.num * o.den, den: this.den * o.num })
+}
+
+// generic fold with injected combiner
+fn fold<T>(arr: T[], mut *seed: T, combine: fn(T, T) -> T) -> T {
+    let acc = seed
+    let i: uint = 0u
+    while i < arr.length {
+        acc = combine(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// process: re-derive the reduced numerator of a sum of unit fractions (flat scalar).
+// sends numerator + 1000 to keep the value distinguishable as a positive uint.
+fn sumNumWorker(ch: channel<uint>, an: int, ad: int, bn: int, bd: int) -> void {
+    let a: Rational = { num: an, den: ad }
+    let b: Rational = { num: bn, den: bd }
+    let s = a + b
+    ch.send((s.num as uint) + 1000u)
+}
+
+fn t_rational(mut rn: TestUnit) {
+    let half: Rational = { num: 1, den: 2 }
+    let third: Rational = { num: 1, den: 3 }
+
+    // 1/2 + 1/3 = 5/6
+    let sum = half + third
+    rn.assertEq(sum.num, 5)
+    rn.assertEq(sum.den, 6)
+
+    // 1/2 - 1/3 = 1/6
+    let diff = half - third
+    rn.assertEq(diff.num, 1)
+    rn.assertEq(diff.den, 6)
+
+    // 1/2 * 1/3 = 1/6
+    let prod = half * third
+    rn.assertEq(prod.num, 1)
+    rn.assertEq(prod.den, 6)
+
+    // (1/2) / (1/3) = 3/2
+    let quot = half / third
+    rn.assertEq(quot.num, 3)
+    rn.assertEq(quot.den, 2)
+
+    // reduction: 4/8 -> 1/2 ; 6/(-9) -> -2/3 (sign normalized to denominator)
+    let r1 = reduce({ num: 4, den: 8 })
+    rn.assertEq(r1.num, 1)
+    rn.assertEq(r1.den, 2)
+    let r2 = reduce({ num: 6, den: -9 })
+    rn.assertEq(r2.num, -2)
+    rn.assertEq(r2.den, 3)
+
+    // operator combining to a whole number: 2/3 + 1/3 = 3/3 -> 1/1
+    let twoThirds: Rational = { num: 2, den: 3 }
+    let whole = twoThirds + third
+    rn.assertEq(whole.num, 1)
+    rn.assertEq(whole.den, 1)
+
+    // generic fold: sum of 1/2 + 1/3 + 1/6 = 1/1
+    let parts: Rational[] = [{num: 1, den: 2}, {num: 1, den: 3}, {num: 1, den: 6}]
+    let addClosure = fn(x: Rational, y: Rational) -> Rational { return x + y }
+    let total = fold<Rational>(parts, {num: 0, den: 1}, addClosure)
+    rn.assertEq(total.num, 1)
+    rn.assertEq(total.den, 1)
+
+    // process re-derives the numerator of 1/2 + 1/3 = 5/6 -> sends 5 + 1000
+    let ch = channel<uint>(1)
+    spawn sumNumWorker(ch, 1, 2, 1, 3)
+    let (numv, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(numv, 1005u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-rational-arithmetic", "Rational struct+operator overloads+recursive gcd reduce+generic fold+process", t_rational)
+    let set = new UnitSet("layer2/mix_rational_arithmetic", "rational arithmetic kitchen sink", [t1])
+    return set.run()
+}

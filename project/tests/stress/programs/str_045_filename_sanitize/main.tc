@@ -1,0 +1,95 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Filename/path sanitizer self-check: verifies invalid-character stripping is
+// complete and idempotent, that extension splitting round-trips against the
+// original name, that a whole path is cleaned component-by-component with no
+// ".." or "//" surviving, that reserved device names are recognized
+// case-insensitively, and that a dedup registry never yields a collision
+// while its numeric suffixes climb exactly 1, 2, 3, ... via toInt.
+from fnamelib import isInvalidChar, sanitizeFilename, splitExt, isReservedName, extractDedupeSuffix, dedupeName, sanitizePath
+
+local fn hasBadChar(s: string) -> bool {
+    let n = s.length()
+    let i: uint = 0u
+    while i < n {
+        if isInvalidChar(s.charAt(i)) || s.charAt(i) == " " { return true }
+        i = i + 1u
+    }
+    return false
+}
+
+fn main() -> int {
+    // 1. invalid characters are fully stripped, collapsed, and the result
+    // is a fixed point of the sanitizer.
+    let messy = sanitizeFilename("My:File<Name>?.txt")
+    if messy != "My_File_Name_.txt" { return 1 }
+    if hasBadChar(messy) { return 1 }
+    if sanitizeFilename(messy) != messy { return 1 }
+
+    // 2. an entirely-invalid name collapses to the fallback; a clean name
+    // passes through unchanged.
+    if sanitizeFilename("????") != "unnamed" { return 2 }
+    if sanitizeFilename("...") != "unnamed" { return 2 }
+    if sanitizeFilename("") != "unnamed" { return 2 }
+    if sanitizeFilename("readme.md") != "readme.md" { return 2 }
+
+    // 3. splitExt/join round trip: rejoining base + "." + ext reconstructs
+    // any name that contained at least one dot, regardless of how many.
+    let extNames: string[] = ["archive.tar.gz", "readme.md", "noext", "weird..double", ".hidden"]
+    foreach name in extNames {
+        let (base, ext) = splitExt(name)
+        let dotCount = name.split(".").length
+        if dotCount > 1u {
+            if base.cat(".").cat(ext) != name { return 3 }
+        } else {
+            if base != name || ext != "" { return 3 }
+        }
+    }
+
+    // 4. whole-path sanitization: no traversal or empty segments survive,
+    // and the leading "/" (or lack of one) is preserved.
+    let pathTests: string[] = ["/home/user/../secret/./data.txt", "a//b/../c", "relative/./path/file:name?.txt", "///"]
+    foreach p in pathTests {
+        let cleaned = sanitizePath(p)
+        if cleaned.contains("..") { return 4 }
+        if cleaned.contains("//") { return 4 }
+        let hadSlash = p.length() > 0u && p.charAt(0u) == "/"
+        let hasSlash = cleaned.length() > 0u && cleaned.charAt(0u) == "/"
+        if hadSlash != hasSlash { return 4 }
+    }
+    if sanitizePath("/home/user/../secret/./data.txt") != "/home/user/_/secret/data.txt" { return 5 }
+
+    // 5. reserved device names are matched case-insensitively and exactly
+    // (no accidental prefix matches).
+    if !isReservedName("con") || !isReservedName("CON.txt") || !isReservedName("Nul") { return 6 }
+    if !isReservedName("COM1") || !isReservedName("lpt2.dat") { return 6 }
+    if isReservedName("console.txt") || isReservedName("con1") || isReservedName("normal.txt") { return 6 }
+
+    // 6. dedup registry: every accepted name is new, and once a collision
+    // forces a suffix, extracting it back out via toInt reproduces the
+    // exact loop counter.
+    let registry: string[] = []
+    let wanted = "file.txt"
+    let i: uint = 0u
+    while i < 5u {
+        let picked = dedupeName(registry, wanted)
+        if registry.contains(picked) { return 7 }
+        if i == 0u {
+            if picked != wanted { return 8 }
+        } else {
+            if extractDedupeSuffix(picked) != (i as int) { return 8 }
+        }
+        registry.push(picked)
+        i = i + 1u
+    }
+
+    // 7. the registry itself has no duplicates: each entry's first index
+    // must be its own index.
+    let j: uint = 0u
+    while j < registry.length {
+        if registry.indexOf(registry[j]) != j { return 9 }
+        j = j + 1u
+    }
+
+    return 42
+}

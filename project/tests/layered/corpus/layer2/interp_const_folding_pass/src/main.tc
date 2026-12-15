@@ -1,0 +1,101 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A constant-folding optimization pass over the AST. fold() recursively
+// rewrites Add/Mul whose folded children are both Num into a single Num,
+// incrementing a fold Counter. eval() then runs on the folded tree.
+// Mixes: variants (AST), recursion (fold + eval), classes (Counter), match.
+
+type Counter = class {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn bump() -> void { this.n += 1 }
+    mut fn value() -> int { return this.n }
+}
+
+type Expr = variant {
+    Num(v: int),
+    Var(name: string),       // non-constant leaf (blocks folding)
+    Add(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr)
+}
+
+fn isNum(e: Expr) -> bool {
+    return e is Expr.Num
+}
+
+fn numVal(e: Expr) -> int {
+    return match e {
+        Expr.Num(v) => v,
+        _ => 0
+    }
+}
+
+// Bottom-up constant fold; counts each collapsed binary node.
+fn fold(e: Expr, mut c: Counter) -> Expr {
+    return match e {
+        Expr.Num(v) => Expr.Num(v),
+        Expr.Var(n) => Expr.Var(n),
+        Expr.Add(a, b) => do {
+            let fa = fold(a, c)
+            let fb = fold(b, c)
+            if isNum(fa) && isNum(fb) {
+                c.bump()
+                return Expr.Num(numVal(fa) + numVal(fb))
+            }
+            return Expr.Add(fa, fb)
+        },
+        Expr.Mul(a, b) => do {
+            let fa = fold(a, c)
+            let fb = fold(b, c)
+            if isNum(fa) && isNum(fb) {
+                c.bump()
+                return Expr.Num(numVal(fa) * numVal(fb))
+            }
+            return Expr.Mul(fa, fb)
+        }
+    }
+}
+
+fn eval(e: Expr, x: int) -> int {
+    return match e {
+        Expr.Num(v) => v,
+        Expr.Var(_) => x,
+        Expr.Add(a, b) => eval(a, x) + eval(b, x),
+        Expr.Mul(a, b) => eval(a, x) * eval(b, x)
+    }
+}
+
+fn t_fold(mut rn: TestUnit) {
+    // (2+3) * (4+1) -- both subtrees constant, plus the top node => 3 folds.
+    let prog: Expr = Expr.Mul(
+        Expr.Add(Expr.Num(2), Expr.Num(3)),
+        Expr.Add(Expr.Num(4), Expr.Num(1)))
+    let c = new Counter()
+    let folded = fold(prog, c)
+    // 3 folds: inner add, inner add, outer mul
+    rn.assertEq(c.value(), 3)
+    // result is now a single Num(25)
+    rn.assertEq(isNum(folded), true)
+    rn.assertEq(numVal(folded), 25)
+    rn.assertEq(eval(folded, 0), 25)
+}
+
+fn t_partial(mut rn: TestUnit) {
+    // (2+3) * x  -- only the inner add folds (1 fold); top stays Mul.
+    let prog: Expr = Expr.Mul(
+        Expr.Add(Expr.Num(2), Expr.Num(3)),
+        Expr.Var("x"))
+    let c = new Counter()
+    let folded = fold(prog, c)
+    rn.assertEq(c.value(), 1)
+    rn.assertEq(isNum(folded), false)
+    // eval with x=4 => 5 * 4 == 20
+    rn.assertEq(eval(folded, 4), 20)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-const-fold", "full fold", t_fold)
+    let t2 = new TestUnit("interp-const-fold-partial", "partial fold", t_partial)
+    let set = new UnitSet("layer2/interp_const_folding_pass", "Const folding", [t1, t2])
+    return set.run()
+}

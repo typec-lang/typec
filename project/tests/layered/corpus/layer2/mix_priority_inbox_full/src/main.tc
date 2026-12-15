@@ -1,0 +1,245 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_priority_inbox_full — a full priority inbox application that ties together:
+//   - a VARIANT of messages (Mail/Alert/Promo/Blocked) each with id + priority,
+//   - a generic min-HEAP ordering by an extracted priority key,
+//   - CLOSURE filters (drop Blocked; a quiet-hours predicate suppresses Promo),
+//   - an INTERFACE `Sink` with two impls (a counting sink + a collecting sink) that
+//     "deliver" popped messages and may REJECT (returning a Result Ok/Err),
+//   - PROCESSES that reduce the delivered ids into an order-independent aggregate
+//     (sum of ids + count) via a channel.
+// Distinct from mix_priority_inbox (no interface sink, no Result delivery there).
+// Asserts the delivered set (sum + count + top message), the rejected count, and the
+// process-reduced aggregate.
+//
+// Features: variant, generic heap, interface + 2 impls, closures (filters), Result
+// variant, processes/channel, match-via-is.
+
+type Message = variant {
+    Mail(id: uint, prio: uint),
+    Alert(id: uint, prio: uint),
+    Promo(id: uint, prio: uint),
+    Blocked(id: uint)
+}
+
+fn msgId(m: Message) -> uint {
+    if m is Message.Mail { return (m as? Message.Mail)!.id }
+    if m is Message.Alert { return (m as? Message.Alert)!.id }
+    if m is Message.Promo { return (m as? Message.Promo)!.id }
+    return (m as? Message.Blocked)!.id
+}
+
+// priority key: lower = delivered first. Alerts boosted hardest, then Mail, then Promo.
+fn priorityOf(m: const Message) -> int {
+    if m is Message.Alert {
+        return 0 - (1000 + ((m as const Message.Alert).prio as int))
+    }
+    if m is Message.Mail {
+        return 0 - (500 + ((m as const Message.Mail).prio as int))
+    }
+    if m is Message.Promo {
+        return 0 - ((m as const Message.Promo).prio as int)
+    }
+    return 100000   // Blocked never reaches the heap (filtered)
+}
+
+type Heap<T> = class {
+    let data: T[]
+    let keyOf: fn(const T) -> int
+    mut fn init(*keyOf: fn(const T) -> int) {
+        this.data = []
+        this.keyOf = keyOf
+    }
+    fn size() -> uint = this.data.length
+    mut fn push(*x: T) -> void {
+        this.data.push(x)
+        let i = this.data.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            if this.keyOf(this.data[i]) < this.keyOf(this.data[parent]) {
+                let tmp = this.data[i]
+                this.data[i] = this.data[parent]
+                this.data[parent] = tmp
+                i = parent
+            } else {
+                break
+            }
+        }
+    }
+    mut fn *pop() -> T {
+        let top = this.data[0u]
+        let last = this.data.length - 1u
+        this.data[0u] = this.data[last]
+        this.data.resize(last)
+        let n = this.data.length
+        let i: uint = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let smallest = i
+            if l < n {
+                if this.keyOf(this.data[l]) < this.keyOf(this.data[smallest]) { smallest = l }
+            }
+            if r < n {
+                if this.keyOf(this.data[r]) < this.keyOf(this.data[smallest]) { smallest = r }
+            }
+            if smallest == i { break }
+            let tmp = this.data[i]
+            this.data[i] = this.data[smallest]
+            this.data[smallest] = tmp
+            i = smallest
+        }
+        return top
+    }
+}
+
+// delivery result
+type Delivery = variant {
+    Ok(id: uint),
+    Err(id: uint, reason: uint)   // reason 1 = sink full
+}
+
+// Sink interface: deliver returns a Delivery Result
+type Sink = interface {
+    mut fn deliver(m: Message) -> Delivery
+    mut fn count() -> uint
+}
+
+// counting sink with a fixed capacity (rejects when full)
+type CountingSink = class Sink {
+    let cap: uint
+    let n: uint
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.n = 0u
+    }
+    mut fn deliver(m: Message) -> Delivery {
+        if this.n >= this.cap {
+            return Delivery.Err(msgId(m), 1u)
+        }
+        this.n = this.n + 1u
+        return Delivery.Ok(msgId(m))
+    }
+    fn count() -> uint = this.n
+}
+
+// collecting sink: records delivered ids (unbounded), used as the primary inbox
+type CollectingSink = class Sink {
+    let ids: uint[]
+    mut fn init() { this.ids = [] }
+    mut fn deliver(m: Message) -> Delivery {
+        this.ids.push(msgId(m))
+        return Delivery.Ok(msgId(m))
+    }
+    fn count() -> uint = this.ids.length
+}
+
+// process: reduce a delivered-id list into (sum, count) over two channels
+fn reduceWorker(sumCh: channel<uint>, cntCh: channel<uint>, ids: uint[]) -> void {
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < ids.length {
+        s = s + ids[i]
+        i = i + 1u
+    }
+    sumCh.send(s)
+    cntCh.send(ids.length)
+}
+
+fn t_inbox(mut rn: TestUnit) {
+    // filters: drop Blocked; quiet-hours suppresses Promo
+    let quietHours = true
+    let notBlocked = fn(m: const Message) -> bool { return !(m is Message.Blocked) }
+    let allowPromo = fn(m: const Message) -> bool {
+        if quietHours && (m is Message.Promo) { return false }
+        return true
+    }
+
+    let heap = new Heap<Message>(priorityOf)
+
+    let incoming: Message[] = []
+    incoming.push(Message.Mail(10u, 3u))     // key -503
+    incoming.push(Message.Blocked(11u))      // filtered (Blocked)
+    incoming.push(Message.Alert(12u, 7u))    // key -1007 (highest)
+    incoming.push(Message.Promo(13u, 9u))    // filtered (quiet hours)
+    incoming.push(Message.Mail(14u, 1u))     // key -501
+    incoming.push(Message.Alert(15u, 2u))    // key -1002
+    incoming.push(Message.Promo(16u, 4u))    // filtered (quiet hours)
+
+    let droppedBlocked = 0u
+    let droppedPromo = 0u
+    let i: uint = 0u
+    while i < incoming.length {
+        let m = incoming[i]
+        if !notBlocked(m) {
+            droppedBlocked = droppedBlocked + 1u
+        } else if !allowPromo(m) {
+            droppedPromo = droppedPromo + 1u
+        } else {
+            heap.push(m)
+        }
+        i = i + 1u
+    }
+    rn.assertEq(droppedBlocked, 1u)
+    rn.assertEq(droppedPromo, 2u)
+    rn.assertEq(heap.size(), 4u)   // Mail10, Alert12, Mail14, Alert15
+
+    // pop order by key (most negative first):
+    //   Alert12(-1007), Alert15(-1002), Mail10(-503), Mail14(-501)
+    // deliver into a CountingSink with capacity 3 -> first 3 Ok, 4th rejected.
+    let counting: Sink = new CountingSink(3u)
+    let collected: Sink = new CollectingSink()
+
+    let deliveredIds: uint[] = []
+    let rejected = 0u
+    let topId = 0u
+    let first = true
+    while heap.size() > 0u {
+        let m = heap.pop()
+        if first {
+            topId = msgId(m)
+            first = false
+        }
+        let d = counting.deliver(m)
+        if d is Delivery.Ok {
+            // mirror successful deliveries into the collecting sink + record id
+            collected.deliver(m)
+            deliveredIds.push(msgId(m))
+        } else {
+            rejected = rejected + 1u
+        }
+    }
+
+    // top of the queue was Alert 12
+    rn.assertEq(topId, 12u)
+    // capacity 3 -> 3 delivered, 1 rejected
+    rn.assertEq(counting.count(), 3u)
+    rn.assertEq(collected.count(), 3u)
+    rn.assertEq(rejected, 1u)
+    rn.assertEq(deliveredIds.length, 3u)
+
+    // delivered ids (in pop order): 12, 15, 10 ; sum = 37
+    rn.assertEq(deliveredIds[0u], 12u)
+    rn.assertEq(deliveredIds[1u], 15u)
+    rn.assertEq(deliveredIds[2u], 10u)
+
+    // process reduces delivered ids -> (sum=37, count=3) [order-independent]
+    let sumCh = channel<uint>(1)
+    let cntCh = channel<uint>(1)
+    spawn reduceWorker(sumCh, cntCh, deliveredIds)
+    let (sumv, ss) = sumCh.recv()
+    let (cntv, sc) = cntCh.recv()
+    rn.assertEq(ss == ChannelStatus.Ok, true)
+    rn.assertEq(sc == ChannelStatus.Ok, true)
+    if ss != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sumv, 37u)
+    if sc != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(cntv, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-priority-inbox-full", "message variant+generic heap+closure filters+Sink interface impls+Result delivery+process reduce", t_inbox)
+    let set = new UnitSet("layer2/mix_priority_inbox_full", "full priority inbox app kitchen sink", [t1])
+    return set.run()
+}

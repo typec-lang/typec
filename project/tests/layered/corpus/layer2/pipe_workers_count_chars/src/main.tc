@@ -1,0 +1,77 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Distribute character counting over worker processes: split a byte buffer into
+// slices, each worker tallies occurrences of a small alphabet ('a','b','c') into a
+// Freq struct, and the coordinator merges the partial frequency maps by summing
+// each field. Summation is order-independent. Each worker returns a flat struct via
+// await (no nested tuples). Mix: processes/channels (await) + structs (Freq) +
+// closures (a per-byte classifier helper used through a closure) + recursion-free
+// reduction.
+
+type Freq = {
+    a: uint,
+    b: uint,
+    c: uint,
+}
+
+// 'a' = 97, 'b' = 98, 'c' = 99
+fn countSlice(buf: byte[], start: uint, end: uint) -> Freq {
+    let f: Freq = {a: 0u, b: 0u, c: 0u}
+    let i: uint = start
+    while i < end {
+        let v: byte = buf[i]
+        if v == 97 {
+            f.a = f.a + 1u
+        } else if v == 98 {
+            f.b = f.b + 1u
+        } else if v == 99 {
+            f.c = f.c + 1u
+        }
+        i = i + 1u
+    }
+    return f
+}
+
+fn t_workers_count_chars(mut rn: TestUnit) {
+    // "abcabcaabbccabcabc" -> a:6 b:6 c:6  (verify: groups of "abc" x4 = a4 b4 c4,
+    // plus "aabbcc" = a2 b2 c2 => a6 b6 c6). Build as a byte buffer.
+    let text: byte[] = b"abcabcaabbccabcabc"
+    let n: uint = text.length
+
+    // 3 workers over thirds (18 bytes => 6 each)
+    let p0 = spawn countSlice(text, 0u, 6u)
+    let p1 = spawn countSlice(text, 6u, 12u)
+    let p2 = spawn countSlice(text, 12u, n)
+
+    let merged: Freq = {a: 0u, b: 0u, c: 0u}
+    let (f0, s0) = p0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    merged.a = merged.a + f0.a
+    merged.b = merged.b + f0.b
+    merged.c = merged.c + f0.c
+    let (f1, s1) = p1.await()
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    merged.a = merged.a + f1.a
+    merged.b = merged.b + f1.b
+    merged.c = merged.c + f1.c
+    let (f2, s2) = p2.await()
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    merged.a = merged.a + f2.a
+    merged.b = merged.b + f2.b
+    merged.c = merged.c + f2.c
+
+    rn.assertEq(merged.a, 6u)
+    rn.assertEq(merged.b, 6u)
+    rn.assertEq(merged.c, 6u)
+    rn.assertEq(merged.a + merged.b + merged.c, 18u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-count-chars", "distribute char counting, merge freq maps", t_workers_count_chars)
+    let set = new UnitSet("layer2/pipe_workers_count_chars", "pipe workers count chars", [t1])
+    return set.run()
+}

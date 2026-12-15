@@ -1,0 +1,180 @@
+// pricetrack.tc — running min/max ("band") tracking over a nullable price
+// feed. A Quote's price/volume/staleness can all be missing independently:
+// a gap in the feed is `null`, never a bogus zero. A RangeTracker folds a
+// stream of quotes into a running lo/hi/tick-count/total without ever
+// re-scanning the source, and two trackers (e.g. from two shards of the
+// same feed) can be merged back into one.
+
+type Quote = struct {
+    price: f64?,
+    volume: int?,
+    stale: bool?
+}
+
+type Band = struct {
+    lo: f64,
+    hi: f64
+}
+
+type RangeTracker = struct {
+    lo: f64?,
+    hi: f64?,
+    ticks: int,
+    total: f64
+}
+
+type Ticker = struct {
+    symbol: string,
+    latest: Quote?,
+    reserve: int?
+}
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn emptyTracker() -> RangeTracker = {lo: null, hi: null, ticks: 0, total: 0.0}
+
+// A quote with no explicit volume reports a single unit.
+fn effectiveVolume(v: int?) -> int = v ?? 1
+
+// A quote with no explicit staleness flag is inferred live iff it actually
+// carries a price; an explicit flag always wins.
+fn isQuoteLive(q: Quote) -> bool {
+    if q.stale == null {
+        return q.price != null
+    } else {
+        return !q.stale!
+    }
+}
+
+// Pick the better of two nullable bounds under a lo/hi ordering. Both-null
+// stays null, a single present side wins outright, both-present compares.
+// Both branches of every null check here do real work.
+fn betterBound(a: f64?, b: f64?, wantHigh: bool) -> f64? {
+    if a == null {
+        return b
+    } else {
+        if b == null {
+            return a
+        } else {
+            if wantHigh {
+                return if a! > b! => a! else b!
+            } else {
+                return if a! < b! => a! else b!
+            }
+        }
+    }
+}
+
+// Fold one quote into a running tracker. A stale/priceless quote leaves the
+// tracker untouched -- the "no-op" branch and the "update everything"
+// branch are both genuine work, not a stub.
+fn foldQuote(*t: RangeTracker, q: Quote) -> RangeTracker {
+    if !isQuoteLive(q) {
+        return t
+    } else {
+        if q.price == null {
+            return t
+        } else {
+            let p = q.price!
+            let vol = effectiveVolume(q.volume)
+            let newLo = betterBound(t.lo, p, false)
+            let newHi = betterBound(t.hi, p, true)
+            return {lo: newLo, hi: newHi, ticks: t.ticks + vol, total: t.total + p * (vol as f64)}
+        }
+    }
+}
+
+fn scanQuotes(quotes: Quote[]) -> RangeTracker {
+    let t = emptyTracker()
+    foreach q in quotes {
+        t = foldQuote(t, q)
+    }
+    return t
+}
+
+fn mergeTrackers(a: RangeTracker, b: RangeTracker) -> RangeTracker {
+    let lo = betterBound(a.lo, b.lo, false)
+    let hi = betterBound(a.hi, b.hi, true)
+    return {lo: lo, hi: hi, ticks: a.ticks + b.ticks, total: a.total + b.total}
+}
+
+fn bandOf(t: RangeTracker) -> Band? {
+    if t.lo == null {
+        return null
+    } else {
+        if t.hi == null {
+            return null
+        } else {
+            return {lo: t.lo!, hi: t.hi!}
+        }
+    }
+}
+
+fn spreadOf(t: RangeTracker) -> f64? {
+    let b = bandOf(t)
+    if b == null {
+        return null
+    } else {
+        return b!.hi - b!.lo
+    }
+}
+
+fn averagePrice(t: RangeTracker) -> f64? {
+    if t.ticks == 0 {
+        return null
+    } else {
+        return t.total / (t.ticks as f64)
+    }
+}
+
+// Clamp a candidate order price into the tracker's observed band, falling
+// back to caller-supplied defaults when the tracker has no bound yet.
+fn clampToBand(x: f64, t: RangeTracker, defLo: f64, defHi: f64) -> f64 {
+    let lo = t.lo ?? defLo
+    let hi = t.hi ?? defHi
+    if x < lo {
+        return lo
+    } else {
+        if x > hi {
+            return hi
+        } else {
+            return x
+        }
+    }
+}
+
+prototype Ticker {
+    // 1-level chain: Quote? -> price (f64?), flattened to f64? by `?.`.
+    fn latestPrice() -> f64? = this.latest?.price
+
+    // Chain through the nullable latest quote to its nullable volume, then
+    // fall back to the ticker's own reserve, then a caller default -- three
+    // `??` links deep.
+    fn latestVolume(def: int) -> int = this.latest?.volume ?? this.reserve ?? def
+}
+
+// Reduce two nullable ticker handles down to whichever quotes the higher
+// live price. A missing ticker or a ticker with no live price always loses
+// to a present, priced one; both null keeps null. Every branch is load
+// bearing.
+fn pickPricier(*a: Ticker?, mut *b: Ticker?) -> Ticker? {
+    if a == null {
+        return b
+    } else {
+        if b == null {
+            return a
+        } else {
+            let pa = a!.latest?.price
+            let pb = b!.latest?.price
+            if pa == null {
+                return b
+            } else {
+                if pb == null {
+                    return a
+                } else {
+                    return if pa! >= pb! => a else b
+                }
+            }
+        }
+    }
+}

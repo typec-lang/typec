@@ -1,0 +1,113 @@
+// rotator.tc — size-based log rotation for oop_077_log_rotation_size.
+//
+// A RotatingLogFile buffers bytes into numbered segments. Once a write
+// would overflow the current segment's capacity, the segment is sealed
+// (rotated) and the excess spills into a fresh segment — recursively, so
+// a single write larger than the capacity can rotate more than once.
+// A NullSink implements the same LogSink interface but never rotates
+// (models an unbounded mirror/console sink that ignores size limits).
+// Class-level counters tally rotations, bytes and live instances
+// across ALL RotatingLogFile instances (independent of NullSink, which
+// has none).
+
+type LogSink = interface {
+    fn size() -> uint
+    fn rotationCount() -> uint
+    mut fn write(n: uint) -> uint
+}
+
+// Bound to a host's own (used, capacity) fields — never touches the
+// rotation bookkeeping (segment/rotations), only capacity arithmetic.
+type Capacity = impl (used: uint, capacity: uint) {
+    fn remaining() -> uint = this.capacity - this.used
+    fn isFull() -> bool = this.used == this.capacity
+    mut fn utilizationPct() -> uint = (this.used * 100u) / this.capacity
+}
+
+// The running numbers kept for RotatingLogFile as a whole: main creates one and hands it to every RotatingLogFile.
+type RotatingLogFileStats = class {
+    let totalRotations: uint = 0u
+    let totalBytesEver: uint = 0u
+    let liveFiles: uint = 0u
+}
+
+type RotatingLogFile = class LogSink {
+    let used: uint
+    let capacity: uint
+    let segment: uint
+    let rotations: uint
+    let rotatingLogFileStats: RotatingLogFileStats
+    impl Capacity(used, capacity)
+
+    mut fn init(mut *rotatingLogFileStats: RotatingLogFileStats, capacity: uint) {
+        this.rotatingLogFileStats = rotatingLogFileStats
+        this.used = 0u
+        this.capacity = capacity
+        this.segment = 1u
+        this.rotations = 0u
+        rotatingLogFileStats.liveFiles = rotatingLogFileStats.liveFiles + 1u
+    }
+
+    fn size() -> uint = this.used
+    fn rotationCount() -> uint = this.rotations
+    fn segmentIndex() -> uint = this.segment
+    fn capacityLimit() -> uint = this.capacity
+
+    mut fn write(n: uint) -> uint {
+        let space = this.capacity - this.used
+        if n <= space {
+            this.used = this.used + n
+            this.rotatingLogFileStats.totalBytesEver = this.rotatingLogFileStats.totalBytesEver + n
+            return n
+        } else {
+            let filled = space
+            this.used = this.used + filled
+            this.rotatingLogFileStats.totalBytesEver = this.rotatingLogFileStats.totalBytesEver + filled
+            this.segment = this.segment + 1u
+            this.used = 0u
+            this.rotations = this.rotations + 1u
+            this.rotatingLogFileStats.totalRotations = this.rotatingLogFileStats.totalRotations + 1u
+            let remainder = n - filled
+            let more = this.write(remainder)
+            return filled + more
+        }
+    }
+}
+
+// An unbounded sink: everything "fits", nothing ever rotates. Exists to
+// prove LogSink dispatch works across two nominally-unrelated classes.
+type NullSink = class LogSink {
+    let written: uint
+
+    mut fn init() {
+        this.written = 0u
+    }
+
+    fn size() -> uint = 0u
+    fn rotationCount() -> uint = 0u
+
+    mut fn write(n: uint) -> uint {
+        this.written = this.written + n
+        return n
+    }
+
+    fn writtenTotal() -> uint = this.written   // extra, outside LogSink
+}
+
+// -- helpers operating purely through the LogSink interface --
+
+fn totalLiveBytes(sinks: LogSink[]) -> uint {
+    let total = 0u
+    foreach s in sinks {
+        total = total + s.size()
+    }
+    return total
+}
+
+fn totalRotationsAcross(sinks: LogSink[]) -> uint {
+    let total = 0u
+    foreach s in sinks {
+        total = total + s.rotationCount()
+    }
+    return total
+}

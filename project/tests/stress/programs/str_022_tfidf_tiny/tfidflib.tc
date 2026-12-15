@@ -1,0 +1,201 @@
+// tfidflib.tc — a tiny TF-IDF (term frequency / inverse document frequency)
+// text-scoring engine. Tokenizes raw documents, builds a term-frequency /
+// document-frequency / inverse-document-frequency pipeline, scores and
+// ranks documents against a query, and provides a search-snippet extractor
+// plus a profile serialize/parse round trip.
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+
+from std.math import log2
+
+// Split text on single spaces, lowercase each piece, and drop empty
+// pieces (so runs of extra spaces don't produce empty tokens).
+fn tokenize(text: string) -> string[] {
+    let raw = text.split(" ")
+    let out: string[] = []
+    foreach t in raw {
+        let lowered = t.toLowerCase()
+        if lowered.length() > 0u {
+            out.push(lowered)
+        }
+    }
+    return out
+}
+
+// Distinct tokens in first-occurrence order.
+fn uniqueTerms(tokens: string[]) -> string[] {
+    let out: string[] = []
+    foreach t in tokens {
+        if out.indexOf(t) >= out.length {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+// Occurrences of `term` in a single document's token list.
+fn termCount(tokens: string[], term: string) -> uint {
+    let n: uint = 0u
+    foreach t in tokens {
+        if t == term {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Distinct terms across an entire tokenized corpus, in first-occurrence
+// order (document order, then within-document order).
+fn vocabulary(docs: string[][]) -> string[] {
+    let out: string[] = []
+    foreach doc in docs {
+        foreach t in doc {
+            if out.indexOf(t) >= out.length {
+                out.push(t)
+            }
+        }
+    }
+    return out
+}
+
+// Number of documents (out of the whole corpus) that contain `term` at
+// least once.
+fn documentFrequency(docs: string[][], term: string) -> uint {
+    let count: uint = 0u
+    foreach doc in docs {
+        if termCount(doc, term) > 0u {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// Raw term frequency: occurrences of `term` divided by the document's
+// total token count (0.0 for an empty document).
+fn termFrequency(tokens: string[], term: string) -> f64 {
+    if tokens.length == 0u {
+        return 0.0
+    }
+    return (termCount(tokens, term) as f64) / (tokens.length as f64)
+}
+
+// Inverse document frequency: log2(numDocs / df). A term with df == 0
+// (never seen in the corpus) or a corpus with numDocs == 0 scores 0.0 by
+// convention rather than dividing by zero.
+fn inverseDocFrequency(numDocs: uint, df: uint) -> f64 {
+    if df == 0u || numDocs == 0u {
+        return 0.0
+    }
+    return log2((numDocs as f64) / (df as f64))
+}
+
+// Combined tf * idf weight of `term` within one document.
+local fn tfidf(tokens: string[], term: string, numDocs: uint, df: uint) -> f64 {
+    return termFrequency(tokens, term) * inverseDocFrequency(numDocs, df)
+}
+
+// Sum of tf-idf weights of every query term within one document — a
+// document's relevance score for that query.
+fn scoreDocument(tokens: string[], query: string[], docs: string[][]) -> f64 {
+    let total = 0.0
+    let numDocs = docs.length
+    foreach term in query {
+        let df = documentFrequency(docs, term)
+        total = total + tfidf(tokens, term, numDocs, df)
+    }
+    return total
+}
+
+// Index of the document with the highest score for `query`; the earliest
+// document wins ties (strict-greater comparison never replaces on a tie).
+fn bestMatchingDoc(docs: string[][], query: string[]) -> uint {
+    let bestIdx: uint = 0u
+    let bestScore = scoreDocument(docs[0u], query, docs)
+    let i: uint = 1u
+    while i < docs.length {
+        let s = scoreDocument(docs[i], query, docs)
+        if s > bestScore {
+            bestScore = s
+            bestIdx = i
+        }
+        i = i + 1u
+    }
+    return bestIdx
+}
+
+// Uppercase the first letter of a term ("" stays "").
+fn capitalizeTerm(term: string) -> string {
+    if term.length() == 0u {
+        return ""
+    }
+    return term.charAt(0u).toUpperCase().cat(term.substring(1u, term.length()))
+}
+
+// A search-result snippet: the text within `radius` characters on either
+// side of the first occurrence of `term`, clipped to the text bounds.
+// "" if `term` doesn't occur.
+fn snippet(text: string, term: string, radius: uint) -> string {
+    let pos = text.indexOf(term)
+    let n = text.length()
+    if pos >= n {
+        return ""
+    }
+    let start: uint = if pos < radius => 0u else pos - radius
+    let rawEnd = pos + term.length() + radius
+    let end: uint = if rawEnd > n => n else rawEnd
+    return text.substring(start, end)
+}
+
+// Serialize a document's per-term counts as "term:count,term:count,...",
+// entries in first-occurrence order.
+fn formatDocProfile(tokens: string[]) -> string {
+    let terms = uniqueTerms(tokens)
+    let out = ""
+    let i: uint = 0u
+    while i < terms.length {
+        let entry = terms[i] + ":" + termCount(tokens, terms[i])
+        if i == 0u {
+            out = entry
+        } else {
+            out = out.cat(",").cat(entry)
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+// Parse a formatDocProfile() string back into (entry count, sum of counts).
+fn parseDocProfile(profile: string) -> (uint, uint) {
+    if profile.length() == 0u {
+        return (0u, 0u)
+    }
+    let entries = profile.split(",")
+    let total: uint = 0u
+    foreach e in entries {
+        let sep = e.indexOf(":")
+        let countPart = e.substring(sep + 1u, e.length())
+        total = total + (countPart.toInt() as uint)
+    }
+    return (entries.length, total)
+}
+
+// Approximate equality for f64 scores (log2-derived weights).
+fn closeF(a: f64, b: f64) -> bool {
+    let diff = a - b
+    let ad = if diff < 0.0 => -diff else diff
+    return ad < 0.0000001
+}
+
+// Element-wise equality of two string arrays.
+fn stringArraysEqual(a: string[], b: string[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}

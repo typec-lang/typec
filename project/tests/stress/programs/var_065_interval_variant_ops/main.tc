@@ -1,0 +1,238 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+// Theme: 1-D interval algebra over a 3-constructor variant (Empty/Point/
+// Range). main.tc cross-checks normalize/overlap/intersect/hull/merge
+// against independently computed algebraic invariants rather than a single
+// hardcoded expectation.
+from mylib import Interval, makeRange, makePoint, normalize, widthOf, classify
+from mylib import matchingTagCount, overlaps, intersect, hull, mergeAll, IntervalLog
+
+fn main() -> int {
+    // Check 1: makeRange with an inverted range collapses to Empty; a
+    // valid range stays a Range.
+    let invalid = makeRange(10, 2)
+    if !(invalid is Interval.Empty) {
+        return 1
+    }
+    let valid = makeRange(2, 10)
+    if !(valid is Interval.Range) {
+        return 2
+    }
+
+    // Check 2: every one of Empty/Point/Range matches exactly one is-check.
+    let point = makePoint(7)
+    if matchingTagCount(invalid) != 1u || matchingTagCount(valid) != 1u || matchingTagCount(point) != 1u {
+        return 3
+    }
+
+    // Check 3: classify() agrees with the is-check tags.
+    if classify(invalid) != "empty" || classify(valid) != "range" || classify(point) != "point" {
+        return 4
+    }
+
+    // Check 4: widthOf(makeRange(lo,hi)) == hi - lo for a valid range, 0 for
+    // Empty and for a bare Point (before normalization folds it in).
+    if widthOf(invalid) != 0 {
+        return 5
+    }
+    if widthOf(valid) != 8 {
+        return 6
+    }
+    if widthOf(point) != 0 {
+        return 7
+    }
+
+    // Check 5: normalize is idempotent — normalizing twice agrees with
+    // normalizing once, for each of the three constructor shapes.
+    let once = normalize(point)
+    let twice = normalize(once)
+    if widthOf(once) != widthOf(twice) || classify(once) != classify(twice) {
+        return 8
+    }
+    let onceR = normalize(valid)
+    let twiceR = normalize(onceR)
+    if widthOf(onceR) != widthOf(twiceR) || classify(onceR) != classify(twiceR) {
+        return 9
+    }
+    // normalize(Point(7)) must land on Range(7,7): width 0, but tag "range".
+    if classify(once) != "range" {
+        return 10
+    }
+    let onceRange = (once as? Interval.Range)!
+    if onceRange.lo != 7 || onceRange.hi != 7 {
+        return 11
+    }
+
+    // Check 6: overlaps agrees with brute-force point membership for a
+    // handful of hand-picked pairs, including a Point participant.
+    let a = makeRange(1, 5)
+    let b = makeRange(3, 8)
+    let c = makeRange(10, 12)
+    if !overlaps(a, b) {
+        return 12
+    }
+    if overlaps(a, c) {
+        return 13
+    }
+    // Touching edges (5 is the last unit of a, first unit of touchB) count
+    // as overlapping under a closed-interval convention.
+    let touchB = makeRange(5, 9)
+    if !overlaps(a, touchB) {
+        return 14
+    }
+    // A point inside a range overlaps it; a point outside does not.
+    let inside = makePoint(4)
+    let outside = makePoint(50)
+    if !overlaps(inside, a) {
+        return 15
+    }
+    if overlaps(outside, a) {
+        return 16
+    }
+    // Empty never overlaps anything, even itself.
+    let emptyIv = makeRange(9, 1)
+    if overlaps(emptyIv, a) || overlaps(emptyIv, emptyIv) {
+        return 17
+    }
+
+    // Check 7: intersect(a,b) is itself a sub-range of both a and b (an
+    // algebraic invariant, not a magic constant): its width is <= the width
+    // of each operand, and it overlaps both.
+    let inter = intersect(a, b)
+    if !(inter is Interval.Range) {
+        return 18
+    }
+    let ri = (inter as? Interval.Range)!
+    if ri.lo != 3 || ri.hi != 5 {
+        return 19
+    }
+    if widthOf(inter) > widthOf(a) || widthOf(inter) > widthOf(b) {
+        return 20
+    }
+    // Non-overlapping pair intersects to Empty.
+    let noInter = intersect(a, c)
+    if !(noInter is Interval.Empty) {
+        return 21
+    }
+    // Intersecting a Range with a Point strictly inside it yields that
+    // exact point (as a degenerate Range).
+    let interPt = intersect(a, inside)
+    let riPt = (interPt as? Interval.Range)!
+    if riPt.lo != 4 || riPt.hi != 4 {
+        return 22
+    }
+
+    // Check 8: hull(a,c) encloses both endpoints of both operands — the
+    // structural invariant a hull must satisfy regardless of the exact
+    // numbers involved.
+    let h = hull(a, c)
+    let rh = (h as? Interval.Range)!
+    if rh.lo > 1 || rh.lo > 10 {
+        return 23
+    }
+    if rh.hi < 5 || rh.hi < 12 {
+        return 24
+    }
+    if rh.lo != 1 || rh.hi != 12 {
+        return 25
+    }
+    // hull with Empty on either side is the identity.
+    let hullWithEmpty = hull(emptyIv, a)
+    if widthOf(hullWithEmpty) != widthOf(a) || !(hullWithEmpty is Interval.Range) {
+        return 26
+    }
+
+    // Check 9: mergeAll on a batch mixing Range and Point entries, sorted
+    // ascending by lower bound.
+    let sample: Interval[] = [
+        makeRange(1, 5),
+        makePoint(3),
+        makeRange(3, 8),
+        makeRange(10, 12),
+        makePoint(11),
+        makeRange(11, 20),
+        makeRange(23, 23),
+        makePoint(30)
+    ]
+    let merged = mergeAll(sample)
+    if merged.length != 4u {
+        return 27
+    }
+
+    // Every merged piece is a Range (Points/Empties never survive merging
+    // into a non-degenerate batch), tallied two independent ways: an
+    // is-check loop here, and the match-statement path inside IntervalLog.
+    let log = new IntervalLog()
+    let widthSum = 0
+    let isRangeCount = 0u
+    foreach iv in merged {
+        log.record(iv)
+        widthSum = widthSum + widthOf(iv)
+        if iv is Interval.Range {
+            isRangeCount = isRangeCount + 1u
+        }
+    }
+    if log.taggedTotal() != merged.length {
+        return 28
+    }
+    if log.rangeCount != isRangeCount {
+        return 29
+    }
+    if log.rangeCount != 4u || log.emptyCount != 0u || log.pointCount != 0u {
+        return 30
+    }
+    if log.totalWidth != widthSum {
+        return 31
+    }
+    if widthSum != 17 {
+        return 32
+    }
+
+    // Check 10: the merged pieces are pairwise non-overlapping and in
+    // ascending order — the defining property of a correct merge.
+    foreach idx: uint in 0u, merged.length - 1u {
+        let cur = (merged[idx] as? Interval.Range)!
+        let nxt = (merged[idx + 1u] as? Interval.Range)!
+        if cur.lo > nxt.lo {
+            return 33
+        }
+        if overlaps(merged[idx], merged[idx + 1u]) {
+            return 34
+        }
+    }
+
+    // Check 11: the exact merged bounds, extracted via as!-narrowing bound
+    // to a `let` before field access.
+    let m0 = (merged[0u] as? Interval.Range)!
+    let m1 = (merged[1u] as? Interval.Range)!
+    let m2 = (merged[2u] as? Interval.Range)!
+    let m3 = (merged[3u] as? Interval.Range)!
+    if m0.lo != 1 || m0.hi != 8 {
+        return 35
+    }
+    if m1.lo != 10 || m1.hi != 20 {
+        return 36
+    }
+    if m2.lo != 23 || m2.hi != 23 {
+        return 37
+    }
+    if m3.lo != 30 || m3.hi != 30 {
+        return 38
+    }
+
+    // Check 12: degenerate inputs. Empty list merges to nothing; a
+    // single-element list containing only an inverted (Empty) range merges
+    // to a one-element result that is itself Empty.
+    let noneList: Interval[] = []
+    if mergeAll(noneList).length != 0u {
+        return 39
+    }
+    let onlyEmpty: Interval[] = [makeRange(5, 2)]
+    let mergedEmpty = mergeAll(onlyEmpty)
+    if mergedEmpty.length != 1u || !(mergedEmpty[0u] is Interval.Empty) {
+        return 40
+    }
+
+    return 42
+}

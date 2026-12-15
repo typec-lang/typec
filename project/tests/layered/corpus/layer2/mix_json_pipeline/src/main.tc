@@ -1,0 +1,133 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_json_pipeline — parse a JSON-ish value (variant) -> transform (closure) ->
+// serialize. We build a JSON value tree directly (a recursive variant), apply a
+// closure transform that doubles every number, sum the numbers (recursion), and
+// serialize to a canonical string. Asserts the summed numbers, a transformed
+// value, and the serialized string (pinned).
+
+type Json = variant {
+    JNum(v: int),
+    JStr(s: string),
+    JBool(b: bool),
+    JArr(items: Json[]),
+    JObj(keys: string[], vals: Json[])
+}
+
+fn sumNums(j: Json) -> int {
+    if j is Json.JNum {
+        return (j as? Json.JNum)!.v
+    }
+    if j is Json.JArr {
+        let arr = (j as? Json.JArr)!
+        let s = 0
+        let i: uint = 0u
+        while i < arr.items.length {
+            s = s + sumNums(arr.items[i])
+            i = i + 1u
+        }
+        return s
+    }
+    if j is Json.JObj {
+        let o = (j as? Json.JObj)!
+        let s = 0
+        let i: uint = 0u
+        while i < o.vals.length {
+            s = s + sumNums(o.vals[i])
+            i = i + 1u
+        }
+        return s
+    }
+    return 0
+}
+
+// transform: apply a closure to every JNum, rebuilding the tree (recursion)
+fn mapNums(*j: Json, f: fn(int) -> int) -> Json {
+    if j is Json.JNum {
+        return Json.JNum(f((j as? Json.JNum)!.v))
+    }
+    if j is Json.JArr {
+        let arr = (j as? Json.JArr)!
+        let out: Json[] = []
+        let i: uint = 0u
+        while i < arr.items.length {
+            out.push(mapNums(arr.items[i], f))
+            i = i + 1u
+        }
+        return Json.JArr(out)
+    }
+    if j is Json.JObj {
+        let o = (j as? Json.JObj)!
+        let outv: Json[] = []
+        let i: uint = 0u
+        while i < o.vals.length {
+            outv.push(mapNums(o.vals[i], f))
+            i = i + 1u
+        }
+        return Json.JObj(o.keys, outv)
+    }
+    return j
+}
+
+fn serialize(j: Json) -> string {
+    if j is Json.JNum {
+        return "" + (j as? Json.JNum)!.v
+    }
+    if j is Json.JStr {
+        return "\"" + (j as? Json.JStr)!.s + "\""
+    }
+    if j is Json.JBool {
+        let b = (j as? Json.JBool)!.b
+        return if b => "true" else "false"
+    }
+    if j is Json.JArr {
+        let arr = (j as? Json.JArr)!
+        let out = "["
+        let i: uint = 0u
+        while i < arr.items.length {
+            if i > 0u { out = out + "," }
+            out = out + serialize(arr.items[i])
+            i = i + 1u
+        }
+        return out + "]"
+    }
+    let o = (j as? Json.JObj)!
+    let out = "{"
+    let i: uint = 0u
+    while i < o.keys.length {
+        if i > 0u { out = out + "," }
+        out = out + "\"" + o.keys[i] + "\":" + serialize(o.vals[i])
+        i = i + 1u
+    }
+    return out + "}"
+}
+
+fn t_json(mut rn: TestUnit) {
+    // {"a":1,"b":[2,3],"c":true,"d":"hi"}
+    let inner: Json = Json.JArr([Json.JNum(2), Json.JNum(3)])
+    let obj: Json = Json.JObj(
+        ["a", "b", "c", "d"],
+        [Json.JNum(1), inner, Json.JBool(true), Json.JStr("hi")]
+    )
+
+    // sum of numbers = 1 + 2 + 3 = 6
+    rn.assertEq(sumNums(obj), 6)
+
+    // serialize (pinned canonical form)
+    rn.assertEq(serialize(obj), "{\"a\":1,\"b\":[2,3],\"c\":true,\"d\":\"hi\"}")
+
+    // transform: double every number
+    let doubled = mapNums(obj, fn(x: int) -> int { return x * 2 })
+    rn.assertEq(sumNums(doubled), 12)
+    rn.assertEq(serialize(doubled), "{\"a\":2,\"b\":[4,6],\"c\":true,\"d\":\"hi\"}")
+
+    // roundtrip identity: mapNums with identity equals original serialize
+    let id = mapNums(obj, fn(x: int) -> int { return x })
+    rn.assertEq(serialize(id), serialize(obj))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-json-pipeline", "variant json+closure transform+serialize roundtrip", t_json)
+    let set = new UnitSet("layer2/mix_json_pipeline", "json pipeline kitchen sink", [t1])
+    return set.run()
+}

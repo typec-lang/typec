@@ -1,0 +1,129 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+// structural invariants over quaternion rotation (isometry, identity, axis
+// fixed-point + unit normalization, composition, inverse, full-turn,
+// cross-product equivariance, f32 cross-check, incremental full-circle
+// composition) — no magic constants.
+from quat import Vec3, Quat, normalize, fromAxisAngle, rotate, toVec3f, dot32
+from std.math import PI, TAU
+
+fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { d = 0.0 - d }
+    let s = if b < 0.0 => 0.0 - b else b
+    if s < 1.0 { s = 1.0 }
+    return d < s * 0.0000001
+}
+fn approxVec(a: Vec3, b: Vec3) -> bool = approx(a.x, b.x) && approx(a.y, b.y) && approx(a.z, b.z)
+fn approx32(a: f32, b: f32) -> bool {
+    let d = a - b
+    if d < 0.0f { d = 0.0f - d }
+    return d < 0.001f
+}
+
+fn main() -> int {
+    let axes: Vec3[] = [
+        {x: 1.0, y: 0.0, z: 0.0}, {x: 0.0, y: 1.0, z: 0.0},
+        {x: 1.0, y: 1.0, z: 1.0}, {x: 2.0, y: -1.0, z: 0.5}
+    ]
+    let vecs: Vec3[] = [
+        {x: 3.0, y: 4.0, z: 0.0}, {x: 1.0, y: 2.0, z: 2.0},
+        {x: -5.0, y: 1.5, z: 3.5}, {x: 0.5, y: -0.5, z: 10.0}
+    ]
+    let angles: f64[] = [0.3, 1.0, 2.0, -1.5, PI]
+    let vn: uint = vecs.length
+
+    // 1: isometry — rotation preserves the dot product of every vector pair
+    // (i==j collapses this to squared-length preservation).
+    foreach axis in axes {
+        foreach angle in angles {
+            let q = fromAxisAngle(axis, angle)
+            foreach i: uint in 0u, vn {
+                foreach j: uint in 0u, vn {
+                    if !approx(rotate(q, vecs[i]).dot(rotate(q, vecs[j])), vecs[i].dot(vecs[j])) { return 1 }
+                }
+            }
+        }
+    }
+
+    // 2: zero-angle rotation is the identity; the axis is its own fixed
+    // point; normalize() truly returns a unit vector.
+    foreach axis in axes {
+        if !approx(normalize(axis).length2(), 1.0) { return 2 }
+        if !approxVec(rotate(fromAxisAngle(axis, 0.0), vecs[0u]), vecs[0u]) { return 2 }
+        foreach angle in angles {
+            if !approxVec(rotate(fromAxisAngle(axis, angle), axis), axis) { return 2 }
+        }
+    }
+
+    // 3: composition — rotate(q1*q2, v) == rotate(q1, rotate(q2, v)) for
+    // independently chosen axes (quaternion product composes as function
+    // composition, applying q2 first then q1).
+    foreach axis1 in axes {
+        foreach axis2 in axes {
+            let q1 = fromAxisAngle(axis1, angles[0u])
+            let q2 = fromAxisAngle(axis2, angles[1u])
+            foreach v in vecs {
+                if !approxVec(rotate(q1 * q2, v), rotate(q1, rotate(q2, v))) { return 3 }
+            }
+        }
+    }
+
+    // 4: the conjugate of a unit quaternion is its rotational inverse.
+    foreach axis in axes {
+        foreach angle in angles {
+            let q = fromAxisAngle(axis, angle)
+            foreach v in vecs {
+                if !approxVec(rotate(q.conj(), rotate(q, v)), v) { return 4 }
+            }
+        }
+    }
+
+    // 5: a full turn (angle == TAU) is the identity map for every axis.
+    foreach axis in axes {
+        foreach v in vecs {
+            if !approxVec(rotate(fromAxisAngle(axis, TAU), v), v) { return 5 }
+        }
+    }
+
+    // 6: cross-product equivariance — rotate(q, a x b) == rotate(q,a) x rotate(q,b),
+    // since quaternion rotations are always orientation-preserving.
+    foreach axis in axes {
+        let q = fromAxisAngle(axis, angles[2u])
+        foreach i: uint in 0u, vn {
+            foreach j: uint in 0u, vn {
+                let lhs = rotate(q, vecs[i].cross(vecs[j]))
+                let rhs = rotate(q, vecs[i]).cross(rotate(q, vecs[j]))
+                if !approxVec(lhs, rhs) { return 6 }
+            }
+        }
+    }
+
+    // 7: f32 lane — dot preservation still holds after downcasting to f32.
+    let q7 = fromAxisAngle(axes[0u], angles[0u])
+    foreach i: uint in 0u, vn {
+        let j: uint = (i + 1u) % vn
+        let lhs = dot32(toVec3f(rotate(q7, vecs[i])), toVec3f(rotate(q7, vecs[j])))
+        let rhs = dot32(toVec3f(vecs[i]), toVec3f(vecs[j]))
+        if !approx32(lhs, rhs) { return 7 }
+    }
+
+    // 8: incremental composition — chaining nSteps rotations of TAU/nSteps
+    // around one axis must return to the start (uint foreach range, with an
+    // explicit uint -> int -> f64 conversion chain for the step angle).
+    let const nSteps: uint = 12u
+    let const nStepsI: int = nSteps as int
+    let const stepAngle: f64 = TAU / (nStepsI as f64)
+    foreach axis in axes {
+        let qStep = fromAxisAngle(axis, stepAngle)
+        foreach v in vecs {
+            let acc: Vec3 = v
+            foreach k: uint in 0u, nSteps {
+                acc = rotate(qStep, acc)
+            }
+            if !approxVec(acc, v) { return 8 }
+        }
+    }
+
+    return 42
+}

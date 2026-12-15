@@ -1,0 +1,156 @@
+// mylib.tc — a "maybe" parse pipeline: raw string tokens are threaded through
+// a linked chain of parse attempts (int? per node), then folded/queried by
+// a handful of downstream stages that must react to missing/invalid data.
+
+type ParseNode = class {
+    let raw: string
+    let value: int?
+    let next: ParseNode?
+
+    mut fn init(raw: string, value: int?, *next: ParseNode?) {
+        this.raw = raw
+        this.value = value
+        this.next = next
+    }
+}
+
+// Stage 1: parse one raw token into int?; null on anything malformed
+// (empty string, the "?" missing-field sentinel, or non-numeric text).
+fn tryParseInt(raw: string) -> int? {
+    if raw.isEmpty() { return null }
+    if raw == "?" { return null }
+    if !raw.isNumeric() { return null }
+    return raw.toInt()
+}
+
+// Stage 2: build the pipeline chain from raw tokens, one node per token.
+fn buildChain(raws: string[]) -> ParseNode? {
+    return buildChainFrom(raws, 0u)
+}
+
+fn buildChainFrom(raws: string[], idx: uint) -> ParseNode? {
+    if idx >= raws.length { return null }
+    let v = tryParseInt(raws[idx])
+    let rest = buildChainFrom(raws, idx + 1u)
+    return new ParseNode(raws[idx], v, rest)
+}
+
+// Walk n hops down the chain (0 = self). Lets main probe interior nodes
+// without reaching into the class's fields directly.
+fn nthNode(*node: ParseNode?, n: uint) -> ParseNode? {
+    if n == 0u { return node }
+    if node is null { return null }
+    return nthNode(node.next, n - 1u)
+}
+
+// Both branches do real work: valid nodes recurse-and-add-one, invalid
+// nodes recurse-and-pass-through.
+fn countValid(node: ParseNode?) -> uint {
+    if node is null { return 0u }
+    let rest = countValid(node.next)
+    if node.value is null {
+        return rest
+    } else {
+        return rest + 1u
+    }
+}
+
+fn countInvalid(node: ParseNode?) -> uint {
+    if node is null { return 0u }
+    let rest = countInvalid(node.next)
+    if node.value is null {
+        return rest + 1u
+    } else {
+        return rest
+    }
+}
+
+// `??` supplies a fallback for every failed node before folding the sum.
+fn sumWithDefault(node: ParseNode?, fallback: int) -> int {
+    if node is null { return 0 }
+    return (node.value ?? fallback) + sumWithDefault(node.next, fallback)
+}
+
+// `?.` chain: peek two hops ahead without any explicit null check. Returns
+// null the moment any hop along the way is missing.
+fn thirdValue(node: ParseNode?) -> int? {
+    return node?.next?.next?.value
+}
+
+// Same walk, hand-written with explicit null checks on BOTH branches at
+// every hop — cross-checked against the `?.` version above.
+fn manualThirdValue(node: ParseNode?) -> int? {
+    if node is null { return null } else {
+        let n1 = node.next
+        if n1 is null { return null } else {
+            let n2 = n1.next
+            if n2 is null { return null } else { return n2.value }
+        }
+    }
+}
+
+// A tiny "maybe" arithmetic stage: fold values into an accumulator by
+// division. A zero divisor nulls out the whole rest of the pipeline; a
+// missing (null) field passes the accumulator through unchanged.
+fn pipelineDivFold(node: ParseNode?, acc: int) -> int? {
+    if node is null { return acc }
+    let v = node.value
+    if v is null {
+        return pipelineDivFold(node.next, acc)
+    } else {
+        let d = v!
+        if d == 0 { return null }
+        return pipelineDivFold(node.next, acc / d)
+    }
+}
+
+// f64? / bool? stage: fraction of nodes that parsed successfully, and
+// whether that fraction clears a caller-supplied threshold. Both resolve
+// to null when the chain is empty (nothing to measure).
+fn confidence(node: ParseNode?) -> f64? {
+    let valid = countValid(node)
+    let invalid = countInvalid(node)
+    let total = valid + invalid
+    if total == 0u { return null }
+    return (valid as f64) / (total as f64)
+}
+
+fn passedThreshold(node: ParseNode?, threshold: f64) -> bool? {
+    let c = confidence(node)
+    if c is null {
+        return null
+    } else {
+        return c! >= threshold
+    }
+}
+
+fn describeNode(node: ParseNode?) -> string {
+    if node is null {
+        return "end"
+    } else {
+        let v = node.value
+        if v is null {
+            return "invalid(" + node.raw + ")"
+        } else {
+            return "ok(" + v! + ")"
+        }
+    }
+}
+
+fn intOptEq(a: int?, b: int?) -> bool {
+    if a is null && b is null { return true }
+    if a is null || b is null { return false }
+    return a! == b!
+}
+
+fn f64OptEq(a: f64?, b: f64?) -> bool {
+    if a is null && b is null { return true }
+    if a is null || b is null { return false }
+    return a! == b!
+}
+
+fn boolOptEq(a: bool?, b: bool?) -> bool {
+    if a is null && b is null { return true }
+    if a is null || b is null { return false }
+    return a! == b!
+}

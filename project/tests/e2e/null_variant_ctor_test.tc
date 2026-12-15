@@ -1,0 +1,84 @@
+// Regression guard: a CONSTRUCTOR test on a null variant answers false — it must never load the tag.
+//
+// A variant object keeps its constructor index in field 0, and every ctor test lowered to an
+// unguarded `STRUCT_GET v, 0`. On a `V?` scrutinee holding null that reads field 0 off a null
+// pointer, and typev traps:
+//
+//     let v: P? = null
+//     if v is P.A { … }        // typev: illegal access: null dereference
+//
+// It fired for EVERY constructor (not just index 0), through all six lowerings of the test —
+// `is`, `as?`, `as!`, match-expression arms, match-statement arms and nested ctor patterns — and
+// whether the null arrived as a literal, a call result, a struct field, an array element or a
+// parameter. Only the short-circuited form (`v != null && v is P.A`) escaped, because the test
+// never ran. Fixed by routing all six through emit_ctor_tag_eq, which null-guards the load.
+//
+// A null variant simply HAS no constructor, so the answer is false. The guard is PER ARM rather
+// than one pre-check at the top of the dispatch, which is what keeps arm ORDER intact: a `null`
+// arm sitting AFTER a ctor arm must still win (see nullArmLast below) — a pre-check would have
+// diverted null straight to the wildcard.
+//
+// The reference has the identical bug (a SHARED gap, which is exactly
+// why no differential corpus could have caught it). It is purely codegen: if it is not in a
+// match arm it would fall into the _ branch.
+//@exit 42
+type P = variant { A(x: int), B(y: int) }
+type Q = variant { Inner(p: P?), Other(z: int) }
+type W = struct { v: P? }
+
+fn getNull() -> P? { return null }          // opaque: defeats any constant folding
+
+fn isCtor0() -> int { let v = getNull()  return if v is P.A => 1 else 0 }   // ctor index 0
+fn isCtor1() -> int { let v = getNull()  return if v is P.B => 1 else 0 }   // ctor index 1
+fn negated() -> int { let v = getNull()  return if !(v is P.A) => 0 else 1 }
+
+fn matchExpr() -> int { let v = getNull()  return match v { P.A(x) => 1, P.B(y) => 1, _ => 0 } }
+
+// the `null` arm sits AFTER a ctor arm: the ctor arm must answer false and let it through
+fn nullArmLast() -> int { let v = getNull()  return match v { P.A(x) => 1, null => 0, _ => 1 } }
+
+fn matchStmt() -> int {
+    let v = getNull()
+    let r = 1
+    match v { P.A(x) { r = 1 } _ { r = 0 } }
+    return r
+}
+
+fn viaAsQ() -> int { let v = getNull()  let w = v as? P.A  return if w == null => 0 else 1 }
+
+fn viaField() -> int { let w: W = {v: getNull()}  return if w.v is P.A => 1 else 0 }
+fn viaElem()  -> int { let a: P?[] = [getNull()]  return if a[0] is P.A => 1 else 0 }
+fn viaParam(v: P?) -> int { return if v is P.A => 1 else 0 }
+
+// nested ctor pattern: the INNER payload is the null one, tested by its own tag load
+fn nested() -> int { let q: Q = Q.Inner(getNull())  return match q { Q.Inner(P.A(x)) => 1, _ => 0 } }
+
+// the present cases must keep working — the guard only changes the null path
+fn present() -> int {
+    let v: P = P.A(7)
+    if !(v is P.A) { return 1 }
+    if v is P.B { return 1 }
+    if (v as? P.A)!.x != 7 { return 1 }
+    let m = match v { P.A(x) => x, _ => 0 }
+    if m != 7 { return 1 }
+    let w: P? = P.B(3)                       // nullable but PRESENT: guard taken, tag still read
+    if !(w is P.B) { return 1 }
+    if w is P.A { return 1 }
+    return match w { P.B(y) => if y == 3 => 0 else 1, _ => 1 }
+}
+
+fn main() -> int {
+    if isCtor0() != 0 { return 1 }
+    if isCtor1() != 0 { return 2 }
+    if negated() != 0 { return 3 }
+    if matchExpr() != 0 { return 4 }
+    if nullArmLast() != 0 { return 5 }
+    if matchStmt() != 0 { return 6 }
+    if viaAsQ() != 0 { return 7 }
+    if viaField() != 0 { return 8 }
+    if viaElem() != 0 { return 9 }
+    if viaParam(getNull()) != 0 { return 10 }
+    if nested() != 0 { return 11 }
+    if present() != 0 { return 12 }
+    return 42
+}

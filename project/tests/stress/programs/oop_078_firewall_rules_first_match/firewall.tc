@@ -1,0 +1,125 @@
+// firewall.tc — a tiny first-match packet-filter engine.
+//
+// Four rule kinds implement the structural `Rule` interface. A
+// `FirewallEngine` holds an ordered list of rules and, for each packet,
+// returns the action of the FIRST rule that matches (classic firewall
+// semantics — later, more specific rules can be shadowed by an earlier,
+// broader one). All four rule classes share one impl bundle (`Describable`)
+// for a uniform debug label, and `FirewallEngine` tracks two class-wide
+// tallies (rules created, evaluations performed).
+
+type Rule = interface {
+    mut fn matches(proto: string, port: uint) -> bool
+    mut fn action() -> string
+    mut fn describe() -> string
+}
+
+// Reused verbatim by every rule class below — param names match the host
+// fields they bind to (name -> name), avoiding the renamed-field impl bug.
+type Describable = impl (name: string) {
+    fn describe() -> string = "Rule[" + this.name + "]"
+}
+
+// Matches a single TCP port exactly.
+type PortRule = class Rule {
+    let name: string
+    let port: uint
+    let act: string
+    impl Describable(name)
+
+    mut fn init(name: string, port: uint, act: string) {
+        this.name = name
+        this.port = port
+        this.act = act
+    }
+
+    mut fn matches(proto: string, port: uint) -> bool = proto == "tcp" && port == this.port
+    fn action() -> string = this.act
+}
+
+// Matches any packet of a given protocol, regardless of port.
+type ProtocolRule = class Rule {
+    let name: string
+    let proto: string
+    let act: string
+    impl Describable(name)
+
+    mut fn init(name: string, proto: string, act: string) {
+        this.name = name
+        this.proto = proto
+        this.act = act
+    }
+
+    mut fn matches(proto: string, port: uint) -> bool = proto == this.proto
+    fn action() -> string = this.act
+}
+
+// Matches a TCP port range [lo, hi] inclusive.
+type RangeRule = class Rule {
+    let name: string
+    let loPort: uint
+    let hiPort: uint
+    let act: string
+    impl Describable(name)
+
+    mut fn init(name: string, loPort: uint, hiPort: uint, act: string) {
+        this.name = name
+        this.loPort = loPort
+        this.hiPort = hiPort
+        this.act = act
+    }
+
+    mut fn matches(proto: string, port: uint) -> bool = proto == "tcp" && port >= this.loPort && port <= this.hiPort
+    fn action() -> string = this.act
+}
+
+// Matches everything — the mandatory tail rule of any sane rule set.
+type CatchAllRule = class Rule {
+    let name: string
+    let act: string
+    impl Describable(name)
+
+    mut fn init(name: string, act: string) {
+        this.name = name
+        this.act = act
+    }
+
+    fn matches(proto: string, port: uint) -> bool = true
+    fn action() -> string = this.act
+}
+
+// The running numbers kept for FirewallEngine as a whole: main creates one and hands it to every FirewallEngine.
+type FirewallEngineStats = class {
+    let totalRulesCreated: uint = 0u
+    let totalEvaluations: uint = 0u
+}
+
+type FirewallEngine = class {
+    let rules: Rule[]
+    let firewallEngineStats: FirewallEngineStats
+
+    mut fn init(mut *firewallEngineStats: FirewallEngineStats) {
+        this.firewallEngineStats = firewallEngineStats
+        this.rules = []
+    }
+
+    mut fn addRule(*r: Rule) -> void {
+        this.rules.push(r)
+        this.firewallEngineStats.totalRulesCreated = this.firewallEngineStats.totalRulesCreated + 1u
+    }
+
+    fn ruleCount() -> uint = this.rules.length
+
+    // Interface dispatch: `rule` is Rule-typed, resolved through the array.
+    // First matching rule wins; unmatched packets are denied by default
+    // (should never trigger if a CatchAllRule is present).
+    mut fn evaluate(proto: string, port: uint) -> string {
+        this.firewallEngineStats.totalEvaluations = this.firewallEngineStats.totalEvaluations + 1u
+        foreach rule in this.rules {
+            if rule.matches(proto, port) {
+                return rule.action()
+            }
+        }
+        return "DENY"
+    }
+}

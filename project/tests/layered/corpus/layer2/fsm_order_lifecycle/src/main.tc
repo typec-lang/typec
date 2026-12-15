@@ -1,0 +1,115 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Order-lifecycle FSM with strict legal transitions.
+// States: Created -> Paid -> Shipped -> Delivered (linear), plus Cancelled which
+// is reachable only from Created or Paid (not after Shipped). A transition that is
+// not legal from the current state is REJECTED (counted, state unchanged). The
+// transition guard returns a Result-style variant Ok()/Err() so we can assert the
+// rejected case.
+// Mix: enum (states), variant events + a Result variant, class (Order), match-via-is.
+
+type OState = enum {
+    Created,
+    Paid,
+    Shipped,
+    Delivered,
+    Cancelled
+}
+
+type OEvent = variant {
+    Pay(),
+    Ship(),
+    Deliver(),
+    Cancel()
+}
+
+type TResult = variant {
+    Ok(),
+    Err(reason: string)
+}
+
+type Order = class {
+    let state: OState
+    let rejects: uint
+
+    mut fn init() -> void {
+        this.state = OState.Created
+        this.rejects = 0u
+    }
+
+    mut fn apply(ev: OEvent) -> TResult {
+        if ev is OEvent.Pay {
+            if this.state == OState.Created {
+                this.state = OState.Paid
+                return TResult.Ok()
+            }
+        } else if ev is OEvent.Ship {
+            if this.state == OState.Paid {
+                this.state = OState.Shipped
+                return TResult.Ok()
+            }
+        } else if ev is OEvent.Deliver {
+            if this.state == OState.Shipped {
+                this.state = OState.Delivered
+                return TResult.Ok()
+            }
+        } else {
+            // Cancel: legal only from Created or Paid
+            if this.state == OState.Created {
+                this.state = OState.Cancelled
+                return TResult.Ok()
+            }
+            if this.state == OState.Paid {
+                this.state = OState.Cancelled
+                return TResult.Ok()
+            }
+        }
+        this.rejects = this.rejects + 1u
+        return TResult.Err("illegal transition")
+    }
+}
+
+fn isErr(r: TResult) -> bool {
+    return r is TResult.Err
+}
+
+fn t_order_happy(mut rn: TestUnit) {
+    let o = new Order()
+    let r1 = o.apply(OEvent.Pay())
+    let r2 = o.apply(OEvent.Ship())
+    let r3 = o.apply(OEvent.Deliver())
+    rn.assertEq(isErr(r1), false)
+    rn.assertEq(isErr(r2), false)
+    rn.assertEq(isErr(r3), false)
+    rn.assertEq(o.state == OState.Delivered, true)
+    rn.assertEq(o.rejects, 0u)
+
+    // After delivery, any further event is rejected.
+    let r4 = o.apply(OEvent.Cancel())
+    rn.assertEq(isErr(r4), true)
+    rn.assertEq(o.state == OState.Delivered, true)
+    rn.assertEq(o.rejects, 1u)
+}
+
+fn t_order_illegal_skip(mut rn: TestUnit) {
+    let o = new Order()
+    // Cannot Ship before Pay -> Err, state unchanged.
+    let bad = o.apply(OEvent.Ship())
+    rn.assertEq(isErr(bad), true)
+    rn.assertEq(o.state == OState.Created, true)
+    // Cancel from Created is legal.
+    let ok = o.apply(OEvent.Cancel())
+    rn.assertEq(isErr(ok), false)
+    rn.assertEq(o.state == OState.Cancelled, true)
+    // Cannot pay a cancelled order.
+    let bad2 = o.apply(OEvent.Pay())
+    rn.assertEq(isErr(bad2), true)
+    rn.assertEq(o.rejects, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-order-happy", "linear order lifecycle to Delivered", t_order_happy)
+    let t2 = new TestUnit("fsm-order-illegal", "illegal transitions rejected", t_order_illegal_skip)
+    let set = new UnitSet("layer2/fsm_order_lifecycle", "order lifecycle FSM", [t1, t2])
+    return set.run()
+}

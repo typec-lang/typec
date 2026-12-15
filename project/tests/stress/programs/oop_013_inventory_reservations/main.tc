@@ -1,0 +1,117 @@
+//@exit 42
+// Features: classes (StandardItem, BulkPalletItem, SerializedItem,
+// Warehouse), an interface (Reservable) dispatched through both a plain
+// interface-typed local (`handle`) and a `Reservable[]` field inside
+// Warehouse, per-class stats objects (each item class's `created` counter
+// plus Warehouse's class-level reservation ledger), and two impl bundles
+// (StockOps, ValueOps) shared across all three item classes.
+from mylib import StandardItem, BulkPalletItem, SerializedItem, Warehouse, Reservable, StandardItemStats, BulkPalletItemStats, SerializedItemStats, WarehouseStats
+
+fn main() -> int {
+    let standardItemStats = new StandardItemStats()
+    let bulkPalletItemStats = new BulkPalletItemStats()
+    let serializedItemStats = new SerializedItemStats()
+    let warehouseStats = new WarehouseStats()
+    let wid1 = new StandardItem(standardItemStats, "WID-1", 50u, 10)
+    let wid2 = new StandardItem(standardItemStats, "WID-2", 20u, 25)
+    let pal1 = new BulkPalletItem(bulkPalletItemStats, "PAL-1", 100u, 5, 10u)
+    let ser1 = new SerializedItem(serializedItemStats, "SER-1", 3u, 200)
+
+    // -- stats objects: independent per-class creation counters --
+    if StandardItem.getCreated(standardItemStats) != 2u { return 1 }
+    if BulkPalletItem.getCreated(bulkPalletItemStats) != 1u { return 2 }
+    if SerializedItem.getCreated(serializedItemStats) != 1u { return 3 }
+
+    // -- interface dispatch through a single Reservable-typed local,
+    //    before any reservation has been made --
+    let handle: Reservable = wid1
+    if handle.sku() != "WID-1" { return 4 }
+    if handle.onHandQty() != 50u { return 5 }
+    if handle.availableQty() != 50u { return 6 }
+    if handle.reservedValue() != 0 { return 7 }
+
+    let warehouse = new Warehouse(warehouseStats)
+    warehouse.addItem(wid1)
+    warehouse.addItem(wid2)
+    warehouse.addItem(pal1)
+    warehouse.addItem(ser1)
+
+    // -- plain stock: any qty up to availability --
+    if !warehouse.reserveBySku("WID-1", 20u) { return 8 }
+    if wid1.availableQty() != 30u { return 9 }
+
+    // over-request: only 30 left, asking for 40 must be refused and leave
+    // availability untouched
+    if warehouse.reserveBySku("WID-1", 40u) { return 10 }
+    if wid1.availableQty() != 30u { return 11 }
+
+    if !warehouse.reserveBySku("WID-2", 20u) { return 12 }
+    if wid2.availableQty() != 0u { return 13 }
+
+    // -- pallet stock: qty must be a multiple of the pallet size --
+    if warehouse.reserveBySku("PAL-1", 15u) { return 14 }
+    if pal1.availableQty() != 100u { return 15 }
+
+    if !warehouse.reserveBySku("PAL-1", 30u) { return 16 }
+    if pal1.availableQty() != 70u { return 17 }
+
+    // -- serialized stock: exactly one unit per reservation call --
+    if warehouse.reserveBySku("SER-1", 2u) { return 18 }
+    if !warehouse.reserveBySku("SER-1", 1u) { return 19 }
+    if ser1.availableQty() != 2u { return 20 }
+
+    // unknown sku: rejected cleanly, ledger still moves the rejection
+    // counter (but nothing else)
+    if warehouse.reserveBySku("XXX-NOPE", 1u) { return 21 }
+
+    // -- ledger: tallies across every reservation attempt above.
+    //    Successes: WID-1(20), WID-2(20), PAL-1(30), SER-1(1) = 4.
+    //    Rejections: WID-1(40 over-request), PAL-1(15 non-multiple),
+    //    SER-1(2 non-singular), XXX-NOPE(unknown sku) = 4. --
+    if Warehouse.getTotalReservationsMade(warehouseStats) != 4u { return 22 }
+    if Warehouse.getTotalReservationsRejected(warehouseStats) != 4u { return 23 }
+    if Warehouse.getTotalUnitsReserved(warehouseStats) != 71u { return 24 }
+
+    // -- release frees capacity; a fresh reservation can then reclaim it --
+    if !warehouse.releaseBySku("WID-1", 5u) { return 25 }
+    if wid1.availableQty() != 35u { return 26 }
+
+    if !warehouse.reserveBySku("WID-1", 35u) { return 27 }
+    if wid1.availableQty() != 0u { return 28 }
+
+    // fully reserved now — one more unit must be refused
+    if warehouse.reserveBySku("WID-1", 1u) { return 29 }
+
+    if Warehouse.getTotalReservationsMade(warehouseStats) != 5u { return 30 }
+    if Warehouse.getTotalReservationsRejected(warehouseStats) != 5u { return 31 }
+    if Warehouse.getTotalUnitsReserved(warehouseStats) != 106u { return 32 }
+
+    // releasing more than is currently held clamps to what's held, never
+    // underflows
+    if !warehouse.releaseBySku("SER-1", 5u) { return 33 }
+    if ser1.availableQty() != 3u { return 34 }
+
+    // releasing an unknown sku fails cleanly
+    if warehouse.releaseBySku("NOPE", 1u) { return 35 }
+
+    // -- direct bundle call outside the Reservable contract: StockOps'
+    //    restock() grows onHand directly on the concrete class --
+    wid2.restock(10u)
+    if wid2.availableQty() != 10u { return 36 }
+
+    // -- aggregate checks: dispatch purely through the interface array.
+    //    Available: WID-1=0, WID-2=10 (post-restock), PAL-1=70, SER-1=3.
+    if warehouse.totalAvailable() != 83u { return 37 }
+
+    // Reserved value: WID-1=50*10=500, WID-2=20*25=500, PAL-1=30*5=150,
+    // SER-1=0*200=0 (fully released above).
+    if warehouse.totalReservedValue() != 1150 { return 38 }
+
+    // -- ValueOps mixin composed into a class-only helper method --
+    if wid1.describe() != "WID-1 rv=500" { return 39 }
+
+    // -- unknown sku lookups return null, never a stale handle --
+    if !(warehouse.findBySku("NOPE-SKU") is null) { return 40 }
+
+    return 42
+}

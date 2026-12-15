@@ -1,0 +1,83 @@
+//@check-error
+// neg_032_double_nullable_type -- deliberately invalid Type-C.
+//
+// VIOLATION (double_nullable_type): `T??` -- a nullable applied to a type
+// that is already nullable -- is illegal: TCE30015 NULLABLE_PRIMITIVE_TYPE,
+// "doubly-nullable type (nullable of a nullable)". Writing the two `?`s
+// back-to-back (`f64??`) can't even reach this check -- the lexer folds
+// `??` into a single COALESCE token, so `type X = f64??` is a parse error,
+// not a semantic one. The real-world way this mistake happens -- and the
+// way it's reproduced below -- is through a type-alias chain: `f64?` is
+// aliased to `PriceOverride`, and a second alias re-applies `?` to
+// `PriceOverride` without noticing it is already nullable. This is exactly
+// the "no double-nullable" / BNT case, and
+// must be rejected.
+//
+// Features exercised (up to the point of the violation): sibling import of
+// a nominal class + several free functions, a legitimate single-level
+// nullable BNT field (`clearancePrice: f64?`) narrowed via a local binding
+// and `!= null` inside the library, `??` coalescing, `foreach`
+// accumulation, mixed `uint`/`int`/`f64` arithmetic with an explicit
+// `as f64` widen, a nullable-class return (`Product?`) narrowed with
+// `== null` / `!` before use, string concatenation with `+`, and a
+// self-checking pipeline with distinct failure codes.
+
+from std.io import println
+from mylib import Product, Catalog, totalStockValue, totalUnits, deepestClearanceName
+
+fn main() -> int {
+    let catalog = new Catalog()
+
+    catalog.add(new Product(1u, "Widget", 9.99, null, 50))
+    catalog.add(new Product(2u, "Gadget", 19.99, 14.99, 20))
+    catalog.add(new Product(3u, "Gizmo", 49.99, 29.99, 5))
+    catalog.add(new Product(4u, "Doohickey", 4.99, null, 200))
+
+    if catalog.size() != 4u {
+        return 1
+    }
+
+    let units = totalUnits(catalog)
+    if units != 275 {
+        return 2
+    }
+
+    // 50*9.99 + 20*14.99 + 5*29.99 + 200*4.99, clearance prices win where set.
+    let value = totalStockValue(catalog)
+    let expected = 9.99 * 50.0 + 14.99 * 20.0 + 29.99 * 5.0 + 4.99 * 200.0
+    if value != expected {
+        return 3
+    }
+
+    let bestName = deepestClearanceName(catalog)
+    if bestName == null {
+        return 4
+    }
+    if bestName != "Gizmo" {
+        return 5
+    }
+
+    let found = catalog.findById(3u)
+    if found == null {
+        return 6
+    }
+    let gizmo = found!
+    if gizmo.name != "Gizmo" {
+        return 7
+    }
+
+    let missing = catalog.findById(99u)
+    if missing != null {
+        return 8
+    }
+
+    println("catalog ok: " + catalog.size() + " products, " + units + " units")
+
+    return 42
+}
+
+// Deliberate rule violation -- see header comment above. `PriceOverride`
+// is already `f64?`; re-applying `?` to it makes `StackedOverride`
+// doubly-nullable, which TCE30015 forbids.
+type PriceOverride = f64?
+type StackedOverride = PriceOverride?

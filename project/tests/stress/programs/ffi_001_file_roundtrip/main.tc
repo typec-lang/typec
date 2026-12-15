@@ -1,0 +1,199 @@
+//@exit 42
+// ffi_001_file_roundtrip — persist a deterministic transaction ledger to a
+// single file via std.fs, verify the write/read round trip through both
+// the struct-decoded content AND a balance-replay invariant, append one
+// more transaction and re-verify growth, then drop to the raw std.fs.File
+// class (open/size/seek/read) to confirm byte-level positioning matches
+// the same text independently. Also sanity-checks std.os (cwd/env) and a
+// fixed-instant std.time ISO-8601 round trip. Cleans up unconditionally.
+//
+// Features: std.fs.fs (mkdir/exists/isDir/isFile/stat/remove), std.fs
+// (writeText/readText/appendText/open/File.size/File.seek/File.read/
+// File.readText/File.close), std.os (os.cwd), std.env (env.getOr),
+// std.time (Instant/formatISO8601/parseISO8601), Result/Status pattern
+// matching, nullable struct, sibling library import.
+
+from ledger import Transaction, generateLedger, txAt, replay, applyTx,
+    ledgerEqual, txEqual, encodeLedger, encodeTx, saveLedger, loadLedger,
+    appendTxToFile
+from std.fs.fs import fs, open, File, RDONLY, SEEK_SET
+from std.os import os, env
+from std.time import Instant, NANOS_PER_SEC, formatISO8601, parseISO8601
+from std.common import Result, Status
+
+fn main() -> int {
+    let dir = "./ffi001_ledger"
+    let path = dir + "/ledger.txt"
+    let failCode = 0
+
+    // 1. Clean slate: neither the directory nor the file may pre-exist.
+    if fs.exists(dir) || fs.exists(path) {
+        failCode = 1
+    }
+
+    // 2. Create the working directory.
+    if failCode == 0 {
+        match fs.mkdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+        if failCode == 0 && (!fs.exists(dir) || !fs.isDir(dir)) {
+            failCode = 2
+        }
+    }
+
+    let ledger = generateLedger(10u)
+    let expectedBalance = replay(ledger)
+
+    // 3. Write the ledger and confirm it landed correctly on disk.
+    if failCode == 0 {
+        match saveLedger(path, ledger) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 3 }
+        }
+        if failCode == 0 {
+            let sizeOk = match fs.stat(path) {
+                Result.Ok(info) => info.size == encodeLedger(ledger).bytesLength(),
+                Result.Err(_) => false
+            }
+            if !fs.exists(path) || !fs.isFile(path) || !sizeOk {
+                failCode = 3
+            }
+        }
+    }
+
+    // 4. Round trip: decoded content and replayed balance must both match
+    //    what was generated in memory, never touching disk again to verify.
+    let reloaded: Transaction[] = []
+    if failCode == 0 {
+        match loadLedger(path) {
+            Result.Ok(txs) { reloaded = txs }
+            Result.Err(_) { failCode = 4 }
+        }
+        if failCode == 0 && (!ledgerEqual(ledger, reloaded) || replay(reloaded) != expectedBalance) {
+            failCode = 4
+        }
+    }
+
+    // 5. Append one more transaction and confirm growth + balance update.
+    let extra = txAt(10u)
+    let expectedBalance2 = applyTx(expectedBalance, extra)
+    if failCode == 0 {
+        match appendTxToFile(path, extra) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 5 }
+        }
+        if failCode == 0 {
+            let reloaded2 = match loadLedger(path) {
+                Result.Ok(txs) => txs,
+                Result.Err(_) => []
+            }
+            let grew = reloaded2.length == ledger.length + 1u
+            let tailOk = grew && txEqual(reloaded2[reloaded2.length - 1u], extra)
+            if !grew || !tailOk || replay(reloaded2) != expectedBalance2 {
+                failCode = 5
+            }
+        }
+    }
+
+    let fullExpectedText = encodeLedger(ledger) + "\n" + encodeTx(extra)
+
+    // 6. Raw File class: open() + size() + readText() must agree byte-for-byte
+    //    with the in-memory expectation built purely from the generator.
+    let file: File? = null
+    if failCode == 0 {
+        match open(path, RDONLY) {
+            Result.Ok(handle) {
+                let rawSize = match handle.size() {
+                    Result.Ok(n) => n,
+                    Result.Err(_) => 0u
+                }
+                let rawText = match handle.readText() {
+                    Result.Ok(t) => t,
+                    Result.Err(_) => ""
+                }
+                if rawSize != fullExpectedText.bytesLength() || rawText != fullExpectedText {
+                    failCode = 6
+                }
+                file = handle
+            }
+            Result.Err(_) { failCode = 6 }
+        }
+    }
+
+    // 7. seek() + read(): the tail read from a mid-file offset must equal
+    //    the same slice taken from the in-memory expected text.
+    if failCode == 0 {
+        let f = file!
+        let firstLineLen = encodeTx(ledger[0u]).bytesLength() + 1u
+        let totalLen = fullExpectedText.bytesLength()
+        let remaining = totalLen - firstLineLen
+        let seekOk = match f.seek(firstLineLen as int, SEEK_SET) {
+            Result.Ok(_) => true,
+            Result.Err(_) => false
+        }
+        let buf: byte[] = new byte[](remaining, 0)
+        let readN = match f.read(buf, remaining) {
+            Result.Ok(n) => n,
+            Result.Err(_) => 0u
+        }
+        let tail = string(buf)
+        let expectedTail = fullExpectedText.substring(firstLineLen, totalLen)
+        if !seekOk || readN != remaining || tail != expectedTail {
+            failCode = 7
+        }
+        f.close()
+    }
+
+    // 8. std.os sanity: cwd is non-empty and stable across two calls; an
+    //    unset env var falls back correctly.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        let missing = env.getOr("TCCC_STRESS_FFI001_UNSET_PROBE", "fallback-value")
+        if cwd1.length() == 0u || cwd1 != cwd2 || missing != "fallback-value" {
+            failCode = 8
+        }
+    }
+
+    // 9. std.time: a FIXED instant (never wall-clock) round-trips through
+    //    ISO-8601 formatting and parsing exactly.
+    if failCode == 0 {
+        let fixedInstant: Instant = {nanos: 1700000000u * NANOS_PER_SEC}
+        let iso = formatISO8601(fixedInstant)
+        let isoOk = match parseISO8601(iso) {
+            Result.Ok(inst) => inst.nanos == fixedInstant.nanos,
+            Result.Err(_) => false
+        }
+        if !isoOk || iso.length() != 20u {
+            failCode = 9
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above, so no
+    // file or directory this program created is ever left behind. ----
+    let cleanupOk = true
+    if fs.exists(path) {
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(dir) {
+        match fs.remove(dir) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 10
+    }
+    if failCode == 0 && (fs.exists(path) || fs.exists(dir)) {
+        failCode = 11
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

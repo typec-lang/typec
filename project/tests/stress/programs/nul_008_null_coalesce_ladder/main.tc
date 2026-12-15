@@ -1,0 +1,155 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, multi-rung ?? coalesce
+// ladders, ?. optional-chain hops through nested structs (2-3 levels deep),
+// ! denull after explicit null checks, null checks with real logic on BOTH
+// branches. Domain: redundant environmental-monitoring stations, each
+// reporting through a priority ladder of sensors and falling back through a
+// station/zone/global default ladder for thresholds and manual overrides.
+
+from mylib import Zone, Station, DEFAULT_READING, GLOBAL_THRESHOLD,
+    ladderReading, ladderCalibrated, resolveReading, sourceTier, describeReading,
+    resolveThreshold, isManualOverride, foundCount, alarmCount
+
+fn main() -> int {
+    let zoneA: Zone = {thresholdOverride: 30, manualOverride: null}
+    let zoneB: Zone = {thresholdOverride: null, manualOverride: true}
+
+    // Station 1: primary sensor healthy -> wins the ladder outright.
+    let s1: Station = {
+        name: "north",
+        primary: {calibrated: true, reading: 42.5},
+        backup: {calibrated: true, reading: 30.0},
+        tertiary: null,
+        uplink: null,
+        thresholdOverride: null,
+        localZone: null,
+        manualOverride: null
+    }
+
+    // Station 2: primary present but silent (reading null) -> falls to backup.
+    let s2: Station = {
+        name: "east",
+        primary: {calibrated: false, reading: null},
+        backup: {calibrated: true, reading: 55.0},
+        tertiary: {calibrated: true, reading: 10.0},
+        uplink: null,
+        thresholdOverride: 60,
+        localZone: null,
+        manualOverride: false
+    }
+
+    // Station 3: primary/backup missing, tertiary present but silent too ->
+    // falls all the way to the relay uplink, two ?. hops deep.
+    let s3: Station = {
+        name: "south",
+        primary: null,
+        backup: null,
+        tertiary: {calibrated: true, reading: null},
+        uplink: {label: "relay-9", relay: {calibrated: true, reading: 12.5}},
+        thresholdOverride: null,
+        localZone: {thresholdOverride: 20, manualOverride: null},
+        manualOverride: null
+    }
+
+    // Station 4: every rung silent or absent -> lands on the hard default.
+    let s4: Station = {
+        name: "west",
+        primary: null,
+        backup: {calibrated: null, reading: null},
+        tertiary: null,
+        uplink: {label: "relay-1", relay: null},
+        thresholdOverride: null,
+        localZone: null,
+        manualOverride: null
+    }
+
+    let stations: Station[] = [s1, s2, s3, s4]
+
+    // 1) The ?? ladder must pick the right value at each station.
+    if ladderReading(s1) != 42.5 { return 1 }
+    if ladderReading(s2) != 55.0 { return 2 }
+    if ladderReading(s3) != 12.5 { return 3 }
+    if ladderReading(s4) != DEFAULT_READING { return 4 }
+
+    // 2) Algebraic cross-check: the explicit if/else encoding (resolveReading)
+    //    must agree with the ?? ladder for every station.
+    foreach s in stations {
+        let (v, found) = resolveReading(s)
+        if v != ladderReading(s) { return 5 }
+        if found != (sourceTier(s) != "fallback") { return 6 }
+    }
+
+    // 3) Tier tags must match which rung actually answered.
+    if sourceTier(s1) != "primary" { return 7 }
+    if sourceTier(s2) != "backup" { return 8 }
+    if sourceTier(s3) != "uplink" { return 9 }
+    if sourceTier(s4) != "fallback" { return 10 }
+
+    // 4) Partition invariant: every station lands in exactly one tier bucket.
+    let primaryCount = 0
+    let backupCount = 0
+    let tertiaryCount = 0
+    let uplinkCount = 0
+    let fallbackCount = 0
+    foreach s in stations {
+        let tier = sourceTier(s)
+        if tier == "primary" { primaryCount = primaryCount + 1 }
+        else if tier == "backup" { backupCount = backupCount + 1 }
+        else if tier == "tertiary" { tertiaryCount = tertiaryCount + 1 }
+        else if tier == "uplink" { uplinkCount = uplinkCount + 1 }
+        else { fallbackCount = fallbackCount + 1 }
+    }
+    let total = primaryCount + backupCount + tertiaryCount + uplinkCount + fallbackCount
+    if total != stations.length as int { return 11 }
+    if foundCount(stations) != total - fallbackCount { return 12 }
+
+    // 5) ?. optional chaining directly in main: a hit and a miss, three
+    //    hops deep (Station? field -> Uplink? -> Sensor? -> f64?).
+    if (s3.uplink?.relay?.reading ?? -1.0) != 12.5 { return 13 }
+    if (s4.uplink?.relay?.reading ?? -1.0) != -1.0 { return 14 }
+    if (s1.uplink?.relay?.calibrated ?? false) != false { return 15 }
+
+    // 6) bool? ladder. Note ?? only bypasses null, never a valid `false` --
+    //    s2's primary reports calibrated=false explicitly, so backup's
+    //    true is never consulted.
+    if !ladderCalibrated(s1) { return 16 }
+    if ladderCalibrated(s2) != false { return 17 }
+    if ladderCalibrated(s4) != false { return 18 }
+
+    // 7) int? threshold ladder: station override > local zone > default
+    //    zone > global constant.
+    if resolveThreshold(s1, zoneA) != 30 { return 19 }
+    if resolveThreshold(s2, zoneA) != 60 { return 20 }
+    if resolveThreshold(s3, zoneB) != 20 { return 21 }
+    let s5: Station = {name: "none", primary: null, backup: null, tertiary: null,
+        uplink: null, thresholdOverride: null, localZone: null, manualOverride: null}
+    if resolveThreshold(s5, zoneB) != GLOBAL_THRESHOLD { return 22 }
+
+    // 8) bool? manual-override ladder with real logic on both null branches.
+    if isManualOverride(s2, zoneA) != false { return 23 }  // station says false explicitly
+    if isManualOverride(s5, zoneB) != true { return 24 }   // falls to zone default
+    if isManualOverride(s1, zoneB) != true { return 25 }   // falls all the way to zoneB
+
+    // 9) describeReading: null input plus both comparison branches.
+    if describeReading(null, 10.0) != "no-data" { return 26 }
+    if describeReading(90.0, 50.0) != "critical" { return 27 }
+    if describeReading(30.0, 50.0) != "warning" { return 28 }
+    if describeReading(5.0, 50.0) != "nominal" { return 29 }
+
+    // 10) alarmCount cross-checked against a hand-rolled re-derivation using
+    //     the same primitives, so the expected value is never hardcoded.
+    let manualAlarms = do {
+        let n = 0
+        foreach s in stations {
+            let (v, found) = resolveReading(s)
+            let th = resolveThreshold(s, zoneA)
+            if found && v > (th as f64) {
+                n = n + 1
+            }
+        }
+        return n
+    }
+    if alarmCount(stations, zoneA) != manualAlarms { return 30 }
+
+    return 42
+}

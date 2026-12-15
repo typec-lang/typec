@@ -1,0 +1,124 @@
+//@exit 42
+// phys_077_spring_series_parallel — equivalent stiffness of two springs
+// combined in series and in parallel: algebraic laws (commutativity,
+// associativity, physical bounds), an independent force-balance derivation
+// of the series law via a massless connecting node, structural width
+// subtyping of the Config struct, and real mass-spring dynamics on each
+// equivalent stiffness (semi-implicit Euler) checked against analytic SHM
+// invariants (period return, half-period inversion, energy conservation,
+// amplitude bounds).
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from springs import State, Config, seriesK, parallelK, seriesK3, parallelK3, seriesKConfig, seriesForce, parallelForce, energy, simulate, analyze, fabs, minF, maxF
+
+fn approxEq(a: f64, b: f64, tol: f64) -> bool {
+    let d = fabs(a - b)
+    let scale = maxF(fabs(a), fabs(b))
+    return d <= tol * (1.0 + scale)
+}
+
+fn main() -> int {
+    let const ks1: f64[] = [8.0, 5.0, 100.0, 3.0]
+    let const ks2: f64[] = [24.0, 20.0, 300.0, 7.0]
+
+    // check 1: commutativity of both combination laws
+    foreach i: uint in 0u, ks1.length {
+        let a = ks1[i]
+        let b = ks2[i]
+        if !approxEq(seriesK(a, b), seriesK(b, a), 1e-9) { return 1 }
+        if !approxEq(parallelK(a, b), parallelK(b, a), 1e-9) { return 1 }
+    }
+
+    // check 2: associativity — 3-way combination is grouping-independent
+    foreach i: uint in 0u, ks1.length {
+        let a = ks1[i]
+        let b = ks2[i]
+        let c = a + b
+        if !approxEq(seriesK3(a, b, c), seriesK(seriesK(a, b), c), 1e-9) { return 2 }
+        if !approxEq(seriesK3(a, b, c), seriesK(a, seriesK(b, c)), 1e-9) { return 2 }
+        if !approxEq(parallelK3(a, b, c), parallelK(parallelK(a, b), c), 1e-9) { return 2 }
+        if !approxEq(parallelK3(a, b, c), parallelK(a, parallelK(b, c)), 1e-9) { return 2 }
+    }
+
+    // check 3: physical bounds + the N=2-identical-springs identity
+    foreach i: uint in 0u, ks1.length {
+        let a = ks1[i]
+        let b = ks2[i]
+        if seriesK(a, b) >= minF(a, b) { return 3 }
+        if parallelK(a, b) <= maxF(a, b) { return 3 }
+        if !approxEq(seriesK(a, a), a / 2.0, 1e-9) { return 3 }
+        if !approxEq(parallelK(a, a), a * 2.0, 1e-9) { return 3 }
+    }
+
+    // check 4: force-balance derivation — a massless node between two
+    // series springs, solved from k1*y = k2*(x-y), produces exactly
+    // -seriesK(k1,k2)*x; independently validates the algebraic series law.
+    let const xs: f64[] = [0.5, 1.0, -2.0, 3.25]
+    foreach i: uint in 0u, ks1.length {
+        let a = ks1[i]
+        let b = ks2[i]
+        let keqS = seriesK(a, b)
+        let keqP = parallelK(a, b)
+        foreach j: uint in 0u, xs.length {
+            let x = xs[j]
+            if !approxEq(seriesForce(a, b, x), -(keqS * x), 1e-9) { return 4 }
+            if !approxEq(parallelForce(a, b, x), -(keqP * x), 1e-9) { return 4 }
+        }
+    }
+
+    // check 5: structural width subtyping — a wider struct literal (extra
+    // field) still satisfies Config's shape for the series-law lookup.
+    let const narrow: Config = {k1: 8.0, k2: 24.0}
+    let const wide = {k1: 8.0, k2: 24.0, note: 99u}
+    if !approxEq(seriesKConfig(narrow), seriesKConfig(wide), 1e-12) { return 5 }
+
+    // checks 6-9: real dynamics. m=2, k1=8, k2=24 => kSeries=6 (soft),
+    // kParallel=32 (stiff). x0=1, v0=0 (energy fully potential at t=0).
+    let const m = 2.0
+    let const kS = seriesK(8.0, 24.0)     // 6.0
+    let const kP = parallelK(8.0, 24.0)   // 32.0
+    let const dt = 0.0001
+    let const s0: State = {x: 1.0, v: 0.0}
+    let const e0S = energy(kS, m, s0)
+    let const e0P = energy(kP, m, s0)
+
+    // check 6: series-equivalent mass returns to (x0, v0) after one full
+    // analytic period T = 2*pi*sqrt(m/kS), and energy is conserved
+    let const stepsFullS: uint = 36276u   // round(2*pi*sqrt(m/kS) / dt)
+    let fullS = simulate(kS, m, s0, dt, stepsFullS)
+    if fabs(fullS.x - s0.x) > 0.01 { return 6 }
+    if fabs(fullS.v - s0.v) > 0.02 { return 6 }
+    if fabs(energy(kS, m, fullS) - e0S) > 0.01 * e0S { return 6 }
+
+    // check 7: series-equivalent mass reaches the opposite extreme (-x0)
+    // after half that period
+    let const stepsHalfS: uint = 18138u
+    let halfS = simulate(kS, m, s0, dt, stepsHalfS)
+    if fabs(halfS.x + s0.x) > 0.01 { return 7 }
+
+    // check 8: parallel-equivalent mass (stiffer => shorter period) returns
+    // to (x0, v0) after its own full analytic period, energy conserved
+    let const stepsFullP: uint = 15708u   // round(2*pi*sqrt(m/kP) / dt)
+    let fullP = simulate(kP, m, s0, dt, stepsFullP)
+    if fabs(fullP.x - s0.x) > 0.01 { return 8 }
+    if fabs(fullP.v - s0.v) > 0.02 { return 8 }
+    if fabs(energy(kP, m, fullP) - e0P) > 0.01 * e0P { return 8 }
+
+    // check 9: parallel-equivalent trajectory stays within [-x0, x0], does
+    // actually reach close to that amplitude (rules out a trivially-passing
+    // near-zero run), and its energy stays tightly bounded throughout.
+    let swingP = analyze(kP, m, s0, dt, stepsFullP)
+    if swingP.xmax > s0.x + 0.001 { return 9 }
+    if swingP.xmin < -(s0.x) - 0.001 { return 9 }
+    if swingP.xmax < s0.x - 0.01 { return 9 }
+    if swingP.emax - swingP.emin > 0.02 * e0P { return 9 }
+
+    // check 10: rest is an exact fixed point of the integrator, for either
+    // equivalent stiffness
+    let const rest: State = {x: 0.0, v: 0.0}
+    let restS = simulate(kS, m, rest, dt, 1000u)
+    let restP = simulate(kP, m, rest, dt, 1000u)
+    if restS.x != 0.0 || restS.v != 0.0 { return 10 }
+    if restP.x != 0.0 || restP.v != 0.0 { return 10 }
+
+    return 42
+}

@@ -1,0 +1,81 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+from trie import Trie
+from docindex import Index
+from search import searchHits, countInDict
+
+// mix3_text_search_modules — a text search engine split across 4 files:
+//   trie.tc   (Trie class over a flat node pool, struct TrieNode)
+//   docindex.tc (document Index: trie + parallel-array word frequencies)
+//   search.tc (query hits + a worker-process dictionary counter)
+//   main.tc   (index 2 docs, query, and parallel-count tokens; assert sizes)
+// Features: structs (nested arrays in struct), classes, processes/channels,
+// strings + charCodeAt, cross-file linking. Concurrency reduces to an
+// order-independent sum. Verified 3x.
+
+fn buildIndex() -> Index {
+    let idx = new Index()
+    idx.addDocument(["cat", "dog", "cat", "bird"])
+    idx.addDocument(["dog", "fish", "cat"])
+    return idx
+}
+
+fn t_trie(mut rn: TestUnit) {
+    let t = new Trie()
+    t.insert("cat")
+    t.insert("car")
+    t.insert("dog")
+    rn.assertEq(t.contains("cat"), true)
+    rn.assertEq(t.contains("car"), true)
+    rn.assertEq(t.contains("dog"), true)
+    rn.assertEq(t.contains("ca"), false)    // prefix, not a stored word
+    rn.assertEq(t.contains("cab"), false)
+    // "cat" and "car" share the "ca" prefix => shared nodes: root, c, a, then t & r
+    // nodes: root(0) c a t r dog(d o g) => 1 + 4 + 3 = 8
+    rn.assertEq<uint>(t.nodeCount(), 8u)
+}
+
+fn t_index(mut rn: TestUnit) {
+    let idx = buildIndex()
+    rn.assertEq<uint>(idx.distinctWords(), 4u)        // cat, dog, bird, fish
+    rn.assertEq<uint>(idx.frequencyOf("cat"), 3u)     // 2 in doc1 + 1 in doc2
+    rn.assertEq<uint>(idx.frequencyOf("dog"), 2u)
+    rn.assertEq<uint>(idx.frequencyOf("bird"), 1u)
+    rn.assertEq<uint>(idx.frequencyOf("zebra"), 0u)
+    rn.assertEq(idx.contains("fish"), true)
+    rn.assertEq(idx.contains("fis"), false)
+}
+
+fn t_search(mut rn: TestUnit) {
+    let idx = buildIndex()
+    let query: string[] = ["cat", "zebra", "fish", "ant"]
+    rn.assertEq<uint>(searchHits(idx, query), 2u)     // cat + fish
+}
+
+fn t_parallel_dict_count(mut rn: TestUnit) {
+    let tokens: string[] = ["cat", "dog", "cat", "bird", "dog", "fish", "cat"]
+    let dict: string[] = ["cat", "dog"]
+    let ch = channel<uint>(2)
+    spawn reportDict(ch, tokens, dict, 0u, 4u)   // cat,dog,cat,bird -> 3
+    spawn reportDict(ch, tokens, dict, 4u, 7u)   // dog,fish,cat -> 2
+    let (a, sa) = ch.recv()
+    let (b, sb) = ch.recv()
+    rn.assertEq(sa == ChannelStatus.Ok, true)
+    rn.assertEq(sb == ChannelStatus.Ok, true)
+    if sb != ChannelStatus.Ok { throw "status not Ok" }
+    if sa != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(a + b, 5u)                // total in-dict tokens
+}
+
+fn reportDict(ch: channel<uint>, tokens: string[], dict: string[], lo: uint, hi: uint) -> void {
+    ch.send(countInDict(tokens, dict, lo, hi))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("trie", "trie insert/contains + node sharing", t_trie)
+    let t2 = new TestUnit("index", "document index frequencies", t_index)
+    let t3 = new TestUnit("search", "query hit count", t_search)
+    let t4 = new TestUnit("parallel-dict-count", "two workers count dict membership", t_parallel_dict_count)
+    let set = new UnitSet("layer3/mix3_text_search_modules", "cross-file text search", [t1, t2, t3, t4])
+    return set.run()
+}

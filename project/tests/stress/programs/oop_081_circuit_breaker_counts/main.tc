@@ -1,0 +1,141 @@
+//@exit 42
+// Features: classes (ServiceBreaker, GatewayBreaker, BreakerRegistry),
+// interfaces (Trippable — dispatch through interface-typed variables t1/t3/tg
+// regardless of concrete breaker class underneath), stats objects (per-class
+// instance counters on ServiceBreaker/GatewayBreaker, plus a ledger
+// on BreakerRegistry shared across those two DIFFERENT classes), and an impl
+// bundle (Tally) reused by both breaker classes for success/failure
+// counting. Checks favor structural invariants (interface dispatch agrees
+// with the concrete instance, registry totals equal the sum of per-class
+// counters) alongside the deterministic outcome of a fully scripted call
+// sequence run through each breaker's own state machine.
+from breaker import BreakerState, Trippable, ServiceBreaker, GatewayBreaker, BreakerRegistry, BreakerRegistryStats, ServiceBreakerStats, GatewayBreakerStats
+
+fn main() -> int {
+    let breakerRegistryStats = new BreakerRegistryStats()
+    let serviceBreakerStats = new ServiceBreakerStats()
+    let gatewayBreakerStats = new GatewayBreakerStats()
+    // sb1: threshold 3 consecutive failures to open, 2 consecutive
+    // half-open successes to close. Drives it Open, re-trips it once from
+    // HalfOpen, then recovers it fully.
+    let sb1 = new ServiceBreaker(breakerRegistryStats, serviceBreakerStats, 3u, 2u)
+    sb1.recordSuccess()
+    sb1.recordSuccess()
+    sb1.recordFailure()
+    sb1.recordFailure()
+    sb1.recordFailure()   // 3rd consecutive failure -> trips Open
+    sb1.probe()            // Open -> HalfOpen
+    sb1.recordFailure()   // single failure while HalfOpen -> re-trips Open
+    sb1.probe()            // Open -> HalfOpen again
+    sb1.recordSuccess()   // 1st half-open success
+    sb1.recordSuccess()   // 2nd half-open success -> closes, recovers
+
+    // sb2: threshold 1/1 — trips and recovers on a single call each way.
+    let sb2 = new ServiceBreaker(breakerRegistryStats, serviceBreakerStats, 1u, 1u)
+    sb2.recordFailure()   // trips Open immediately
+    sb2.probe()
+    sb2.recordSuccess()   // recovers immediately
+
+    // sb3: threshold 2/1 — tripped and deliberately left Open (no probe),
+    // to exercise the "still tripped" branch through interface dispatch.
+    let sb3 = new ServiceBreaker(breakerRegistryStats, serviceBreakerStats, 2u, 1u)
+    sb3.recordFailure()
+    sb3.recordFailure()   // 2nd consecutive failure -> trips Open
+
+    // gb1: GatewayBreaker recovers in a single half-open success (no
+    // successThreshold parameter at all) — different recovery rule, same
+    // Trippable interface and Tally bundle as the ServiceBreaker family.
+    let gb1 = new GatewayBreaker(breakerRegistryStats, gatewayBreakerStats, 2u)
+    gb1.recordSuccess()
+    gb1.recordFailure()
+    gb1.recordFailure()   // 2nd consecutive failure -> trips Open
+    gb1.probe()
+    gb1.recordFailure()   // single failure while HalfOpen -> re-trips Open
+    gb1.probe()
+    gb1.recordSuccess()   // single half-open success -> closes, recovers
+
+    if sb1.state() != BreakerState.Closed {
+        return 1
+    }
+    if !sb1.allow() {
+        return 2
+    }
+    if sb1.totalCalls() != sb1.successes() + sb1.failures() {
+        return 3
+    }
+    if sb1.successes() != 4u || sb1.failures() != 4u {
+        return 4
+    }
+
+    if sb2.state() != BreakerState.Closed {
+        return 5
+    }
+    if !sb2.allow() {
+        return 6
+    }
+    if sb2.successes() != 1u || sb2.failures() != 1u {
+        return 7
+    }
+
+    if sb3.state() != BreakerState.Open {
+        return 8
+    }
+    if sb3.allow() {
+        return 9
+    }
+    if sb3.successes() != 0u || sb3.failures() != 2u {
+        return 10
+    }
+
+    if gb1.state() != BreakerState.Closed {
+        return 11
+    }
+    if !gb1.allow() {
+        return 12
+    }
+    if gb1.successes() != 2u || gb1.failures() != 3u {
+        return 13
+    }
+
+    // Dispatch through an interface-typed variable: same static type
+    // (Trippable), different concrete classes underneath, must agree with
+    // the concrete instance's own state/allow.
+    let t1: Trippable = sb1
+    let t3: Trippable = sb3
+    let tg: Trippable = gb1
+
+    if t1.state() != BreakerState.Closed || !t1.allow() {
+        return 14
+    }
+    if t3.state() != BreakerState.Open || t3.allow() {
+        return 15
+    }
+    if tg.state() != BreakerState.Closed || !tg.allow() {
+        return 16
+    }
+
+    // Stats objects: per-class instance counters count every construction.
+    if ServiceBreaker.getInstanceCount(serviceBreakerStats) != 3u {
+        return 17
+    }
+    if GatewayBreaker.getInstanceCount(gatewayBreakerStats) != 1u {
+        return 18
+    }
+    // Shared ledger across two DIFFERENT classes must equal the sum
+    // of both per-class counters — proving it isn't one class's private
+    // counter mislabeled as shared.
+    if BreakerRegistry.getTotalBreakersBuilt(breakerRegistryStats) != ServiceBreaker.getInstanceCount(serviceBreakerStats) + GatewayBreaker.getInstanceCount(gatewayBreakerStats) {
+        return 19
+    }
+    // Trip/recovery ledger tallied across the whole scripted run: sb1 trips
+    // twice and recovers once, sb2 trips once and recovers once, sb3 trips
+    // once and never recovers, gb1 trips twice and recovers once.
+    if BreakerRegistry.getTotalTrips(breakerRegistryStats) != 6u {
+        return 20
+    }
+    if BreakerRegistry.getTotalRecoveries(breakerRegistryStats) != 3u {
+        return 21
+    }
+
+    return 42
+}

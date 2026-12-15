@@ -1,0 +1,161 @@
+// weaklib.tc — weak-reference simulation over a generation-stamped arena.
+//
+// Each Slot lives at a fixed array index but carries a `generation`
+// counter that bumps every time the slot is freed and its index reused.
+// A WeakRef is just (index, generation): dereferencing it only succeeds
+// while the slot is still occupied AND its generation still matches the
+// one recorded at allocation time. This is the standard "generational
+// index" trick real runtimes use to implement weak pointers without
+// tracking every outstanding reference.
+
+type Slot = struct {
+    generation: uint,
+    occupied: bool,
+    payload: f64?,   // null only for a never-written / freed slot
+    pinned: bool?,    // null/false = releasable, true = release refused
+    tag: int?         // null = untagged
+}
+
+type Arena = struct {
+    slots: Slot[]
+}
+
+type WeakRef = struct {
+    index: uint,
+    generation: uint
+}
+
+// A tiny "hot pointer" cache remembering the most recently touched weak
+// ref, if any — a realistic weak-ref use: the cache never keeps its
+// referent alive by itself.
+type HotCache = struct {
+    last: WeakRef?
+}
+
+type Registry = struct {
+    arena: Arena,
+    cache: HotCache?
+}
+
+fn newArena() -> Arena = {slots: []}
+fn newRegistry() -> Registry = {arena: newArena(), cache: null}
+
+local fn findFree(a: Arena) -> uint? {
+    let i = 0u
+    while i < a.slots.length {
+        if a.slots[i].occupied {
+            // still in use, keep scanning
+        } else {
+            return i
+        }
+        i = i + 1u
+    }
+    return null
+}
+
+// Allocate a slot holding `payload`, tagged with an optional int label.
+// Reuses the first free slot if one exists, bumping its generation so
+// any surviving WeakRef into it goes stale.
+fn alloc(mut a: Arena, payload: f64, tag: int?) -> WeakRef {
+    let freeIdx = findFree(a)
+    if freeIdx is null {
+        let n = a.slots.length
+        let s: Slot = {generation: 0u, occupied: true, payload: payload, pinned: null, tag: tag}
+        a.slots.push(s)
+        return {index: n, generation: 0u}
+    } else {
+        let idx = freeIdx!
+        let newGen = a.slots[idx].generation + 1u
+        let s: Slot = {generation: newGen, occupied: true, payload: payload, pinned: null, tag: tag}
+        a.slots[idx] = s
+        return {index: idx, generation: newGen}
+    }
+}
+
+// Release the slot, unless it's pinned. Returns whether it actually
+// freed anything (false: out of range, already free, or pinned).
+fn release(mut a: Arena, index: uint) -> bool {
+    if index >= a.slots.length {
+        return false
+    }
+    let s = a.slots[index]
+    if s.occupied {
+        // fall through to the pin check below
+    } else {
+        return false
+    }
+    let isPinned = s.pinned ?? false
+    if isPinned {
+        return false
+    }
+    let cleared: Slot = {generation: s.generation, occupied: false, payload: null, pinned: null, tag: null}
+    a.slots[index] = cleared
+    return true
+}
+
+fn setPinned(mut a: Arena, index: uint, pin: bool) -> bool {
+    if index >= a.slots.length {
+        return false
+    }
+    let s = a.slots[index]
+    if s.occupied {
+        let updated: Slot = {generation: s.generation, occupied: true, payload: s.payload, pinned: pin, tag: s.tag}
+        a.slots[index] = updated
+        return true
+    } else {
+        return false
+    }
+}
+
+// Dereference: null unless the slot is occupied AND generations match.
+fn deref(a: Arena, w: WeakRef) -> f64? {
+    if w.index >= a.slots.length {
+        return null
+    }
+    let const s = a.slots[w.index]
+    if s.occupied {
+        // maybe still the same occupant
+    } else {
+        return null
+    }
+    if s.generation != w.generation {
+        return null
+    }
+    return s.payload
+}
+
+fn isAlive(a: Arena, w: WeakRef) -> bool {
+    let v = deref(a, w)
+    if v is null {
+        return false
+    } else {
+        return true
+    }
+}
+
+fn tagOf(a: Arena, w: WeakRef) -> int? {
+    if w.index >= a.slots.length {
+        return null
+    }
+    let const s = a.slots[w.index]
+    if s.occupied && s.generation == w.generation {
+        return s.tag
+    } else {
+        return null
+    }
+}
+
+// Two-level optional chain: registry -> cache -> last weak ref -> arena
+// payload. Any missing link, or a stale ref at the end, collapses to
+// null.
+fn registryHotPayload(r: Registry) -> f64? {
+    let idx = r.cache?.last?.index
+    let gen = r.cache?.last?.generation
+    if idx is null {
+        return null
+    }
+    if gen is null {
+        return null
+    }
+    return deref(r.arena, {index: idx!, generation: gen!})
+}

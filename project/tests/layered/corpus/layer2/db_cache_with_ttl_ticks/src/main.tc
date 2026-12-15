@@ -1,0 +1,122 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_cache_with_ttl_ticks — a TTL cache where each entry expires after a fixed
+// number of logical ticks. A global clock advances on tick(); get() on an expired
+// entry misses and the entry is purged. Features: class (TTLCache), struct (Entry)
+// with parallel arrays, BNT (get -> int returns -1 sentinel for miss), enum
+// (CacheOp driving a deterministic trace), recursion-free, hand-derived expiry.
+
+type CacheOp = enum {
+    Put,
+    Tick,
+    Get
+}
+
+type TTLCache = class {
+    let keys: uint[]
+    let vals: int[]
+    let expireAt: uint[]   // tick at which entry expires (exclusive)
+    let now: uint
+    let ttl: uint
+    mut fn init(ttl: uint) {
+        this.keys = []
+        this.vals = []
+        this.expireAt = []
+        this.now = 0u
+        this.ttl = ttl
+    }
+    mut fn idxOf(k: uint) -> int {
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if this.keys[i] == k { return i as int }
+        }
+        return -1
+    }
+    mut fn tick() -> void {
+        this.now += 1u
+    }
+    mut fn put(k: uint, v: int) -> void {
+        let i = this.idxOf(k)
+        let exp = this.now + this.ttl
+        if i >= 0 {
+            this.vals[i as uint] = v
+            this.expireAt[i as uint] = exp
+        } else {
+            this.keys.push(k)
+            this.vals.push(v)
+            this.expireAt.push(exp)
+        }
+    }
+    mut fn expired(idx: uint) -> bool {
+        return this.now >= this.expireAt[idx]
+    }
+    mut fn get(k: uint) -> int {
+        let i = this.idxOf(k)
+        if i < 0 { return -1 }
+        let ui = i as uint
+        if this.expired(ui) {
+            // purge expired entry
+            this.keys.remove(ui)
+            this.vals.remove(ui)
+            this.expireAt.remove(ui)
+            return -1
+        }
+        return this.vals[ui]
+    }
+    mut fn liveCount() -> uint {
+        let c: uint = 0u
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if !this.expired(i) { c += 1u }
+        }
+        return c
+    }
+}
+
+// drive the cache through a typed op (enum-dispatched) — keeps the enum load-bearing.
+// if/else chain instead of a statement-form match (block-arm match mis-parses).
+fn drive(mut c: TTLCache, op: CacheOp, k: uint, v: int) -> void {
+    if op == CacheOp.Put {
+        c.put(k, v)
+    } else if op == CacheOp.Tick {
+        c.tick()
+    } else {
+        let g = c.get(k)
+    }
+}
+
+fn t_ttl(mut rn: TestUnit) {
+    // ttl = 3 ticks
+    let c = new TTLCache(3u)
+    // now=0
+    drive(c, CacheOp.Put, 1u, 100)   // expires at tick 3
+    drive(c, CacheOp.Tick, 0u, 0)    // now=1
+    drive(c, CacheOp.Put, 2u, 200)   // expires at tick 4
+    drive(c, CacheOp.Tick, 0u, 0)    // now=2
+    drive(c, CacheOp.Put, 3u, 300)   // expires at tick 5
+
+    // now=2: all live
+    rn.assertEq(c.get(1u), 100)
+    rn.assertEq(c.get(2u), 200)
+    rn.assertEq(c.get(3u), 300)
+    rn.assertEq(c.liveCount(), 3u)
+
+    c.tick()              // now=3 -> key1 expired (3 >= 3)
+    rn.assertEq(c.get(1u), -1)   // miss + purge
+    rn.assertEq(c.get(2u), 200)  // still live (exp 4)
+    rn.assertEq(c.keys.length, 2u)  // key1 purged
+
+    c.tick()              // now=4 -> key2 expired
+    c.tick()              // now=5 -> key3 expired
+    rn.assertEq(c.get(2u), -1)
+    rn.assertEq(c.get(3u), -1)
+    rn.assertEq(c.keys.length, 0u)  // all purged
+
+    // re-put after expiry works
+    c.put(9u, 900)        // now=5, expires at 8
+    rn.assertEq(c.get(9u), 900)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-cache-with-ttl-ticks", "TTL eviction by tick count", t_ttl)
+    let set = new UnitSet("layer2/db_cache_with_ttl_ticks", "Cache with TTL ticks", [t1])
+    return set.run()
+}

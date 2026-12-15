@@ -1,0 +1,231 @@
+//@exit 42
+// phys_079_organ_pipe_harmonics — resonance of open-open vs. stopped
+// (closed-open) organ pipes: harmonic series, node/antinode geometry, and
+// the time-averaged energy distribution of the standing wave.
+// Features: structural structs of floats (Pipe, Harmonic, EnvelopeStats),
+//           struct-returning fns (makePipe/computeHarmonic/simulateEnvelope),
+//           simulation loops (time-stepping in simulateEnvelope + spatial
+//           sampling here), sibling import, arrays of structs.
+//
+// Invariants checked (algebraic/structural, not magic constants):
+//   1. Harmonic numbers: open pipe n=idx; closed (stopped) pipe n=2*idx-1,
+//      always odd (the defining acoustic fact of a stopped pipe)
+//   2. Harmonic-series self-consistency: freq_n = n*freq_1, omega = k*v,
+//      k*wavelength = 2*pi
+//   3. Resonance condition: n*wavelength = 4L (closed) / 2L (open)
+//   4. Node positions are exact zeros of the mode shape
+//   5. Antinode positions hit exactly unit magnitude
+//   6. At t=0 every point is at rest; a quarter period later the pipe's
+//      displacement profile is exactly flat
+//   7. First overtone ratio: 2 (octave) for open, 3 (twelfth) for closed
+//   8. A stopped pipe of length L has the same fundamental as an open pipe
+//      of length 2L
+//   9. Time-averaged energy at ANY point equals half the peak times the
+//      local shape-squared factor -- verified via a sampling scheme that
+//      makes the discrete average EXACT, not approximate
+from pipe import Pipe, Harmonic, makePipe, computeHarmonic, buildHarmonics, shapeAt, displacement, velocityAt, period, nodePositions, antinodePositions, simulateEnvelope
+from std.math import PI, absF
+
+fn main() -> int {
+    let const v = 340.0
+    let const eps = 0.000001
+    let const amp = 1.0
+    let const closedLen = 0.6
+
+    let closedPipe: Pipe = makePipe(closedLen, v, true)
+    let openPipe: Pipe = makePipe(closedLen, v, false)
+    let openPipeDouble: Pipe = makePipe(2.0 * closedLen, v, false)
+
+    let const K = 5u
+    let closedH: Harmonic[] = buildHarmonics(closedPipe, K)
+    let openH: Harmonic[] = buildHarmonics(openPipe, K)
+
+    // Check 1: harmonic numbers -- open: n=idx+1; closed: n=2*idx+1, odd only
+    foreach idx, h in openH {
+        if h.n != idx + 1u {
+            return 1
+        }
+    }
+    foreach idx, h in closedH {
+        if h.n != 2u * idx + 1u {
+            return 2
+        }
+        if h.n % 2u != 1u {
+            return 3
+        }
+    }
+
+    // Check 2: harmonic-series self-consistency
+    foreach idx, h in openH {
+        let nf = h.n as f64
+        if absF(h.freq - nf * openH[0].freq) > eps {
+            return 4
+        }
+        if absF(h.omega - h.k * v) > eps {
+            return 5
+        }
+        if absF(h.k * h.wavelength - 2.0 * PI) > eps {
+            return 6
+        }
+    }
+    foreach idx, h in closedH {
+        let nf = h.n as f64
+        if absF(h.freq - nf * closedH[0].freq) > eps {
+            return 7
+        }
+        if absF(h.omega - h.k * v) > eps {
+            return 8
+        }
+        if absF(h.k * h.wavelength - 2.0 * PI) > eps {
+            return 9
+        }
+    }
+
+    // Check 3: resonance condition n*wavelength = 4L (closed) / 2L (open)
+    foreach idx, h in closedH {
+        if absF((h.n as f64) * h.wavelength - 4.0 * closedPipe.length) > eps {
+            return 10
+        }
+    }
+    foreach idx, h in openH {
+        if absF((h.n as f64) * h.wavelength - 2.0 * openPipe.length) > eps {
+            return 11
+        }
+    }
+
+    // Check 4: node positions are exact zeros of the mode shape
+    foreach idx, h in closedH {
+        let nodes = nodePositions(closedPipe, h)
+        if nodes.length != (h.n + 1u) / 2u {
+            return 12
+        }
+        foreach x in nodes {
+            if absF(shapeAt(closedPipe, h, x)) > eps {
+                return 13
+            }
+        }
+    }
+    foreach idx, h in openH {
+        let nodes = nodePositions(openPipe, h)
+        if nodes.length != h.n {
+            return 14
+        }
+        foreach x in nodes {
+            if absF(shapeAt(openPipe, h, x)) > eps {
+                return 15
+            }
+        }
+    }
+
+    // Check 5: antinode positions hit exactly unit magnitude
+    foreach idx, h in closedH {
+        let antis = antinodePositions(closedPipe, h)
+        if antis.length != (h.n + 1u) / 2u {
+            return 16
+        }
+        foreach x in antis {
+            if absF(absF(shapeAt(closedPipe, h, x)) - 1.0) > eps {
+                return 17
+            }
+        }
+    }
+    foreach idx, h in openH {
+        let antis = antinodePositions(openPipe, h)
+        if antis.length != h.n + 1u {
+            return 18
+        }
+        foreach x in antis {
+            if absF(absF(shapeAt(openPipe, h, x)) - 1.0) > eps {
+                return 19
+            }
+        }
+    }
+
+    // Check 6: rest at t=0, flat profile a quarter period later
+    foreach idx, h in closedH {
+        let quarter = period(h) / 4.0
+        foreach i in 0, 7 {
+            let x = (i as f64) * (closedPipe.length / 6.0)
+            if absF(velocityAt(closedPipe, h, amp, x, 0.0)) > eps {
+                return 20
+            }
+            if absF(displacement(closedPipe, h, amp, x, quarter)) > eps {
+                return 21
+            }
+        }
+    }
+    foreach idx, h in openH {
+        let quarter = period(h) / 4.0
+        foreach i in 0, 7 {
+            let x = (i as f64) * (openPipe.length / 6.0)
+            if absF(velocityAt(openPipe, h, amp, x, 0.0)) > eps {
+                return 22
+            }
+            if absF(displacement(openPipe, h, amp, x, quarter)) > eps {
+                return 23
+            }
+        }
+    }
+
+    // Check 7: acoustic signature -- open pipe's first overtone is the
+    // octave (ratio 2); a stopped pipe's is the twelfth (ratio 3)
+    if absF(openH[1].freq / openH[0].freq - 2.0) > eps {
+        return 24
+    }
+    if absF(closedH[1].freq / closedH[0].freq - 3.0) > eps {
+        return 25
+    }
+
+    // Check 8: a stopped pipe of length L sounds the same fundamental as an
+    // open pipe of length 2L
+    let closedFund: Harmonic = computeHarmonic(closedPipe, 1u)
+    let openDoubleFund: Harmonic = computeHarmonic(openPipeDouble, 1u)
+    if absF(closedFund.freq - openDoubleFund.freq) > eps {
+        return 26
+    }
+
+    // Check 9: time-averaged energy at ANY point equals half the peak times
+    // the local shape-squared factor. Sampling exactly `samplesPerPeriod`
+    // points per period over an integer number of periods makes the
+    // discrete mean of cos^2 EXACTLY 0.5 (root-of-unity cancellation), so
+    // this is an exact check, not an approximate one.
+    let const samplesPerPeriod = 360u
+    let const numPeriods = 3u
+    let const totalSteps = samplesPerPeriod * numPeriods
+    let hc: Harmonic = closedH[0]
+    let ho: Harmonic = openH[0]
+    let dtC = period(hc) / (samplesPerPeriod as f64)
+    let dtO = period(ho) / (samplesPerPeriod as f64)
+
+    foreach fracIdx in 0, 5 {
+        let frac = (fracIdx as f64) * 0.25
+        let xClosed = frac * closedPipe.length
+        let xOpen = frac * openPipe.length
+
+        let statsC = simulateEnvelope(closedPipe, hc, amp, xClosed, 0.0, dtC, totalSteps)
+        let shapeC = shapeAt(closedPipe, hc, xClosed)
+        if absF(statsC.maxAbs - amp * absF(shapeC)) > eps {
+            return 27
+        }
+        if statsC.minAbs > eps {
+            return 28
+        }
+        if absF(statsC.meanSquare - 0.5 * amp * amp * shapeC * shapeC) > eps {
+            return 29
+        }
+
+        let statsO = simulateEnvelope(openPipe, ho, amp, xOpen, 0.0, dtO, totalSteps)
+        let shapeO = shapeAt(openPipe, ho, xOpen)
+        if absF(statsO.maxAbs - amp * absF(shapeO)) > eps {
+            return 30
+        }
+        if statsO.minAbs > eps {
+            return 31
+        }
+        if absF(statsO.meanSquare - 0.5 * amp * amp * shapeO * shapeO) > eps {
+            return 32
+        }
+    }
+
+    return 42
+}

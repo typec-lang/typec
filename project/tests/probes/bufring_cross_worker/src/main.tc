@@ -1,0 +1,146 @@
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+from std.io import println
+from std._ffi.stdsocket import socket
+
+// Buffer-ring buffers returned from a worker other than the one whose ring lent
+// them. Four loopback TCP pairs inside one VM: each client sends a 16-byte message
+// and waits for a 1-byte ack; each server receives with tcp_stream_recv, which
+// hands it a ring buffer, then asks the one pacer process for its turn and releases
+// the buffer only once the pacer answered. The array never crosses a process: the
+// language lends no array over a channel (TCE34022), so what crosses is a `uint`
+// token each way. The pacer's answer wakes the server onto the pacer's worker, and
+// the pacer keeps that worker busy with a CPU burst, so the server is taken by an
+// idle worker and releases there: most returns come from a worker other than the
+// lender. Every ring holds 4096 buffers and each server does more rounds than
+// that, so a return that reaches the wrong ring starves the lender and its
+// receive comes back empty before the end.
+//
+//   build/bin/typec -c tests/probes/bufring_cross_worker -o /tmp/bcw.tvbc
+//   TV_WORKERS=4 build/bin/typev /tmp/bcw.tvbc     — exit 0, every count full
+let const ROUNDS: uint = 6000u
+let const PAIRS: uint = 4u
+
+fn spin(k: uint) -> uint {
+    let a = 0u
+    let j = 0u
+    while j < k {
+        a = a + j * 7u
+        j = j + 1u
+    }
+    return a
+}
+
+// One turn per request: the token names the server's reply channel.
+fn pacer(rx: channel<uint>, replies: channel<uint>[]) -> uint {
+    let n = 0u
+    let z = 0u
+    while n < ROUNDS * PAIRS {
+        let (id, st) = rx.recv()
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        z = z + spin(3000u)
+        replies[id].send(n)
+        n = n + 1u
+    }
+    if z == 1u {
+        println("never")
+    }
+    return n
+}
+
+fn server(lfd: int, id: uint, tx: channel<uint>, reply: channel<uint>) -> uint {
+    let cfd = socket.socket_accept(lfd)
+    if cfd < 0 {
+        println("accept failed " + cfd)
+        return 0u
+    }
+    let ack = b"k"
+    let n = 0u
+    while n < ROUNDS {
+        let buf = socket.tcp_stream_recv(cfd)
+        if buf.length == 0u {
+            println("recv came back empty after " + n + " rounds")
+            break
+        }
+        tx.send(id)
+        let (turn, st) = reply.recv()
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        socket.tcp_stream_release(buf)
+        socket.socket_write(cfd, ack, 1u)
+        n = n + 1u
+    }
+    socket.socket_close(cfd)
+    return n
+}
+
+fn client(port: uint) -> uint {
+    let fd = socket.socket_tcp()
+    let rc = socket.socket_connect(fd, socket.parse_ipv4("127.0.0.1"), port)
+    if rc < 0 {
+        println("connect failed " + rc)
+        return 0u
+    }
+    let msg = b"0123456789abcdef"
+    let reply = new byte[](1u, 0)
+    let n = 0u
+    while n < ROUNDS {
+        socket.socket_write(fd, msg, 16u)
+        let got = socket.socket_read(fd, reply, 1u)
+        if got <= 0 {
+            println("ack read returned " + got + " after " + n + " rounds")
+            break
+        }
+        n = n + 1u
+    }
+    socket.socket_close(fd)
+    return n
+}
+
+fn pair(port: uint, lfd: int, id: uint, *tx: channel<uint>, *reply: channel<uint>) -> uint {
+    let s = spawn server(lfd, id, tx, reply)
+    let c = spawn client(port)
+    let (cn, cs) = c.await()
+    let (sn, ss) = s.await()
+    if ss != ProcessStatus.Ok { throw "status not Ok" }
+    if cs != ProcessStatus.Ok { throw "status not Ok" }
+    if cn == ROUNDS && sn == ROUNDS {
+        return 1u
+    }
+    println("pair short: client " + cn + " server " + sn)
+    return 0u
+}
+
+fn main() -> uint {
+    let lfd = socket.socket_tcp()
+    socket.socket_bind(lfd, 0u, 0u)
+    socket.socket_listen(lfd, 8)
+    let (ip, port) = socket.socket_getsockname(lfd)
+    let ch: channel<uint> = channel<uint>(64u)
+    let replies: channel<uint>[] = []
+    let i = 0u
+    while i < PAIRS {
+        replies.push(channel<uint>(1u))
+        i = i + 1u
+    }
+    let k = spawn pacer(ch, replies)
+    let pairs: process<uint>[] = []
+    i = 0u
+    while i < PAIRS {
+        let p = spawn pair(port, lfd, i, ch, replies[i])
+        pairs.push(p)
+        i = i + 1u
+    }
+    let ok = 0u
+    foreach p in pairs {
+        let (r, st) = p.await()
+        if st != ProcessStatus.Ok { throw "status not Ok" }
+        ok = ok + r
+    }
+    let (kn, ks) = k.await()
+    socket.socket_close(lfd)
+    if ks != ProcessStatus.Ok { throw "status not Ok" }
+    println("pairs ok " + ok + " of " + PAIRS + ", pacer " + kn + " of " + (ROUNDS * PAIRS))
+    if ok == PAIRS && kn == ROUNDS * PAIRS {
+        return 0u
+    }
+    return 1u
+}

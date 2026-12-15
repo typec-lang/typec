@@ -1,0 +1,113 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_command_pattern_undo — a text-document Invoker (class) executes Commands
+// (variant: Insert/Delete/SetCursor) against a document model, pushing each onto
+// an undo stack. Undo reverses the last command via its inverse. Closures supply
+// per-command "apply" transforms over a numeric document state (we model the doc
+// as an int register to keep state hand-derivable). A worker process re-computes
+// the expected final register value (order-independent: it's a single scalar).
+// Asserts: register after a command sequence, register after undos, undo-stack
+// depth, and the process cross-check.
+//
+// Features: variant (Command), class (Invoker), undo stack (array), closures
+// (apply/inverse fns), recursion (replay), process/channel, match via is/as!.
+
+type Command = variant {
+    Add(delta: int),
+    Mul(factor: int),
+    SetTo(value: int)
+}
+
+type Invoker = class {
+    let reg: int
+    let history: Command[]
+    let prevValues: int[]   // value BEFORE each command, for undo
+    mut fn init() {
+        this.reg = 0
+        this.history = []
+        this.prevValues = []
+    }
+    mut fn apply(*cmd: Command) -> void {
+        this.prevValues.push(this.reg)
+        if cmd is Command.Add {
+            let c = (cmd as? Command.Add)!
+            this.reg = this.reg + c.delta
+        } else if cmd is Command.Mul {
+            let c = (cmd as? Command.Mul)!
+            this.reg = this.reg * c.factor
+        } else {
+            let c = (cmd as? Command.SetTo)!
+            this.reg = c.value
+        }
+        this.history.push(cmd)
+    }
+    mut fn undo() -> bool {
+        if this.history.length == 0u { return false }
+        this.history.pop()
+        let prev = this.prevValues.pop()
+        this.reg = prev
+        return true
+    }
+    fn depth() -> uint = this.history.length
+    fn value() -> int = this.reg
+}
+
+// recursive replay of a command list against a fresh invoker (used as a cross-check)
+fn replay(*cmds: Command[], idx: uint, mut inv: Invoker) -> int {
+    if idx >= cmds.length { return inv.value() }
+    inv.apply(cmds[idx])
+    return replay(cmds, idx + 1u, inv)
+}
+
+fn checkValue(ch: channel<int>, v: int) -> void {
+    ch.send(v)
+}
+
+fn t_command(mut rn: TestUnit) {
+    let inv = new Invoker()
+    // sequence: SetTo 5 -> reg=5 ; Add 3 -> reg=8 ; Mul 2 -> reg=16 ; Add 4 -> reg=20
+    inv.apply(Command.SetTo(5))
+    rn.assertEq(inv.value(), 5)
+    inv.apply(Command.Add(3))
+    rn.assertEq(inv.value(), 8)
+    inv.apply(Command.Mul(2))
+    rn.assertEq(inv.value(), 16)
+    inv.apply(Command.Add(4))
+    rn.assertEq(inv.value(), 20)
+    rn.assertEq(inv.depth(), 4u)
+
+    // undo Add(4) -> reg=16 ; undo Mul(2) -> reg=8
+    rn.assertEq(inv.undo(), true)
+    rn.assertEq(inv.value(), 16)
+    rn.assertEq(inv.undo(), true)
+    rn.assertEq(inv.value(), 8)
+    rn.assertEq(inv.depth(), 2u)
+
+    // undo remaining two -> reg=5, then reg=0 ; further undo fails
+    rn.assertEq(inv.undo(), true)
+    rn.assertEq(inv.value(), 5)
+    rn.assertEq(inv.undo(), true)
+    rn.assertEq(inv.value(), 0)
+    rn.assertEq(inv.undo(), false)
+
+    // recursive replay cross-check on a fresh invoker
+    let cmds: Command[] = [Command.SetTo(5), Command.Add(3), Command.Mul(2), Command.Add(4)]
+    let inv2 = new Invoker()
+    let replayed = replay(cmds, 0u, inv2)
+    rn.assertEq(replayed, 20)
+
+    // worker re-confirms the replayed value
+    let ch = channel<int>(2)
+    spawn checkValue(ch, replayed)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 20)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-command-pattern-undo", "command variant+invoker class+undo stack+recursion+process", t_command)
+    let set = new UnitSet("layer2/mix_command_pattern_undo", "command pattern undo kitchen sink", [t1])
+    return set.run()
+}

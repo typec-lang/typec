@@ -1,0 +1,121 @@
+// chunks.tc — deterministic chunk framing/generation/parsing helpers for
+// ffi_005_file_append_chunks.
+//
+// A "chunk" is a self-delimited text frame "seq:checksum:payload\n" that
+// gets appended to a growing file, one at a time, simulating an append-only
+// segment/log writer. Every chunk's bytes are a pure function of its
+// sequence number, so the whole run (including the exact final file size)
+// is reproducible without any randomness or wall-clock dependence.
+
+from std.common import Result, Status
+
+type Chunk = struct {
+    seq: uint,
+    payload: string,
+    checksum: uint
+}
+
+// Deterministic payload for sequence `seq`: 3..7 lowercase letters, a
+// cyclic run of the alphabet starting at a seq-derived offset. Both the
+// length and the content are pure functions of `seq`.
+fn genPayload(seq: uint) -> string {
+    let len: uint = 3u + (seq * 7u) % 5u
+    let start: uint = seq % 26u
+    let bytes: byte[] = new byte[](len, 0)
+    let i: uint = 0u
+    while i < len {
+        bytes[i] = (97u + (start + i) % 26u) as byte
+        i = i + 1u
+    }
+    return string(bytes)
+}
+
+// Multiplicative-additive rolling checksum over payload bytes.
+fn checksumOf(payload: string) -> uint {
+    let acc: uint = 0u
+    foreach b in payload.bytes() {
+        acc = (acc * 31u + (b as uint) + 1u) % 1000003u
+    }
+    return acc
+}
+
+fn genChunk(seq: uint) -> Chunk {
+    let payload = genPayload(seq)
+    let cksum = checksumOf(payload)
+    return {seq: seq, payload: payload, checksum: cksum}
+}
+
+// Encode one frame line: "seq:checksum:payload\n"
+fn encodeFrame(c: Chunk) -> string {
+    return "" + c.seq + ":" + c.checksum + ":" + c.payload + "\n"
+}
+
+fn frameByteLen(c: Chunk) -> uint {
+    return encodeFrame(c).bytesLength()
+}
+
+// Pure (no I/O) sum of frame byte lengths for chunks [0, count) — the
+// expected on-disk size after `count` sequential appends.
+fn expectedTotalBytes(count: uint) -> uint {
+    let sum: uint = 0u
+    foreach i: uint in 0u, count {
+        sum = sum + frameByteLen(genChunk(i))
+    }
+    return sum
+}
+
+// Parse "seq:checksum:payload" lines out of full file text. Blank lines
+// (e.g. the trailing one from split("\n") after a final "\n") are skipped.
+fn decodeFrames(text: string) -> Chunk[] {
+    let lines = text.split("\n")
+    let out: Chunk[] = []
+    foreach line in lines {
+        if line.length() > 0u {
+            let fields = line.split(":")
+            if fields.length == 3u {
+                let seq = fields[0u].toInt() as uint
+                let cksum = fields[1u].toInt() as uint
+                let payload = fields[2u]
+                out.push({seq: seq, payload: payload, checksum: cksum})
+            }
+        }
+    }
+    return out
+}
+
+fn chunkEqual(a: Chunk, b: Chunk) -> bool {
+    return a.seq == b.seq && a.checksum == b.checksum && a.payload == b.payload
+}
+
+fn chunksEqualArr(a: Chunk[], b: Chunk[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach i, x in a {
+        if !chunkEqual(x, b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Structural check: chunk `c` matches the pure generator for its own seq.
+fn matchesGenerator(c: Chunk) -> bool {
+    let expected = genChunk(c.seq)
+    return expected.payload == c.payload && expected.checksum == c.checksum
+}
+
+// A well-formed run of appended chunks: sequence numbers are exactly
+// 0..len-1 in order (no gaps, no reordering, no duplicates) AND every
+// chunk's payload/checksum regenerate correctly from its own seq.
+fn framesWellFormed(chunks: Chunk[]) -> bool {
+    foreach i, c in chunks {
+        if c.seq != i {
+            return false
+        }
+        if !matchesGenerator(c) {
+            return false
+        }
+    }
+    return true
+}

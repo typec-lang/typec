@@ -1,0 +1,157 @@
+//@exit 42
+// Features: variants w/ payload ctors (Token, Expr, ParseError, EvalError,
+// Result<T,E>), match statement (tokenizer symbol dispatch + main's batch
+// tally) AND match expression (describeToken/describeParseError/eval/
+// nodeCount), is-checks, as! narrowing, sibling import.
+// Theme: parser_result_variant — a recursive-descent arithmetic parser
+// that reports EVERY failure mode (lexical, syntactic, and evaluation-
+// time) through Result<T,E> instead of silently recovering, unlike a
+// permissive parser. Checks verify operator precedence, associativity,
+// unary minus, parenthesization and division-by-zero purely by
+// algebraic identities and structural AST invariants (hand-walked via
+// is/as! narrowing, cross-checked against an independent node count),
+// plus a batch tally that must satisfy okCount+parseErrCount+
+// evalErrCount == input size.
+from parser import Expr, ParseError, parse, eval, describeParseError, nodeCount
+from std.common import Result
+
+fn main() -> int {
+    // ---- precedence: '*' binds tighter than '+' --------------------------
+    let r1 = parse("2 + 3 * 4")
+    if !(r1 is Result.Ok) { return 1 }
+    let e1 = (r1 as? Result.Ok)!.value
+    let v1 = eval(e1)
+    if !(v1 is Result.Ok) { return 1 }
+    if (v1 as? Result.Ok)!.value != 14 { return 1 }
+
+    // ---- parentheses override precedence ----------------------------------
+    let r2 = parse("(2 + 3) * 4")
+    if !(r2 is Result.Ok) { return 2 }
+    let v2 = eval((r2 as? Result.Ok)!.value)
+    if !(v2 is Result.Ok) { return 2 }
+    if (v2 as? Result.Ok)!.value != 20 { return 2 }
+
+    // ---- unary minus --------------------------------------------------------
+    let r3 = parse("-3 + 5")
+    if !(r3 is Result.Ok) { return 3 }
+    let e3 = (r3 as? Result.Ok)!.value
+    let v3 = eval(e3)
+    if !(v3 is Result.Ok) { return 3 }
+    if (v3 as? Result.Ok)!.value != 2 { return 3 }
+
+    // ---- left-associativity of '-' (right-assoc would give 9) -----------
+    let r4 = parse("10 - 3 - 2")
+    if !(r4 is Result.Ok) { return 4 }
+    let v4 = eval((r4 as? Result.Ok)!.value)
+    if !(v4 is Result.Ok) { return 4 }
+    if (v4 as? Result.Ok)!.value != 5 { return 4 }
+
+    // ---- structural shape via is/as! narrowing -----------------------------
+    // "2 + 3 * 4" must parse as Add(Num(2), Mul(Num(3), Num(4))) -- 5 nodes
+    if nodeCount(e1) != 5u { return 5 }
+    if !(e1 is Expr.Add) { return 6 }
+    let top1 = (e1 as? Expr.Add)!
+    if !(top1.lhs is Expr.Num) { return 7 }
+    if (top1.lhs as? Expr.Num)!.value != 2 { return 7 }
+    if !(top1.rhs is Expr.Mul) { return 8 }
+    let mul1 = (top1.rhs as? Expr.Mul)!
+    if !(mul1.lhs is Expr.Num) { return 9 }
+    if (mul1.lhs as? Expr.Num)!.value != 3 { return 9 }
+    if !(mul1.rhs is Expr.Num) { return 10 }
+    if (mul1.rhs as? Expr.Num)!.value != 4 { return 10 }
+
+    // "-3 + 5" must parse as Add(Neg(Num(3)), Num(5))
+    if !(e3 is Expr.Add) { return 11 }
+    let top3 = (e3 as? Expr.Add)!
+    if !(top3.lhs is Expr.Neg) { return 12 }
+    let neg3 = (top3.lhs as? Expr.Neg)!
+    if !(neg3.operand is Expr.Num) { return 13 }
+    if (neg3.operand as? Expr.Num)!.value != 3 { return 13 }
+    if !(top3.rhs is Expr.Num) { return 14 }
+    if (top3.rhs as? Expr.Num)!.value != 5 { return 14 }
+
+    // ---- eval-time error: division by zero (Result<int, EvalError>) -------
+    let rdiv = parse("10 / 0")
+    if !(rdiv is Result.Ok) { return 15 }
+    let evdiv = eval((rdiv as? Result.Ok)!.value)
+    if !(evdiv is Result.Err) { return 16 }
+
+    // exact division still succeeds, and matches the algebraic identity
+    // quotient * divisor == dividend for this exact-division case
+    let rok = parse("20 / 4")
+    if !(rok is Result.Ok) { return 17 }
+    let evok = eval((rok as? Result.Ok)!.value)
+    if !(evok is Result.Ok) { return 18 }
+    let qv = (evok as? Result.Ok)!.value
+    if qv * 4 != 20 { return 18 }
+
+    // ---- parse-time errors: each grammar failure mode reports the right
+    // ParseError constructor, cross-checked via is/as! narrowing ------------
+    let rEnd = parse("2 +")
+    if !(rEnd is Result.Err) { return 19 }
+    let errEnd = (rEnd as? Result.Err)!.error
+    if !(errEnd is ParseError.UnexpectedEnd) { return 20 }
+    if describeParseError(errEnd) != "unexpected end of input" { return 21 }
+
+    let rTrail = parse("2 3")
+    if !(rTrail is Result.Err) { return 22 }
+    if !((rTrail as? Result.Err)!.error is ParseError.UnexpectedToken) { return 23 }
+
+    let rParen = parse("(2 + 3")
+    if !(rParen is Result.Err) { return 24 }
+    if !((rParen as? Result.Err)!.error is ParseError.UnexpectedToken) { return 25 }
+
+    let rBad = parse("@ + 2")
+    if !(rBad is Result.Err) { return 26 }
+    let errBad = (rBad as? Result.Err)!.error
+    if !(errBad is ParseError.BadChar) { return 27 }
+    let badInfo = (errBad as? ParseError.BadChar)!
+    if badInfo.pos != 0u { return 28 }
+    if badInfo.ch != "@" { return 28 }
+
+    // ---- batch tally: match STATEMENT categorizes each outcome; the
+    // algebraic invariant is that the three tallies must add back up to
+    // the number of inputs (no source is silently dropped) --------------
+    let sources: string[] = ["1 + 1", "6 * 7", "2 +", "5 / 0"]
+    let okCount = 0u
+    let parseErrCount = 0u
+    let evalErrCount = 0u
+    foreach s in sources {
+        let pr = parse(s)
+        match pr {
+            Result.Ok(expr) {
+                let er = eval(expr)
+                match er {
+                    Result.Ok(_) { okCount = okCount + 1u }
+                    Result.Err(_) { evalErrCount = evalErrCount + 1u }
+                }
+            }
+            Result.Err(_) {
+                parseErrCount = parseErrCount + 1u
+            }
+        }
+    }
+    if okCount + parseErrCount + evalErrCount != sources.length { return 29 }
+    if okCount != 2u { return 30 }
+    if parseErrCount != 1u { return 31 }
+    if evalErrCount != 1u { return 32 }
+
+    // ---- determinism: re-parsing identical source yields an identical,
+    // structurally identical result -----------------------------------------
+    let ra = parse("100 / (5 * 2) + 1")
+    let rb = parse("100 / (5 * 2) + 1")
+    if !(ra is Result.Ok) { return 33 }
+    if !(rb is Result.Ok) { return 33 }
+    let eva = eval((ra as? Result.Ok)!.value)
+    let evb = eval((rb as? Result.Ok)!.value)
+    if !(eva is Result.Ok) { return 34 }
+    if !(evb is Result.Ok) { return 34 }
+    if (eva as? Result.Ok)!.value != (evb as? Result.Ok)!.value { return 35 }
+    if (eva as? Result.Ok)!.value != 11 { return 35 }
+    let na = nodeCount((ra as? Result.Ok)!.value)
+    let nb = nodeCount((rb as? Result.Ok)!.value)
+    if na != nb { return 36 }
+    if na != 7u { return 36 }
+
+    return 42
+}

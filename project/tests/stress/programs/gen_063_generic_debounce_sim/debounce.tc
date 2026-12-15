@@ -1,0 +1,175 @@
+// debounce.tc — generic trailing-edge debounce simulation, driven off
+// explicit simulated ticks (uint), never the wall clock.
+//   Debouncer<T>              plain generic       "last value wins"
+//   SumDebouncer<T: int|uint> union-constrained    "accumulate" (sums every
+//                                                   value in a burst)
+// feed(time, value) records an event; tick(now) closes the open burst iff
+// `now - burstStart >= quietPeriod`; flush(now) closes it unconditionally
+// (end-of-run drain). Neither class calls a sibling method via this.m(...)
+// (generic-class self-calls used to fail to lower). SumDebouncer
+// applies `+` directly to its union-constrained T instead of routing
+// through a per-type overloaded helper (overload resolution inside a
+// generic body binds once to the textually-first overload and never
+// re-resolves per monomorphization); direct operators on a
+// union-constrained T are the safe idiom.
+
+type Debouncer<T> = class {
+    let quietPeriod: uint
+    let hasPending: bool
+    let pendingValue: T
+    let burstStart: uint
+    let emitted: T[]
+    let emitTimes: uint[]
+    let suppressed: uint
+
+    mut fn init(quietPeriod: uint, *seed: T) {
+        this.quietPeriod = quietPeriod
+        this.hasPending = false
+        this.pendingValue = seed
+        this.burstStart = 0u
+        this.emitted = []
+        this.emitTimes = []
+        this.suppressed = 0u
+    }
+
+    // New event. If a burst is already open, the previous pending value is
+    // dropped (counted as suppressed) — "last value wins" inside a burst.
+    mut fn feed(time: uint, *value: T) -> void {
+        if this.hasPending {
+            this.suppressed = this.suppressed + 1u
+        }
+        this.pendingValue = value
+        this.burstStart = time
+        this.hasPending = true
+    }
+
+    mut fn tick(now: uint) -> bool {
+        if this.hasPending && (now - this.burstStart) >= this.quietPeriod {
+            this.emitted.push(this.pendingValue)
+            this.emitTimes.push(now)
+            this.hasPending = false
+            return true
+        }
+        return false
+    }
+
+    mut fn flush(now: uint) -> bool {
+        if this.hasPending {
+            this.emitted.push(this.pendingValue)
+            this.emitTimes.push(now)
+            this.hasPending = false
+            return true
+        }
+        return false
+    }
+
+    fn emittedCount() -> uint = this.emitted.length
+    fn *getEmitted() -> T[] = this.emitted
+    fn *getEmitTimes() -> uint[] = this.emitTimes
+    fn suppressedCount() -> uint = this.suppressed
+    fn isPending() -> bool = this.hasPending
+}
+
+// tick() before each event (closes any burst whose quiet period already
+// elapsed), then feed() it, then a final flush() after the last event.
+fn runDebounce<T>(mut deb: Debouncer<T>, times: uint[], *values: T[], flushAt: uint) -> void {
+    let i: uint = 0u
+    while i < times.length {
+        deb.tick(times[i])
+        deb.feed(times[i], values[i])
+        i = i + 1u
+    }
+    deb.flush(flushAt)
+}
+
+type SumDebouncer<T: int | uint> = class {
+    let quietPeriod: uint
+    let hasPending: bool
+    let acc: T
+    let burstStart: uint
+    let emitted: T[]
+    let suppressed: uint
+
+    mut fn init(quietPeriod: uint, *seed: T) {
+        this.quietPeriod = quietPeriod
+        this.hasPending = false
+        this.acc = seed
+        this.burstStart = 0u
+        this.emitted = []
+        this.suppressed = 0u
+    }
+
+    mut fn feed(time: uint, *value: T) -> void {
+        if this.hasPending {
+            this.acc = this.acc + value
+            this.suppressed = this.suppressed + 1u
+        } else {
+            this.acc = value
+            this.hasPending = true
+        }
+        this.burstStart = time
+    }
+
+    mut fn tick(now: uint) -> bool {
+        if this.hasPending && (now - this.burstStart) >= this.quietPeriod {
+            this.emitted.push(this.acc)
+            this.hasPending = false
+            return true
+        }
+        return false
+    }
+
+    mut fn flush(now: uint) -> bool {
+        if this.hasPending {
+            this.emitted.push(this.acc)
+            this.hasPending = false
+            return true
+        }
+        return false
+    }
+
+    fn emittedCount() -> uint = this.emitted.length
+    fn *getEmitted() -> T[] = this.emitted
+    fn suppressedCount() -> uint = this.suppressed
+}
+
+fn runSumDebounce<T: int | uint>(mut deb: SumDebouncer<T>, times: uint[], *values: T[], flushAt: uint) -> void {
+    let i: uint = 0u
+    while i < times.length {
+        deb.tick(times[i])
+        deb.feed(times[i], values[i])
+        i = i + 1u
+    }
+    deb.flush(flushAt)
+}
+
+// Union-constrained oracle: total of a raw value stream — checks
+// SumDebouncer's "no value lost, only coalesced" conservation invariant.
+// NOTE: a union constraint does NOT grant operators, so the addition is passed in.
+fn total<T>(*values: T[], add: fn(T, T) -> T) -> T {
+    let acc: T = values[0u]
+    let i: uint = 1u
+    while i < values.length {
+        acc = add(acc, values[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// Batch (non-streaming) reference: groups `values` into bursts with the
+// same "gap >= quietPeriod starts a new burst" rule, keeping the LAST
+// value per burst — a structurally different path (no state machine),
+// used as an independent oracle for Debouncer<T>'s emitted sequence.
+fn lastPerBurst<T>(times: uint[], *values: T[], quietPeriod: uint) -> T[] {
+    let out: T[] = []
+    let i: uint = 0u
+    while i < times.length {
+        if i == 0u || (times[i] - times[i - 1u]) >= quietPeriod {
+            out.push(values[i])
+        } else {
+            out[out.length - 1u] = values[i]
+        }
+        i = i + 1u
+    }
+    return out
+}

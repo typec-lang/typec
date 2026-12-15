@@ -1,0 +1,96 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Counting semaphore (cooperative model, single-threaded sim). acquire() decrements
+// the count if > 0 (granted) else blocks the requester onto a FIFO wait queue.
+// release() increments the count, but if any waiter is queued it wakes the head
+// waiter instead (handing the permit straight over, count stays). We replay a
+// deterministic acquire/release operation sequence and assert the final count, the
+// granted/blocked tallies, and the wake order. Mix: class (Semaphore), variant
+// (SemOp Acquire/Release), enum-free, FIFO queue, deterministic.
+
+type SemOp = variant {
+    Acquire(who: uint),
+    Release()
+}
+
+type Semaphore = class {
+    let count: int
+    let waiters: uint[]      // FIFO queue of blocked requester ids
+    let granted: uint        // total successful immediate grants
+    let blocked: uint        // total times a requester had to block
+    let woken: uint[]        // order in which waiters were woken
+    mut fn init(initial: int) {
+        this.count = initial
+        this.waiters = []
+        this.granted = 0u
+        this.blocked = 0u
+        this.woken = []
+    }
+    fn value() -> int = this.count
+    fn waiting() -> uint = this.waiters.length
+    fn grantedCount() -> uint = this.granted
+    fn blockedCount() -> uint = this.blocked
+    fn wokeAt(i: uint) -> uint = this.woken[i]
+    mut fn acquire(who: uint) -> void {
+        if this.count > 0 {
+            this.count = this.count - 1
+            this.granted = this.granted + 1u
+        } else {
+            this.waiters.push(who)
+            this.blocked = this.blocked + 1u
+        }
+    }
+    mut fn release() -> void {
+        if this.waiters.length > 0u {
+            // hand the permit directly to the head waiter (count unchanged)
+            let w = this.waiters.remove(0u)
+            this.woken.push(w)
+        } else {
+            this.count = this.count + 1
+        }
+    }
+    mut fn apply(op: SemOp) -> void {
+        if op is SemOp.Acquire {
+            let a = (op as? SemOp.Acquire)!
+            this.acquire(a.who)
+        } else {
+            this.release()
+        }
+    }
+}
+
+fn t_semaphore(mut rn: TestUnit) {
+    // semaphore initialized to 2 permits
+    let sem = new Semaphore(2)
+    let ops: SemOp[] = [
+        SemOp.Acquire(10u),   // count 2->1, granted
+        SemOp.Acquire(11u),   // count 1->0, granted
+        SemOp.Acquire(12u),   // count 0 -> block 12
+        SemOp.Acquire(13u),   // count 0 -> block 13
+        SemOp.Release(),      // wakes 12 (head), count stays 0
+        SemOp.Release(),      // wakes 13, count stays 0
+        SemOp.Release(),      // no waiters, count 0->1
+        SemOp.Acquire(14u)    // count 1->0, granted
+    ]
+    let i: uint = 0u
+    while i < ops.length {
+        sem.apply(ops[i])
+        i = i + 1u
+    }
+    // final count = 0
+    rn.assertEq(sem.value(), 0)
+    rn.assertEq(sem.waiting(), 0u)
+    // grants: acquires 10,11,14 succeeded immediately = 3
+    rn.assertEq(sem.grantedCount(), 3u)
+    // blocks: 12 and 13 = 2
+    rn.assertEq(sem.blockedCount(), 2u)
+    // wake order is FIFO: 12 then 13
+    rn.assertEq(sem.wokeAt(0u), 12u)
+    rn.assertEq(sem.wokeAt(1u), 13u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-semaphore-count", "counting semaphore sequence", t_semaphore)
+    let set = new UnitSet("layer2/sched_semaphore_count", "Counting semaphore", [t1])
+    return set.run()
+}

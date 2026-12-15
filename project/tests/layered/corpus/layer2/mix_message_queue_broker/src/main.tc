@@ -1,0 +1,105 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_message_queue_broker — a message-queue broker. A generic Queue<T> holds
+// messages. Producer processes push numeric payloads onto a channel; the broker
+// (main) drains them, delivers each, and the consumer ACKs (variant Ack/Nack).
+// Nacked messages are redelivered once. We assert the total delivered count and
+// the sum of acked payloads (both order-independent reductions).
+//
+// Features: generic class, variant, processes/channel, closures, recursion, enum.
+
+type AckMsg = variant {
+    Ack(payload: uint),
+    Nack(payload: uint, attempt: uint)
+}
+
+// generic in-memory queue
+type Queue<T> = class {
+    let data: T[]
+    let head: uint
+    mut fn init() {
+        this.data = []
+        this.head = 0u
+    }
+    mut fn enqueue(*x: T) -> void { this.data.push(x) }
+    fn isEmpty() -> bool = this.head >= this.data.length
+    mut fn *dequeue() -> T {
+        let x = this.data[this.head]
+        this.head = this.head + 1u
+        return x
+    }
+    fn count() -> uint = this.data.length - this.head
+}
+
+// consumer policy closure-driven: a payload is acked unless it's odd on first try.
+// (deterministic so redelivery is predictable)
+fn consume(payload: uint, attempt: uint, rejectOdd: fn(uint) -> bool) -> AckMsg {
+    if attempt == 0u && rejectOdd(payload) {
+        return AckMsg.Nack(payload, attempt + 1u)
+    }
+    return AckMsg.Ack(payload)
+}
+
+// producer process: sends a fixed slice of payloads onto the channel then returns
+fn producer(ch: channel<uint>, a: uint, b: uint, c: uint) -> void {
+    ch.send(a)
+    ch.send(b)
+    ch.send(c)
+}
+
+fn t_broker(mut rn: TestUnit) {
+    let rejectOdd = fn(p: uint) -> bool { return (p % 2u) == 1u }
+
+    // two producers each send 3 payloads. payloads: {2,4,6} and {1,3,5}
+    let ch = channel<uint>(8)
+    spawn producer(ch, 2u, 4u, 6u)
+    spawn producer(ch, 1u, 3u, 5u)
+
+    // broker drains all 6 into a generic queue
+    let q = new Queue<uint>()
+    let got = 0u
+    while got < 6u {
+        let (p, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        q.enqueue(p)
+        got = got + 1u
+    }
+    rn.assertEq(q.count(), 6u)
+
+    // deliver: ack even immediately; odd nacks once then acks on redelivery.
+    let delivered = 0u   // total delivery attempts
+    let ackedSum = 0u    // sum of finally-acked payloads
+    let redelivered = 0u
+    while !q.isEmpty() {
+        let p = q.dequeue()
+        delivered = delivered + 1u
+        let r = consume(p, 0u, rejectOdd)
+        if r is AckMsg.Ack {
+            let a = (r as? AckMsg.Ack)!
+            ackedSum = ackedSum + a.payload
+        } else {
+            let nk = (r as? AckMsg.Nack)!
+            // redeliver once (attempt 1 always acks)
+            delivered = delivered + 1u
+            redelivered = redelivered + 1u
+            let r2 = consume(nk.payload, nk.attempt, rejectOdd)
+            let a2 = (r2 as? AckMsg.Ack)!
+            ackedSum = ackedSum + a2.payload
+        }
+    }
+
+    // payloads: evens {2,4,6} ack immediately; odds {1,3,5} nack then ack.
+    // total delivery attempts = 6 first-tries + 3 redeliveries = 9
+    // redelivered = 3 ; acked sum = 2+4+6+1+3+5 = 21 (all eventually acked)
+    rn.assertEq(delivered, 9u)
+    rn.assertEq(redelivered, 3u)
+    rn.assertEq(ackedSum, 21u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-message-queue-broker", "generic queue+ack variant+producers+redelivery", t_broker)
+    let set = new UnitSet("layer2/mix_message_queue_broker", "message queue broker kitchen sink", [t1])
+    return set.run()
+}

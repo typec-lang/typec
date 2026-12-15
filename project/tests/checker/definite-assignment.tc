@@ -1,0 +1,98 @@
+// Inline: every non-nullable attribute must be assigned on EVERY path through `init`.
+//
+// Without this, `let name: string` that `init` never writes is readable and dereferences an
+// unset slot at runtime (`typev: illegal access: null dereference`). Both compilers missed it
+// — the reference still does — so this is a shared gap we close, like.
+//
+// IMPLEMENTED WITHOUT A NEW LATTICE. The narrowing walk answers it directly once the entry
+// fact is seeded separately from the declared type: seed `T?`, keep `declared = T`, and ask
+// what survives at the body's exit node. An assignment resets to `declared` (non-null), a
+// join LUBs back to `T?`, an unreachable path contributes `declared` and is vacuously fine.
+// Still nullable at the exit ⇒ some path never wrote it. This is typescript-go's
+// `isPropertyInitializedInConstructor`, which seeds `T | undefined` the same way.
+//
+// Two pieces of binder support were needed: a return label so every exit merges into one
+// node (nothing in the AST points at "end of body"), and pre-registering every attribute so a
+// field the body never mentions still has a reference id — "never mentioned" being exactly
+// the case worth reporting.
+type Inner = struct { x: int }
+
+type NeverAssigned = class {
+    let name: string
+    let tag: int
+    /// @Error(TCE33001)
+    mut fn init() { this.tag = 1 }
+    mut fn show() -> uint { return this.name.length() }
+}
+
+type OnlyOneBranch = class {
+    let s: string
+    /// @Error(TCE33001)
+    mut fn init(flag: bool) { if flag { this.s = "x" } }
+    mut fn show() -> uint { return this.s.length() }
+}
+
+type EmptyInit = class {
+    let data: int[]
+    /// @Error(TCE33001)
+    mut fn init(n: int) {}
+    mut fn first() -> int { return this.data[0] }
+}
+
+// ---- must stay clean ----
+
+type BothBranches = class {
+    let s: string
+    mut fn init(flag: bool) { if flag { this.s = "x" } else { this.s = "y" } }
+}
+
+type AfterEarlyReturn = class {
+    let s: string
+    mut fn init(flag: bool) {
+        if flag { this.s = "early"  return }
+        this.s = "late"
+    }
+}
+
+// nullable fields default to null — exempt
+type NullableExempt = class {
+    let maybe: string?
+    mut fn init() {}
+}
+
+// numbers and bool too: an implicit zero does not count
+type Scalars = class {
+    let n: int
+    let f: f64
+    let b: bool
+    /// @Error(TCE33001)
+    mut fn init() {}
+}
+
+// `this.{ … }` assigns in bulk and counts
+type BulkAssign = class {
+    let a: string
+    let b: string
+    mut fn init(x: string, y: string) { this.a = x  this.b = y }
+}
+
+// a bare name inside a method IS the attribute — `value = v` means `this.value = v`
+type BareName = class {
+    let value: string
+    mut fn init(v: string) { this.value = v }
+}
+
+// an attribute with its own initializer needs nothing from init
+type HasInitializer = class {
+    let s: string = "default"
+    mut fn init() {}
+}
+
+// assignment inside a loop still counts on the path that runs it
+type AssignedBeforeUse = class {
+    let s: string
+    mut fn init(n: int) {
+        this.s = ""
+        for let i = 0; i < n; i = i + 1 { this.s = this.s + "x" }
+    }
+}

@@ -1,0 +1,147 @@
+// pipe.tc — acoustics of organ pipes: open-open pipes (antinodes at both
+// ends, all integer harmonics) and stopped/closed-open pipes (node at the
+// closed end, antinode at the open end, ODD harmonics only).
+//
+// Closed pipe (closed=true), length L, speed of sound v:
+//   resonance condition L = (2k-1)*wavelength/4  =>  n = 2k-1  (k=1,2,3,...)
+//   freq_n = n*v/(4L),  wavenumber_n = n*pi/(2L)
+//   shape(x) = sin(k_n x)   -- node at x=0 (closed end), antinode at x=L
+//
+// Open pipe (closed=false), length L, speed of sound v:
+//   resonance condition L = k*wavelength/2  =>  n = k  (k=1,2,3,...)
+//   freq_n = n*v/(2L),  wavenumber_n = n*pi/L
+//   shape(x) = cos(k_n x)  -- antinode at BOTH x=0 and x=L
+//
+// Full standing displacement: y(x,t) = amp * shape(x) * cos(omega_n t)
+
+from std.math import PI, sin, cos, absF
+
+type Pipe = struct {
+    length: f64,
+    speedOfSound: f64,
+    closed: bool
+}
+
+type Harmonic = struct {
+    n: uint,
+    freq: f64,
+    wavelength: f64,
+    k: f64,
+    omega: f64
+}
+
+type EnvelopeStats = struct {
+    maxAbs: f64,
+    minAbs: f64,
+    meanSquare: f64
+}
+
+fn makePipe(length: f64, speedOfSound: f64, closed: bool) -> Pipe = {length, speedOfSound, closed}
+
+// The harmonic number produced by the idx-th resonance (idx = 1, 2, 3, ...):
+// closed pipes skip even n (stopped pipes lack even harmonics), open pipes
+// don't.
+fn harmonicNumber(pipe: Pipe, idx: uint) -> uint {
+    if pipe.closed {
+        return 2u * idx - 1u
+    }
+    return idx
+}
+
+fn computeHarmonic(pipe: Pipe, idx: uint) -> Harmonic {
+    let n = harmonicNumber(pipe, idx)
+    let nf = n as f64
+    let freq: f64 = if pipe.closed => nf * pipe.speedOfSound / (4.0 * pipe.length)
+                     else nf * pipe.speedOfSound / (2.0 * pipe.length)
+    let wavelength = pipe.speedOfSound / freq
+    let k: f64 = if pipe.closed => nf * PI / (2.0 * pipe.length) else nf * PI / pipe.length
+    let omega = k * pipe.speedOfSound
+    return {n, freq, wavelength, k, omega}
+}
+
+fn buildHarmonics(pipe: Pipe, count: uint) -> Harmonic[] {
+    let result: Harmonic[] = []
+    foreach idx: uint in 1u, count + 1u {
+        result.push(computeHarmonic(pipe, idx))
+    }
+    return result
+}
+
+// Spatial mode shape (envelope, time-independent).
+fn shapeAt(pipe: Pipe, h: Harmonic, x: f64) -> f64 {
+    if pipe.closed {
+        return sin(h.k * x)
+    }
+    return cos(h.k * x)
+}
+
+fn displacement(pipe: Pipe, h: Harmonic, amp: f64, x: f64, t: f64) -> f64 =
+    amp * shapeAt(pipe, h, x) * cos(h.omega * t)
+
+fn velocityAt(pipe: Pipe, h: Harmonic, amp: f64, x: f64, t: f64) -> f64 =
+    -amp * shapeAt(pipe, h, x) * h.omega * sin(h.omega * t)
+
+fn period(h: Harmonic) -> f64 = (2.0 * PI) / h.omega
+
+// Exact zeros of the mode shape within [0, L].
+fn nodePositions(pipe: Pipe, h: Harmonic) -> f64[] {
+    let const L = pipe.length
+    let const nf = h.n as f64
+    let result: f64[] = []
+    if pipe.closed {
+        let count = (h.n + 1u) / 2u
+        foreach m: uint in 0u, count {
+            result.push((m as f64) * 2.0 * L / nf)
+        }
+    } else {
+        foreach m: uint in 0u, h.n {
+            result.push((2.0 * (m as f64) + 1.0) * L / (2.0 * nf))
+        }
+    }
+    return result
+}
+
+// Positions where the shape hits full unit magnitude within [0, L].
+fn antinodePositions(pipe: Pipe, h: Harmonic) -> f64[] {
+    let const L = pipe.length
+    let const nf = h.n as f64
+    let result: f64[] = []
+    if pipe.closed {
+        let count = (h.n + 1u) / 2u
+        foreach m: uint in 0u, count {
+            result.push((2.0 * (m as f64) + 1.0) * L / nf)
+        }
+    } else {
+        let count = h.n + 1u
+        foreach m: uint in 0u, count {
+            result.push((m as f64) * L / nf)
+        }
+    }
+    return result
+}
+
+// Time-samples the displacement at fixed x over `steps` points spaced dt
+// apart starting at t0, tracking peak/trough magnitude and mean square.
+// When dt*steps spans an exact integer number of full periods and steps is
+// a multiple of a sample-count > 2 per period, the discrete mean square of
+// cos^2 is EXACTLY 0.5 (root-of-unity sum identity) -- a clean, non-magic
+// invariant used by the caller.
+fn simulateEnvelope(pipe: Pipe, h: Harmonic, amp: f64, x: f64, t0: f64, dt: f64, steps: uint) -> EnvelopeStats {
+    let maxAbs = 0.0
+    let minAbs = absF(amp) + 1.0
+    let sumSq = 0.0
+    foreach i: uint in 0u, steps {
+        let t = t0 + (i as f64) * dt
+        let y = displacement(pipe, h, amp, x, t)
+        let a = absF(y)
+        if a > maxAbs {
+            maxAbs = a
+        }
+        if a < minAbs {
+            minAbs = a
+        }
+        sumSq = sumSq + y * y
+    }
+    let meanSquare = sumSq / (steps as f64)
+    return {maxAbs, minAbs, meanSquare}
+}

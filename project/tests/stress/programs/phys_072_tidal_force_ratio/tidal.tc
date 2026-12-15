@@ -1,0 +1,105 @@
+// tidal.tc — tidal-force ratio between two perturbing bodies (e.g. the
+// Moon and the Sun, both pulling on the Earth). The differential tidal
+// acceleration a body of radius R at distance d raises is a_tidal ~=
+// 2*G*M*R / d^3; R and 2*G are shared by both perturbers acting on the
+// SAME body, so they cancel out of any ratio between two perturbers and
+// are dropped here. What's left, mass / distance^3, is the "tidal
+// strength" used throughout.
+//
+// The Moon's distance is driven by the standard Keplerian polar-orbit
+// equation with a fixed eccentricity, giving a genuine simulation loop
+// over one full lunar orbit.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import cos, sqrt, PI
+
+type OrbitParams = struct { semiMajor: f64, eccentricity: f64 }
+
+type TidalSample = struct {
+    trueAnomaly: f64,
+    distance: f64,
+    moonTidal: f64,
+    sunTidal: f64,
+    ratio: f64
+}
+
+type OrbitSummary = struct {
+    minDistance: f64,
+    maxDistance: f64,
+    minRatio: f64,
+    maxRatio: f64,
+    avgRatio: f64,
+    monotonicFirstHalf: bool
+}
+
+// Differential tidal "strength" of a perturber of the given mass at the
+// given distance.
+fn tidalStrength(mass: f64, distance: f64) -> f64 = mass / (distance * distance * distance)
+
+// Keplerian distance at true anomaly theta, for an orbit with the given
+// semi-major axis and eccentricity (0 <= e < 1). theta = 0 is perigee,
+// theta = PI is apogee.
+fn orbitDistance(theta: f64, orbit: OrbitParams) -> f64 {
+    let e = orbit.eccentricity
+    let a = orbit.semiMajor
+    return a * (1.0 - e * e) / (1.0 + e * cos(theta))
+}
+
+// One sample of the two-perturber tidal picture at a given orbital angle:
+// the Moon's distance (and hence tidal strength) varies with theta; the
+// Sun is treated as fixed for the duration of a single lunar orbit.
+fn sampleTidal(moonMass: f64, sunMass: f64, sunDistance: f64, theta: f64, orbit: OrbitParams) -> TidalSample {
+    let d = orbitDistance(theta, orbit)
+    let moonT = tidalStrength(moonMass, d)
+    let sunT = tidalStrength(sunMass, sunDistance)
+    return { trueAnomaly: theta, distance: d, moonTidal: moonT, sunTidal: sunT, ratio: moonT / sunT }
+}
+
+// Simulate one full lunar orbit (`steps` samples of true anomaly from 0
+// to 2*PI) and summarize the tidal-ratio extremes, plus a monotonicity
+// check over the first half orbit: perigee -> apogee, distance should
+// climb and the moon-vs-sun ratio should fall, in lockstep.
+fn simulateOrbit(moonMass: f64, sunMass: f64, sunDistance: f64, orbit: OrbitParams, steps: uint) -> OrbitSummary {
+    let dTheta = (2.0 * PI) / (steps as f64)
+    let first = sampleTidal(moonMass, sunMass, sunDistance, 0.0, orbit)
+
+    let minD = first.distance
+    let maxD = first.distance
+    let minR = first.ratio
+    let maxR = first.ratio
+    let sumR = 0.0
+    let monotonic = true
+    let prevD = first.distance
+    let prevR = first.ratio
+    let halfSteps = steps / 2u
+
+    foreach i: uint in 0u, steps {
+        let theta = (i as f64) * dTheta
+        let s = sampleTidal(moonMass, sunMass, sunDistance, theta, orbit)
+        if s.distance < minD { minD = s.distance }
+        if s.distance > maxD { maxD = s.distance }
+        if s.ratio < minR { minR = s.ratio }
+        if s.ratio > maxR { maxR = s.ratio }
+        sumR = sumR + s.ratio
+        if i > 0u && i <= halfSteps {
+            if s.distance < prevD - 1.0e-9 { monotonic = false }
+            if s.ratio > prevR + 1.0e-9 { monotonic = false }
+        }
+        prevD = s.distance
+        prevR = s.ratio
+    }
+
+    return {
+        minDistance: minD,
+        maxDistance: maxD,
+        minRatio: minR,
+        maxRatio: maxR,
+        avgRatio: sumR / (steps as f64),
+        monotonicFirstHalf: monotonic
+    }
+}
+
+// Spring/neap amplitude model: tidal bulges add linearly when the two
+// perturbers are aligned (syzygy -> spring tide) and combine in
+// quadrature when perpendicular (quarter phase -> neap tide).
+fn alignedAmplitude(moonTidal: f64, sunTidal: f64) -> f64 = moonTidal + sunTidal
+fn perpendicularAmplitude(moonTidal: f64, sunTidal: f64) -> f64 = sqrt(moonTidal * moonTidal + sunTidal * sunTidal)

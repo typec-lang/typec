@@ -1,0 +1,134 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Touch-gesture recognizer FSM. Touch events (variant): Down(x,y), Move(x,y),
+// Up(x,y). States: Idle, Tracking. A Down starts tracking and records the start
+// point; Moves update the last point; an Up classifies the stroke:
+//   - |dx| >= 20 and |dx| > |dy|  -> SwipeRight (dx>0) or SwipeLeft (dx<0)
+//   - |dx| < 5 and |dy| < 5       -> Tap
+//   - otherwise                   -> None
+// Each Up appends a gesture code to a result list and returns to Idle.
+// Mix: variant (events, multi-field payloads), enum (gesture results), class
+// (Recognizer), match-via-is, int arithmetic + abs helper.
+
+type Gesture = enum {
+    SwipeRight,
+    SwipeLeft,
+    Tap,
+    None
+}
+
+type Touch = variant {
+    Down(x: int, y: int),
+    Move(x: int, y: int),
+    Up(x: int, y: int)
+}
+
+type GState = enum {
+    Idle,
+    Tracking
+}
+
+fn iabs(v: int) -> int {
+    if v < 0 { return -v }
+    return v
+}
+
+type Recognizer = class {
+    let state: GState
+    let sx: int
+    let sy: int
+    let lx: int
+    let ly: int
+    let results: Gesture[]
+
+    mut fn init() -> void {
+        this.state = GState.Idle
+        this.sx = 0
+        this.sy = 0
+        this.lx = 0
+        this.ly = 0
+        this.results = []
+    }
+
+    mut fn classify() -> Gesture {
+        let dx = this.lx - this.sx
+        let dy = this.ly - this.sy
+        let adx = iabs(dx)
+        let ady = iabs(dy)
+        if adx >= 20 && adx > ady {
+            if dx > 0 {
+                return Gesture.SwipeRight
+            }
+            return Gesture.SwipeLeft
+        }
+        if adx < 5 && ady < 5 {
+            return Gesture.Tap
+        }
+        return Gesture.None
+    }
+
+    mut fn step(ev: Touch) -> void {
+        if ev is Touch.Down {
+            let d = (ev as? Touch.Down)!
+            this.state = GState.Tracking
+            this.sx = d.x
+            this.sy = d.y
+            this.lx = d.x
+            this.ly = d.y
+        } else if ev is Touch.Move {
+            let m = (ev as? Touch.Move)!
+            if this.state == GState.Tracking {
+                this.lx = m.x
+                this.ly = m.y
+            }
+        } else {
+            let u = (ev as? Touch.Up)!
+            if this.state == GState.Tracking {
+                this.lx = u.x
+                this.ly = u.y
+                let g = this.classify()
+                this.results.push(g)
+                this.state = GState.Idle
+            }
+        }
+    }
+
+    mut fn drive(events: Touch[]) -> void {
+        foreach ev in events {
+            this.step(ev)
+        }
+    }
+}
+
+fn t_gesture(mut rn: TestUnit) {
+    let r = new Recognizer()
+    let events: Touch[] = [
+        // swipe right: 10->50 x, small y drift
+        Touch.Down(10, 100),
+        Touch.Move(30, 102),
+        Touch.Up(50, 101),
+        // tap: barely moves
+        Touch.Down(200, 200),
+        Touch.Up(202, 201),
+        // swipe left: 80->40
+        Touch.Down(80, 50),
+        Touch.Move(60, 52),
+        Touch.Up(40, 49),
+        // none: diagonal-ish, dx small but dy large
+        Touch.Down(0, 0),
+        Touch.Up(3, 60)
+    ]
+    r.drive(events)
+    rn.assertEq(r.results.length, 4u)
+    rn.assertEq(r.results[0] == Gesture.SwipeRight, true)
+    rn.assertEq(r.results[1] == Gesture.Tap, true)
+    rn.assertEq(r.results[2] == Gesture.SwipeLeft, true)
+    rn.assertEq(r.results[3] == Gesture.None, true)
+    rn.assertEq(r.state == GState.Idle, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-gesture-recognizer", "recognize swipe gestures from touch inputs", t_gesture)
+    let set = new UnitSet("layer2/fsm_gesture_recognizer", "gesture recognizer FSM", [t1])
+    return set.run()
+}

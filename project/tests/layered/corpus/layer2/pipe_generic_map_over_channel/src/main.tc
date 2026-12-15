@@ -1,0 +1,80 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// A generic Mapper<TIn,TOut> wraps a transform closure. A mapping stage process
+// pulls items off an input channel, applies the mapper, and forwards them to an
+// output channel; a sink process sums the mapped values and returns the total via
+// await. The pipeline is driven by a single source so it's deterministic, and the
+// reduction (sum) is order-independent regardless. Mix: processes/channels (3-stage)
+// + generics (Mapper<TIn,TOut>) + closures (the transform) + flat await + classes.
+
+type Mapper<TIn, TOut> = class {
+    let f: fn(TIn) -> TOut
+    mut fn init(*fn_: fn(TIn) -> TOut) {
+        this.f = fn_
+    }
+    fn map(x: TIn) -> TOut {
+        return this.f(x)
+    }
+}
+
+fn source(out: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        out.send(i)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn mapStage(inp: channel<uint>, out: channel<uint>, m: Mapper<uint, uint>) -> void {
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(m.map(v))
+        }
+    }
+    out.close()
+}
+
+fn sink(inp: channel<uint>) -> uint {
+    let total: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + v
+        }
+    }
+    return total
+}
+
+fn t_generic_map_over_channel(mut rn: TestUnit) {
+    let a = channel<uint>(16)
+    let b = channel<uint>(16)
+    // map x -> 3x + 1
+    let m = new Mapper<uint, uint>(fn(x: uint) -> uint { return x * 3u + 1u })
+
+    spawn source(a, 5u)
+    spawn mapStage(a, b, m)
+    let ps = spawn sink(b)
+
+    let (total, st) = ps.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    // map over 1..5 -> 4,7,10,13,16 ; sum = 50
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 50u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("generic-map-over-channel", "generic Mapper applied to channel items, sum", t_generic_map_over_channel)
+    let set = new UnitSet("layer2/pipe_generic_map_over_channel", "pipe generic map over channel", [t1])
+    return set.run()
+}

@@ -1,0 +1,225 @@
+// rowreduce.tc — Gauss-Jordan reduction to REDUCED row echelon form (RREF)
+// over f64[][] matrices, with scaled partial pivoting (f32 row scales) and
+// a step log (swap/normalize/eliminate) callers can replay to reconstruct
+// the determinant purely from the recorded steps.
+
+type StepKind = "swap" | "normalize" | "eliminate"
+
+type Step = struct {
+    kind: StepKind,
+    row: uint,
+    other: uint,
+    factor: f64
+}
+
+type RrefResult = struct {
+    matrix: f64[][],
+    pivotCols: uint[],
+    rank: uint,
+    swapCount: uint,
+    eliminateCount: uint,
+    steps: Step[]
+}
+
+let const EPS: f64 = 1e-10
+
+fn fabs64(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+fn fabs32(x: f32) -> f32 = if x < 0.0f => 0.0f - x else x
+
+fn cloneRow(row: f64[]) -> f64[] {
+    let out: f64[] = new f64[](row.length, 0.0)
+    foreach j: uint in 0u, row.length {
+        out[j] = row[j]
+    }
+    return out
+}
+
+// Rows are references; rebuild the outer array with fresh row copies so
+// mutating the clone can never alias the original matrix.
+fn cloneMatrix(mat: f64[][]) -> f64[][] {
+    let out: f64[][] = []
+    foreach i: uint in 0u, mat.length {
+        out.push(cloneRow(mat[i]))
+    }
+    return out
+}
+
+// A pointer swap of two outer-array slots — row contents are untouched.
+fn swapRows(mut mat: f64[][], i: uint, j: uint) -> void {
+    if i == j { return }
+    let tmp = mat[i]
+    mat[i] = mat[j]
+    mat[j] = tmp
+}
+
+fn scaleRow(mut mat: f64[][], row: uint, factor: f64) -> void {
+    foreach c: uint in 0u, mat[row].length {
+        mat[row][c] = mat[row][c] * factor
+    }
+}
+
+fn addVec(a: f64[], b: f64[]) -> f64[] {
+    let out: f64[] = new f64[](a.length, 0.0)
+    foreach i: uint in 0u, a.length {
+        out[i] = a[i] + b[i]
+    }
+    return out
+}
+
+// Max-abs scale factor per row ("scaled partial pivoting"): computed once
+// up front, only ever swapped alongside a physical row swap.
+fn rowScales(mat: f64[][], nRows: uint, cols: uint) -> f32[] {
+    let scales: f32[] = new f32[](nRows, 0.0f)
+    foreach i: uint in 0u, nRows {
+        let m: f32 = 1e-9f
+        foreach j: uint in 0u, cols {
+            let v: f32 = fabs32(mat[i][j] as f32)
+            if v > m { m = v }
+        }
+        scales[i] = m
+    }
+    return scales
+}
+
+fn sumSquaresF32(v: f32[]) -> f32 {
+    let s: f32 = 0.0f
+    foreach i: uint in 0u, v.length {
+        s = s + v[i] * v[i]
+    }
+    return s
+}
+
+fn tridiagonal(n: uint, diag: f64, off: f64) -> f64[][] {
+    let mat: f64[][] = []
+    foreach i: uint in 0u, n {
+        let row: f64[] = new f64[](n, 0.0)
+        foreach j: uint in 0u, n {
+            row[j] = 0.0
+        }
+        row[i] = diag
+        if i > 0u { row[i - 1u] = off }
+        if i + 1u < n { row[i + 1u] = off }
+        mat.push(row)
+    }
+    return mat
+}
+
+fn augment(mat: f64[][], b: f64[], n: uint) -> f64[][] {
+    let out: f64[][] = []
+    foreach i: uint in 0u, n {
+        let row: f64[] = new f64[](n + 1u, 0.0)
+        foreach j: uint in 0u, n {
+            row[j] = mat[i][j]
+        }
+        row[n] = b[i]
+        out.push(row)
+    }
+    return out
+}
+
+fn matVecMul(mat: f64[][], x: f64[], n: uint) -> f64[] {
+    let y: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        let acc: f64 = 0.0
+        foreach j: uint in 0u, n {
+            acc = acc + mat[i][j] * x[j]
+        }
+        y[i] = acc
+    }
+    return y
+}
+
+fn maxAbsDiff(a: f64[], b: f64[], len: uint) -> f64 {
+    let m: f64 = 0.0
+    foreach i: uint in 0u, len {
+        let d = fabs64(a[i] - b[i])
+        if d > m { m = d }
+    }
+    return m
+}
+
+fn isStrictlyIncreasing(cols: uint[]) -> bool {
+    foreach i: uint in 1u, cols.length {
+        if cols[i] <= cols[i - 1u] { return false }
+    }
+    return true
+}
+
+// Reduce the leading nRows x cols block of `matIn` to REDUCED row echelon
+// form (Gauss-Jordan: every pivot normalized to 1.0 and eliminated from
+// every other row) with scaled partial pivoting. `matIn` is never mutated.
+fn toRref(matIn: f64[][], nRows: uint, cols: uint) -> RrefResult {
+    let mat = cloneMatrix(matIn)
+    let scale = rowScales(mat, nRows, cols)
+    let steps: Step[] = []
+    let pivotCols: uint[] = []
+    let swapCount: uint = 0u
+    let eliminateCount: uint = 0u
+    let pivotRow: uint = 0u
+
+    foreach col: uint in 0u, cols {
+        if pivotRow >= nRows { break }
+
+        let best: uint = pivotRow
+        let bestScore: f32 = fabs32(mat[pivotRow][col] as f32) / scale[pivotRow]
+        foreach r: uint in pivotRow + 1u, nRows {
+            let score: f32 = fabs32(mat[r][col] as f32) / scale[r]
+            if score > bestScore {
+                bestScore = score
+                best = r
+            }
+        }
+
+        if fabs64(mat[best][col]) < EPS {
+            continue
+        }
+
+        if best != pivotRow {
+            swapRows(mat, pivotRow, best)
+            let tmpScale = scale[pivotRow]
+            scale[pivotRow] = scale[best]
+            scale[best] = tmpScale
+            swapCount = swapCount + 1u
+            steps.push({kind: "swap", row: pivotRow, other: best, factor: 0.0})
+        }
+
+        let pivotVal = mat[pivotRow][col]
+        scaleRow(mat, pivotRow, 1.0 / pivotVal)
+        steps.push({kind: "normalize", row: pivotRow, other: pivotRow, factor: pivotVal})
+
+        foreach r: uint in 0u, nRows {
+            if r == pivotRow { continue }
+            let factor = mat[r][col]
+            if fabs64(factor) > EPS {
+                foreach c: uint in 0u, cols {
+                    mat[r][c] = mat[r][c] - factor * mat[pivotRow][c]
+                }
+                eliminateCount = eliminateCount + 1u
+                steps.push({kind: "eliminate", row: r, other: pivotRow, factor: factor})
+            }
+        }
+
+        pivotCols.push(col)
+        pivotRow = pivotRow + 1u
+    }
+
+    return {matrix: mat, pivotCols: pivotCols, rank: pivotRow, swapCount: swapCount,
+        eliminateCount: eliminateCount, steps: steps}
+}
+
+// Replays the step log to reconstruct det(original) = (product of every
+// normalize pivot value) * (-1)^swapCount — valid whenever rank == n for
+// the square matrix that produced `res` (checked by callers).
+fn determinantFromSteps(res: RrefResult) -> f64 {
+    let det: f64 = 1.0
+    foreach i: uint in 0u, res.steps.length {
+        let const s = res.steps[i]
+        if s.kind == "normalize" {
+            det = det * s.factor
+        }
+    }
+    if res.swapCount % 2u == 1u {
+        det = 0.0 - det
+    }
+    return det
+}

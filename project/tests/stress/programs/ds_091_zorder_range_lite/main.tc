@@ -1,0 +1,164 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Theme: z-order (Morton) range index "lite" — interleave x/y bits into a
+// single key, sort by key, and prune range queries using the interleave
+// monotonicity bound before an exact bbox check. Checks: known interleave
+// values, empty-index null-safety, size/refusal-when-full, nullable
+// pointAt at and past the boundary, sortByZ non-decreasing invariant,
+// multiset-preservation across the sort, range-count/range-id agreement
+// against an independent brute-force scan (via both the concrete class and
+// the structural interface handle), full-cover and disjoint-bbox sanity.
+
+from zindex import Point, ZIndex, PointIndex, interleaveBits
+
+// Independent linear scan sharing no code with ZIndex.rangeCount/rangeIds:
+// every position in `pts[0, n)` whose (x, y) falls inside the bbox.
+local fn bruteForceIds(pts: Point[], n: uint, xmin: int, xmax: int, ymin: int, ymax: int) -> int[] {
+    let buf: int[] = new int[](n, 0)
+    let written: uint = 0u
+    let i: uint = 0u
+    while i < n {
+        let p = pts[i]
+        if p.x >= xmin && p.x <= xmax && p.y >= ymin && p.y <= ymax {
+            buf[written] = i as int
+            written = written + 1u
+        }
+        i = i + 1u
+    }
+    return buf.slice(0u, written)
+}
+
+local fn sameIdSet(a: int[], b: int[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach v in a {
+        if !b.contains(v) {
+            return false
+        }
+    }
+    return true
+}
+
+local fn sumPoints(pts: Point[], n: uint) -> int {
+    let total: int = 0
+    let i: uint = 0u
+    while i < n {
+        total = total + pts[i].sum()
+        i = i + 1u
+    }
+    return total
+}
+
+fn main() -> int {
+    // Check 1: interleave on known, hand-derived bit patterns.
+    if interleaveBits(0u, 0u) != 0u { return 1 }
+    if interleaveBits(1u, 0u) != 1u { return 1 }
+    if interleaveBits(0u, 1u) != 2u { return 1 }
+    if interleaveBits(1u, 1u) != 3u { return 1 }
+    if interleaveBits(2u, 0u) != 4u { return 1 }
+    if interleaveBits(3u, 3u) != 15u { return 1 }
+    if interleaveBits(5u, 2u) != 25u { return 1 }
+
+    // Check 2: a fresh index is empty and null-safe at every boundary.
+    let empty = new ZIndex(4u)
+    if empty.size() != 0u || empty.pointAt(0u) != null {
+        return 2
+    }
+    if empty.rangeCount(0, 100, 0, 100) != 0u || empty.rangeIds(0, 100, 0, 100).length != 0u {
+        return 2
+    }
+
+    // 20 deterministic points via a formula (no randomness), coordinates in
+    // [0, 15] so several of them collide/interleave meaningfully.
+    let n: uint = 20u
+    let idx = new ZIndex(n)
+    let i: uint = 0u
+    while i < n {
+        let xi: int = ((i * 7u + 3u) % 16u) as int
+        let yi: int = ((i * 13u + 5u) % 16u) as int
+        if !idx.insert(xi, yi) {
+            return 3
+        }
+        i = i + 1u
+    }
+
+    // Check 4: size tracks every insert; a full index refuses one more.
+    if idx.size() != n {
+        return 4
+    }
+    if idx.insert(0, 0) {
+        return 4
+    }
+
+    // Check 5: nullable pointAt — valid at the last slot, null past it.
+    if idx.pointAt(n - 1u) == null {
+        return 5
+    }
+    if idx.pointAt(n) != null {
+        return 5
+    }
+
+    let totalBefore = sumPoints(idx.points, idx.size())
+
+    idx.sortByZ()
+
+    // Check 6: sortByZ leaves keys non-decreasing (the whole point of the
+    // sort — every downstream check assumes this).
+    let j: uint = 1u
+    while j < idx.size() {
+        if idx.keys[j - 1u] > idx.keys[j] {
+            return 6
+        }
+        j = j + 1u
+    }
+
+    // Check 7: sorting is a permutation, not a mutation — same point
+    // multiset (sum invariant) before and after.
+    if sumPoints(idx.points, idx.size()) != totalBefore {
+        return 7
+    }
+
+    // Check 8: a mid-range bbox — rangeCount and rangeIds must agree with
+    // each other and with an independent brute-force scan over the same
+    // (now sorted) points array, both via the concrete class...
+    let xmin = 3
+    let xmax = 9
+    let ymin = 2
+    let ymax = 10
+    let zCount = idx.rangeCount(xmin, xmax, ymin, ymax)
+    let zIds = idx.rangeIds(xmin, xmax, ymin, ymax)
+    let wantIds = bruteForceIds(idx.points, idx.size(), xmin, xmax, ymin, ymax)
+    if zCount != zIds.length || zIds.length != wantIds.length {
+        return 8
+    }
+    if !sameIdSet(zIds, wantIds) {
+        return 8
+    }
+
+    // ...and via the structural interface handle (same underlying object).
+    let asIndex: PointIndex = idx
+    if asIndex.size() != idx.size() || asIndex.rangeCount(xmin, xmax, ymin, ymax) != zCount {
+        return 9
+    }
+    if !sameIdSet(asIndex.rangeIds(xmin, xmax, ymin, ymax), wantIds) {
+        return 9
+    }
+
+    // Check 10: the bbox covering the whole coordinate space matches every
+    // point exactly once (the monotonicity bound must never exclude a
+    // point that's genuinely inside).
+    let fullIds = idx.rangeIds(0, 15, 0, 15)
+    if idx.rangeCount(0, 15, 0, 15) != idx.size() || fullIds.length != idx.size() {
+        return 10
+    }
+
+    // Check 11: a bbox disjoint from every stored coordinate is empty
+    // everywhere (the necessary-condition filter must not manufacture
+    // false positives once the exact check runs).
+    if idx.rangeCount(200, 300, 200, 300) != 0u || idx.rangeIds(200, 300, 200, 300).length != 0u {
+        return 11
+    }
+
+    return 42
+}

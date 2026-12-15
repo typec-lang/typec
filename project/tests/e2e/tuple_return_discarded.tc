@@ -1,0 +1,89 @@
+//@exit 42
+// Regression guard: calling a tuple-returning function as a bare STATEMENT — discarding the
+// result instead of unpacking it — must not disturb anything else.
+//
+// ROOT CAUSE: a tuple sem lowers to IR type VOID ("tuples are multi-value returns only"),
+// so every call site's `if (rty.tag != TC_IRT_VOID)` result branch was skipped and the call
+// declared ZERO result registers. But the callee still returns its FULL arity: FS_CALL lands
+// N values starting at the destination register, which for ndests==0 is register 0. So a
+// discarded `(int, string)` call wrote over two arbitrary live registers — silently
+// clobbering an unrelated local, or crashing on a class-field read of an unrelated object
+// ("CLASS_GET_I field index 0 out of bounds").
+//
+// `ndests` is what BOTH consumers key off — the frame-window sizing in tc_tvbc.c and the
+// landing/copy-out in tc_emit.c — so the arity has to be declared at lowering, on every
+// call path that can return a tuple.
+type Src = interface { mut fn two() -> (int, int) }
+
+type Box = class Src {
+    let v: int
+    mut fn init(v: int) { this.v = v }
+    mut fn two() -> (int, int) = (this.v, this.v * 2)
+    static fn st() -> (int, int) = (5, 6)
+}
+
+namespace NS { fn nsp() -> (int, int) = (3, 4) }
+
+fn plain() -> (int, string) = (1, "x")
+fn triple() -> (int, int, int) = (1, 2, 3)
+
+fn main() -> int {
+    // plain fn, mixed-type tuple: the original repro
+    let g1 = 9
+    plain()
+    if g1 != 9 { return 1 }
+
+    // a live REFERENCE must survive too (this variant crashed rather than corrupted)
+    let b = new Box(7)
+    plain()
+    if b.v != 7 { return 2 }
+
+    // instance method, static dispatch
+    let g2 = 11
+    b.two()
+    if g2 != 11 { return 3 }
+
+    // interface receiver → virtual dispatch
+    let g3 = 13
+    let s: Src = b
+    s.two()
+    if g3 != 13 { return 4 }
+
+    // static class method
+    let g4 = 15
+    Box.st()
+    if g4 != 15 { return 5 }
+
+    // namespace fn
+    let g5 = 17
+    NS.nsp()
+    if g5 != 17 { return 6 }
+
+    // arity 3, and several discards in a row
+    let g6 = 19
+    triple()
+    triple()
+    plain()
+    if g6 != 19 { return 7 }
+
+    // discarding inside a loop must not accumulate damage
+    let acc = 0
+    foreach i: uint in 0u, 4u {
+        plain()
+        acc = acc + 1
+    }
+    if acc != 4 { return 8 }
+
+    // the unpacked forms still work, before and after a discard
+    let (x, y) = b.two()
+    if x != 7 { return 9 }
+    if y != 14 { return 10 }
+    plain()
+    let (p, q, r) = triple()
+    if p != 1 { return 11 }
+    if q != 2 { return 12 }
+    if r != 3 { return 13 }
+    let (_, sv) = plain()
+    if sv != "x" { return 14 }
+    return 42
+}

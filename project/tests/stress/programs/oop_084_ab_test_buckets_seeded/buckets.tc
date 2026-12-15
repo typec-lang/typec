@@ -1,0 +1,135 @@
+// buckets.tc — deterministic, seeded A/B test bucket assignment for
+// oop_084_ab_test_buckets_seeded.
+//
+// Two nominally distinct assigner classes share one mixin (SeededHasher)
+// that turns (seed, userId) into a well-mixed deterministic uint via a
+// fixed integer finalizer (multiply/xor-shift, Murmur-style) — no
+// wall-clock, no unseeded RNG; the seed plus the userId alone determine
+// every output, so re-running the whole program always assigns the same
+// user to the same bucket.
+//
+// HashBucketAssigner  — uniform hash bucketing: bucket = hash(id) mod N.
+// WeightedBucketAssigner — weighted bucketing: roll = hash(id) mod 100,
+//   walk cumulative percentage weights to find which bucket the roll
+//   lands in (classic traffic-splitting scheme).
+//
+// Both implement the structural BucketAssigner interface and are driven
+// through interface-typed variables/arrays. Each class keeps its own
+// per-class "assignments made" counter — shared across every
+// instance of that class, and independent from the other class's counter
+// of the same field name (nominal class identity, not shared storage).
+
+type BucketAssigner = interface {
+    fn label() -> string
+    mut fn assign(userId: uint) -> uint
+    fn bucketCount() -> uint
+}
+
+// Deterministic integer hash mixin: seed + input -> a well-mixed uint.
+// Bound to a `seed` field on the host class.
+type SeededHasher = impl (seed: uint) {
+    mut fn hash(x: uint) -> uint {
+        let h = (x + this.seed) * 2654435761u
+        h = h ^ (h >> 15u)
+        h = h * 2246822519u
+        h = h ^ (h >> 13u)
+        return h
+    }
+}
+
+// The running numbers kept for HashBucketAssigner as a whole: main creates one and hands it to every HashBucketAssigner.
+type HashBucketAssignerStats = class {
+    let totalAssignments: uint = 0u
+}
+
+// -- Strategy 1: pure uniform hash bucketing ---------------------------
+type HashBucketAssigner = class BucketAssigner {
+    let seed: uint
+    let numBuckets: uint
+    let hashBucketAssignerStats: HashBucketAssignerStats
+
+    impl SeededHasher(seed)
+
+    mut fn init(mut *hashBucketAssignerStats: HashBucketAssignerStats, seed: uint, numBuckets: uint) {
+        this.hashBucketAssignerStats = hashBucketAssignerStats
+        this.seed = seed
+        this.numBuckets = numBuckets
+    }
+
+    fn label() -> string = "hash-uniform"
+
+    fn bucketCount() -> uint = this.numBuckets
+
+    mut fn assign(userId: uint) -> uint {
+        this.hashBucketAssignerStats.totalAssignments = this.hashBucketAssignerStats.totalAssignments + 1u
+        return this.hash(userId) % this.numBuckets
+    }
+}
+
+// The running numbers kept for WeightedBucketAssigner as a whole: main creates one and hands it to every WeightedBucketAssigner.
+type WeightedBucketAssignerStats = class {
+    let totalAssignments: uint = 0u
+}
+
+// -- Strategy 2: weighted bucketing -------------------------------------
+// weights are percentages (out of 100) and must sum to 100; bucket i's
+// long-run traffic share should track weights[i] / 100.
+type WeightedBucketAssigner = class BucketAssigner {
+    let seed: uint
+    let weights: uint[]
+    let weightedBucketAssignerStats: WeightedBucketAssignerStats
+
+    impl SeededHasher(seed)
+
+    mut fn init(mut *weightedBucketAssignerStats: WeightedBucketAssignerStats, seed: uint, *weights: uint[]) {
+        this.weightedBucketAssignerStats = weightedBucketAssignerStats
+        this.seed = seed
+        this.weights = weights
+    }
+
+    fn label() -> string = "weighted"
+
+    fn bucketCount() -> uint = this.weights.length
+
+    mut fn assign(userId: uint) -> uint {
+        this.weightedBucketAssignerStats.totalAssignments = this.weightedBucketAssignerStats.totalAssignments + 1u
+        let roll = this.hash(userId) % 100u
+        let cumulative = 0u
+        let idx = 0u
+        while idx < this.weights.length {
+            cumulative = cumulative + this.weights[idx]
+            if roll < cumulative {
+                return idx
+            }
+            idx = idx + 1u
+        }
+        return this.weights.length - 1u
+    }
+}
+
+fn sumWeights(weights: uint[]) -> uint {
+    let total = 0u
+    foreach w in weights {
+        total = total + w
+    }
+    return total
+}
+
+// Runs userIds [0, count) through an assigner (via its interface handle)
+// and returns per-bucket hit counts. Every returned index is guaranteed
+// (by construction, checked by the caller) to be < a.bucketCount().
+fn distribution(mut a: BucketAssigner, count: uint) -> uint[] {
+    let counts: uint[] = new uint[](a.bucketCount(), 0u)
+    let i = 0u
+    while i < a.bucketCount() {
+        counts[i] = 0u
+        i = i + 1u
+    }
+    let uid = 0u
+    while uid < count {
+        let b = a.assign(uid)
+        counts[b] = counts[b] + 1u
+        uid = uid + 1u
+    }
+    return counts
+}

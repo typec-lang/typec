@@ -1,0 +1,112 @@
+// Notification-kinds domain library.
+//
+// A small "notification center" model: a variant with four payload-bearing
+// constructors, a priority scorer (match expression), a human-readable
+// formatter (match expression with a nested if-expression arm), an
+// actionability predicate (is-checks + as! narrowing), a selection sort
+// over priority, and a fatal-error tally (match statement).
+
+type Notification = variant {
+    Info(message: string),
+    Warning(message: string, code: uint),
+    Error(message: string, code: uint, fatal: bool),
+    Reminder(message: string, dueInMinutes: int)
+}
+
+// Higher score = more urgent. Info is background noise; a fatal error
+// always outranks a non-fatal one; a reminder due very soon spikes high.
+fn priorityOf(n: Notification) -> uint = match n {
+    Notification.Info(_) => 1u,
+    Notification.Warning(_, code) => 2u + (code % 10u),
+    Notification.Error(_, code, fatal) => if fatal => 100u + code else 50u + code,
+    Notification.Reminder(_, dueInMinutes) => if dueInMinutes <= 5 => 90u else 10u
+}
+
+// One-line human summary, tagged by kind.
+fn describe(n: Notification) -> string = match n {
+    Notification.Info(message) => "[INFO] " + message,
+    Notification.Warning(message, code) => "[WARN " + code + "] " + message,
+    Notification.Error(message, code, fatal) =>
+        if fatal => "[FATAL " + code + "] " + message else "[ERROR " + code + "] " + message,
+    Notification.Reminder(message, dueInMinutes) => "[REMINDER " + dueInMinutes + "m] " + message
+}
+
+// A notification demands a human act on it right now: a fatal error, or a
+// reminder due within five minutes. Narrows via `is` then binds with `as!`
+// before touching any field (never inline `(x as! T).field`).
+fn isActionable(n: Notification) -> bool {
+    if n is Notification.Error {
+        let e = (n as? Notification.Error)!
+        return e.fatal
+    }
+    if n is Notification.Reminder {
+        let r = (n as? Notification.Reminder)!
+        return r.dueInMinutes <= 5
+    }
+    return false
+}
+
+// Selection sort by ascending priority. Returns a fresh array; the input
+// is left untouched. `mut` on the parameter is required so `[...list]` (a
+// non-flat-element spread) may target a fresh mutable array (TCE152).
+fn sortByPriority(mut *list: Notification[]) -> Notification[] {
+    let result: Notification[] = [...list]
+    let n: uint = result.length
+    for let i = 0u; i < n; i = i + 1u {
+        let minIdx = i
+        for let j = i + 1u; j < n; j = j + 1u {
+            if priorityOf(result[j]) < priorityOf(result[minIdx]) {
+                minIdx = j
+            }
+        }
+        if minIdx != i {
+            let tmp = result[i]
+            result[i] = result[minIdx]
+            result[minIdx] = tmp
+        }
+    }
+    return result
+}
+
+// Count fatal errors via a match STATEMENT (block bodies, no `=>`).
+fn countFatalErrors(list: Notification[]) -> uint {
+    let count: uint = 0u
+    foreach item in list {
+        match item {
+            Notification.Error(msg, code, fatal) {
+                if fatal {
+                    count = count + 1u
+                }
+            }
+            _ {
+            }
+        }
+    }
+    return count
+}
+
+type NotificationCenter = class {
+    let queue: Notification[]
+
+    mut fn init() {
+        this.queue = []
+    }
+
+    mut fn add(*n: Notification) -> void {
+        this.queue.push(n)
+    }
+
+    fn *getQueue() -> Notification[] = this.queue
+
+    mut fn totalPriority() -> uint {
+        let sum: uint = 0u
+        foreach item in this.queue {
+            sum = sum + priorityOf(item)
+        }
+        return sum
+    }
+
+    mut fn fatalCount() -> uint = countFatalErrors(this.queue)
+
+    fn *sorted() -> Notification[] = sortByPriority(this.queue)
+}

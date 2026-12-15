@@ -1,0 +1,104 @@
+// buoy.tc — buoyancy dynamics library: Archimedes' principle for a vertical
+// prism (constant cross-section) floating or sinking in a fluid. Dynamics are
+// a damped mass-spring system (gravity vs. buoyancy vs. linear drag) advanced
+// with semi-implicit Euler integration.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+type Body = struct {
+    area: f64,      // cross-sectional area (constant along the height)
+    height: f64,     // total height of the prism
+    density: f64      // body density
+}
+
+type Fluid = struct {
+    density: f64,    // fluid density
+    gravity: f64      // gravitational acceleration
+}
+
+type State = struct {
+    depth: f64,   // submersion depth of the bottom face below the free surface
+    vel: f64       // rate of change of depth (positive = sinking deeper)
+}
+
+type SimResult = struct {
+    finalDepth: f64,
+    finalVel: f64,
+    maxDepth: f64,
+    minDepth: f64,
+    maxVel: f64,
+    monotonic: bool
+}
+
+fn absf(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// Newton-iteration square root (no stdlib math dependency)
+fn fsqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 => x else 1.0
+    foreach i in 0, 40 {
+        g = 0.5 * (g + x / g)
+    }
+    return g
+}
+
+fn mass(b: Body) -> f64 = b.density * b.area * b.height
+
+// linearized restoring "spring constant": k = rho_fluid * g * A
+fn springK(b: Body, f: Fluid) -> f64 = f.density * f.gravity * b.area
+
+// critical damping coefficient of the underlying mass-spring-damper system
+fn criticalDamping(b: Body, f: Fluid) -> f64 = 2.0 * fsqrt(mass(b) * springK(b, f))
+
+// Archimedes' principle: equilibrium submerged fraction = rho_body / rho_fluid
+fn equilibriumFraction(b: Body, f: Fluid) -> f64 = b.density / f.density
+fn equilibriumDepth(b: Body, f: Fluid) -> f64 = equilibriumFraction(b, f) * b.height
+
+// terminal sinking velocity once fully submerged (buoyancy saturates at A*H)
+fn terminalVelocity(b: Body, f: Fluid, drag: f64) -> f64 {
+    let weight = mass(b) * f.gravity
+    let buoyancyFull = f.density * f.gravity * b.area * b.height
+    return (weight - buoyancyFull) / drag
+}
+
+fn clampDepth(s: f64, h: f64) -> f64 {
+    if s < 0.0 { return 0.0 }
+    if s > h { return h }
+    return s
+}
+
+fn submergedVolume(b: Body, s: f64) -> f64 = b.area * clampDepth(s, b.height)
+
+// net downward acceleration: (weight - buoyancy - linear drag) / mass
+fn netAccel(b: Body, f: Fluid, drag: f64, s: f64, v: f64) -> f64 {
+    let weight = mass(b) * f.gravity
+    let buoyancy = f.density * f.gravity * submergedVolume(b, s)
+    let dragForce = drag * v
+    return (weight - buoyancy - dragForce) / mass(b)
+}
+
+// one semi-implicit Euler step
+fn step(b: Body, f: Fluid, drag: f64, st: State, dt: f64) -> State {
+    let a = netAccel(b, f, drag, st.depth, st.vel)
+    let nv = st.vel + a * dt
+    let ns = st.depth + nv * dt
+    return {depth: ns, vel: nv}
+}
+
+// simulate from rest at the free surface (depth = 0, vel = 0)
+fn simulate(b: Body, f: Fluid, drag: f64, dt: f64, steps: uint) -> SimResult {
+    let st: State = {depth: 0.0, vel: 0.0}
+    let maxD = 0.0
+    let minD = 0.0
+    let maxV = 0.0
+    let mono = true
+    let prevDepth = 0.0
+    foreach i: uint in 0u, steps {
+        st = step(b, f, drag, st, dt)
+        if st.depth < prevDepth - 1e-9 { mono = false }
+        prevDepth = st.depth
+        if st.depth > maxD { maxD = st.depth }
+        if st.depth < minD { minD = st.depth }
+        if st.vel > maxV { maxV = st.vel }
+    }
+    return {finalDepth: st.depth, finalVel: st.vel, maxDepth: maxD, minDepth: minD, maxVel: maxV, monotonic: mono}
+}

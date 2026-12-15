@@ -1,0 +1,194 @@
+// recipelib.tc — crafting recipes: turning raw ingredients into finished
+// items. A `Recipe` interface lets callers dispatch craft() / getName() /
+// requiredLevel() through an interface-typed variable regardless of the
+// concrete recipe class. Cost accounting (summing ingredient quantity *
+// unitCost) is factored into a single `impl` bundle (CostOps) shared by
+// every recipe class below, so the pricing rule lives in exactly one
+// place. Per-class counters plus a shared ledger
+// (CraftingLedger) track how many items of each kind — and their total
+// crafted value — have ever been produced, across three DIFFERENT
+// concrete classes.
+
+type Ingredient = struct {
+    name: string,
+    quantity: uint,
+    unitCost: uint
+}
+
+type Recipe = interface {
+    mut fn craft() -> uint
+    mut fn getName() -> string
+    mut fn requiredLevel() -> uint
+}
+
+// Shared cost math: total spend across an ingredient list is
+// sum(quantity * unitCost). Bound with the SAME field name (`ingredients`)
+// on every host class below (renamed impl fields corrupt).
+type CostOps = impl (ingredients: Ingredient[]) {
+    mut fn totalCost() -> uint {
+        let sum: uint = 0u
+        foreach ing in this.ingredients {
+            sum = sum + ing.quantity * ing.unitCost
+        }
+        return sum
+    }
+
+    mut fn totalQuantity() -> uint {
+        let sum: uint = 0u
+        foreach ing in this.ingredients {
+            sum = sum + ing.quantity
+        }
+        return sum
+    }
+}
+
+// The running numbers kept for CraftingLedger as a whole: main creates one and hands it to the code that uses it.
+type CraftingLedgerStats = class {
+    let totalItemsCrafted: uint = 0u
+    let totalValueCrafted: uint = 0u
+}
+
+// Central ledger: every craft() call across ANY recipe class tallies here.
+type CraftingLedger = class {
+    static fn record(mut craftingLedgerStats: CraftingLedgerStats, value: uint) -> void {
+        craftingLedgerStats.totalItemsCrafted = craftingLedgerStats.totalItemsCrafted + 1u
+        craftingLedgerStats.totalValueCrafted = craftingLedgerStats.totalValueCrafted + value
+    }
+
+    static fn getTotalItemsCrafted(craftingLedgerStats: CraftingLedgerStats) -> uint = craftingLedgerStats.totalItemsCrafted
+    static fn getTotalValueCrafted(craftingLedgerStats: CraftingLedgerStats) -> uint = craftingLedgerStats.totalValueCrafted
+}
+
+// The running numbers kept for WeaponRecipe as a whole: main creates one and hands it to every WeaponRecipe.
+type WeaponRecipeStats = class {
+    let instanceCount: uint = 0u
+}
+
+type WeaponRecipe = class Recipe {
+    let name: string
+    let ingredients: Ingredient[]
+    let damage: uint
+    let craftingLedgerStats: CraftingLedgerStats
+
+    impl CostOps(ingredients)
+
+    mut fn init(mut *craftingLedgerStats: CraftingLedgerStats, mut weaponRecipeStats: WeaponRecipeStats, name: string, *ingredients: Ingredient[], damage: uint) {
+        this.craftingLedgerStats = craftingLedgerStats
+        this.name = name
+        this.ingredients = ingredients
+        this.damage = damage
+        weaponRecipeStats.instanceCount = weaponRecipeStats.instanceCount + 1u
+    }
+
+    mut fn craft() -> uint {
+        let value = this.totalCost() + this.damage
+        CraftingLedger.record(this.craftingLedgerStats, value)
+        return value
+    }
+
+    fn getName() -> string = this.name
+    fn requiredLevel() -> uint = this.damage / 10u
+
+    static fn getInstanceCount(weaponRecipeStats: WeaponRecipeStats) -> uint = weaponRecipeStats.instanceCount
+}
+
+// The running numbers kept for PotionRecipe as a whole: main creates one and hands it to every PotionRecipe.
+type PotionRecipeStats = class {
+    let instanceCount: uint = 0u
+}
+
+type PotionRecipe = class Recipe {
+    let name: string
+    let ingredients: Ingredient[]
+    let potency: uint
+    let craftingLedgerStats: CraftingLedgerStats
+
+    impl CostOps(ingredients)
+
+    mut fn init(mut *craftingLedgerStats: CraftingLedgerStats, mut potionRecipeStats: PotionRecipeStats, name: string, *ingredients: Ingredient[], potency: uint) {
+        this.craftingLedgerStats = craftingLedgerStats
+        this.name = name
+        this.ingredients = ingredients
+        this.potency = potency
+        potionRecipeStats.instanceCount = potionRecipeStats.instanceCount + 1u
+    }
+
+    mut fn craft() -> uint {
+        let value = this.totalCost() + this.potency * 2u
+        CraftingLedger.record(this.craftingLedgerStats, value)
+        return value
+    }
+
+    fn getName() -> string = this.name
+    fn requiredLevel() -> uint = this.potency / 5u
+
+    static fn getInstanceCount(potionRecipeStats: PotionRecipeStats) -> uint = potionRecipeStats.instanceCount
+}
+
+// The running numbers kept for ToolRecipe as a whole: main creates one and hands it to every ToolRecipe.
+type ToolRecipeStats = class {
+    let instanceCount: uint = 0u
+}
+
+type ToolRecipe = class Recipe {
+    let name: string
+    let ingredients: Ingredient[]
+    let durability: uint
+    let craftingLedgerStats: CraftingLedgerStats
+
+    impl CostOps(ingredients)
+
+    mut fn init(mut *craftingLedgerStats: CraftingLedgerStats, mut toolRecipeStats: ToolRecipeStats, name: string, *ingredients: Ingredient[], durability: uint) {
+        this.craftingLedgerStats = craftingLedgerStats
+        this.name = name
+        this.ingredients = ingredients
+        this.durability = durability
+        toolRecipeStats.instanceCount = toolRecipeStats.instanceCount + 1u
+    }
+
+    mut fn craft() -> uint {
+        let value = this.totalCost() + this.durability / 2u
+        CraftingLedger.record(this.craftingLedgerStats, value)
+        return value
+    }
+
+    fn getName() -> string = this.name
+    fn requiredLevel() -> uint = this.durability / 20u
+
+    static fn getInstanceCount(toolRecipeStats: ToolRecipeStats) -> uint = toolRecipeStats.instanceCount
+}
+
+// The running numbers kept for Workbench as a whole: main creates one and hands it to every Workbench.
+type WorkbenchStats = class {
+    let workbenchesBuilt: uint = 0u
+}
+
+// A workbench holds a queue of recipes behind the Recipe interface and
+// crafts them all in order, returning each individually crafted value.
+// enqueue()'s parameter is Recipe-typed, so callers pass in a
+// WeaponRecipe/PotionRecipe/ToolRecipe and every use inside Workbench goes
+// through the interface only.
+type Workbench = class {
+    let queue: Recipe[]
+
+    mut fn init(mut workbenchStats: WorkbenchStats) {
+        this.queue = []
+        workbenchStats.workbenchesBuilt = workbenchStats.workbenchesBuilt + 1u
+    }
+
+    mut fn enqueue(*r: Recipe) -> void {
+        this.queue.push(r)
+    }
+
+    mut fn craftAll() -> uint[] {
+        let results: uint[] = []
+        foreach r in this.queue {
+            results.push(r.craft())
+        }
+        return results
+    }
+
+    fn queueSize() -> uint = this.queue.length
+
+    static fn getWorkbenchesBuilt(workbenchStats: WorkbenchStats) -> uint = workbenchStats.workbenchesBuilt
+}

@@ -1,0 +1,157 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: empty-graph invariants (degree/edgeAt/hasEdge/edgeWeight) over
+// every vertex — all must report the "nothing here" state.
+// Phase 2: a hand-built 6-vertex directed weighted graph, one vertex's row
+// pushed past its initial capacity (2->4 growth), checked against exact
+// expected Edge structs at each position plus a hand-computed BFS
+// hop-distance array (dispatched through the WeightedGraph interface).
+// Phase 3: a fixed-seed LCG drives 150 randomized addEdge calls against an
+// independent int[][] weight-matrix mirror built only from plain arrays
+// (never from the graph under test), cross-checking degree/hasEdge/
+// edgeWeight for every (u, v) pair after the whole batch.
+// Phase 4: aggregate invariant — totalDegree() (via the interface) equals
+// the number of edges actually accepted.
+from adjgraph import Edge, WeightedGraph, AdjListGraph, totalDegree, bfsDistances
+
+local fn edgeIs(e: Edge?, to: uint, weight: int) -> bool {
+    if e == null { return false }
+    return e!.to == to && e!.weight == weight
+}
+
+local fn distArrayEqual(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Routes addEdge through the structural interface, forcing dispatch via
+// WeightedGraph rather than the concrete AdjListGraph type.
+local fn addEdgeVia(mut g: WeightedGraph, u: uint, v: uint, w: int) -> void {
+    g.addEdge(u, v, w)
+}
+
+fn main() -> int {
+    // ---- Phase 1: empty-graph invariants ----
+    let n0 = 6u
+    let g0 = new AdjListGraph(n0)
+    if g0.vertexCount() != n0 { return 1 }
+    foreach u: uint in 0u, n0 {
+        if g0.degree(u) != 0u { return 2 }
+        if g0.edgeAt(u, 0u) != null { return 3 }
+        if g0.edgeWeight(u, 0u) != null { return 4 }
+        foreach v: uint in 0u, n0 {
+            if g0.hasEdge(u, v) { return 5 }
+        }
+    }
+    if totalDegree(g0) != 0u { return 6 }
+
+    // ---- Phase 2: hand-built graph + exact edge/BFS checks ----
+    let g = new AdjListGraph(6u)
+    addEdgeVia(g, 0u, 1u, 5)
+    addEdgeVia(g, 0u, 2u, 3)
+    addEdgeVia(g, 0u, 4u, 9)   // 3rd edge on vertex 0 -> forces row grow 2->4
+    addEdgeVia(g, 1u, 3u, 2)
+    addEdgeVia(g, 1u, 2u, 6)
+    addEdgeVia(g, 2u, 3u, 7)
+    addEdgeVia(g, 2u, 4u, 1)
+    addEdgeVia(g, 3u, 5u, 4)
+    addEdgeVia(g, 4u, 5u, 6)
+
+    // Degrees
+    if g.degree(0u) != 3u { return 7 }
+    if g.degree(1u) != 2u { return 8 }
+    if g.degree(2u) != 2u { return 9 }
+    if g.degree(3u) != 1u { return 10 }
+    if g.degree(4u) != 1u { return 11 }
+    if g.degree(5u) != 0u { return 12 }
+
+    // Exact positional edges (insertion order preserved through growth)
+    if !edgeIs(g.edgeAt(0u, 0u), 1u, 5) { return 13 }
+    if !edgeIs(g.edgeAt(0u, 1u), 2u, 3) { return 14 }
+    if !edgeIs(g.edgeAt(0u, 2u), 4u, 9) { return 15 }
+    if g.edgeAt(0u, 3u) != null { return 16 }
+    if !edgeIs(g.edgeAt(1u, 0u), 3u, 2) { return 17 }
+    if !edgeIs(g.edgeAt(1u, 1u), 2u, 6) { return 18 }
+    if g.edgeAt(1u, 2u) != null { return 19 }
+    if !edgeIs(g.edgeAt(4u, 0u), 5u, 6) { return 20 }
+    if g.edgeAt(5u, 0u) != null { return 21 }
+
+    // hasEdge / edgeWeight, present and absent pairs
+    if !g.hasEdge(0u, 4u) { return 22 }
+    let w04 = g.edgeWeight(0u, 4u)
+    if w04 == null { return 23 }
+    if w04! != 9 { return 24 }
+    if g.hasEdge(0u, 3u) { return 25 }
+    if g.edgeWeight(0u, 3u) != null { return 26 }
+    if !g.hasEdge(3u, 5u) { return 27 }
+    if g.hasEdge(5u, 0u) { return 28 }
+
+    // BFS hop-distances from vertex 0, dispatched through the interface
+    let dist = bfsDistances(g, 0u)
+    let expectedDist: uint[] = [0u, 1u, 1u, 2u, 1u, 2u]
+    if !distArrayEqual(dist, expectedDist) { return 29 }
+
+    if totalDegree(g) != 9u { return 30 }
+
+    // ---- Phase 3: LCG-driven randomized cross-check against a matrix mirror ----
+    let m = 8u
+    let rg = new AdjListGraph(m)
+    let mirror: int[][] = []
+    foreach i: uint in 0u, m {
+        let row: int[] = []
+        foreach j: uint in 0u, m {
+            row.push(-1)
+        }
+        mirror.push(row)
+    }
+
+    let seed = 987654321u
+    let step = 0u
+    let added = 0u
+    while step < 150u {
+        seed = (seed * 1103515245u + 12345u) % 2147483648u
+        let u = seed % m
+        seed = (seed * 1103515245u + 12345u) % 2147483648u
+        let v = seed % m
+        seed = (seed * 1103515245u + 12345u) % 2147483648u
+        let w = (seed % 100u) as int
+
+        if u != v && mirror[u][v] == -1 {
+            rg.addEdge(u, v, w)
+            mirror[u][v] = w
+            added = added + 1u
+        }
+        step = step + 1u
+    }
+    if added == 0u { return 31 }
+
+    foreach u: uint in 0u, m {
+        let expectedDeg = 0u
+        foreach v: uint in 0u, m {
+            if mirror[u][v] != -1 { expectedDeg = expectedDeg + 1u }
+        }
+        if rg.degree(u) != expectedDeg { return 32 }
+
+        foreach v: uint in 0u, m {
+            let want = mirror[u][v]
+            let got = rg.edgeWeight(u, v)
+            if want == -1 {
+                if got != null { return 33 }
+                if rg.hasEdge(u, v) { return 34 }
+            } else {
+                if got == null { return 35 }
+                if got! != want { return 36 }
+                if !rg.hasEdge(u, v) { return 37 }
+            }
+        }
+    }
+
+    // ---- Phase 4: aggregate invariant ----
+    if totalDegree(rg) != added { return 38 }
+
+    return 42
+}

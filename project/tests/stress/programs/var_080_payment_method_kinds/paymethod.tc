@@ -1,0 +1,148 @@
+// paymethod.tc — payment method kinds: a small algebraic core for a toy
+// payment processor. PaymentMethod is a variant with payload ctors for
+// Cash, Card, Wallet, BankTransfer, and Invalid (a method that failed a
+// construction-time validation and is downgraded instead of thrown).
+
+type PaymentMethod = variant {
+    Cash(),
+    Card(last4: string, expiryMonth: uint, expiryYear: uint, limitCents: int, spentCents: int),
+    Wallet(provider: string, balanceCents: int),
+    BankTransfer(iban: string, feeCents: int),
+    Invalid(reason: string)
+}
+
+let const CARD_FEE: int = 25
+let const WALLET_FEE: int = 10
+let const MIN_IBAN_LEN: uint = 15u
+let const UNLIMITED: int = 1000000000
+
+fn isDigits(s: string) -> bool = s.length() != 0u && s.isNumeric()
+
+fn makeCash() -> PaymentMethod = PaymentMethod.Cash()
+
+fn makeCard(last4: string, expiryMonth: uint, expiryYear: uint, limitCents: int) -> PaymentMethod {
+    if last4.length() != 4u || !isDigits(last4) { return PaymentMethod.Invalid("card: bad last4") }
+    if expiryMonth < 1u || expiryMonth > 12u { return PaymentMethod.Invalid("card: bad month") }
+    if limitCents <= 0 { return PaymentMethod.Invalid("card: bad limit") }
+    return PaymentMethod.Card(last4, expiryMonth, expiryYear, limitCents, 0)
+}
+
+fn makeWallet(provider: string, balanceCents: int) -> PaymentMethod {
+    if provider.isEmpty() { return PaymentMethod.Invalid("wallet: no provider") }
+    if balanceCents < 0 { return PaymentMethod.Invalid("wallet: negative balance") }
+    return PaymentMethod.Wallet(provider, balanceCents)
+}
+
+fn makeBankTransfer(iban: string, feeCents: int) -> PaymentMethod {
+    if iban.length() < MIN_IBAN_LEN { return PaymentMethod.Invalid("bank: short iban") }
+    if feeCents < 0 { return PaymentMethod.Invalid("bank: negative fee") }
+    return PaymentMethod.BankTransfer(iban, feeCents)
+}
+
+// is-checks: electronic kinds move money without a physical instrument.
+fn isElectronic(pm: PaymentMethod) -> bool {
+    if pm is PaymentMethod.Wallet { return true }
+    if pm is PaymentMethod.BankTransfer { return true }
+    return false
+}
+
+fn isCredit(pm: PaymentMethod) -> bool = pm is PaymentMethod.Card
+
+// match expression: flat processing fee per kind.
+fn processingFeeCents(pm: PaymentMethod) -> int {
+    return match pm {
+        PaymentMethod.Cash() => 0,
+        PaymentMethod.Card(_, _, _, _, _) => CARD_FEE,
+        PaymentMethod.Wallet(_, _) => WALLET_FEE,
+        PaymentMethod.BankTransfer(_, fee) => fee,
+        PaymentMethod.Invalid(_) => 0
+    }
+}
+
+// match expression: remaining spendable amount right now.
+fn spendableCents(pm: PaymentMethod) -> int {
+    return match pm {
+        PaymentMethod.Cash() => UNLIMITED,
+        PaymentMethod.Card(_, _, _, limit, spent) => limit - spent,
+        PaymentMethod.Wallet(_, balance) => balance,
+        PaymentMethod.BankTransfer(_, _) => UNLIMITED,
+        PaymentMethod.Invalid(_) => 0
+    }
+}
+
+// match expression: only a Card can expire.
+fn isExpired(pm: PaymentMethod, nowYear: uint, nowMonth: uint) -> bool {
+    return match pm {
+        PaymentMethod.Card(_, em, ey, _, _) => (ey < nowYear) || (ey == nowYear && em < nowMonth),
+        _ => false
+    }
+}
+
+fn describe(pm: PaymentMethod) -> string {
+    return match pm {
+        PaymentMethod.Cash() => "CASH",
+        PaymentMethod.Card(last4, _, _, limit, spent) => "CARD *" + last4 + " " + spent + "/" + limit,
+        PaymentMethod.Wallet(provider, balance) => "WALLET(" + provider + ") " + balance,
+        PaymentMethod.BankTransfer(iban, fee) => "BANK " + iban + " " + fee,
+        PaymentMethod.Invalid(reason) => "INVALID: " + reason
+    }
+}
+
+// as! narrowing: charge a Card, declining (unchanged) over the limit or
+// when `pm` isn't a Card. Returns (updated method, accepted?).
+fn chargeCard(*pm: PaymentMethod, amountCents: int) -> (PaymentMethod, bool) {
+    if !(pm is PaymentMethod.Card) { return (pm, false) }
+    let card = (pm as? PaymentMethod.Card)!
+    let newSpent = card.spentCents + amountCents
+    if newSpent > card.limitCents { return (pm, false) }
+    return (PaymentMethod.Card(card.last4, card.expiryMonth, card.expiryYear, card.limitCents, newSpent), true)
+}
+
+// as! narrowing: top up a Wallet's balance; no-op on any other kind.
+fn topUpWallet(*pm: PaymentMethod, amountCents: int) -> PaymentMethod {
+    if !(pm is PaymentMethod.Wallet) { return pm }
+    let wallet = (pm as? PaymentMethod.Wallet)!
+    return PaymentMethod.Wallet(wallet.provider, wallet.balanceCents + amountCents)
+}
+
+// Batch tally via a match STATEMENT (record()) — describe()/
+// processingFeeCents()/spendableCents()/isExpired() all use match
+// EXPRESSIONs above.
+type Ledger = class {
+    let cashCount: uint
+    let cardCount: uint
+    let walletCount: uint
+    let bankCount: uint
+    let invalidCount: uint
+    let electronicCount: uint
+    let totalFeesCents: int
+
+    mut fn init() {
+        this.cashCount = 0u
+        this.cardCount = 0u
+        this.walletCount = 0u
+        this.bankCount = 0u
+        this.invalidCount = 0u
+        this.electronicCount = 0u
+        this.totalFeesCents = 0
+    }
+
+    mut fn record(pm: PaymentMethod) -> void {
+        match pm {
+            PaymentMethod.Cash() { this.cashCount = this.cashCount + 1u }
+            PaymentMethod.Card(_, _, _, _, _) { this.cardCount = this.cardCount + 1u }
+            PaymentMethod.Wallet(_, _) {
+                this.walletCount = this.walletCount + 1u
+                this.electronicCount = this.electronicCount + 1u
+            }
+            PaymentMethod.BankTransfer(_, _) {
+                this.bankCount = this.bankCount + 1u
+                this.electronicCount = this.electronicCount + 1u
+            }
+            PaymentMethod.Invalid(_) { this.invalidCount = this.invalidCount + 1u }
+        }
+        this.totalFeesCents = this.totalFeesCents + processingFeeCents(pm)
+    }
+
+    fn total() -> uint = this.cashCount + this.cardCount + this.walletCount + this.bankCount + this.invalidCount
+}

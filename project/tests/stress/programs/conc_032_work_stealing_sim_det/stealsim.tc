@@ -1,0 +1,106 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic per-task cost.
+fn taskCost(id: uint) -> uint = (id % 7u) + 1u
+
+// Reported home by a real worker process after executing its share.
+type WorkerResult = struct {
+    id: uint,
+    sum: uint,
+    count: uint
+}
+
+// Worker w's initial deque: a contiguous ascending run of ids, length
+// initialSizes[w], continuing where the previous worker's range left off.
+fn buildInitialDeques(numWorkers: uint, initialSizes: uint[]) -> uint[][] {
+    let deques: uint[][] = []
+    let nextId: uint = 0u
+    foreach w: uint in 0u, numWorkers {
+        let dq: uint[] = []
+        foreach k: uint in 0u, initialSizes[w] {
+            dq.push(nextId)
+            nextId = nextId + 1u
+        }
+        deques.push(dq)
+    }
+    return deques
+}
+
+// Deterministic Chase-Lev-style work-stealing simulation: owner pops its OWN
+// deque from the back (LIFO); an idle worker steals from the FRONT (FIFO) of
+// whichever OTHER worker holds the longest deque (ties -> lowest id). Fixed
+// round-robin turn order, one action per worker per round -- a pure function
+// of (numTasks, numWorkers, initialSizes): no randomness, no wall-clock.
+// Returns: assignment[taskId]=worker, localSum/ownCount/stealCount per
+// worker, and totalSteals = sum(stealCount).
+fn simulate(numTasks: uint, numWorkers: uint, initialSizes: uint[]) -> (uint[], uint[], uint[], uint[], uint) {
+    let deques: uint[][] = buildInitialDeques(numWorkers, initialSizes)
+
+    let assignment: uint[] = []
+    foreach i: uint in 0u, numTasks { assignment.push(numWorkers) } // sentinel
+
+    let localSum: uint[] = []
+    let ownCount: uint[] = []
+    let stealCount: uint[] = []
+    foreach w: uint in 0u, numWorkers {
+        localSum.push(0u)
+        ownCount.push(0u)
+        stealCount.push(0u)
+    }
+
+    let remaining: uint = numTasks
+    let totalSteals: uint = 0u
+
+    while remaining > 0u {
+        foreach w: uint in 0u, numWorkers {
+            if deques[w].length > 0u {
+                let taskId: uint = deques[w].pop()
+                assignment[taskId] = w
+                localSum[w] = localSum[w] + taskCost(taskId)
+                ownCount[w] = ownCount[w] + 1u
+                remaining = remaining - 1u
+            } else {
+                let victim: uint = numWorkers
+                let bestLen: uint = 0u
+                foreach v: uint in 0u, numWorkers {
+                    if v != w && deques[v].length > bestLen {
+                        bestLen = deques[v].length
+                        victim = v
+                    }
+                }
+                if victim != numWorkers {
+                    let taskId: uint = deques[victim].remove(0u)
+                    assignment[taskId] = w
+                    localSum[w] = localSum[w] + taskCost(taskId)
+                    stealCount[w] = stealCount[w] + 1u
+                    totalSteals = totalSteals + 1u
+                    remaining = remaining - 1u
+                }
+            }
+        }
+    }
+
+    return (assignment, localSum, ownCount, stealCount, totalSteals)
+}
+
+// Real execution phase, independent of the sim's own bookkeeping: recompute
+// the cost sum for exactly the tasks `assignment` gave to `workerId`.
+fn sumAssigned(workerId: uint, assignment: uint[]) -> (uint, uint) {
+    let sum: uint = 0u
+    let count: uint = 0u
+    foreach i: uint in 0u, assignment.length {
+        if assignment[i] == workerId {
+            sum = sum + taskCost(i)
+            count = count + 1u
+        }
+    }
+    return (sum, count)
+}
+
+fn execWorker(workerId: uint, assignment: uint[], resultChan: sender<WorkerResult>, ackChan: sender<uint>) -> uint {
+    let (sum, count) = sumAssigned(workerId, assignment)
+    let st1: ChannelStatus = resultChan.send({id: workerId, sum: sum, count: count})
+    let st2: ChannelStatus = ackChan.send(workerId)
+    if st1 != ChannelStatus.Ok || st2 != ChannelStatus.Ok { return 0u }
+    return sum
+}

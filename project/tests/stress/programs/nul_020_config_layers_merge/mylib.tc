@@ -1,0 +1,102 @@
+// Layered config merge: an ordered stack of layers is merged field-by-field.
+// The LAST layer that sets a field (non-null) wins; if every layer leaves a
+// field unset, a baked-in default applies. Nested optional structs
+// (Retry -> Policy) exercise multi-level ?. chains.
+type Policy = struct { maxDelayMs: f64? }
+type Retry = struct { maxRetries: int?, backoffMs: f64?, policy: Policy? }
+type Layer = struct {
+    label: string,
+    maxConnections: int?,
+    timeoutSec: f64?,
+    verbose: bool?,
+    retry: Retry?
+}
+type Merged = struct {
+    maxConnections: int, timeoutSec: f64, verbose: bool,
+    maxRetries: int, backoffMs: f64, maxDelayMs: f64,
+    setCount: int, winningLabel: string
+}
+
+let const DEFAULT_MAX_CONNECTIONS: int = 10
+let const DEFAULT_TIMEOUT_SEC: f64 = 30.0
+let const DEFAULT_VERBOSE: bool = false
+let const DEFAULT_MAX_RETRIES: int = 3
+let const DEFAULT_BACKOFF_MS: f64 = 100.0
+let const DEFAULT_MAX_DELAY_MS: f64 = 5000.0
+
+// Generic per-field fold: last non-null contributor wins; also reports its
+// label and how many layers set the field.
+fn mergeField<T>(layers: Layer[], pick: fn(Layer) -> T?) -> (T?, string, int) {
+    let winner: T? = null
+    let winnerLabel: string = ""
+    let count = 0
+    foreach layer in layers {
+        let v = pick(layer)
+        if v != null {
+            winner = v
+            winnerLabel = layer.label
+            count = count + 1
+        }
+    }
+    return (winner, winnerLabel, count)
+}
+
+fn mergeLayers(layers: Layer[]) -> Merged {
+    let (mc, mcLabel, mcCount) = mergeField(layers, fn(l: Layer) -> int? = l.maxConnections)
+    let (ts, _, tsCount) = mergeField(layers, fn(l: Layer) -> f64? = l.timeoutSec)
+    let (vb, _, vbCount) = mergeField(layers, fn(l: Layer) -> bool? = l.verbose)
+    let (mr, _, mrCount) = mergeField(layers, fn(l: Layer) -> int? = l.retry?.maxRetries)
+    let (bm, _, bmCount) = mergeField(layers, fn(l: Layer) -> f64? = l.retry?.backoffMs)
+    let (md, _, mdCount) = mergeField(layers, fn(l: Layer) -> f64? = l.retry?.policy?.maxDelayMs)
+    let totalSet = mcCount + tsCount + vbCount + mrCount + bmCount + mdCount
+    return {maxConnections: mc ?? DEFAULT_MAX_CONNECTIONS,
+        timeoutSec: ts ?? DEFAULT_TIMEOUT_SEC,
+        verbose: vb ?? DEFAULT_VERBOSE,
+        maxRetries: mr ?? DEFAULT_MAX_RETRIES,
+        backoffMs: bm ?? DEFAULT_BACKOFF_MS,
+        maxDelayMs: md ?? DEFAULT_MAX_DELAY_MS,
+        setCount: totalSet, winningLabel: mcLabel}
+}
+
+// Cross-check for maxConnections, walked by index instead of foreach.
+fn manualMergeMaxConnections(layers: Layer[]) -> int {
+    let n: uint = layers.length
+    let result: int? = null
+    for let i: uint = 0u; i < n; i = i + 1u {
+        let v = layers[i].maxConnections
+        if v != null { result = v }
+    }
+    return result ?? DEFAULT_MAX_CONNECTIONS
+}
+
+// Null checks, real logic on both branches, three levels deep.
+fn describeRetry(layer: Layer) -> string {
+    if layer.retry == null {
+        return "no-retry"
+    } else {
+        let const r = layer.retry!
+        if r.maxRetries == null {
+            return "retry-unset-count"
+        } else if r.policy == null {
+            return "retry-basic"
+        } else {
+            let const p = r.policy!
+            return if p.maxDelayMs == null => "retry-policy-no-delay" else "retry-full"
+        }
+    }
+}
+
+// Worst-case retry budget; 0.0 when inputs are incomplete (both branches
+// do real work).
+fn retryBudgetMs(layer: Layer) -> f64 {
+    if layer.retry == null { return 0.0 }
+    let const r = layer.retry!
+    if r.maxRetries == null || r.backoffMs == null { return 0.0 }
+    return (r.maxRetries! as f64) * r.backoffMs!
+}
+
+fn classifyCoverage(count: int, total: int) -> string {
+    if count == total { return "full" }
+    if count == 0 { return "none" }
+    return if count * 2 >= total => "majority" else "partial"
+}

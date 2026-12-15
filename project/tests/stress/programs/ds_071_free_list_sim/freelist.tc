@@ -1,0 +1,85 @@
+// freelist.tc — fixed-capacity free-list allocator simulator.
+//
+// A pool of `capacity` fixed-size blocks is managed with a classic
+// array-based free-list (a LIFO stack of free slot indices, preallocated
+// with `new uint[](capacity)`). Every issued handle (`Block`) carries a
+// generation tag copied from a per-slot generation counter; `free()`
+// bumps the slot's generation, so a stale handle (one describing a slot
+// that has since been freed and reissued) is rejected on use — a minimal
+// ABA / use-after-free guard, the whole point of generation-tagged
+// free-list allocators.
+
+type Pool = interface {
+    mut fn alloc() -> Block?
+    mut fn free(b: Block) -> bool
+    mut fn allocatedCount() -> uint
+    mut fn freeCount() -> uint
+}
+
+// A handle to a live (or formerly live) block. Plain data — the pool
+// owns all real bookkeeping in its own arrays.
+type Block = class {
+    let index: uint
+    let size: uint
+    let tag: uint    // snapshot of the slot's generation at issue time
+
+    mut fn init(index: uint, size: uint, tag: uint) {
+        this.index = index
+        this.size = size
+        this.tag = tag
+    }
+}
+
+type FreeListPool = class Pool {
+    let capacity: uint
+    let blockSize: uint
+    let used: bool[]        // per-slot liveness
+    let generation: uint[]  // per-slot generation counter (bumped on free)
+    let freeStack: uint[]   // stack of free slot indices, LIFO
+    let freeTop: uint       // number of entries in freeStack (also the stack pointer)
+
+    mut fn init(capacity: uint, blockSize: uint) {
+        this.capacity = capacity
+        this.blockSize = blockSize
+        this.used = new bool[](capacity, false)
+        this.generation = new uint[](capacity, 0u)
+        this.freeStack = new uint[](capacity, 0u)
+        foreach i: uint in 0u, capacity {
+            this.used[i] = false
+            this.generation[i] = 0u
+            this.freeStack[i] = i
+        }
+        this.freeTop = capacity
+    }
+
+    mut fn alloc() -> Block? {
+        if this.freeTop == 0u {
+            return null
+        }
+        this.freeTop = this.freeTop - 1u
+        let idx = this.freeStack[this.freeTop]
+        this.used[idx] = true
+        let gen = this.generation[idx]
+        return new Block(idx, this.blockSize, gen)
+    }
+
+    mut fn free(b: Block) -> bool {
+        if b.index >= this.capacity {
+            return false
+        }
+        if !this.used[b.index] {
+            return false   // already free / double-free
+        }
+        if b.tag != this.generation[b.index] {
+            return false   // stale handle — slot has been recycled since issue
+        }
+        this.used[b.index] = false
+        this.generation[b.index] = this.generation[b.index] + 1u
+        this.freeStack[this.freeTop] = b.index
+        this.freeTop = this.freeTop + 1u
+        return true
+    }
+
+    fn allocatedCount() -> uint = this.capacity - this.freeTop
+    fn freeCount() -> uint = this.freeTop
+}

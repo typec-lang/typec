@@ -1,0 +1,84 @@
+// Three fixes from the 2026-07-30 soundness round that were caught by the STRESS CORPUS
+// and had no permanent guard. The corpus is a scoreboard, not a regression net — it is
+// re-run occasionally and its programs get rewritten. Each of these is a distinct
+// mechanism, so each gets an explicit case here.
+//
+//   A. A WRITE through `this.<field>` must target the field's DECLARED type, not the type
+//      it was narrowed to on that edge. `if this.tail == null { this.tail = n }` narrows
+//      the field to `null`, and the store then failed. (corpus: ds_004_lru_cache)
+//
+//   B. A type parameter ANYWHERE inside a nested position is a substitution, not a
+//      narrowing. Making mutable positions invariant first rejected
+//      `Pair<A,B>[]` against `Pair<string,int>[]` and broke 20 generic programs; the escape
+//      has to look for type parameters at any depth, not just at the top.
+//      (corpus: gen_002, gen_021, gen_042 and 17 more)
+//
+//   C. `null ?? d` is `d`. Only reachable once flow analysis can prove a value IS null —
+//      the `else` of an `if x == null` whose other arm diverges leaves the bare `null`
+//      type, and `??` then produced a nullable and tripped the operator gate.
+//      (corpus: nul_034_optional_currency_sum)
+//@exit 42
+type Pair<A, B> = struct { first: A, second: B }
+
+type Chain = class {
+    let tail: Chain?
+    let count: int
+    mut fn init() {
+        this.tail = null
+        this.count = 0
+    }
+    // (A) the store happens on the edge where `this.tail` is narrowed to `null`
+    mut fn attach(*n: Chain) -> int {
+        if this.tail == null {
+            this.tail = n
+            this.count = this.count + 1
+            return 1
+        }
+        return 2
+    }
+    mut fn depth() -> int {
+        if this.tail == null { return 1 }
+        return 2
+    }
+}
+
+// (B) a generic parameter whose type mentions A and B inside an ARRAY element
+fn countPairs<A, B>(ps: Pair<A, B>[]) -> int {
+    let n = 0
+    foreach p in ps { n = n + 1 }
+    return n
+}
+
+// (B) …and inside a STRUCT FIELD
+type Bag<A, B> = struct { items: Pair<A, B>[], label: string }
+fn bagSize<A, B>(b: Bag<A, B>) -> int { return countPairs<A, B>(b.items) }
+
+// (C) `??` on a value flow analysis has proven to be null
+fn coalesceProvenNull(flag: bool) -> f64 {
+    let r: f64? = null
+    if r == null {
+        return r ?? 2.5          // `null ?? 2.5` is 2.5, not a nullable
+    }
+    return 0.0
+}
+
+fn main() -> int {
+    // (A)
+    let c = new Chain()
+    let n = new Chain()
+    if c.attach(n) != 1 { return 1 }      // first attach takes the narrowed branch
+    if c.attach(n) != 2 { return 2 }      // second does not — the field is set now
+    if c.depth() != 2 { return 3 }
+    if c.count != 1 { return 4 }
+
+    // (B)
+    let ps: Pair<string, int>[] = [{first: "a", second: 1}, {first: "b", second: 2}]
+    if countPairs<string, int>(ps) != 2 { return 5 }
+    let bag: Bag<string, int> = {items: ps, label: "x"}
+    if bagSize<string, int>(bag) != 2 { return 6 }
+
+    // (C)
+    if coalesceProvenNull(true) != 2.5 { return 7 }
+
+    return 42
+}

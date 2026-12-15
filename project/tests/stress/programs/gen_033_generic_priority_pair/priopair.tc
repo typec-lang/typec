@@ -1,0 +1,90 @@
+// priopair.tc — a union-constrained (int | f64) "priority pair" toolkit.
+// PriorityPair<T> holds two named candidates and their scores of type T and
+// deterministically resolves a winner: higher score wins; on an exact tie
+// the lexicographically smaller name wins, so the result never depends on
+// which side ("A" or "B") a candidate happens to occupy. Raw operators
+// cannot be applied to a union-constrained T, so every comparison/addition
+// routes through a per-type overload pair (higherScore / addScore) and each
+// monomorphization dispatches to the matching one. mergeRound composes two
+// pairs' winners into a new pair, letting PriorityPair<T> values be chained
+// into a small elimination bracket.
+
+fn higherScore(a: int, b: int) -> bool = a > b
+fn higherScore(a: f64, b: f64) -> bool = a > b
+
+fn addScore(a: int, b: int) -> int = a + b
+fn addScore(a: f64, b: f64) -> f64 = a + b
+
+type PriorityPair<T: int | f64> = class {
+    let nameA: string
+    let scoreA: T
+    let nameB: string
+    let scoreB: T
+
+    mut fn init(nameA: string, *scoreA: T, nameB: string, *scoreB: T) {
+        this.nameA = nameA
+        this.scoreA = scoreA
+        this.nameB = nameB
+        this.scoreB = scoreB
+    }
+
+    // True iff side A is the winner. Strict-score comparisons first, then
+    // a deterministic name tie-break so ties never depend on argument
+    // order.
+    mut fn winnerIsA() -> bool {
+        if higherScore(this.scoreA, this.scoreB) { return true }
+        if higherScore(this.scoreB, this.scoreA) { return false }
+        return this.nameA.compareTo(this.nameB) <= 0
+    }
+
+    // NOTE: these route the intra-class call through an explicit `self2`
+    // alias rather than calling `this.winnerIsA()` directly — see
+    // tests/stress/repros/generic-class-self-call-unresolved: inside a
+    // GENERIC class, a `this.method()` call from one method into a sibling
+    // method of the same class fails codegen with TCE900 ("no lowering
+    // target"); aliasing `this` through a same-type local is the confirmed
+    // workaround.
+    mut fn winnerName() -> string {
+        let self2: PriorityPair<T> = this
+        return if self2.winnerIsA() => this.nameA else this.nameB
+    }
+    fn *winnerScore() -> T {
+        let self2: PriorityPair<T> = this
+        return if self2.winnerIsA() => this.scoreA else this.scoreB
+    }
+    mut fn loserName() -> string {
+        let self2: PriorityPair<T> = this
+        return if self2.winnerIsA() => this.nameB else this.nameA
+    }
+    fn *loserScore() -> T {
+        let self2: PriorityPair<T> = this
+        return if self2.winnerIsA() => this.scoreB else this.scoreA
+    }
+}
+
+// Plain union-constrained generic function (no class involved): the higher
+// of two raw scores.
+fn pickHigher<T: int | f64>(*a: T, *b: T) -> T = if higherScore(a, b) => a else b
+
+// Builds the same pair with sides A/B swapped — used to verify the
+// winner/loser resolution is order-independent (a structural symmetry
+// check, not a re-implementation of winnerIsA).
+fn swapped<T: int | f64>(*p: PriorityPair<T>) -> PriorityPair<T> {
+    return new PriorityPair<T>(p.nameB, p.scoreB, p.nameA, p.scoreA)
+}
+
+// Advances one bracket round: each input pair contributes its own winner
+// as one side of the freshly-built output pair.
+fn mergeRound<T: int | f64>(*left: PriorityPair<T>, *right: PriorityPair<T>) -> PriorityPair<T> {
+    return new PriorityPair<T>(left.winnerName(), left.winnerScore(), right.winnerName(), right.winnerScore())
+}
+
+// Sum of winnerScore() across a list of pairs, reduced via addScore so it
+// monomorphizes cleanly for both int and f64.
+fn totalWinnerScore<T: int | f64>(pairs: PriorityPair<T>[], mut *zero: T) -> T {
+    let total: T = zero
+    foreach p in pairs {
+        total = addScore(total, p.winnerScore())
+    }
+    return total
+}

@@ -1,0 +1,248 @@
+// plugins.tc — a tiny data-transform plugin registry for
+// oop_010_plugin_registry.
+//
+// Every plugin implements the structural `Plugin` interface (name/priority/
+// isEnabled/callCount are pure reads, apply mutates a per-instance call
+// counter). Two impl bundles — `Instrumented` (call counting) and `Toggle`
+// (enable/disable) — are composed DIFFERENTLY across the four concrete
+// plugin classes, exactly like a real plugin SDK would let hosts opt in to
+// only the cross-cutting behavior they need:
+//   DoublerPlugin = Instrumented + Toggle
+//   AdderPlugin   = Instrumented + Toggle   (same pair, reused verbatim)
+//   ClampPlugin   = Instrumented only       (always enabled, hardcoded)
+//   NegatePlugin  = Toggle only             (call counting hand-rolled)
+// `PluginRegistry` keeps a priority-sorted `Plugin[]` and threads a value
+// through every ENABLED plugin in ascending-priority order — a genuine
+// insertion-sort-on-register + pipeline-execute, not a toy.
+
+type Plugin = interface {
+    fn name() -> string
+    fn priority() -> int
+    fn isEnabled() -> bool
+    fn callCount() -> uint
+    mut fn apply(x: int) -> int
+}
+
+// Reusable call-counting mixin.
+type Instrumented = impl (calls: uint) {
+    mut fn recordCall() -> void { this.calls = this.calls + 1u }
+    fn callCount() -> uint = this.calls
+}
+
+// Reusable enable/disable mixin.
+type Toggle = impl (enabled: bool) {
+    mut fn enable() -> void { this.enabled = true }
+    mut fn disable() -> void { this.enabled = false }
+    fn isEnabled() -> bool = this.enabled
+}
+
+// The running numbers kept for DoublerPlugin as a whole: main creates one and hands it to every DoublerPlugin.
+type DoublerPluginStats = class {
+    let count: uint = 0u
+}
+
+type DoublerPlugin = class Plugin {
+    let pluginName: string
+    let prio: int
+    let calls: uint
+    let enabled: bool
+
+    impl Instrumented(calls)
+    impl Toggle(enabled)
+
+    mut fn init(mut doublerPluginStats: DoublerPluginStats, prio: int) {
+        this.pluginName = "Doubler"
+        this.prio = prio
+        this.calls = 0u
+        this.enabled = true
+        doublerPluginStats.count = doublerPluginStats.count + 1u
+    }
+
+    fn name() -> string = this.pluginName
+    fn priority() -> int = this.prio
+
+    mut fn apply(x: int) -> int {
+        this.recordCall()
+        return x * 2
+    }
+}
+
+// The running numbers kept for AdderPlugin as a whole: main creates one and hands it to every AdderPlugin.
+type AdderPluginStats = class {
+    let count: uint = 0u
+}
+
+type AdderPlugin = class Plugin {
+    let pluginName: string
+    let prio: int
+    let amount: int
+    let calls: uint
+    let enabled: bool
+
+    impl Instrumented(calls)
+    impl Toggle(enabled)
+
+    mut fn init(mut adderPluginStats: AdderPluginStats, prio: int, amount: int) {
+        this.pluginName = "Adder"
+        this.prio = prio
+        this.amount = amount
+        this.calls = 0u
+        this.enabled = true
+        adderPluginStats.count = adderPluginStats.count + 1u
+    }
+
+    fn name() -> string = this.pluginName
+    fn priority() -> int = this.prio
+
+    mut fn apply(x: int) -> int {
+        this.recordCall()
+        return x + this.amount
+    }
+}
+
+// The running numbers kept for ClampPlugin as a whole: main creates one and hands it to every ClampPlugin.
+type ClampPluginStats = class {
+    let count: uint = 0u
+}
+
+// No Toggle mixin at all: always enabled, hardcoded.
+type ClampPlugin = class Plugin {
+    let pluginName: string
+    let prio: int
+    let minV: int
+    let maxV: int
+    let calls: uint
+
+    impl Instrumented(calls)
+
+    mut fn init(mut clampPluginStats: ClampPluginStats, prio: int, minV: int, maxV: int) {
+        this.pluginName = "Clamp"
+        this.prio = prio
+        this.minV = minV
+        this.maxV = maxV
+        this.calls = 0u
+        clampPluginStats.count = clampPluginStats.count + 1u
+    }
+
+    fn name() -> string = this.pluginName
+    fn priority() -> int = this.prio
+    fn isEnabled() -> bool = true
+
+    mut fn apply(x: int) -> int {
+        this.recordCall()
+        if x < this.minV { return this.minV }
+        if x > this.maxV { return this.maxV }
+        return x
+    }
+}
+
+// The running numbers kept for NegatePlugin as a whole: main creates one and hands it to every NegatePlugin.
+type NegatePluginStats = class {
+    let count: uint = 0u
+}
+
+// No Instrumented mixin: call counting hand-rolled directly on the class.
+type NegatePlugin = class Plugin {
+    let pluginName: string
+    let prio: int
+    let calls: uint
+    let enabled: bool
+
+    impl Toggle(enabled)
+
+    mut fn init(mut negatePluginStats: NegatePluginStats, prio: int) {
+        this.pluginName = "Negate"
+        this.prio = prio
+        this.calls = 0u
+        this.enabled = true
+        negatePluginStats.count = negatePluginStats.count + 1u
+    }
+
+    fn name() -> string = this.pluginName
+    fn priority() -> int = this.prio
+    fn callCount() -> uint = this.calls
+
+    mut fn apply(x: int) -> int {
+        this.calls = this.calls + 1u
+        return -x
+    }
+}
+
+// The running numbers kept for PluginRegistry as a whole: main creates one and hands it to every PluginRegistry.
+type PluginRegistryStats = class {
+    let registryCount: uint = 0u
+}
+
+// Priority-ordered pipeline of plugins, dispatched entirely through the
+// `Plugin` interface. Independent instances get independent registries.
+type PluginRegistry = class {
+    let plugins: Plugin[]
+
+    mut fn init(mut pluginRegistryStats: PluginRegistryStats) {
+        this.plugins = []
+        pluginRegistryStats.registryCount = pluginRegistryStats.registryCount + 1u
+    }
+
+    fn size() -> uint = this.plugins.length
+
+    // Insertion-sort-on-register: keeps `plugins` sorted ascending by
+    // priority() so `execute` never needs to sort.
+    mut fn register(*p: Plugin) -> void {
+        let idx: uint = 0u
+        let n = this.plugins.length
+        while idx < n && this.plugins[idx].priority() <= p.priority() {
+            idx = idx + 1u
+        }
+        this.plugins.insert(idx, p)
+    }
+
+    mut fn execute(input: int) -> int {
+        let x = input
+        foreach p in this.plugins {
+            if p.isEnabled() {
+                x = p.apply(x)
+            }
+        }
+        return x
+    }
+
+    mut fn enabledCount() -> uint {
+        let c = 0u
+        foreach p in this.plugins {
+            if p.isEnabled() {
+                c = c + 1u
+            }
+        }
+        return c
+    }
+
+    fn *findByName(targetName: string) -> Plugin? {
+        foreach p in this.plugins {
+            if p.name() == targetName {
+                return p
+            }
+        }
+        return null
+    }
+}
+
+// -- library helpers operating purely through the Plugin interface --
+
+fn sumPriorities(ps: Plugin[]) -> int {
+    let s = 0
+    foreach p in ps {
+        s = s + p.priority()
+    }
+    return s
+}
+
+fn describeAll(ps: Plugin[]) -> string {
+    let s = ""
+    foreach idx, p in ps {
+        if idx > 0u {
+            s = s + ","
+        }
+        s = s + p.name()
+    }
+    return s
+}

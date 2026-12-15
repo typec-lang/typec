@@ -1,0 +1,192 @@
+// lrucache.tc — fixed-capacity LRU (least-recently-used) cache, uint keys ->
+// int values. Classic two-structure design:
+//   - a doubly linked list (head = most-recently-used, tail = least) that
+//     encodes recency order and is what eviction walks;
+//   - a bucketed hash index (separate chaining, preallocated with
+//     `new Node?[](slotCap)`) giving O(1) average lookup by key.
+// `get` and successful `put` both splice the touched node to the head.
+// On overflow, `put` evicts the tail node from BOTH structures.
+
+type Cache = interface {
+    mut fn get(k: uint) -> int?
+    mut fn put(k: uint, v: int) -> void
+    mut fn size() -> uint
+    mut fn capacity() -> uint
+}
+
+type Node = class {
+    let key: uint
+    let value: int
+    let prev: Node?
+    let next: Node?
+    let bnext: Node?   // next node in this key's hash-bucket chain
+
+    mut fn init(key: uint, value: int) {
+        this.key = key
+        this.value = value
+        this.prev = null
+        this.next = null
+        this.bnext = null
+    }
+}
+
+type LRUCache = class Cache {
+    let cap: uint
+    let count: uint
+    let head: Node?        // most recently used
+    let tail: Node?        // least recently used
+    let buckets: Node?[]   // preallocated hash-chain heads
+    let slotCap: uint
+
+    mut fn init(capacity: uint) {
+        let c = if capacity == 0u => 1u else capacity
+        this.cap = c
+        this.count = 0u
+        this.head = null
+        this.tail = null
+        let sc = c * 2u + 1u
+        this.slotCap = sc
+        this.buckets = new Node?[](sc, null)
+    }
+
+    fn size() -> uint = this.count
+    fn capacity() -> uint = this.cap
+
+    // ---- bucket-chain helpers (hash index) ----
+
+    fn *bucketFind(k: uint) -> Node? {
+        let idx = k % this.slotCap
+        let cur = this.buckets[idx]
+        while cur != null {
+            let n = cur!
+            if n.key == k { return n }
+            cur = n.bnext
+        }
+        return null
+    }
+
+    mut fn *bucketInsert(mut *node: Node) -> void {
+        let idx = node.key % this.slotCap
+        node.bnext = this.buckets[idx]
+        this.buckets[idx] = node
+    }
+
+    mut fn bucketRemove(mut node: Node) -> void {
+        let idx = node.key % this.slotCap
+        let cur = this.buckets[idx]
+        if cur == null { return }
+        let first = cur!
+        if first.key == node.key {
+            this.buckets[idx] = first.bnext
+            first.bnext = null
+            return
+        }
+        let prevN = first
+        let nxt = first.bnext
+        while nxt != null {
+            let n = nxt!
+            if n.key == node.key {
+                prevN.bnext = n.bnext
+                n.bnext = null
+                return
+            }
+            prevN = n
+            nxt = n.bnext
+        }
+    }
+
+    // ---- doubly-linked-list helpers (recency order) ----
+
+    mut fn listRemove(mut *node: Node) -> void {
+        let p = node.prev
+        let nx = node.next
+        if p == null {
+            this.head = nx
+        } else {
+            let pp = p!
+            pp.next = nx
+        }
+        if nx == null {
+            this.tail = p
+        } else {
+            let nn = nx!
+            nn.prev = p
+        }
+        node.prev = null
+        node.next = null
+    }
+
+    mut fn *listPrepend(mut *node: Node) -> void {
+        node.prev = null
+        node.next = this.head
+        if this.head != null {
+            let h = this.head!
+            h.prev = node
+        }
+        this.head = node
+        if this.tail == null {
+            this.tail = node
+        }
+    }
+
+    // ---- public API ----
+
+    mut fn get(k: uint) -> int? {
+        let found = this.bucketFind(k)
+        if found == null { return null }
+        let n = found!
+        this.listRemove(n)
+        this.listPrepend(n)
+        return n.value
+    }
+
+    mut fn put(k: uint, v: int) -> void {
+        let existing = this.bucketFind(k)
+        if existing != null {
+            let n = existing!
+            n.value = v
+            this.listRemove(n)
+            this.listPrepend(n)
+            return
+        }
+        if this.count == this.cap {
+            let victim = this.tail!
+            this.listRemove(victim)
+            this.bucketRemove(victim)
+            this.count = this.count - 1u
+        }
+        let node = new Node(k, v)
+        this.bucketInsert(node)
+        this.listPrepend(node)
+        this.count = this.count + 1u
+    }
+
+    // Structural snapshot: keys in recency order, head (MRU) first.
+    // Used by callers to check eviction/promotion invariants directly
+    // instead of poking at private state.
+    fn keysMRUFirst() -> uint[] {
+        let out = new uint[](this.count, 0u)
+        let cur = this.head
+        let i = 0u
+        while cur != null {
+            let n = cur!
+            out[i] = n.key
+            i = i + 1u
+            cur = n.next
+        }
+        return out
+    }
+
+    // Sum of live values, walking the list independently of the bucket
+    // index — used as a cross-check that both structures agree.
+    mut fn sumValues() -> int {
+        let total = 0
+        let cur = this.head
+        while cur != null {
+            let n = cur!
+            total = total + n.value
+            cur = n.next
+        }
+        return total
+    }
+}

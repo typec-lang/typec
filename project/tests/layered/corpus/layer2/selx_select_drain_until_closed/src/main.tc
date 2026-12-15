@@ -1,0 +1,52 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Drain a channel via select until it is closed. A producer sends N values
+// then closes. The runner selects in a loop, counting received values and
+// stopping when the channel reports Closed. Count == 5, total == 1+2+3+4+5.
+fn producer(ch: channel<uint>) -> void {
+    foreach i: uint in 1, 6, 1 {
+        ch.send(i)
+    }
+    ch.close()
+}
+
+fn t_select_drain_until_closed(mut rn: TestUnit) {
+    let ch = channel<uint>(8)
+    spawn producer(ch)
+
+    let count: uint = 0
+    let total: uint = 0
+    let done = false
+
+    while !done {
+        select {
+            v << ch {
+                count = count + 1
+                total = total + v
+            }
+            _ {
+                // Nothing ready right now: probe whether the channel is closed
+                // and drained, otherwise yield and retry.
+                let (probe, status) = ch.tryRecv()
+                if status == ChannelStatus.Closed {
+                    done = true
+                } else if status == ChannelStatus.Ok {
+                    count = count + 1
+                    total = total + probe
+                } else {
+                    process.yield()
+                }
+            }
+        }
+    }
+
+    rn.assertEq(count, 5u)
+    rn.assertEq(total, 15u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("selx-select-drain-until-closed", "drain channel until closed, total count", t_select_drain_until_closed)
+    let set = new UnitSet("layer2/selx_select_drain_until_closed", "select drain until closed", [t1])
+    return set.run()
+}

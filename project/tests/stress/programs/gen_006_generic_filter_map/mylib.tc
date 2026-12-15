@@ -1,0 +1,142 @@
+// mylib.tc — a small generic filter/map/filter-map toolkit plus a
+// union-constrained generic Aggregator<T: int | f64> that folds a stream of
+// pushed values into running count/sum/min/max statistics. Domain: parsing
+// a raw sensor log (strings) into validated Celsius readings, converting to
+// Fahrenheit, and summarizing both the int and f64 series.
+
+// ---- Generic building blocks ---------------------------------------------
+
+// Classic map: T[] -> U[], applying f to every element in order.
+fn mapArr<T, U>(arr: T[], f: fn(T) -> U) -> U[] {
+    let out: U[] = []
+    foreach v in arr {
+        out.push(f(v))
+    }
+    return out
+}
+
+// Classic filter: keep elements for which pred is true, preserving order.
+fn filterArr<T>(*arr: T[], pred: fn(const T) -> bool) -> T[] {
+    let out: T[] = []
+    foreach v in arr {
+        if pred(v) {
+            out.push(v)
+        }
+    }
+    return out
+}
+
+// filterMap: apply f to every element, keep only the non-null results
+// (Rust-style filter_map — one pass instead of filter-then-map). Must agree
+// exactly with a manual "call f, skip null" loop.
+fn filterMap<T, U>(arr: T[], f: fn(T) -> U?) -> U[] {
+    let out: U[] = []
+    foreach v in arr {
+        let mapped = f(v)
+        if mapped != null {
+            out.push(mapped!)
+        }
+    }
+    return out
+}
+
+// Counts elements satisfying pred without allocating — used as a
+// cross-check against filterArr(...).length.
+fn countMatches<T>(arr: T[], pred: fn(const T) -> bool) -> uint {
+    let n: uint = 0u
+    foreach v in arr {
+        if pred(v) { n = n + 1u }
+    }
+    return n
+}
+
+// ---- Union-constrained numeric dispatch helpers --------------------------
+// A raw operator on a union-constrained T is not allowed, so Aggregator<T>
+// routes arithmetic/comparison through these per-type overloads instead.
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+fn greaterVal(a: int, b: int) -> bool = a > b
+fn greaterVal(a: f64, b: f64) -> bool = a > b
+
+fn lessVal(a: int, b: int) -> bool = a < b
+fn lessVal(a: f64, b: f64) -> bool = a < b
+
+fn toF64(a: int) -> f64 = a as f64
+fn toF64(a: f64) -> f64 = a
+
+// ---- Aggregator<T>: union-constrained generic class -----------------------
+// total/minVal/maxVal start null and are seeded by the first push, so the
+// class needs no "zero value" for a union-constrained T.
+type Aggregator<T: int | f64> = class {
+    let count: uint
+    let total: T?
+    let minVal: T?
+    let maxVal: T?
+
+    mut fn init() {
+        this.count = 0u
+        this.total = null
+        this.minVal = null
+        this.maxVal = null
+    }
+
+    mut fn push(*v: T) -> void {
+        this.count = this.count + 1u
+        if this.total == null {
+            this.total = v
+            this.minVal = v
+            this.maxVal = v
+        } else {
+            this.total = addVal(this.total!, v)
+            if lessVal(v, this.minVal!) { this.minVal = v }
+            if greaterVal(v, this.maxVal!) { this.maxVal = v }
+        }
+    }
+
+    fn *sum() -> T = this.total!
+    fn *min() -> T = this.minVal!
+    fn *max() -> T = this.maxVal!
+    mut fn mean() -> f64 = toF64(this.total!) / (this.count as f64)
+}
+
+// Explicit-instantiation-friendly factory (no value args to infer T from).
+fn newAggregator<T: int | f64>() -> Aggregator<T> = new Aggregator<T>()
+
+// Folds an array through a fresh Aggregator<T> — T is inferred from arr.
+fn aggregate<T: int | f64>(*arr: T[]) -> Aggregator<T> {
+    let agg = newAggregator<T>()
+    foreach v in arr {
+        agg.push(v)
+    }
+    return agg
+}
+
+// ---- Domain: raw sensor log parsing ---------------------------------------
+
+// Parses a token as a plausible Celsius reading. Returns null (dropped by
+// filterMap) for non-numeric tokens AND for out-of-plausible-range readings
+// (outside -100..100), so malformed and sensor-fault entries are rejected
+// in a single pass.
+fn parseReading(tok: string) -> int? {
+    if tok.isNumeric() {
+        let v = tok.toInt()
+        if v < -100 || v > 100 { return null }
+        return v
+    }
+    if tok.length() > 1u && tok.substring(0u, 1u) == "-" {
+        let rest = tok.substring(1u, tok.length())
+        if !rest.isNumeric() { return null }
+        let v = -(rest.toInt())
+        if v < -100 || v > 100 { return null }
+        return v
+    }
+    return null
+}
+
+fn celsiusToFahrenheit(c: int) -> f64 = (c as f64) * 1.8 + 32.0
+
+fn isHot(f: f64) -> bool = f > 80.0
+
+fn isNonNegative(c: int) -> bool = c >= 0

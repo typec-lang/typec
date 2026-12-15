@@ -1,0 +1,141 @@
+// zindex.tc — Z-order (Morton code) point index, "lite": interleaves x/y
+// bits into a single key so points fall into a locality-preserving 1D
+// order, then prunes range queries using the interleave-monotonicity
+// property: for any point (x, y) inside [xmin,xmax] x [ymin,ymax],
+//   zmin = interleave(xmin,ymin) <= key(x,y) <= zmax = interleave(xmax,ymax)
+// That bound is NECESSARY but not SUFFICIENT (the curve still jumps in and
+// out of the box along the way), so every candidate whose key falls in
+// [zmin,zmax] still gets an exact bbox check. This is the classic z-order
+// range-query filter, minus the BIGMIN/LITMAX interval-skipping refinement
+// (hence "lite").
+
+type Point = class {
+    let x: int
+    let y: int
+
+    mut fn init(x: int, y: int) {
+        this.x = x
+        this.y = y
+    }
+
+    fn sum() -> int = this.x + this.y
+}
+
+type PointIndex = interface {
+    mut fn size() -> uint
+    mut fn *pointAt(i: uint) -> Point?
+    mut fn rangeCount(xmin: int, xmax: int, ymin: int, ymax: int) -> uint
+    mut fn rangeIds(xmin: int, xmax: int, ymin: int, ymax: int) -> int[]
+}
+
+// Interleaves the low 16 bits of x and y: bit i of x lands on bit 2i of the
+// result, bit i of y lands on bit 2i+1. Coordinates must be non-negative
+// and fit in 16 bits.
+fn interleaveBits(x: uint, y: uint) -> uint {
+    let result: uint = 0u
+    let i: uint = 0u
+    while i < 16u {
+        let xBit: uint = (x >> i) & 1u
+        let yBit: uint = (y >> i) & 1u
+        result = result | (xBit << (2u * i))
+        result = result | (yBit << (2u * i + 1u))
+        i = i + 1u
+    }
+    return result
+}
+
+type ZIndex = class PointIndex {
+    let points: Point[]
+    let keys: uint[]
+    let capacity: uint
+    let count: uint
+
+    mut fn init(capacity: uint) {
+        this.points = new Point[](capacity, new Point(0, 0))
+        this.keys = new uint[](capacity, 0u)
+        this.capacity = capacity
+        this.count = 0u
+    }
+
+    mut fn insert(x: int, y: int) -> bool {
+        if this.count >= this.capacity {
+            return false
+        }
+        this.points[this.count] = new Point(x, y)
+        this.keys[this.count] = interleaveBits(x as uint, y as uint)
+        this.count = this.count + 1u
+        return true
+    }
+
+    fn size() -> uint = this.count
+
+    fn *pointAt(i: uint) -> Point? {
+        if i >= this.count {
+            return null
+        }
+        return this.points[i]
+    }
+
+    // In-place insertion sort of (keys, points) by key, ascending. O(n^2)
+    // but n is small ("lite") and it keeps the two arrays in lockstep.
+    mut fn sortByZ() -> void {
+        let i: uint = 1u
+        while i < this.count {
+            let keyI: uint = this.keys[i]
+            let ptI: Point = this.points[i]
+            let j: int = (i as int) - 1
+            while j >= 0 && this.keys[j as uint] > keyI {
+                this.keys[(j + 1) as uint] = this.keys[j as uint]
+                this.points[(j + 1) as uint] = this.points[j as uint]
+                j = j - 1
+            }
+            this.keys[(j + 1) as uint] = keyI
+            this.points[(j + 1) as uint] = ptI
+            i = i + 1u
+        }
+    }
+
+    // Z-filter + exact-check range count. Works regardless of sort order —
+    // scans every entry once, using [zmin,zmax] as a per-element
+    // short-circuit before the exact bbox check.
+    mut fn rangeCount(xmin: int, xmax: int, ymin: int, ymax: int) -> uint {
+        let zmin: uint = interleaveBits(xmin as uint, ymin as uint)
+        let zmax: uint = interleaveBits(xmax as uint, ymax as uint)
+        let matched: uint = 0u
+        let i: uint = 0u
+        while i < this.count {
+            let k: uint = this.keys[i]
+            if k >= zmin && k <= zmax {
+                let p: Point = this.points[i]
+                if p.x >= xmin && p.x <= xmax && p.y >= ymin && p.y <= ymax {
+                    matched = matched + 1u
+                }
+            }
+            i = i + 1u
+        }
+        return matched
+    }
+
+    // Same filter as rangeCount, but returns the matching positions
+    // (indices into points/keys) instead of just counting them.
+    // Preallocates a worst-case buffer and trims it to what was written.
+    fn rangeIds(xmin: int, xmax: int, ymin: int, ymax: int) -> int[] {
+        let zmin: uint = interleaveBits(xmin as uint, ymin as uint)
+        let zmax: uint = interleaveBits(xmax as uint, ymax as uint)
+        let buf: int[] = new int[](this.count, 0)
+        let written: uint = 0u
+        let i: uint = 0u
+        while i < this.count {
+            let k: uint = this.keys[i]
+            if k >= zmin && k <= zmax {
+                let p: Point = this.points[i]
+                if p.x >= xmin && p.x <= xmax && p.y >= ymin && p.y <= ymax {
+                    buf[written] = i as int
+                    written = written + 1u
+                }
+            }
+            i = i + 1u
+        }
+        return buf.slice(0u, written)
+    }
+}

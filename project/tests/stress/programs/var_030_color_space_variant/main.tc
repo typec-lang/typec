@@ -1,0 +1,126 @@
+//@exit 42
+// Features: variants w/ payload ctors (Color: RGB/Gray/CMYK/HSL), match
+// statement, match expression, is-checks, as! narrowing, sibling import.
+// Theme: color-space conversions checked against algebraic invariants of
+// the underlying formulas (subtractive/additive primaries, black/white/
+// achromatic degenerate cases, exact-integer inversion/blend identities)
+// instead of magic constants, plus a two-way palette tally cross-check.
+from colorspace import Color, PaletteStats, typeName, toRGBTriplet, isGrayscale, channelSum, luminance, invert, invertByte, blend
+
+fn tripletEq(r: byte, g: byte, b: byte, er: int, eg: int, eb: int) -> bool {
+    return (r as int) == er && (g as int) == eg && (b as int) == eb
+}
+
+fn main() -> int {
+    // ---- typeName covers every constructor -----------------------------
+    let samples: Color[] = [Color.RGB(1 as byte, 2 as byte, 3 as byte), Color.Gray(9 as byte), Color.CMYK(0.1, 0.2, 0.3, 0.4), Color.HSL(10.0, 0.5, 0.5)]
+    let names: string[] = ["rgb", "gray", "cmyk", "hsl"]
+    foreach i, s in samples {
+        if typeName(s) != names[i] { return 1 }
+    }
+
+    // ---- grayscale predicate (is-check + as!) ---------------------------
+    if !isGrayscale(Color.Gray(77 as byte)) { return 2 }
+    if !isGrayscale(Color.RGB(50 as byte, 50 as byte, 50 as byte)) { return 2 }
+    if isGrayscale(Color.RGB(50 as byte, 51 as byte, 50 as byte)) { return 2 }
+
+    // ---- CMYK subtractive primaries (exact: pure 0/1 ink combos) --------
+    let (cr, cg, cb) = toRGBTriplet(Color.CMYK(1.0, 0.0, 0.0, 0.0))
+    if !tripletEq(cr, cg, cb, 0, 255, 255) { return 3 }
+    let (mr, mg, mb) = toRGBTriplet(Color.CMYK(0.0, 1.0, 0.0, 0.0))
+    if !tripletEq(mr, mg, mb, 255, 0, 255) { return 4 }
+    let (yr, yg, yb) = toRGBTriplet(Color.CMYK(0.0, 0.0, 1.0, 0.0))
+    if !tripletEq(yr, yg, yb, 255, 255, 0) { return 5 }
+
+    // ---- CMYK: full black ink (k=1) dominates any cyan/magenta mix -------
+    let inks: f64[] = [0.0, 0.3, 0.6, 1.0]
+    foreach c in inks {
+        foreach m in inks {
+            let (kr, kg, kb) = toRGBTriplet(Color.CMYK(c, m, 0.5, 1.0))
+            if !tripletEq(kr, kg, kb, 0, 0, 0) { return 6 }
+        }
+    }
+
+    // ---- HSL: zero saturation is always achromatic (r == g == b) --------
+    let hues: f64[] = [0.0, 45.0, 90.0, 180.0, 270.0, 359.0]
+    foreach h in hues {
+        let (hr, hg, hb) = toRGBTriplet(Color.HSL(h, 0.0, 0.42))
+        if !(hr == hg && hg == hb) { return 7 }
+    }
+
+    // ---- HSL: l=0 -> black, l=1 -> white, for any hue/saturation ---------
+    let sats: f64[] = [0.0, 0.35, 0.7, 1.0]
+    foreach h in hues {
+        foreach s in sats {
+            let (br0, bg0, bb0) = toRGBTriplet(Color.HSL(h, s, 0.0))
+            if !tripletEq(br0, bg0, bb0, 0, 0, 0) { return 8 }
+            let (wr, wg, wb) = toRGBTriplet(Color.HSL(h, s, 1.0))
+            if !tripletEq(wr, wg, wb, 255, 255, 255) { return 9 }
+        }
+    }
+
+    // ---- HSL additive primaries at full saturation, mid lightness --------
+    let (r0, g0, b0) = toRGBTriplet(Color.HSL(0.0, 1.0, 0.5))
+    if !tripletEq(r0, g0, b0, 255, 0, 0) { return 10 }
+    let (r120, g120, b120) = toRGBTriplet(Color.HSL(120.0, 1.0, 0.5))
+    if !tripletEq(r120, g120, b120, 0, 255, 0) { return 11 }
+    let (r240, g240, b240) = toRGBTriplet(Color.HSL(240.0, 1.0, 0.5))
+    if !tripletEq(r240, g240, b240, 0, 0, 255) { return 12 }
+
+    // ---- Gray passthrough, luminance identity, invertByte involution -----
+    let grayVals: byte[] = [0 as byte, 64 as byte, 128 as byte, 200 as byte, 255 as byte]
+    foreach gv in grayVals {
+        let (gr, gg, gb) = toRGBTriplet(Color.Gray(gv))
+        if !(gr == gv && gg == gv && gb == gv) { return 13 }
+        if luminance(Color.Gray(gv)) != gv { return 13 }
+        if invertByte(invertByte(gv)) != gv { return 13 }
+    }
+
+    // ---- luminance of pure black/white -----------------------------------
+    if luminance(Color.RGB(0 as byte, 0 as byte, 0 as byte)) != (0 as byte) { return 14 }
+    if luminance(Color.RGB(255 as byte, 255 as byte, 255 as byte)) != (255 as byte) { return 14 }
+
+    // ---- a mixed palette spanning all four kinds --------------------------
+    let palette: Color[] = [
+        Color.RGB(10 as byte, 200 as byte, 90 as byte), Color.RGB(255 as byte, 0 as byte, 128 as byte),
+        Color.Gray(30 as byte), Color.Gray(220 as byte),
+        Color.CMYK(0.2, 0.4, 0.6, 0.1), Color.CMYK(0.9, 0.1, 0.3, 0.0),
+        Color.HSL(30.0, 0.6, 0.4), Color.HSL(200.0, 0.8, 0.7)
+    ]
+
+    // ---- double inversion is identity in RGB space (exact) ---------------
+    foreach col in palette {
+        let (er, eg, eb) = toRGBTriplet(col)
+        let (ir, ig, ib) = toRGBTriplet(invert(invert(col)))
+        if !(er == ir && eg == ig && eb == ib) { return 15 }
+    }
+
+    // ---- channelSum agrees with toRGBTriplet on every kind (the is/as!
+    // fast path for RGB must match the generic match-expression fallback) --
+    foreach col in palette {
+        let (sr, sg, sb) = toRGBTriplet(col)
+        let expected = (sr as uint) + (sg as uint) + (sb as uint)
+        if channelSum(col) != expected { return 16 }
+    }
+
+    // ---- blend is commutative and idempotent (exact uint halving) --------
+    foreach i, a in palette {
+        let j = (i + 1u) % palette.length
+        let bcol = palette[j]
+        let (abr, abg, abb) = toRGBTriplet(blend(a, bcol))
+        let (bar, bag, bab) = toRGBTriplet(blend(bcol, a))
+        if !(abr == bar && abg == bag && abb == bab) { return 17 }
+
+        let (aar, aag, aab) = toRGBTriplet(blend(a, a))
+        let (oar, oag, oab) = toRGBTriplet(a)
+        if !(aar == oar && aag == oag && aab == oab) { return 18 }
+    }
+
+    // ---- tally two independent ways: match-statement class vs. length ----
+    let stats = new PaletteStats()
+    foreach col in palette { stats.tally(col) }
+    if stats.total() != palette.length { return 19 }
+    if stats.rgbCount != 2u || stats.grayCount != 2u || stats.cmykCount != 2u || stats.hslCount != 2u { return 20 }
+
+    return 42
+}

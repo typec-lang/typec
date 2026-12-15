@@ -1,0 +1,46 @@
+/**
+ * std.concurrent.shared — the owner process behind `shared spawn` and `when`.
+ *
+ * A shared structure is a process. `shared spawn f(args)` runs `f` in a new process; when
+ * `f` returns, that process keeps the value as its own and serves `when` bodies from its
+ * mailbox, one at a time, in the order they were sent. The compiler imports this module on
+ * its own whenever a file uses `shared` or `when`, and lowers:
+ *
+ *     let s = shared spawn f(args)        ->  let s = __sharedSpawn(fn() = f(args))
+ *     when s as xs { body }               ->  s.mb.send(fn(mut xs) { body })
+ *     let v = when s as xs => expr        ->  s.mb.send(fn(mut xs) { ...reply expr })   (the VM replies)
+ *
+ * The mailbox carries closures; a body may capture only sendable values (numbers, strings,
+ * handles) and the expression form may only return them. The owner lives until `close()`
+ * is called on a handle, or until the last handle is collected (the mailbox closes then,
+ * `process.closeOnDrop`), or until the program ends with `main`, or until it fails: then
+ * its mailbox closes, and a `when` expression it can no longer answer fails its asker.
+ */
+
+type Shared<T> = class {
+    let local mb: sender<fn(mut T) -> void>   /* only a `when` posts here: a body's captures are checked */
+    let p: process<T>
+
+    local mut fn init(*mb: sender<fn(mut T) -> void>, *p: process<T>) {
+        this.mb = mb
+        this.p = p
+    }
+
+    /* end the owner: its process returns the value it held */
+    mut fn close() -> void {
+        this.mb.close()
+    }
+
+    static fn start<U>(*th: fn() -> U) -> Shared<U> {
+        let (tx, rx) = inbox<fn(mut U) -> void>(256u)
+        /* SHARED_SPAWN: the owner, the VM's own entry, owns rx's ring before it starts; it builds its
+         * value with th in its own heap, then serves the bodies (SERVE) until the ring is closed, and
+         * returns the value */
+        let p = process.sharedSpawn(rx, th)
+        let h = new Shared<U>(tx, p)
+        process.closeOnDrop(h, tx)      /* the last handle gone: the mailbox closes and the owner ends */
+        return h
+    }
+}
+
+fn __sharedSpawn<T>(*th: fn() -> T) -> Shared<T> = Shared.start<T>(th)

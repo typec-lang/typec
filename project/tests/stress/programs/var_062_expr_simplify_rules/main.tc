@@ -1,0 +1,175 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+// Theme: expr_simplify_rules — build small arithmetic-expression trees,
+// run them through simplifyExpr()'s per-shape rewrite rules, and check
+// algebraic/structural invariants: simplification must never grow the
+// tree, must preserve the evaluated value for every substitution of the
+// free variable, must be a fixed point (simplifying twice == simplifying
+// once), and specific fully-constant sub-trees must fold down to the
+// exact expected leaf (verified via is-check + as! narrowing).
+from exprlib import Expr, evalExpr, simplifyExpr, countExprNodes, classifyExpr
+
+fn buildTestExprs() -> Expr[] {
+    // e0 = (0 * x) + 7                    -> should fold to Const(7)
+    let e0: Expr = Expr.Add(
+        Expr.Mul(Expr.Const(0), Expr.Var("x")),
+        Expr.Const(7)
+    )
+    // e1 = (2 + 3) * 1                    -> should fold to Const(5)
+    let e1: Expr = Expr.Mul(
+        Expr.Add(Expr.Const(2), Expr.Const(3)),
+        Expr.Const(1)
+    )
+    // e2 = -(-y)                          -> should fold to Var(y)
+    let e2: Expr = Expr.Neg(Expr.Neg(Expr.Var("y")))
+    // e3 = x + (y * 0)                    -> should fold to Var(x)
+    let e3: Expr = Expr.Add(
+        Expr.Var("x"),
+        Expr.Mul(Expr.Var("y"), Expr.Const(0))
+    )
+    // e4 = (2 * x) + -(-3)                -> folds the constant tail only,
+    //                                         leaves Add(Mul(2,x), Const(3))
+    let e4: Expr = Expr.Add(
+        Expr.Mul(Expr.Const(2), Expr.Var("x")),
+        Expr.Neg(Expr.Neg(Expr.Const(3)))
+    )
+    return [e0, e1, e2, e3, e4]
+}
+
+fn main() -> int {
+    let exprs = buildTestExprs()
+    let probes: int[] = [-3, 0, 1, 2, 10]
+
+    // Check 1: simplification never increases the node count of any tree.
+    foreach e in exprs {
+        let originalSize = countExprNodes(e)
+        let simplified = simplifyExpr(e)
+        let newSize = countExprNodes(simplified)
+        if newSize > originalSize {
+            return 1
+        }
+    }
+
+    // Check 2: simplification preserves the evaluated value for every
+    // substitution of the tree's free variable (the core semantic contract
+    // any rewrite-rule set must satisfy).
+    foreach e in exprs {
+        let simplified = simplifyExpr(e)
+        foreach probe in probes {
+            let before = evalExpr(e, probe)
+            let after = evalExpr(simplified, probe)
+            if before != after {
+                return 2
+            }
+        }
+    }
+
+    // Check 3: simplifyExpr is a fixed point — simplifying an already
+    // simplified tree changes neither its shape nor its value.
+    foreach e in exprs {
+        let once = simplifyExpr(e)
+        let twice = simplifyExpr(once)
+        if countExprNodes(twice) != countExprNodes(once) {
+            return 3
+        }
+        if evalExpr(once, 4) != evalExpr(twice, 4) {
+            return 4
+        }
+    }
+
+    // Check 4: e0 folds all the way down to Const(7).
+    let s0 = simplifyExpr(exprs[0u])
+    if !(s0 is Expr.Const) {
+        return 5
+    }
+    let c0 = (s0 as? Expr.Const)!
+    if c0.value != 7 {
+        return 6
+    }
+    if countExprNodes(s0) != 1u {
+        return 7
+    }
+
+    // Check 5: e1 folds all the way down to Const(5).
+    let s1 = simplifyExpr(exprs[1u])
+    if !(s1 is Expr.Const) {
+        return 8
+    }
+    let c1 = (s1 as? Expr.Const)!
+    if c1.value != 5 {
+        return 9
+    }
+
+    // Check 6: e2 collapses the double negation down to the bare variable.
+    let s2 = simplifyExpr(exprs[2u])
+    if !(s2 is Expr.Var) {
+        return 10
+    }
+    let v2 = (s2 as? Expr.Var)!
+    if v2.name != "y" {
+        return 11
+    }
+
+    // Check 7: e3 drops the zero-multiplied term down to the bare variable.
+    let s3 = simplifyExpr(exprs[3u])
+    if !(s3 is Expr.Var) {
+        return 12
+    }
+    let v3 = (s3 as? Expr.Var)!
+    if v3.name != "x" {
+        return 13
+    }
+
+    // Check 8: e4 keeps its Add/Mul shape but folds the constant tail,
+    // walked explicitly via nested is-check + as! narrowing.
+    let s4 = simplifyExpr(exprs[4u])
+    if !(s4 is Expr.Add) {
+        return 14
+    }
+    let top4 = (s4 as? Expr.Add)!
+    if !(top4.lhs is Expr.Mul) {
+        return 15
+    }
+    let mul4 = (top4.lhs as? Expr.Mul)!
+    if !(mul4.lhs is Expr.Const) {
+        return 16
+    }
+    let mulConst = (mul4.lhs as? Expr.Const)!
+    if mulConst.value != 2 {
+        return 17
+    }
+    if !(top4.rhs is Expr.Const) {
+        return 18
+    }
+    let tail4 = (top4.rhs as? Expr.Const)!
+    if tail4.value != 3 {
+        return 19
+    }
+
+    // Check 9: classifyExpr (match STATEMENT) reports the right shape for
+    // every constructor, both freshly-built and post-simplification.
+    if classifyExpr(Expr.Const(1)) != "const" {
+        return 20
+    }
+    if classifyExpr(Expr.Var("z")) != "var" {
+        return 21
+    }
+    if classifyExpr(Expr.Add(Expr.Const(1), Expr.Const(2))) != "add" {
+        return 22
+    }
+    if classifyExpr(Expr.Mul(Expr.Const(1), Expr.Const(2))) != "mul" {
+        return 23
+    }
+    if classifyExpr(Expr.Neg(Expr.Const(1))) != "neg" {
+        return 24
+    }
+    if classifyExpr(s0) != "const" {
+        return 25
+    }
+    if classifyExpr(s4) != "add" {
+        return 26
+    }
+
+    return 42
+}

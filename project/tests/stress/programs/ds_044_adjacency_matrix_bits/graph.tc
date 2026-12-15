@@ -1,0 +1,159 @@
+// graph.tc — a directed-graph adjacency matrix packed one row per vertex
+// into ceil(n/64) 64-bit words (AdjMatrixBits), plus a bitwise Warshall-style
+// transitive-closure routine that ORs whole rows together instead of
+// touching individual cells.
+
+let const WORD_BITS: uint = 64u
+
+type Graph = interface {
+    fn vertexCount() -> uint
+    fn hasEdge(u: uint, v: uint) -> bool
+    fn outDegree(u: uint) -> uint
+}
+
+type AdjMatrixBits = class Graph {
+    let n: uint
+    let wordsPerRow: uint
+    let rows: uint[][]
+
+    mut fn init(n: uint) {
+        this.n = n
+        this.wordsPerRow = (n + (WORD_BITS - 1u)) / WORD_BITS
+        this.rows = new uint[][](n, [])
+        foreach i: uint in 0u, n {
+            let row: uint[] = new uint[](this.wordsPerRow, 0u)
+            foreach w: uint in 0u, this.wordsPerRow {
+                row[w] = 0u
+            }
+            this.rows[i] = row
+        }
+    }
+
+    fn vertexCount() -> uint = this.n
+
+    fn hasEdge(u: uint, v: uint) -> bool {
+        if u >= this.n || v >= this.n {
+            return false
+        }
+        let w = v / WORD_BITS
+        let b = v % WORD_BITS
+        return ((this.rows[u][w] >> b) & 1u) == 1u
+    }
+
+    mut fn addEdge(u: uint, v: uint) -> bool {
+        if u >= this.n || v >= this.n {
+            return false
+        }
+        let w = v / WORD_BITS
+        let b = v % WORD_BITS
+        this.rows[u][w] = (this.rows[u][w] | (1u << b))
+        return true
+    }
+
+    mut fn addEdgeUndirected(u: uint, v: uint) -> bool {
+        if this.addEdge(u, v) != true {
+            return false
+        }
+        if this.addEdge(v, u) != true {
+            return false
+        }
+        return true
+    }
+
+    mut fn removeEdge(u: uint, v: uint) -> bool {
+        if u >= this.n || v >= this.n {
+            return false
+        }
+        let w = v / WORD_BITS
+        let b = v % WORD_BITS
+        this.rows[u][w] = (this.rows[u][w] & (~(1u << b)))
+        return true
+    }
+
+    // Kernighan's bit-count over the row's words.
+    fn outDegree(u: uint) -> uint {
+        if u >= this.n {
+            return 0u
+        }
+        let total: uint = 0u
+        foreach w: uint in 0u, this.wordsPerRow {
+            let word = this.rows[u][w]
+            while word != 0u {
+                word = (word & (word - 1u))
+                total = total + 1u
+            }
+        }
+        return total
+    }
+
+    // No column-major storage, so in-degree is a column scan.
+    fn inDegree(u: uint) -> uint {
+        if u >= this.n {
+            return 0u
+        }
+        let total: uint = 0u
+        foreach i: uint in 0u, this.n {
+            if this.hasEdge(i, u) {
+                total = total + 1u
+            }
+        }
+        return total
+    }
+
+    fn isSymmetric() -> bool {
+        foreach i: uint in 0u, this.n {
+            foreach j: uint in 0u, this.n {
+                if this.hasEdge(i, j) != this.hasEdge(j, i) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    // First neighbor of `u` at or after `from`, or null if none remain.
+    mut fn nextNeighbor(u: uint, from: uint) -> uint? {
+        if u >= this.n {
+            return null
+        }
+        let v = from
+        while v < this.n {
+            if this.hasEdge(u, v) {
+                return v
+            }
+            v = v + 1u
+        }
+        return null
+    }
+
+    mut fn firstNeighbor(u: uint) -> uint? = this.nextNeighbor(u, 0u)
+
+    // OR `src`'s row into `dst`'s row, word by word.
+    mut fn orRowInto(dst: uint, src: uint) -> void {
+        foreach w: uint in 0u, this.wordsPerRow {
+            this.rows[dst][w] = (this.rows[dst][w] | this.rows[src][w])
+        }
+    }
+}
+
+// Warshall's algorithm on whole packed rows: for each pivot k, every row
+// that already reaches k absorbs k's row via a single word-wise OR. Does
+// not mutate `g` — returns a fresh matrix. The pivot order 0..n-1 is
+// irrelevant to correctness (each vertex is used as a pivot exactly once).
+fn transitiveClosure(g: AdjMatrixBits) -> AdjMatrixBits {
+    let n = g.vertexCount()
+    let closure = new AdjMatrixBits(n)
+    foreach i: uint in 0u, n {
+        foreach w: uint in 0u, closure.wordsPerRow {
+            closure.rows[i][w] = g.rows[i][w]
+        }
+    }
+    foreach k: uint in 0u, n {
+        foreach i: uint in 0u, n {
+            if closure.hasEdge(i, k) {
+                closure.orRowInto(i, k)
+            }
+        }
+    }
+    return closure
+}

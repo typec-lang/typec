@@ -1,0 +1,107 @@
+// Existing channel storage never changes its message type through a view,
+// callable result, generic body or inferred common type. Two channel values with different
+// message types in direct `T` positions have no common type: the call cannot infer T (TCE06007).
+type Choice<T> = variant { Some(value: T), None }
+
+fn same<T>(ch: channel<T>) -> sender<T> = ch
+fn same_receiver<T>(ch: channel<T>) -> receiver<T> = ch.getReceiver()
+fn same_array<T>(ch: channel<T[]>) -> sender<T[]> = ch
+fn same_nullable<T>(ch: channel<T?>) -> receiver<T?> = ch
+fn nullable_widen<T>(ch: channel<T>) -> sender<T?> = ch // @Error(TCE30001)
+fn nested_widen<T>(ch: channel<T[]>) -> receiver<T?[]> = ch // @Error(TCE30001)
+fn different<T, U>(ch: channel<T>) -> sender<U> = ch // @Error(TCE30001)
+
+fn direct(ch: channel<int>, nullable: channel<int?>) -> void {
+    let sender_ok: sender<int> = ch
+    let receiver_ok: receiver<int> = ch
+    let method_sender_ok: sender<int> = ch.getSender()
+    let method_receiver_ok: receiver<int> = ch.getReceiver()
+    let sender_bad: sender<int?> = ch.getSender() // @Error(TCE30001)
+    let receiver_bad: receiver<int?> = ch.getReceiver() // @Error(TCE30001)
+    let channel_bad: channel<int?> = ch // @Error(TCE30001)
+    let reverse_bad: channel<int> = sender_ok // @Error(TCE30001)
+    let direction_bad: receiver<int> = sender_ok // @Error(TCE30001)
+
+    let sender_fn_ok: fn() -> sender<int> = fn() -> sender<int> = ch.getSender()
+    let receiver_fn_ok: fn() -> receiver<int> = fn() -> receiver<int> = ch.getReceiver()
+    let sender_fn_bad: fn() -> sender<int?> = fn() -> sender<int> = ch.getSender() // @Error(TCE30001) @Error(TCE30001)
+    let receiver_fn_bad: fn() -> receiver<int?> = fn() -> receiver<int> = ch.getReceiver() // @Error(TCE30001) @Error(TCE30001)
+    let variant_ok: fn() -> Choice<int> = fn() = Choice.Some(1)
+}
+
+fn joins(ch: channel<int>, nullable: channel<int?>, choose: bool) -> void {
+    let array_ok = [ch, ch]
+    let if_ok = if choose => ch else ch
+    let array_bad = [ch, nullable] // @Error(TCE10007)
+    let if_bad = if choose => ch else nullable // @Error(TCE09010)
+    let match_bad = match 0 { 0 => ch, _ => nullable } // @Error(TCE09010)
+}
+
+// Binding method type parameters precedes invariant channel comparison.
+type ChannelMethods = class {
+    mut fn init() {}
+    mut fn take<T>(ch: channel<T>) -> sender<T> = ch
+    mut fn pair<T>(a: channel<T>, b: channel<T>) -> sender<T> = a
+    mut fn callback<T>(f: fn() -> sender<T>) -> void {}
+    mut fn witness<T>(a: T, b: T, ch: channel<T>) -> void {}
+    mut fn []<T>(a: channel<T>, b: channel<T>) -> sender<T> = a
+    mut fn ()<T>(a: channel<T>, b: channel<T>) -> sender<T> = a
+    static fn take_static<T>(ch: channel<T>) -> sender<T> = ch
+    static fn use_static(ch: channel<int>) -> sender<int> = ChannelMethods.take_static(ch)
+}
+type ChannelIndex = struct { key: int }
+prototype ChannelIndex {
+    mut fn []<T>(ch: channel<T>) -> sender<T> = ch
+}
+fn method_outer<T>(h: ChannelMethods, ch: channel<T>) -> sender<T> = h.take(ch)
+fn method_calls(h: ChannelMethods, ch: channel<int>, text: channel<string>) -> void {
+    let inferred: sender<int> = h.take(ch)
+    let explicit_ok: sender<int> = h.take<int>(ch)
+    let explicit_bad = h.take<string>(ch) // @Error(TCE30001)
+    let conflict = h.pair(ch, text) // @Error(TCE30001)
+    h.callback<int>(fn() -> sender<int> = ch.getSender())
+    h.callback<int?>(fn() -> sender<int> = ch.getSender()) // @Error(TCE30001) @Error(TCE30001)
+    let index: ChannelIndex = { key: 0 }
+    let indexed: sender<int> = index[ch]
+    let class_indexed: sender<int> = h[ch, ch]
+    let class_called: sender<int> = h(ch, ch)
+    let bad_indexed = h[ch, text] // @Error(TCE30001)
+    let bad_called = h(ch, text) // @Error(TCE30001)
+}
+
+// A lenient bare symbolic witness cannot erase an invariant channel witness.
+fn witness_same<T>(h: ChannelMethods, value: T, ch: channel<T>) -> void {
+    h.witness(value, value, ch)
+}
+fn witness_concrete(h: ChannelMethods, value: int, ch: channel<int>) -> void {
+    h.witness(value, value, ch)
+}
+fn witness_mismatch<T>(h: ChannelMethods, value: T, ch: channel<int>) -> void {
+    h.witness(value, value, ch) // @Error(TCE30001)
+}
+
+type ChannelAlias<T> = channel<T>
+fn pair_channels<T>(a: channel<T>, b: channel<T>) -> void {}
+fn nested_channels<T>(a: channel<T[]>, b: channel<T>) -> void {}
+fn nullable_channel<T>(a: channel<T?>) -> void {}
+fn receiver_view<T>(a: receiver<T>) -> void {}
+fn bare_channels<T>(a: T, b: T) -> void {}
+fn symbolic_pair<T>(a: channel<T>, b: channel<int>) -> void {
+    pair_channels(a, b) // @Error(TCE30001)
+}
+fn symbolic_pair_ok<T>(a: channel<T>, b: channel<T>) -> void {
+    pair_channels(a, b)
+}
+fn free_calls(ch: channel<int>, text: channel<string>, nullable: channel<int?>,
+              array: channel<int[]>) -> void {
+    let alias: ChannelAlias<int> = ch
+    pair_channels(alias, ch)
+    pair_channels(ch, text) // @Error(TCE30001)
+    nested_channels(array, ch)
+    nested_channels(array, text) // @Error(TCE30001)
+    nullable_channel(nullable)
+    nullable_channel(ch) // @Error(TCE30001)
+    receiver_view(ch)
+    bare_channels(ch, ch)
+    bare_channels(ch, text) // @Error(TCE06007)
+}

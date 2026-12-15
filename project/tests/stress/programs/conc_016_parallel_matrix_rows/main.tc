@@ -1,0 +1,111 @@
+//@exit 42
+// Features: spawn/await (one process per matrix row), channel send/recv
+// with status, select fan-in over two per-row result channels, deterministic
+// parallel matrix-vector multiplication cross-checked against a serial
+// oracle.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from matrixlib import RowDot, RowMax, genMatrix, genVector, dotProduct, rowMax, rowWorker
+
+fn main() -> int {
+    let const ROWS: uint = 11u
+    let const COLS: uint = 7u
+
+    let matrix: uint[][] = genMatrix(ROWS, COLS)
+    let v: uint[] = genVector(COLS)
+
+    // Structural invariant: the matrix has ROWS rows, each of length COLS.
+    if matrix.length != ROWS { return 1 }
+    foreach r in matrix {
+        if r.length != COLS { return 2 }
+    }
+
+    // Serial oracle: dot products and overall max with no concurrency at
+    // all -- the independent ground truth every parallel row-worker is
+    // checked against.
+    let oracleDots: uint[] = []
+    let oracleTotal: uint = 0u
+    let oracleMax: uint = matrix[0u][0u]
+    foreach r: uint in 0u, ROWS {
+        let d: uint = dotProduct(matrix[r], v)
+        oracleDots.push(d)
+        oracleTotal = oracleTotal + d
+        let mx: uint = rowMax(matrix[r])
+        if mx > oracleMax { oracleMax = mx }
+    }
+
+    // Spawn one process per row -- genuine row-level parallelism, each
+    // worker reporting on its own pair of channels.
+    let dotChan: channel<RowDot> = channel<RowDot>(ROWS)
+    let maxChan: channel<RowMax> = channel<RowMax>(ROWS)
+    let workers: process<uint>[] = []
+    foreach r: uint in 0u, ROWS {
+        workers.push(spawn rowWorker(matrix[r], r, v, dotChan, maxChan))
+    }
+
+    // Fan-in via select: drain both channels until every row has reported
+    // on both. seenDot/seenMax track per-row arrival so duplicate or
+    // missing rows are caught even though arrival order across the two
+    // channels is nondeterministic.
+    let seenDot: bool[] = []
+    let seenMax: bool[] = []
+    foreach r: uint in 0u, ROWS {
+        seenDot.push(false)
+        seenMax.push(false)
+    }
+    let dotsReceived: uint = 0u
+    let maxesReceived: uint = 0u
+    let mergedTotal: uint = 0u
+    let mergedMax: uint = 0u
+    let haveMax: bool = false
+    while dotsReceived < ROWS || maxesReceived < ROWS {
+        select {
+            d << dotChan {
+                if d.row >= ROWS { return 3 }
+                if seenDot[d.row] { return 4 }
+                seenDot[d.row] = true
+                if d.dot != oracleDots[d.row] { return 5 }
+                mergedTotal = mergedTotal + d.dot
+                dotsReceived = dotsReceived + 1u
+            }
+            m << maxChan {
+                if m.row >= ROWS { return 6 }
+                if seenMax[m.row] { return 7 }
+                seenMax[m.row] = true
+                mergedMax = if haveMax && mergedMax > m.maxV => mergedMax else m.maxV
+                haveMax = true
+                maxesReceived = maxesReceived + 1u
+            }
+        }
+    }
+
+    foreach s in seenDot {
+        if !s { return 8 }
+    }
+    foreach s in seenMax {
+        if !s { return 9 }
+    }
+    if mergedTotal != oracleTotal { return 10 }
+    if mergedMax != oracleMax { return 11 }
+
+    // Independent cross-check via spawn/await: each worker's directly
+    // returned dot product (a separate path from the channel sends) must
+    // also sum to the oracle total.
+    let awaitedTotal: uint = 0u
+    foreach p in workers {
+        let (dot, status) = p.await()
+        if status != ProcessStatus.Ok { return 12 }
+        awaitedTotal = awaitedTotal + dot
+    }
+    if awaitedTotal != oracleTotal { return 13 }
+
+    // Explicit recv-with-status: after close, a receive on a drained,
+    // closed channel must report Closed.
+    dotChan.close()
+    maxChan.close()
+    let (_, dotDrainStatus) = dotChan.recv()
+    if dotDrainStatus != ChannelStatus.Closed { return 14 }
+    let (_, maxDrainStatus) = maxChan.recv()
+    if maxDrainStatus != ChannelStatus.Closed { return 15 }
+
+    return 42
+}

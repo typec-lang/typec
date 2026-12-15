@@ -1,0 +1,89 @@
+// An unstarred callback input cannot be retained between invocations.
+type P = struct { x: int }
+fn outer(*s: P, g: fn(*P) -> void, consume: fn(fn() -> void) -> void) {
+    consume(fn() { g(s) }) /// @NoError
+}
+fn readonly(s: P, g: fn(const P) -> void, consume: fn(fn() -> void) -> void) {
+    consume(fn() { g(s) })
+}
+fn scalar(s: P, g: fn(int) -> void, consume: fn(fn() -> void) -> void) {
+    consume(fn() { g(s.x) })
+}
+fn own(g: fn(P) -> void, consume: fn(fn() -> void) -> void) {
+    let p: P = { x: 0 }
+    consume(fn() { g(p) })
+}
+fn callOnce(action: fn() -> void) { action() }
+fn knownOnce(s: P, g: fn(P) -> void) { callOnce(fn() { g(s) }) }
+fn callTwice(action: fn() -> void) { action() action() }
+fn knownTwice(s: P, g: fn(P) -> void) { callTwice(fn() { g(s) }) } /// @NoError
+
+fn direct(s: P, g: fn(P) -> void) { g(s) g(s) } /// @NoError
+fn repeat(action: fn() -> void) { let i = 0 while i < 2 { action() i = i + 1 } }
+fn looped(s: P, g: fn(P) -> void) { repeat(fn() { g(s) }) } /// @NoError
+fn ignore(action: fn() -> void) {}
+fn ignored(s: P, g: fn(P) -> void) { ignore(fn() { g(s) }) } /// @NoError
+fn repeatedReadonly(s: P, g: fn(const P) -> void) { repeat(fn() { g(s) }) } /// @NoError
+fn repeatedScalar(s: P, g: fn(int) -> void) { repeat(fn() { g(s.x) }) } /// @NoError
+fn repeatedOwn(g: fn(P) -> void) { let p: P = { x: 0 } repeat(fn() { g(p) }) } /// @NoError
+fn read(s: P) { let n = s.x }
+fn knownReader(s: P, consume: fn(fn() -> void) -> void) { consume(fn() { read(s) }) } /// @NoError
+fn readonlyResult(s: P, consume: fn(fn() -> const P) -> void) { consume(fn() -> P = s) } /// @NoError
+fn readonlyNested(s: P, consume: fn(fn() -> fn() -> const P) -> void) {
+    consume(fn() -> fn() -> const P = fn() -> const P = s)
+} /// @NoError
+
+// Closed witness: the coroutine owns its local state; neither lambda writes a capture.
+// First invocation retains holder, then fills it. The hidden relation across calls is outside the unmarked check.
+type W = struct { p: P }
+cfn state(mut *holder: W) -> int {
+    let saved = holder
+    yield 0
+    saved.p.x = 1
+    return 0
+}
+fn witness() -> int {
+    let p: P = { x: 0 }
+    let co = coro state
+    let g = fn(*value: P) {
+        let holder: W = { p: { x: 0 } }
+        co(holder)
+        holder.p = value
+    }
+    outer(p, g, fn(action: fn() -> void) { action() action() })
+    return p.x
+}
+
+fn nestedOnce(action: fn() -> void) { callOnce(action) }
+fn repeatedWrapper(action: fn() -> void) { let i = 0 while i < 2 { nestedOnce(action) i = i + 1 } }
+fn nestedLoop(s: P, g: fn(P) -> void) { repeatedWrapper(fn() { g(s) }) } /// @NoError
+fn nestedSingle(s: P, g: fn(P) -> void) { nestedOnce(fn() { g(s) }) } /// @NoError
+
+fn separated(s: P, g: fn(P) -> void, consume: fn(fn() -> void) -> void) {
+    let box = { a: s, b: { x: 0 } }
+    consume(fn() { g(box.b) })
+} /// @NoError
+fn mixedReadonly(s: P, g: fn(P) -> void, readOnly: fn(const P) -> void, consume: fn(fn() -> void) -> void) {
+    let box = { a: s, b: { x: 0 } }
+    consume(fn() { readOnly(box.a) g(box.b) })
+} /// @NoError
+fn nestedTwice(action: fn() -> void) { nestedOnce(action) nestedOnce(action) }
+fn repeatedNestedCalls(s: P, g: fn(P) -> void) { nestedTwice(fn() { g(s) }) } /// @NoError
+
+type Reader = interface { fn read(p: const P) -> int }
+fn interfaceReadonly(s: P, mut r: Reader, consume: fn(fn() -> void) -> void) {
+    consume(fn() { r.read(s) })
+} /// @NoError
+type Keeper = interface { fn read(p: P) -> int }
+fn interfaceKept(s: P, mut r: Keeper, consume: fn(fn() -> void) -> void) {
+    consume(fn() { r.read(s) }) /// @NoError
+}
+type ReadW = struct { p: const P }
+fn nestedReadonlyField(s: P, g: fn(ReadW) -> void, consume: fn(fn() -> void) -> void) {
+    let w: ReadW = { p: s }
+    consume(fn() { g(w) })
+} /// @NoError
+fn interfaceSeparated(s: P, mut r: Keeper, consume: fn(fn() -> void) -> void) {
+    let box = { a: s, b: { x: 0 } }
+    consume(fn() { r.read(box.b) })
+} /// @NoError

@@ -1,0 +1,177 @@
+/**
+ * std.time — one time API, designed right.
+ *
+ * Immutable value types with an explicit instant-vs-duration distinction
+ * (avoiding Java's Date/Calendar mess). Wall-clock and monotonic clocks are
+ * backed by the `stdsys` FFI floor; calendar breakdown and ISO-8601 parsing
+ * use the timelib-backed `stdtime` FFI.
+ *
+ *     from std.time import time, Duration, fromMillis, elapsed, formatISO8601
+ *     from std.time import parseISO8601, diffDays, loadTimezone
+ *
+ * monotonic()/elapsed() make this immediately useful for benchmark timing.
+ */
+from std._ffi.stdsys import sys
+from std._ffi.stdtime import time as timeFFI, TimezoneHandle
+from std.common import Result
+
+// --- Value types ---
+
+// A point in time, nanoseconds since the Unix epoch (UTC) internally.
+type Instant = struct { nanos: uint }
+// A span of time.
+type Duration = struct { nanos: uint }
+
+// Calendar breakdown (only what's needed — not a full Calendar zoo).
+type DateTime = struct {
+    year: int,
+    month: uint,
+    day: uint,
+    hour: uint,
+    minute: uint,
+    second: uint
+}
+
+// IANA timezone handle (opaque; freed by GC when dropped).
+type Timezone = TimezoneHandle
+
+// --- Constants ---
+
+let const NANOS_PER_MILLI: uint = 1000000u
+let const NANOS_PER_SEC: uint = 1000000000u
+let const MILLIS_PER_SEC: uint = 1000u
+let const SECS_PER_MIN: uint = 60u
+let const SECS_PER_HOUR: uint = 3600u
+let const SECS_PER_DAY: uint = 86400u
+
+// --- Internal helpers ---
+
+local fn instantToUnixSecs(t: Instant) -> int {
+    return (t.nanos / NANOS_PER_SEC) as int
+}
+
+local fn unixSecsToInstant(ts: int) -> Instant {
+    return {nanos: ts as uint * NANOS_PER_SEC}
+}
+
+local fn ffiDateTime(year: int, month: int, day: int, hour: int, min: int, sec: int) -> DateTime {
+    return {
+        year: year,
+        month: month as uint,
+        day: day as uint,
+        hour: hour as uint,
+        minute: min as uint,
+        second: sec as uint
+    }
+}
+
+// --- Clocks ---
+
+namespace time {
+    // Wall clock: nanoseconds since 1970-01-01T00:00:00Z.
+    fn now() -> Instant = {nanos: sys.sys_wallclock_nanos()}
+
+    // Monotonic counter for measuring elapsed time (not wall-clock).
+    fn monotonic() -> Instant = {nanos: sys.sys_monotonic_nanos()}
+
+    fn sleep(d: Duration) -> void {
+        let ms = d.nanos / NANOS_PER_MILLI
+        if ms > 0u {
+            sys.sys_sleep_ms(ms)
+        }
+    }
+}
+
+// --- Duration constructors / accessors ---
+
+fn fromMillis(ms: uint) -> Duration = {nanos: ms * NANOS_PER_MILLI}
+
+fn fromSecs(s: uint) -> Duration = {nanos: s * NANOS_PER_SEC}
+
+fn millis(d: Duration) -> uint = d.nanos / NANOS_PER_MILLI
+
+fn secs(d: Duration) -> f64 = (d.nanos as f64) / (NANOS_PER_SEC as f64)
+
+// Elapsed time between `since` and the current wall clock.
+fn elapsed(since: Instant) -> Duration {
+    let nowNanos = sys.sys_wallclock_nanos()
+    let delta = if nowNanos > since.nanos => nowNanos - since.nanos else 0u
+    return {nanos: delta}
+}
+
+// --- Timezone ---
+
+// True if `name` is a valid IANA timezone id in the bundled database.
+fn isValidTimezone(name: string) -> bool {
+    return timeFFI.time_tz_valid(name)
+}
+
+// Load an IANA timezone by id (e.g. "Europe/Berlin"). Returns null if unknown.
+fn loadTimezone(name: string) -> Timezone? {
+    return timeFFI.time_tz_lookup(name)
+}
+
+// --- Calendar breakdown ---
+
+// Convert an Instant to UTC civil time via timelib.
+fn toDateTimeUTC(t: Instant) -> DateTime {
+    let (year, month, day, hour, min, sec) = timeFFI.time_unix_to_utc(instantToUnixSecs(t))
+    return ffiDateTime(year, month, day, hour, min, sec)
+}
+
+// Convert an Instant to local civil time in `tz`.
+// The returned DateTime is the wall-clock fields; use `offsetSecs` for the UTC offset.
+fn toDateTimeLocal(t: Instant, tz: Timezone) -> (DateTime, int) {
+    let (year, month, day, hour, min, sec, offsetSecs) =
+        timeFFI.time_unix_to_local(instantToUnixSecs(t), tz)
+    return (ffiDateTime(year, month, day, hour, min, sec), offsetSecs)
+}
+
+// Convert local civil time in `tz` to an Instant.
+// Err on bad handle (-1) or ambiguous DST fold (-2).
+fn fromDateTimeLocal(dt: DateTime, tz: Timezone) -> Result<Instant, int> {
+    let (ts, errno) = timeFFI.time_local_to_unix(
+        dt.year, dt.month as int, dt.day as int,
+        dt.hour as int, dt.minute as int, dt.second as int, tz)
+    if errno != 0 {
+        return Result.Err(errno)
+    }
+    return Result.Ok(unixSecsToInstant(ts))
+}
+
+// Whole days between two instants (positive if b is after a).
+fn diffDays(a: Instant, b: Instant) -> int {
+    return timeFFI.time_diff_days(instantToUnixSecs(a), instantToUnixSecs(b))
+}
+
+// --- Formatting ---
+
+// Zero-pad an unsigned value to `width` digits (decimal).
+local fn padUint(value: uint, width: uint) -> string {
+    let s = "" + value
+    let result = s
+    let len = s.length()
+    while len < width {
+        result = "0" + result
+        len = len + 1u
+    }
+    return result
+}
+
+// Build "YYYY-MM-DDThh:mm:ssZ" (UTC) from an Instant.
+fn formatISO8601(t: Instant) -> string {
+    let dt = toDateTimeUTC(t)
+    let yearStr = padUint(dt.year as uint, 4u)
+    return yearStr + "-" + padUint(dt.month, 2u) + "-" + padUint(dt.day, 2u) +
+        "T" + padUint(dt.hour, 2u) + ":" + padUint(dt.minute, 2u) +
+        ":" + padUint(dt.second, 2u) + "Z"
+}
+
+// Parse an ISO-8601 datetime string via timelib ("Y-m-dTH:i:sP" format).
+fn parseISO8601(s: string) -> Result<Instant, string> {
+    let (ts, _offsetSecs, ok) = timeFFI.time_parse_iso8601(s)
+    if ok != 1 {
+        return Result.Err("invalid ISO 8601 datetime: " + s)
+    }
+    return Result.Ok(unixSecsToInstant(ts))
+}

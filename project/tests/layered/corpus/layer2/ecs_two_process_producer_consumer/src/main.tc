@@ -1,0 +1,69 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Producer/consumer over a channel: a producer process emits entity ids (base..base+n)
+// onto a shared channel; the consumer (main) drains exactly the known message count
+// and reduces by sum. The reduction is order-independent, so the assert is robust to
+// interleaving. A second producer feeds the SAME channel to stress fan-in; the total
+// is the union sum. Mix: processes/channels, struct payload (EntityMsg), reduce,
+// match over ChannelStatus, classes (a Reducer accumulating count + sum).
+
+type EntityMsg = struct {
+    id: uint,
+    spawnTick: int
+}
+
+// producer: emits ids base .. base+n-1, each tagged with the producer's tick
+fn produce(ch: channel<EntityMsg>, base: uint, n: uint, tick: int) -> void {
+    let i: uint = 0u
+    while i < n {
+        ch.send({id: base + i, spawnTick: tick})
+        i += 1u
+    }
+}
+
+type Reducer = class {
+    let count: uint
+    let idSum: uint
+    let tickSum: int
+    mut fn init() {
+        this.count = 0u
+        this.idSum = 0u
+        this.tickSum = 0
+    }
+    mut fn accept(m: EntityMsg) -> void {
+        this.count += 1u
+        this.idSum += m.id
+        this.tickSum += m.spawnTick
+    }
+}
+
+fn t_prod_cons(mut rn: TestUnit) {
+    let ch = channel<EntityMsg>(8)
+
+    // producer A: ids 0..4 (5 msgs), tick 1  -> id sum 0+1+2+3+4 = 10, tick sum 5
+    // producer B: ids 100..103 (4 msgs), tick 2 -> id sum 100+101+102+103 = 406, tick sum 8
+    spawn produce(ch, 0u, 5u, 1)
+    spawn produce(ch, 100u, 4u, 2)
+
+    let r = new Reducer()
+    let total: uint = 9u   // 5 + 4 known messages
+    let got: uint = 0u
+    while got < total {
+        let (m, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        r.accept(m)
+        got += 1u
+    }
+
+    rn.assertEq(r.count, 9u)
+    rn.assertEq(r.idSum, 416u)    // 10 + 406
+    rn.assertEq(r.tickSum, 13)    // 5 + 8
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_two_process_producer_consumer", "producer/consumer channel reduce", t_prod_cons)
+    let set = new UnitSet("layer2/ecs_two_process_producer_consumer", "ECS two-process producer consumer", [t1])
+    return set.run()
+}

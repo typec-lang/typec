@@ -1,0 +1,351 @@
+// jsonpatch.tc — a tiny JSON-Patch engine over a recursive JSON value tree.
+//
+// Json is a recursive variant (JArr/JObj hold Json payloads — a reference
+// back through a named type, not an expansion). JEntry pairs a key with a
+// Json value for object bodies. PatchOp models the four RFC-6902-style
+// operations (add/remove/replace/test) as payload-carrying variant ctors.
+// All tree edits are FUNCTIONAL: setPath/removePath always build fresh
+// arrays/nodes rather than mutating the input, so the original document is
+// provably untouched by a patch attempt (verified structurally in main.tc).
+
+type Json = variant {
+    JNull(),
+    JBool(value: bool),
+    JNum(value: f64),
+    JStr(value: string),
+    JArr(items: Json[]),
+    JObj(entries: JEntry[])
+}
+
+type JEntry = struct {
+    key: string,
+    value: Json
+}
+
+type PatchOp = variant {
+    OpAdd(path: string[], value: Json),
+    OpRemove(path: string[]),
+    OpReplace(path: string[], value: Json),
+    OpTest(path: string[], value: Json)
+}
+
+// -- builders ----------------------------------------------------------
+
+fn jNull() -> Json = Json.JNull()
+fn jBool(b: bool) -> Json = Json.JBool(b)
+fn jNum(n: f64) -> Json = Json.JNum(n)
+fn jStr(s: string) -> Json = Json.JStr(s)
+fn jArr(*items: Json[]) -> Json = Json.JArr(items)
+fn jObj(*entries: JEntry[]) -> Json = Json.JObj(entries)
+fn mkEntry(key: string, *value: Json) -> JEntry = {key: key, value: value}
+
+local fn lookupObj(*entries: JEntry[], key: string) -> Json? {
+    foreach e in entries {
+        if e.key == key { return e.value }
+    }
+    return null
+}
+
+// -- read path -----------------------------------------------------------
+
+fn getPath(*doc: Json, path: string[]) -> Json? {
+    if path.length == 0u {
+        return doc
+    }
+    let key = path[0u]
+    let rest = path.slice(1u, path.length)
+    if doc is Json.JObj {
+        let obj = (doc as? Json.JObj)!
+        let found = lookupObj(obj.entries, key)
+        if found is null { return null }
+        return getPath(found!, rest)
+    }
+    if doc is Json.JArr {
+        let arr = (doc as? Json.JArr)!
+        let idx = key.toInt()
+        if idx < 0 { return null }
+        let uidx = idx as uint
+        if uidx >= arr.items.length { return null }
+        return getPath(arr.items[uidx], rest)
+    }
+    return null
+}
+
+// -- write path (functional: returns a new tree, input untouched) -------
+
+fn setPath(*doc: Json, path: string[], *value: Json) -> Json? {
+    if path.length == 0u {
+        return value
+    }
+    let key = path[0u]
+    let rest = path.slice(1u, path.length)
+    if doc is Json.JObj {
+        let obj = (doc as? Json.JObj)!
+        let newEntries: JEntry[] = []
+        let found = false
+        foreach e in obj.entries {
+            if e.key == key {
+                found = true
+                let updated = setPath(e.value, rest, value)
+                if updated is null { return null }
+                newEntries.push(mkEntry(e.key, updated!))
+            } else {
+                newEntries.push(e)
+            }
+        }
+        if !found {
+            if rest.length == 0u {
+                newEntries.push(mkEntry(key, value))
+            } else {
+                return null
+            }
+        }
+        return jObj(newEntries)
+    }
+    if doc is Json.JArr {
+        let arr = (doc as? Json.JArr)!
+        let idx = key.toInt()
+        if idx < 0 { return null }
+        let uidx = idx as uint
+        let n = arr.items.length
+        if uidx > n { return null }
+        let newItems: Json[] = []
+        foreach i: uint in 0u, n {
+            if i == uidx {
+                let updated = setPath(arr.items[i], rest, value)
+                if updated is null { return null }
+                newItems.push(updated!)
+            } else {
+                newItems.push(arr.items[i])
+            }
+        }
+        if uidx == n {
+            if rest.length == 0u {
+                newItems.push(value)
+            } else {
+                return null
+            }
+        }
+        return jArr(newItems)
+    }
+    return null
+}
+
+fn removePath(*doc: Json, path: string[]) -> Json? {
+    if path.length == 0u {
+        return null
+    }
+    let key = path[0u]
+    let rest = path.slice(1u, path.length)
+    if doc is Json.JObj {
+        let obj = (doc as? Json.JObj)!
+        let newEntries: JEntry[] = []
+        let found = false
+        foreach e in obj.entries {
+            if e.key == key {
+                found = true
+                if rest.length != 0u {
+                    let updated = removePath(e.value, rest)
+                    if updated is null { return null }
+                    newEntries.push(mkEntry(e.key, updated!))
+                }
+            } else {
+                newEntries.push(e)
+            }
+        }
+        if !found { return null }
+        return jObj(newEntries)
+    }
+    if doc is Json.JArr {
+        let arr = (doc as? Json.JArr)!
+        let idx = key.toInt()
+        if idx < 0 { return null }
+        let uidx = idx as uint
+        let n = arr.items.length
+        if uidx >= n { return null }
+        let newItems: Json[] = []
+        foreach i: uint in 0u, n {
+            if i == uidx {
+                if rest.length != 0u {
+                    let updated = removePath(arr.items[i], rest)
+                    if updated is null { return null }
+                    newItems.push(updated!)
+                }
+            } else {
+                newItems.push(arr.items[i])
+            }
+        }
+        return jArr(newItems)
+    }
+    return null
+}
+
+// -- deep structural equality (is-check + as! narrowing) -----------------
+
+local fn jsonEqBool(av: bool, b: Json) -> bool {
+    if !(b is Json.JBool) { return false }
+    let bb = (b as? Json.JBool)!
+    return av == bb.value
+}
+
+local fn jsonEqNum(av: f64, b: Json) -> bool {
+    if !(b is Json.JNum) { return false }
+    let bb = (b as? Json.JNum)!
+    return av == bb.value
+}
+
+local fn jsonEqStr(av: string, b: Json) -> bool {
+    if !(b is Json.JStr) { return false }
+    let bb = (b as? Json.JStr)!
+    return av == bb.value
+}
+
+local fn jsonEqArr(av: Json[], b: Json) -> bool {
+    if !(b is Json.JArr) { return false }
+    let bb = (b as? Json.JArr)!
+    if av.length != bb.items.length { return false }
+    foreach i: uint in 0u, av.length {
+        if !jsonEquals(av[i], bb.items[i]) { return false }
+    }
+    return true
+}
+
+local fn jsonEqObj(av: JEntry[], b: Json) -> bool {
+    if !(b is Json.JObj) { return false }
+    let bb = (b as? Json.JObj)!
+    if av.length != bb.entries.length { return false }
+    foreach e in av {
+        let found = lookupObj(bb.entries, e.key)
+        if found is null { return false }
+        if !jsonEquals(e.value, found!) { return false }
+    }
+    return true
+}
+
+fn jsonEquals(a: Json, b: Json) -> bool {
+    return match a {
+        Json.JNull() => b is Json.JNull,
+        Json.JBool(av) => jsonEqBool(av, b),
+        Json.JNum(av) => jsonEqNum(av, b),
+        Json.JStr(av) => jsonEqStr(av, b),
+        Json.JArr(av) => jsonEqArr(av, b),
+        Json.JObj(av) => jsonEqObj(av, b)
+    }
+}
+
+// -- structural size (match expression, mutual recursion) ----------------
+
+local fn sumArrSize(items: Json[]) -> uint {
+    let total = 0u
+    foreach it in items { total = total + jsonSize(it) }
+    return total
+}
+
+local fn sumObjSize(entries: JEntry[]) -> uint {
+    let total = 0u
+    foreach e in entries { total = total + jsonSize(e.value) }
+    return total
+}
+
+fn jsonSize(v: Json) -> uint {
+    return match v {
+        Json.JNull() => 1u,
+        Json.JBool(_) => 1u,
+        Json.JNum(_) => 1u,
+        Json.JStr(_) => 1u,
+        Json.JArr(items) => 1u + sumArrSize(items),
+        Json.JObj(entries) => 1u + sumObjSize(entries)
+    }
+}
+
+// -- applying a single op / a whole patch ---------------------------------
+
+local fn applyReplace(*doc: Json, path: string[], *value: Json) -> Json? {
+    let existing = getPath(doc, path)
+    if existing is null { return null }
+    return setPath(doc, path, value)
+}
+
+local fn applyTest(*doc: Json, path: string[], value: Json) -> Json? {
+    let existing = getPath(doc, path)
+    if existing is null { return null }
+    if jsonEquals(existing!, value) { return doc }
+    return null
+}
+
+fn applyOp(*doc: Json, *op: PatchOp) -> Json? {
+    return match op {
+        PatchOp.OpAdd(path, value) => setPath(doc, path, value),
+        PatchOp.OpRemove(path) => removePath(doc, path),
+        PatchOp.OpReplace(path, value) => applyReplace(doc, path, value),
+        PatchOp.OpTest(path, value) => applyTest(doc, path, value)
+    }
+}
+
+// applyPatch stops at the first op that fails (Test mismatch, bad path,
+// out-of-range index, ...) and returns null — the caller's `doc` binding
+// was never mutated by any of the attempted ops (functional updates), so
+// on failure the original document is provably unaffected.
+fn applyPatch(*doc: Json, *ops: PatchOp[]) -> Json? {
+    let current = doc
+    foreach op in ops {
+        let result = applyOp(current, op)
+        if result is null { return null }
+        current = result!
+    }
+    return current
+}
+
+// classify an op by kind (top-level match STATEMENT dispatch)
+fn opKind(op: PatchOp) -> string {
+    match op {
+        PatchOp.OpAdd(path, value) {
+            return "add"
+        }
+        PatchOp.OpRemove(path) {
+            return "remove"
+        }
+        PatchOp.OpReplace(path, value) {
+            return "replace"
+        }
+        PatchOp.OpTest(path, value) {
+            return "test"
+        }
+    }
+    return "unknown"
+}
+
+// -- per-kind tally, driven by a match STATEMENT (side-effecting walk) ---
+
+type OpTally = class {
+    let adds: uint
+    let removes: uint
+    let replaces: uint
+    let tests: uint
+
+    mut fn init() {
+        this.adds = 0u
+        this.removes = 0u
+        this.replaces = 0u
+        this.tests = 0u
+    }
+
+    fn total() -> uint = this.adds + this.removes + this.replaces + this.tests
+
+    mut fn record(op: PatchOp) -> void {
+        match op {
+            PatchOp.OpAdd(path, value) {
+                this.adds = this.adds + 1u
+            }
+            PatchOp.OpRemove(path) {
+                this.removes = this.removes + 1u
+            }
+            PatchOp.OpReplace(path, value) {
+                this.replaces = this.replaces + 1u
+            }
+            PatchOp.OpTest(path, value) {
+                this.tests = this.tests + 1u
+            }
+        }
+    }
+}

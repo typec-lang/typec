@@ -1,0 +1,114 @@
+// octree.tc - a bounded 3D octree over the cube [0,size)^3, recursively split
+// into 8 octants down to unit leaf cells. Each node tracks the total insert
+// count across its whole subtree, giving O(depth) point counts and pruned
+// axis-aligned box-range counts (nodes fully outside the query are skipped,
+// nodes fully inside return their cached subtree count without recursing).
+
+type SpatialCounter = interface {
+    mut fn insert(x: int, y: int, z: int) -> void
+    mut fn total() -> uint
+    mut fn countInBox(qx0: int, qy0: int, qz0: int, qx1: int, qy1: int, qz1: int) -> uint
+}
+
+type Node = class {
+    let ox: int
+    let oy: int
+    let oz: int
+    let size: int
+    let count: uint
+    let children: Node?[]
+
+    mut fn init(ox: int, oy: int, oz: int, size: int) {
+        this.ox = ox
+        this.oy = oy
+        this.oz = oz
+        this.size = size
+        this.count = 0u
+        this.children = new Node?[](8, null)
+    }
+}
+
+// Octant bit layout: bit2=x-half, bit1=y-half, bit0=z-half.
+local fn octantIndex(ox: int, oy: int, oz: int, half: int, x: int, y: int, z: int) -> uint {
+    let bx: uint = if x >= ox + half => 4u else 0u
+    let by: uint = if y >= oy + half => 2u else 0u
+    let bz: uint = if z >= oz + half => 1u else 0u
+    return bx + by + bz
+}
+
+local fn childOrigin(ox: int, oy: int, oz: int, half: int, idx: uint) -> (int, int, int) {
+    let cx = if (idx & 4u) != 0u => ox + half else ox
+    let cy = if (idx & 2u) != 0u => oy + half else oy
+    let cz = if (idx & 1u) != 0u => oz + half else oz
+    return (cx, cy, cz)
+}
+
+local fn insertNode(mut node: Node, x: int, y: int, z: int) -> void {
+    node.count = node.count + 1u
+    if node.size == 1 { return }
+    let half = node.size / 2
+    let idx = octantIndex(node.ox, node.oy, node.oz, half, x, y, z)
+    if node.children[idx] == null {
+        let (cx, cy, cz) = childOrigin(node.ox, node.oy, node.oz, half, idx)
+        node.children[idx] = new Node(cx, cy, cz, half)
+    }
+    insertNode(node.children[idx]!, x, y, z)
+}
+
+local fn findNode(*node: Node?, x: int, y: int, z: int) -> Node? {
+    if node == null { return null }
+    let n = node!
+    if n.size == 1 { return n }
+    let half = n.size / 2
+    let idx = octantIndex(n.ox, n.oy, n.oz, half, x, y, z)
+    return findNode(n.children[idx], x, y, z)
+}
+
+local fn boxCount(node: Node?, qx0: int, qy0: int, qz0: int, qx1: int, qy1: int, qz1: int) -> uint {
+    if node == null { return 0u }
+    let n = node!
+    if n.count == 0u { return 0u }
+    let nx1 = n.ox + n.size
+    let ny1 = n.oy + n.size
+    let nz1 = n.oz + n.size
+    // no overlap between node region and query box
+    if n.ox >= qx1 || nx1 <= qx0 || n.oy >= qy1 || ny1 <= qy0 || n.oz >= qz1 || nz1 <= qz0 {
+        return 0u
+    }
+    // node region fully inside the query box: use the cached subtree count
+    if n.ox >= qx0 && nx1 <= qx1 && n.oy >= qy0 && ny1 <= qy1 && n.oz >= qz0 && nz1 <= qz1 {
+        return n.count
+    }
+    if n.size == 1 { return n.count }
+    let total = 0u
+    let i = 0u
+    while i < 8u {
+        total = total + boxCount(n.children[i], qx0, qy0, qz0, qx1, qy1, qz1)
+        i = i + 1u
+    }
+    return total
+}
+
+type Octree = class SpatialCounter {
+    let root: Node
+
+    mut fn init(size: int) {
+        this.root = new Node(0, 0, 0, size)
+    }
+
+    mut fn insert(x: int, y: int, z: int) -> void {
+        insertNode(this.root, x, y, z)
+    }
+
+    fn total() -> uint = this.root.count
+
+    mut fn countAt(x: int, y: int, z: int) -> uint {
+        let cell = findNode(this.root, x, y, z)
+        if cell == null { return 0u }
+        return cell!.count
+    }
+
+    fn *findCell(x: int, y: int, z: int) -> Node? = findNode(this.root, x, y, z)
+
+    mut fn countInBox(qx0: int, qy0: int, qz0: int, qx1: int, qy1: int, qz1: int) -> uint = boxCount(this.root, qx0, qy0, qz0, qx1, qy1, qz1)
+}

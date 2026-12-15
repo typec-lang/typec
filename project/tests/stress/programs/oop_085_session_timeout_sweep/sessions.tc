@@ -1,0 +1,162 @@
+// sessions.tc — a session-timeout sweep for oop_085_session_timeout_sweep.
+//
+// Sessions carry their own idle clock (an integer "tick" counter, never
+// wall-clock time). The Activity impl bundle supplies touch()/isExpired()/
+// idleFor() from a bound (lastActive, timeoutTicks) pair; UserSession and
+// AdminSession are two nominally distinct classes with independent timeout
+// thresholds (5 ticks vs 20 ticks) and independent per-class tallies
+// (created / expiredCount). Both implement the structural Sweepable
+// interface, so sweep()/activeCount()/findById()/countActiveByPrefix()
+// below operate entirely through Sweepable-typed handles, never touching
+// the concrete classes directly.
+
+type Sweepable = interface {
+    fn sessionId() -> string
+    fn isActive() -> bool
+    fn isExpired(now: uint) -> bool
+    fn idleFor(now: uint) -> uint
+    mut fn touch(now: uint) -> void
+    mut fn expire() -> void
+}
+
+// Reused verbatim by both classes below: binds directly to the host's own
+// (lastActive, timeoutTicks) fields, so the sweep math lives in exactly
+// one place regardless of which nominal class hosts it.
+type Activity = impl (lastActive: uint, timeoutTicks: uint) {
+    mut fn touch(now: uint) -> void {
+        this.lastActive = now
+    }
+
+    fn isExpired(now: uint) -> bool = (now - this.lastActive) >= this.timeoutTicks
+
+    fn idleFor(now: uint) -> uint = now - this.lastActive
+}
+
+// The running numbers kept for UserSession as a whole: main creates one and hands it to every UserSession.
+type UserSessionStats = class {
+    let created: uint = 0u
+    let expiredCount: uint = 0u
+}
+
+type UserSession = class Sweepable {
+    let uid: string
+    let lastActive: uint
+    let timeoutTicks: uint
+    let active: bool
+    let userSessionStats: UserSessionStats
+
+    impl Activity(lastActive, timeoutTicks)
+
+    mut fn init(mut *userSessionStats: UserSessionStats, uid: string, startTick: uint) {
+        this.userSessionStats = userSessionStats
+        this.uid = uid
+        this.lastActive = startTick
+        this.timeoutTicks = 5u
+        this.active = true
+        userSessionStats.created = userSessionStats.created + 1u
+    }
+
+    fn sessionId() -> string = "user:" + this.uid
+    fn isActive() -> bool = this.active
+
+    mut fn expire() -> void {
+        if this.active {
+            this.active = false
+            this.userSessionStats.expiredCount = this.userSessionStats.expiredCount + 1u
+        }
+    }
+}
+
+// The running numbers kept for AdminSession as a whole: main creates one and hands it to every AdminSession.
+type AdminSessionStats = class {
+    let created: uint = 0u
+    let expiredCount: uint = 0u
+}
+
+// Same shape, same Activity mixin, five times the patience — a fully
+// independent nominal class with its own counters.
+type AdminSession = class Sweepable {
+    let uid: string
+    let lastActive: uint
+    let timeoutTicks: uint
+    let active: bool
+    let adminSessionStats: AdminSessionStats
+
+    impl Activity(lastActive, timeoutTicks)
+
+    mut fn init(mut *adminSessionStats: AdminSessionStats, uid: string, startTick: uint) {
+        this.adminSessionStats = adminSessionStats
+        this.uid = uid
+        this.lastActive = startTick
+        this.timeoutTicks = 20u
+        this.active = true
+        adminSessionStats.created = adminSessionStats.created + 1u
+    }
+
+    fn sessionId() -> string = "admin:" + this.uid
+    fn isActive() -> bool = this.active
+
+    mut fn expire() -> void {
+        if this.active {
+            this.active = false
+            this.adminSessionStats.expiredCount = this.adminSessionStats.expiredCount + 1u
+        }
+    }
+}
+
+// -- helpers operating purely through the Sweepable interface --
+
+// Expires every currently-active session whose idle time has crossed its
+// own timeout as of tick `now`. Returns how many it actually flipped this
+// pass — idempotent, a second sweep at the same `now` always returns 0
+// because already-inactive sessions are skipped outright.
+fn sweep(mut sessions: Sweepable[], now: uint) -> uint {
+    let n = 0u
+    foreach s in sessions {
+        if s.isActive() && s.isExpired(now) {
+            s.expire()
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn activeCount(sessions: Sweepable[]) -> uint {
+    let n = 0u
+    foreach s in sessions {
+        if s.isActive() { n = n + 1u }
+    }
+    return n
+}
+
+// Renews every still-active session to `now`; inactive ones are left alone.
+fn touchAll(mut sessions: Sweepable[], now: uint) -> void {
+    foreach s in sessions {
+        if s.isActive() {
+            s.touch(now)
+        }
+    }
+}
+
+fn findById(*sessions: Sweepable[], target: string) -> Sweepable? {
+    foreach s in sessions {
+        if s.sessionId() == target {
+            return s
+        }
+    }
+    return null
+}
+
+// Counts active sessions whose id starts with `prefix` ("user:" / "admin:")
+// — a nominal-blind way to recover per-class active counts through the
+// structural interface alone, for cross-checking against the classes' own
+// tallies.
+fn countActiveByPrefix(sessions: Sweepable[], prefix: string) -> uint {
+    let n = 0u
+    foreach s in sessions {
+        if s.isActive() && s.sessionId().substring(0u, prefix.length()) == prefix {
+            n = n + 1u
+        }
+    }
+    return n
+}

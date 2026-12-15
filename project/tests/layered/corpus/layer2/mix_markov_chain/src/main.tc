@@ -1,0 +1,109 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// mix_markov_chain — states (enum) + transition matrix + seeded sampling (closure
+// LCG) + a process. A 3-state Markov chain steps deterministically using a seeded
+// LCG to pick the next state from a per-row cumulative threshold table. We run a
+// fixed number of steps from a fixed seed and count visits per state. A worker
+// process re-runs the same deterministic chain and reports the final state. Since
+// the LCG + thresholds are fully deterministic, the histogram is exact.
+
+type MState = enum {
+    A,
+    B,
+    C
+}
+
+// LCG: next = (a*seed + c) mod m ; returns value in [0, 99]
+fn lcg(seed: uint) -> uint {
+    return (1103515245u * seed + 12345u) % 2147483648u
+}
+
+// transition: given current state index and a roll in [0,99], pick next state.
+// Row A: [60, 30, 10] -> roll<60 ->A, <90 ->B, else C
+// Row B: [20, 50, 30] -> roll<20 ->A, <70 ->B, else C
+// Row C: [33, 33, 34] -> roll<33 ->A, <66 ->B, else C
+fn nextState(cur: uint, roll: uint) -> uint {
+    if cur == 0u {
+        if roll < 60u { return 0u }
+        if roll < 90u { return 1u }
+        return 2u
+    }
+    if cur == 1u {
+        if roll < 20u { return 0u }
+        if roll < 70u { return 1u }
+        return 2u
+    }
+    if roll < 33u { return 0u }
+    if roll < 66u { return 1u }
+    return 2u
+}
+
+// run the chain `steps` times from `seed0`; return final state index.
+// Also fills the histogram array passed in (counts visits including start).
+fn runChain(seed0: uint, start: uint, steps: uint, mut hist: uint[]) -> uint {
+    let cur = start
+    hist[cur] = hist[cur] + 1u
+    let seed = seed0
+    let s: uint = 0u
+    while s < steps {
+        seed = lcg(seed)
+        let roll = seed % 100u
+        cur = nextState(cur, roll)
+        hist[cur] = hist[cur] + 1u
+        s = s + 1u
+    }
+    return cur
+}
+
+// worker process: deterministic final state (no shared mut array)
+fn finalState(seed0: uint, start: uint, steps: uint) -> uint {
+    let cur = start
+    let seed = seed0
+    let s: uint = 0u
+    while s < steps {
+        seed = lcg(seed)
+        let roll = seed % 100u
+        cur = nextState(cur, roll)
+        s = s + 1u
+    }
+    return cur
+}
+
+fn t_markov(mut rn: TestUnit) {
+    // sampling closure to exercise closures (wraps the LCG roll)
+    let roller = fn(seed: uint) -> uint { return lcg(seed) % 100u }
+    // sanity on the closure: first roll from seed 7
+    let firstSeed = lcg(7u)
+    rn.assertEq(roller(7u), firstSeed % 100u)
+
+    let hist: uint[] = [0u, 0u, 0u]
+    let final = runChain(7u, 0u, 20u, hist)
+
+    // total visits = start + 20 steps = 21
+    let total = hist[0u] + hist[1u] + hist[2u]
+    rn.assertEq(total, 21u)
+    // pinned exact histogram (hand-computed from the deterministic LCG): [11, 8, 2]
+    rn.assertEq(hist[0u], 11u)
+    rn.assertEq(hist[1u], 8u)
+    rn.assertEq(hist[2u], 2u)
+    // pinned final state: A (index 0)
+    rn.assertEq(final, 0u)
+
+    // worker reproduces the same final state deterministically
+    let p = spawn finalState(7u, 0u, 20u)
+    let (wfinal, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(wfinal, final)
+
+    // enum mapping: final 0 -> A
+    let fs: MState = if final == 0u => MState.A else if final == 1u => MState.B else MState.C
+    rn.assertEq(fs == MState.A, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-markov-chain", "enum states+transition matrix+seeded closure+process", t_markov)
+    let set = new UnitSet("layer2/mix_markov_chain", "markov chain kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,63 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Matrix-vector product distributed by row. Each worker computes one row's dot
+// product with the shared vector and ships a (rowIndex, value) struct on a channel.
+// The reducer scatters each result into a result slot by its row index, so the final
+// result vector is correctly ordered regardless of which worker finishes first.
+// Mix: processes/channels + structs (RowResult payload) + arrays (matrix rows + result).
+
+type RowResult = {
+    row: uint,
+    value: uint,
+}
+
+fn rowDot(out: channel<RowResult>, row: uint, a: uint[], v: uint[]) -> void {
+    let acc: uint = 0u
+    let i: uint = 0u
+    while i < a.length {
+        acc = acc + a[i] * v[i]
+        i = i + 1u
+    }
+    let rr: RowResult = {row, value: acc}
+    out.send(rr)
+}
+
+fn t_workers_matrix_row_dot(mut rn: TestUnit) {
+    // 4x3 matrix
+    let r0: uint[] = [1u, 2u, 3u]
+    let r1: uint[] = [4u, 5u, 6u]
+    let r2: uint[] = [7u, 8u, 9u]
+    let r3: uint[] = [1u, 0u, 2u]
+    let v: uint[] = [2u, 3u, 4u]
+
+    let out = channel<RowResult>(8)
+    spawn rowDot(out, 0u, r0, v)
+    spawn rowDot(out, 1u, r1, v)
+    spawn rowDot(out, 2u, r2, v)
+    spawn rowDot(out, 3u, r3, v)
+
+    let result: uint[] = [0u, 0u, 0u, 0u]
+    let got: uint = 0u
+    while got < 4u {
+        let (rr, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        result[rr.row] = rr.value
+        got = got + 1u
+    }
+    // r0.v = 1*2+2*3+3*4 = 20
+    // r1.v = 4*2+5*3+6*4 = 47
+    // r2.v = 7*2+8*3+9*4 = 74
+    // r3.v = 1*2+0*3+2*4 = 10
+    rn.assertEq(result[0u], 20u)
+    rn.assertEq(result[1u], 47u)
+    rn.assertEq(result[2u], 74u)
+    rn.assertEq(result[3u], 10u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-matrix-row-dot", "per-row dot products scattered to result vector", t_workers_matrix_row_dot)
+    let set = new UnitSet("layer2/pipe_workers_matrix_row_dot", "pipe workers matrix row dot", [t1])
+    return set.run()
+}

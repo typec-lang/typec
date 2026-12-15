@@ -1,0 +1,164 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, ?? nullish-coalescing,
+// `!` denull, `?.` optional-chain lookups (through nested optional
+// structs), null checks with real logic on BOTH branches. Domain: a
+// LEFT JOIN between an Orders table (nullable int? foreign key) and a
+// Customers table, where SQL semantics apply -- a null key and a
+// non-null key with no matching row are both "unmatched", for
+// different reasons, and both paths are exercised explicitly.
+
+from mylib import Order, Customer, Meta, Profile, JoinedRow, findCustomerIndex,
+    joinOrder, joinAll, sumMatchedAmount, countMatched, countVip,
+    describeOutcome, averageAmount
+
+fn main() -> int {
+    // NOTE: every record below is built into a NAMED local (and any
+    // nested struct literal, like `profile`/`meta`, into its OWN named
+    // local first) rather than written inline inside the array literal.
+    // Inline `[ {...}, {...} ]` array-of-struct-literals and literals
+    // nested directly inside another literal both silently drop null
+    // out of nullable-primitive fields on this compiler (see the
+    // in the stress-corpus bug log) -- binding each level to a local
+    // first is a confirmed workaround, verified by minimal repro.
+    let profileAlice: Profile = {region: "NA", score: 88.5}
+    let c0: Customer = {key: 1, name: "Alice", vip: true, profile: profileAlice}
+    let c1: Customer = {key: 2, name: "Bob", vip: false, profile: null}
+    let profileCara: Profile = {region: "EU", score: null}
+    let c2: Customer = {key: 3, name: "Cara", vip: null, profile: profileCara}
+    let profileDax: Profile = {region: "APAC", score: 73.25}
+    let c3: Customer = {key: 4, name: "Dax", vip: true, profile: profileDax}
+    let customers: Customer[] = []
+    customers.push(c0)
+    customers.push(c1)
+    customers.push(c2)
+    customers.push(c3)
+
+    let metaRush: Meta = {tag: "rush", priority: 1}
+    let o0: Order = {id: 101, customerKey: 1, amount: 250.0, meta: metaRush}
+    let o1: Order = {id: 102, customerKey: null, amount: 80.0, meta: null}
+    let metaMisc: Meta = {tag: "misc", priority: null}
+    let o2: Order = {id: 103, customerKey: 5, amount: 42.5, meta: metaMisc}
+    let o3: Order = {id: 104, customerKey: 2, amount: null, meta: null}
+    let metaBulk: Meta = {tag: "bulk", priority: 2}
+    let o4: Order = {id: 105, customerKey: 3, amount: 15.75, meta: metaBulk}
+    let metaVip: Meta = {tag: "vip", priority: 0}
+    let o5: Order = {id: 106, customerKey: 4, amount: 99.99, meta: metaVip}
+    let o6: Order = {id: 107, customerKey: null, amount: null, meta: null}
+    let metaRepeat: Meta = {tag: "repeat", priority: 3}
+    let o7: Order = {id: 108, customerKey: 2, amount: 60.0, meta: metaRepeat}
+    let orders: Order[] = []
+    orders.push(o0)
+    orders.push(o1)
+    orders.push(o2)
+    orders.push(o3)
+    orders.push(o4)
+    orders.push(o5)
+    orders.push(o6)
+    orders.push(o7)
+
+    let rows: JoinedRow[] = joinAll(orders, customers)
+    if rows.length != orders.length { return 1 }
+
+    // Independent cross-check: a manual nested-loop join, computed
+    // WITHOUT calling joinOrder/findCustomerIndex, must agree with the
+    // library's matched count, matched-amount sum, and vip count.
+    let manualMatched = 0u
+    let manualSum = 0.0
+    let manualVip = 0u
+    foreach o in orders {
+        if o.customerKey != null {
+            let k = o.customerKey!
+            let found = false
+            let foundVip: bool? = null
+            foreach c in customers {
+                if c.key == k {
+                    found = true
+                    foundVip = c.vip
+                }
+            }
+            if found {
+                manualMatched = manualMatched + 1u
+                manualSum = manualSum + (o.amount ?? 0.0)
+                if foundVip != null && foundVip! {
+                    manualVip = manualVip + 1u
+                }
+            }
+        }
+    }
+
+    if countMatched(rows) != manualMatched { return 2 }
+    if rows.length - countMatched(rows) != orders.length - manualMatched { return 3 }
+    if sumMatchedAmount(rows) != manualSum { return 4 }
+    if countVip(rows) != manualVip { return 5 }
+
+    // Per-row outcome strings: null checks on BOTH branches (matched
+    // vs unmatched), and within matched, vip-known-true vs not.
+    if describeOutcome(rows[0u]) != "matched-vip:Alice" { return 6 }
+    if describeOutcome(rows[1u]) != "unmatched:(no key)" { return 7 }
+    if describeOutcome(rows[2u]) != "unmatched:(unknown)" { return 8 }
+    if describeOutcome(rows[3u]) != "matched:Bob" { return 9 }
+    if describeOutcome(rows[4u]) != "matched:Cara" { return 10 }
+    if describeOutcome(rows[5u]) != "matched-vip:Dax" { return 11 }
+    if describeOutcome(rows[6u]) != "unmatched:(no key)" { return 12 }
+
+    // `?.` chained through nested optional structs, then `??`, both
+    // when the outer link is null and when only the inner field is.
+    if (rows[0u].priority ?? -1) != 1 { return 13 }
+    if (rows[1u].priority ?? -1) != -1 { return 14 }  // meta itself null
+    if (rows[2u].priority ?? -1) != -1 { return 15 }  // meta present, priority null
+    if (rows[0u].score ?? -1.0) != 88.5 { return 16 }
+    if (rows[3u].score ?? -1.0) != -1.0 { return 17 } // matched, but Bob has no profile
+    if (rows[4u].score ?? -1.0) != -1.0 { return 18 } // matched, profile present, score null
+    if (rows[5u].score ?? -1.0) != 73.25 { return 19 }
+
+    // findCustomerIndex used directly: present key vs a null-key probe
+    // is nonsensical (int?, not the search key), so exercise hit/miss.
+    let hit = findCustomerIndex(3, customers)
+    let miss = findCustomerIndex(999, customers)
+    if hit == null || hit! != 2u { return 20 }
+    if miss != null { return 21 }
+
+    // averageAmount, cross-checked by an independently-ordered manual
+    // accumulation that mirrors the same null-skip rule.
+    let avg = averageAmount(orders)
+    if avg == null { return 22 }
+    let manualTotal = 0.0
+    let manualCount = 0u
+    foreach o in orders {
+        if o.amount != null {
+            manualTotal = manualTotal + o.amount!
+            manualCount = manualCount + 1u
+        }
+    }
+    if manualCount == 0u { return 23 }
+    if avg! != manualTotal / (manualCount as f64) { return 24 }
+
+    // Null checks on both branches, written directly here rather than
+    // through a library helper: order[3] (id 104) has amount == null.
+    let o4amt: f64 = 0.0
+    if orders[3u].amount == null {
+        o4amt = -1.0
+    } else {
+        o4amt = orders[3u].amount!
+    }
+    if o4amt != -1.0 { return 25 }
+
+    let o0amt: f64 = 0.0
+    if orders[0u].amount == null {
+        o0amt = -1.0
+    } else {
+        o0amt = orders[0u].amount!
+    }
+    if o0amt != 250.0 { return 26 }
+
+    // Tristate bool?: Cara's vip is neither true nor false, it's unknown.
+    // Both branches do real work tied to her profile, not a dead check.
+    if customers[2u].vip == null {
+        if (customers[2u].profile?.region ?? "") != "EU" { return 27 }
+    } else {
+        let known = customers[2u].vip!
+        if known { return 28 } // Cara's vip must be null, not a real value
+    }
+
+    return 42
+}

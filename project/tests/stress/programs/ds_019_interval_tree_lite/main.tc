@@ -1,0 +1,143 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Theme: interval tree (lite) — augmented BST keyed by interval start, with
+// a max-end field per node enabling prune-able overlap queries. Checks:
+// insert-count tracking, in-order-by-lo invariant on query results, and
+// id-set / boolean cross-checks against an independent brute-force scan.
+
+from itree import Interval, IntervalTree, IntervalIndex, overlaps
+
+// Independent linear scan sharing no code path with the tree's own
+// traversal/pruning: every dataset id whose interval overlaps `query`.
+local fn bruteOverlaps(dataset: Interval[], query: Interval) -> int[] {
+    let buf: int[] = new int[](dataset.length, 0)
+    let n = 0u
+    foreach i: uint in 0u, dataset.length {
+        if overlaps(dataset[i], query) {
+            buf[n] = i as int
+            n = n + 1u
+        }
+    }
+    return buf.slice(0u, n)
+}
+
+// Ids are unique per dataset, so matching length + one-way containment
+// implies set equality.
+local fn sameIdSet(a: int[], b: int[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach v in a {
+        if !b.contains(v) {
+            return false
+        }
+    }
+    return true
+}
+
+// The tree collects overlaps via a left-node-right (in-order) walk, so
+// results must be non-decreasing in their underlying `lo`.
+local fn sortedByLo(dataset: Interval[], ids: int[]) -> bool {
+    foreach i: uint in 1u, ids.length {
+        if dataset[ids[i - 1u] as uint].lo > dataset[ids[i] as uint].lo {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() -> int {
+    // Check 1: a fresh tree is empty and every query surface is null-safe.
+    let probe: Interval = {lo: 0, hi: 1}
+    let fresh = new IntervalTree()
+    if !fresh.isEmpty() || fresh.count() != 0u || fresh.anyOverlap(probe) {
+        return 1
+    }
+    if fresh.firstOverlap(probe) != null || fresh.findOverlapping(probe).length != 0u {
+        return 1
+    }
+
+    // 10 intervals, inserted in a scrambled (not lo-sorted) order so the
+    // BST isn't a degenerate chain.
+    let dataset: Interval[] = [
+        {lo: 10, hi: 15}, {lo: 2, hi: 6}, {lo: 20, hi: 25}, {lo: 1, hi: 3},
+        {lo: 15, hi: 18}, {lo: 5, hi: 9}, {lo: 22, hi: 30}, {lo: 7, hi: 12},
+        {lo: 0, hi: 1}, {lo: 18, hi: 21}
+    ]
+    let tree = new IntervalTree()
+    foreach idx, iv in dataset {
+        tree.insert(iv, idx as int)
+    }
+
+    // Check 2: count tracks every insert; the structural interface handle
+    // agrees with the concrete class handle.
+    let asIndex: IntervalIndex = tree
+    if tree.count() != dataset.length || tree.isEmpty() {
+        return 2
+    }
+    if asIndex.count() != tree.count() {
+        return 2
+    }
+
+    // Check 3: a query overlapping exactly ids {1, 5} (cross-checked
+    // against brute force), returned sorted by lo.
+    let qMulti: Interval = {lo: 4, hi: 6}
+    let gotMulti = tree.findOverlapping(qMulti)
+    if !sameIdSet(gotMulti, bruteOverlaps(dataset, qMulti)) || gotMulti.length != 2u {
+        return 3
+    }
+    if !sortedByLo(dataset, gotMulti) || !tree.anyOverlap(qMulti) || !asIndex.anyOverlap(qMulti) {
+        return 3
+    }
+
+    // Check 4: a query with no intersections (negative range; every stored
+    // interval is non-negative) must be empty/false/null everywhere.
+    let qGap: Interval = {lo: -10, hi: -5}
+    if tree.anyOverlap(qGap) || asIndex.anyOverlap(qGap) || tree.firstOverlap(qGap) != null {
+        return 4
+    }
+    if tree.findOverlapping(qGap).length != 0u || bruteOverlaps(dataset, qGap).length != 0u {
+        return 4
+    }
+
+    // Check 5: a query overlapping exactly one interval (id 8, [0, 1)).
+    let qSingle: Interval = {lo: 0, hi: 1}
+    let gotSingle = tree.findOverlapping(qSingle)
+    if gotSingle.length != 1u || gotSingle[0u] != 8 {
+        return 5
+    }
+    let firstSingle = tree.firstOverlap(qSingle)
+    if firstSingle == null || !overlaps(firstSingle!, qSingle) {
+        return 5
+    }
+
+    // Check 6: a query covering everything returns every id exactly once.
+    let qAll: Interval = {lo: -100, hi: 100}
+    let gotAll = tree.findOverlapping(qAll)
+    if gotAll.length != tree.count() || !sameIdSet(gotAll, bruteOverlaps(dataset, qAll)) {
+        return 6
+    }
+    if !sortedByLo(dataset, gotAll) || !tree.anyOverlap(qAll) {
+        return 6
+    }
+    let firstAll = tree.firstOverlap(qAll)
+    if firstAll == null || !overlaps(firstAll!, qAll) {
+        return 6
+    }
+
+    // Check 7: a few more query windows must agree with brute force on
+    // both the id set and the anyOverlap boolean.
+    let extraQueries: Interval[] = [{lo: 12, hi: 14}, {lo: 23, hi: 40}, {lo: 6, hi: 16}]
+    foreach q in extraQueries {
+        let got = tree.findOverlapping(q)
+        let want = bruteOverlaps(dataset, q)
+        if !sameIdSet(got, want) || !sortedByLo(dataset, got) {
+            return 7
+        }
+        if tree.anyOverlap(q) != (want.length != 0u) {
+            return 7
+        }
+    }
+
+    return 42
+}

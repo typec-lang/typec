@@ -1,0 +1,107 @@
+//@exit 42
+// ffi_008_dir_nested_walk — build a perfect binary directory tree (depth
+// MAX_DEPTH, each level d holding d+1 files), then re-derive its shape THREE
+// independent ways: (1) the stats returned by the recursive builder as it
+// creates each file/dir, (2) an algebraic closed-form (geometric sums over
+// depth), and (3) an independent recursive filesystem walk that knows
+// nothing about how the tree was built (fs.listDir/isDir/isFile/stat only).
+// All three must agree exactly. Also exercises std.os cwd/chdir round-trip
+// and std.time monotonic non-decrease as a real (not printed) invariant.
+// Cleans up the whole tree unconditionally on success.
+//
+// Features: std.fs (mkdir/writeText/listDir/isDir/isFile/stat/remove/exists),
+// std.os (cwd/chdir round trip), std.time (monotonic ordering), recursion,
+// sibling library import, Result/Status variant matching, foreach.
+
+from std.common import Result, Status
+from std.fs.fs import fs
+from std.os import os
+from std.time import time
+from dirtree import TreeStats, MAX_DEPTH, buildSubtree, walkTree, removeTree, expectedStats
+
+let const BASE: string = "./ffi008_scratch"
+
+fn statsEqual(a: TreeStats, b: TreeStats) -> bool {
+    return a.dirs == b.dirs && a.files == b.files && a.bytes == b.bytes && a.depth == b.depth
+}
+
+fn main() -> int {
+    // Refuse to run against leftovers — every derived count assumes a clean start.
+    if fs.exists(BASE) {
+        return 1
+    }
+    match fs.mkdir(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 2 }
+    }
+
+    let originalCwd = os.cwd()
+    if originalCwd.length() == 0u {
+        return 3
+    }
+
+    // Independent source #1: closed-form algebra.
+    let expected = expectedStats(MAX_DEPTH)
+    if expected.dirs == 0u || expected.files == 0u {
+        return 4
+    }
+
+    let t0 = time.monotonic()
+
+    // Independent source #2: stats accumulated while physically building.
+    let buildStats: TreeStats = {dirs: 0u, files: 0u, bytes: 0u, depth: 0u}
+    match buildSubtree(BASE, 0u, MAX_DEPTH) {
+        Result.Ok(s) { buildStats = s }
+        Result.Err(_) { return 5 }
+    }
+    if !statsEqual(buildStats, expected) {
+        return 6
+    }
+
+    // std.os: chdir into the tree and back, verifying cwd actually moves.
+    match os.chdir(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 7 }
+    }
+    let insideCwd = os.cwd()
+    if insideCwd.length() <= originalCwd.length() {
+        return 8
+    }
+    match os.chdir("..") {
+        Status.Done() { }
+        Status.Failed(_) { return 9 }
+    }
+    if os.cwd() != originalCwd {
+        return 10
+    }
+
+    // Independent source #3: pure filesystem walk, no knowledge of the builder.
+    let walkStats: TreeStats = {dirs: 0u, files: 0u, bytes: 0u, depth: 0u}
+    match walkTree(BASE, 0u) {
+        Result.Ok(s) { walkStats = s }
+        Result.Err(_) { return 11 }
+    }
+
+    // std.time: monotonic clock must never go backwards across the walk.
+    let t1 = time.monotonic()
+    if t1.nanos < t0.nanos {
+        return 12
+    }
+
+    if !statsEqual(walkStats, expected) {
+        return 13
+    }
+    if !statsEqual(walkStats, buildStats) {
+        return 14
+    }
+
+    match removeTree(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 15 }
+    }
+    if fs.exists(BASE) {
+        return 16
+    }
+
+    return 42
+}

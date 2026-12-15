@@ -1,0 +1,204 @@
+// Segmented Sieve of Eratosthenes library.
+//
+// Classic segmented sieve: sieve base primes up to sqrt(n) once with a plain
+// sieve, then sweep [2, n) in fixed-size windows, marking each window's
+// composites against the base-prime list (starting each prime's marking at
+// max(p*p, first multiple of p >= window start) — the standard optimization,
+// still correct off-origin because any composite skipped that way already
+// carries a smaller prime factor that also divides the window).
+//
+// Also carries f64 Newton-iteration sqrt (isqrt), an f32/f64 density pair,
+// an int/uint-mixing average-gap helper, and a trial-division oracle used
+// by main.tc to cross-check correctness.
+
+let const LN2: f64 = 0.6931471805599453
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// Natural log via range reduction to [1, 2) + atanh series.
+fn ln(x: f64) -> f64 {
+    let k = 0
+    let m = x
+    while m >= 2.0 {
+        m = m / 2.0
+        k = k + 1
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        k = k - 1
+    }
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum = 0.0
+    let i = 0
+    while i < 30 {
+        sum = sum + term / ((2 * i + 1) as f64)
+        term = term * t2
+        i = i + 1
+    }
+    return (k as f64) * LN2 + 2.0 * sum
+}
+
+// f64 Newton-iteration square root (continuous, no rounding).
+fn sqrtApprox(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let guess = x
+    let i = 0
+    while i < 40 {
+        guess = 0.5 * (guess + x / guess)
+        i = i + 1
+    }
+    return guess
+}
+
+// Exact floor(sqrt(n)) for uint n: Newton-approximate then correct by
+// walking to the true integer boundary (robust to float rounding either way).
+fn isqrt(n: uint) -> uint {
+    if n < 2u { return n }
+    let approx = sqrtApprox(n as f64)
+    let g = approx as uint
+    if g < 1u { g = 1u }
+    while g * g > n {
+        g = g - 1u
+    }
+    while (g + 1u) * (g + 1u) <= n {
+        g = g + 1u
+    }
+    return g
+}
+
+// Plain sieve of Eratosthenes over [2, limit]; returns primes ascending.
+fn simple_sieve(limit: uint) -> uint[] {
+    let flags: bool[] = []
+    foreach i: uint in 0u, limit + 1u {
+        flags.push(i >= 2u)
+    }
+    foreach p: uint in 2u, limit + 1u {
+        if flags[p] {
+            let m = p * p
+            while m <= limit {
+                flags[m] = false
+                m = m + p
+            }
+        }
+    }
+    let primes: uint[] = []
+    foreach i: uint in 2u, limit + 1u {
+        if flags[i] {
+            primes.push(i)
+        }
+    }
+    return primes
+}
+
+// Segmented sieve: all primes in [2, n), swept segment_size elements at a
+// time. Result is independent of segment_size (checked structurally by the
+// caller with two very different window sizes).
+fn segmented_sieve(n: uint, segment_size: uint) -> uint[] {
+    let result: uint[] = []
+    if n < 2u {
+        return result
+    }
+    let limit = isqrt(n - 1u) + 1u
+    let base = simple_sieve(limit)
+
+    foreach p in base {
+        if p < n {
+            result.push(p)
+        }
+    }
+
+    let low = limit + 1u
+    while low < n {
+        let high = low + segment_size
+        if high > n {
+            high = n
+        }
+        let size = high - low
+        let flags: bool[] = []
+        foreach i: uint in 0u, size {
+            flags.push(true)
+        }
+        foreach p in base {
+            let rem = low % p
+            let start = if rem == 0u => low else low + (p - rem)
+            if start < p * p {
+                start = p * p
+            }
+            let mult = start
+            while mult < high {
+                flags[mult - low] = false
+                mult = mult + p
+            }
+        }
+        foreach i: uint in 0u, size {
+            if flags[i] {
+                result.push(low + i)
+            }
+        }
+        low = high
+    }
+    return result
+}
+
+// Materialize an ascending prime list into a boolean membership array of
+// length n (flags[i] == true iff i is prime, for i in [0, n)). Every prime
+// in the input list must already be < n.
+fn primes_to_flags(primes: uint[], n: uint) -> bool[] {
+    let flags: bool[] = []
+    foreach i: uint in 0u, n {
+        flags.push(false)
+    }
+    foreach p in primes {
+        flags[p] = true
+    }
+    return flags
+}
+
+// Independent oracle: trial division primality.
+fn is_prime_trial(n: uint) -> bool {
+    if n < 2u {
+        return false
+    }
+    let d = 2u
+    while d * d <= n {
+        if n % d == 0u {
+            return false
+        }
+        d = d + 1u
+    }
+    return true
+}
+
+// Bertrand's postulate witness: does some prime p satisfy m < p <= 2*m?
+// `primes` must be ascending and extend at least to 2*m.
+fn bertrand_holds(primes: uint[], m: uint) -> bool {
+    foreach p in primes {
+        if p > m && p <= 2u * m {
+            return true
+        }
+        if p > 2u * m {
+            return false
+        }
+    }
+    return false
+}
+
+// Sum of consecutive gaps as a *signed* int accumulator over a *uint* array
+// (int/uint mixing) — should equal last - first for a strictly ascending list.
+fn gap_sum_int(primes: uint[]) -> int {
+    let total: int = 0
+    foreach idx, p in primes {
+        if idx > 0u {
+            let prev = primes[idx - 1u]
+            total = total + ((p as int) - (prev as int))
+        }
+    }
+    return total
+}
+
+// Density of primes below n, computed twice (f32 accumulation, f64
+// accumulation) so main.tc can cross-check the two float widths track.
+fn density_f32(count: uint, n: uint) -> f32 = (count as f32) / (n as f32)
+fn density_f64(count: uint, n: uint) -> f64 = (count as f64) / (n as f64)

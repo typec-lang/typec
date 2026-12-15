@@ -1,0 +1,120 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, stringify, setPath, getPath, setMany, merge, push, removeKey, removeAt, ParseResult, JsonValue, JsonEntry, PathSegment
+
+// Discipline test — exercises all 7 v3 helpers in one pipeline,
+// then stringifies + re-parses + re-stringifies and asserts
+// byte-equivalence (proves the produced JSON is parseable and
+// idempotent under stringify). Plus golden-value comparison
+// against a pre-computed expected output.
+
+fn parseObj(text: string) -> JsonValue {
+    match parse(text) {
+        ParseResult.Ok(j) { return j.toValue() }
+        _ { return JsonValue.Null() }
+    }
+}
+
+fn run() -> uint {
+    // Initial document.
+    let state = parseObj("{\"items\":[10,20,30],\"meta\":{\"v\":1,\"deprecated\":true}}")
+
+    // 1. setPath — change items[1] from 20 to 200 via a 2-segment path.
+    let p1: PathSegment[] = [PathSegment.Key("items"), PathSegment.Index(1)]
+    state = setPath(state, p1, JsonValue.Int(200))
+
+    // 2. setMany — top-level batch: replace "meta" in place + append "tag".
+    let edits: JsonEntry[] = [
+        { key: "meta", value: parseObj("{\"v\":2}") },
+        { key: "tag",  value: JsonValue.Str("prod") }
+    ]
+    state = setMany(state, edits)
+
+    // 3. merge — right-biased shallow merge: override "tag", append "region".
+    state = merge(state, parseObj("{\"region\":\"us\",\"tag\":\"prod-v2\"}"))
+
+    // 4. push — append 40 to items[]. push targets the array directly,
+    //    so we extract the sub-value, transform, and write back via setPath.
+    let p2: PathSegment[] = [PathSegment.Key("items")]
+    let itemsOpt = getPath(state, p2)
+    if itemsOpt != null {
+        state = setPath(state, p2, push(itemsOpt!, JsonValue.Int(40)))
+    }
+
+    // 5. removeKey — drop the now-stale "tag" key.
+    state = removeKey(state, "tag")
+
+    // 6. removeAt — drop items[0] from the top-level array.
+    let items2Opt = getPath(state, p2)
+    if items2Opt != null {
+        state = setPath(state, p2, removeAt(items2Opt!, 0))
+    }
+
+    // Final state should be:
+    //   {"items":[200,30,40],"meta":{"v":2},"region":"us"}
+    let text1 = stringify(state, false)
+    let expected = "{\"items\":[200,30,40],\"meta\":{\"v\":2},\"region\":\"us\"}"
+    if text1 != expected {
+        println("FAIL golden:")
+        println("  got=" + text1)
+        println("  exp=" + expected)
+        return 1
+    }
+    println("golden ok")
+
+    // Round-trip discipline: re-parse and re-stringify, assert byte-equivalence.
+    match parse(text1) {
+        ParseResult.Ok(j2) {
+            let text2 = stringify(j2.toValue(), false)
+            if text1 != text2 {
+                println("FAIL roundtrip:")
+                println("  text1=" + text1)
+                println("  text2=" + text2)
+                return 1
+            }
+            println("roundtrip ok")
+        }
+        ParseResult.Err(e) {
+            println("FAIL re-parse: " + e.message)
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL re-parse OOM")
+            return 1
+        }
+    }
+
+    // Pretty round-trip: stringify(pretty) is also re-parseable and the
+    // re-stringified compact form matches the original compact form.
+    let pretty = stringify(state, true)
+    match parse(pretty) {
+        ParseResult.Ok(j3) {
+            let backToCompact = stringify(j3.toValue(), false)
+            if backToCompact != text1 {
+                println("FAIL pretty roundtrip:")
+                println("  pretty=" + pretty)
+                println("  back=" + backToCompact)
+                return 1
+            }
+            println("pretty roundtrip ok")
+        }
+        _ {
+            println("FAIL pretty re-parse")
+            return 1
+        }
+    }
+
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("edit-roundtrip", "json-v2 edit-roundtrip", t_run)
+    let set = new UnitSet("layer2/json_v2_edit_roundtrip", "json-v2 edit-roundtrip", [t1])
+    return set.run()
+}

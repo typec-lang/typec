@@ -1,0 +1,111 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_event_system — generic typed events + observer interface + closure handlers
+// + dispatch process. Events carry a typed payload in a generic Event<T>.
+// Observers implement an interface; some observers are class impls, the handler
+// logic also uses closures. A dispatch worker process reduces the sum of all
+// event payloads (order-independent) over a channel. Assert per-observer tallies
+// + the process-reduced total.
+
+type Event<T> = struct {
+    kind: uint,
+    payload: T
+}
+
+type Observer = interface {
+    mut fn onEvent(kind: uint, payload: int) -> void
+    mut fn total() -> int
+}
+
+// counts events of a specific kind, summing payloads
+type KindCounter = class Observer {
+    let watchKind: uint
+    let sum: int
+    let hits: uint
+    mut fn init(watchKind: uint) {
+        this.watchKind = watchKind
+        this.sum = 0
+        this.hits = 0u
+    }
+    mut fn onEvent(kind: uint, payload: int) -> void {
+        if kind == this.watchKind {
+            this.sum = this.sum + payload
+            this.hits = this.hits + 1u
+        }
+    }
+    fn total() -> int = this.sum
+    fn count() -> uint = this.hits
+}
+
+// counts every event regardless of kind
+type AllCounter = class Observer {
+    let sum: int
+    let hits: uint
+    mut fn init() {
+        this.sum = 0
+        this.hits = 0u
+    }
+    mut fn onEvent(kind: uint, payload: int) -> void {
+        this.sum = this.sum + payload
+        this.hits = this.hits + 1u
+    }
+    fn total() -> int = this.sum
+    fn count() -> uint = this.hits
+}
+
+fn dispatchSum(ch: channel<int>, p0: int, p1: int, p2: int, p3: int, p4: int) -> void {
+    ch.send(p0 + p1 + p2 + p3 + p4)
+}
+
+fn t_events(mut rn: TestUnit) {
+    // generic typed events (kind, payload)
+    let events: Event<int>[] = []
+    events.push({kind: 0u, payload: 10})
+    events.push({kind: 1u, payload: 20})
+    events.push({kind: 0u, payload: 30})
+    events.push({kind: 2u, payload: 40})
+    events.push({kind: 1u, payload: 50})
+
+    let kc0 = new KindCounter(0u)
+    let kc1 = new KindCounter(1u)
+    let all = new AllCounter()
+
+    // closure handler that routes an event to all observers
+    let observers: Observer[] = [kc0, kc1, all]
+    let route = fn(mut targets: Observer[], e: Event<int>) -> void {
+        let i: uint = 0u
+        while i < targets.length {
+            targets[i].onEvent(e.kind, e.payload)
+            i = i + 1u
+        }
+    }
+
+    let i: uint = 0u
+    while i < events.length {
+        route(observers, events[i])
+        i = i + 1u
+    }
+
+    // kind0: 10+30 = 40 (2 hits) ; kind1: 20+50 = 70 (2 hits) ; all: 150 (5 hits)
+    rn.assertEq(kc0.total(), 40)
+    rn.assertEq(kc0.count(), 2u)
+    rn.assertEq(kc1.total(), 70)
+    rn.assertEq(kc1.count(), 2u)
+    rn.assertEq(all.total(), 150)
+    rn.assertEq(all.count(), 5u)
+
+    // dispatch process sums all payloads: 150
+    let ch = channel<int>(2)
+    spawn dispatchSum(ch, events[0u].payload, events[1u].payload, events[2u].payload, events[3u].payload, events[4u].payload)
+    let (total, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 150)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-event-system", "generic events+observer iface+closures+process", t_events)
+    let set = new UnitSet("layer2/mix_event_system", "event system kitchen sink", [t1])
+    return set.run()
+}

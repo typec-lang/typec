@@ -1,0 +1,199 @@
+// mylib.tc — frequent-flyer miles accrual engine.
+//
+// `FareClass` is a structural interface implemented by three nominal fare
+// classes (Economy, Plus, Business). Earning and redemption arithmetic is
+// factored into two `impl` bundles (AccrualOps, RedemptionOps) shared by
+// every fare class, so the integer math for "miles per mile flown" and
+// "cents per mile redeemed" lives in exactly one place per concern.
+// `FrequentFlyerAccount` holds a FareClass-typed field that can be
+// reassigned at runtime (an elite-status upgrade), and both a per-fare-class
+// booking counter and a cross-account ledger track totals.
+// Everything is uint-only — no floats — so every check in main.tc is an
+// exact algebraic equality, never an epsilon comparison.
+
+type FareClass = interface {
+    fn code() -> string
+    fn milesMultiplier() -> uint
+    fn centsPerMile() -> uint
+    mut fn milesEarned(distanceMiles: uint) -> uint
+    mut fn creditValueCents(miles: uint) -> uint
+}
+
+// Earning math, reused by every fare class: base distance flown times the
+// fare's miles multiplier. The impl's parameter is named `mult` and every
+// composing class below also names its field `mult`, so this file covers the
+// matching-name binding; oop_092 covers the renamed-field one.
+type AccrualOps = impl (mult: uint) {
+    mut fn milesEarned(distanceMiles: uint) -> uint {
+        return distanceMiles * this.mult
+    }
+}
+
+// Redemption math, reused by every fare class: miles redeemed times the
+// fare's cents-per-mile redemption value.
+type RedemptionOps = impl (centsRate: uint) {
+    mut fn creditValueCents(miles: uint) -> uint {
+        return miles * this.centsRate
+    }
+}
+
+// The running numbers kept for EconomyFare as a whole: main creates one and hands it to every EconomyFare.
+type EconomyFareStats = class {
+    let bookingsCount: uint = 0u
+}
+
+// Entry-level fare: 1 mile earned per mile flown, each mile worth 1 cent.
+type EconomyFare = class FareClass {
+    let mult: uint
+    let centsRate: uint
+    impl AccrualOps(mult)
+    impl RedemptionOps(centsRate)
+
+    mut fn init(mut economyFareStats: EconomyFareStats) {
+        this.mult = 1u
+        this.centsRate = 1u
+        economyFareStats.bookingsCount = economyFareStats.bookingsCount + 1u
+    }
+
+    fn code() -> string = "ECO"
+    fn milesMultiplier() -> uint = this.mult
+    fn centsPerMile() -> uint = this.centsRate
+    static fn getBookingsCount(economyFareStats: EconomyFareStats) -> uint = economyFareStats.bookingsCount
+}
+
+// The running numbers kept for PlusFare as a whole: main creates one and hands it to every PlusFare.
+type PlusFareStats = class {
+    let bookingsCount: uint = 0u
+}
+
+// Mid fare: 2 miles per mile flown, each mile still worth 1 cent.
+type PlusFare = class FareClass {
+    let mult: uint
+    let centsRate: uint
+    impl AccrualOps(mult)
+    impl RedemptionOps(centsRate)
+
+    mut fn init(mut plusFareStats: PlusFareStats) {
+        this.mult = 2u
+        this.centsRate = 1u
+        plusFareStats.bookingsCount = plusFareStats.bookingsCount + 1u
+    }
+
+    fn code() -> string = "PLUS"
+    fn milesMultiplier() -> uint = this.mult
+    fn centsPerMile() -> uint = this.centsRate
+    static fn getBookingsCount(plusFareStats: PlusFareStats) -> uint = plusFareStats.bookingsCount
+}
+
+// The running numbers kept for BusinessFare as a whole: main creates one and hands it to every BusinessFare.
+type BusinessFareStats = class {
+    let bookingsCount: uint = 0u
+}
+
+// Top fare: 3 miles per mile flown, each mile worth 2 cents on redemption.
+type BusinessFare = class FareClass {
+    let mult: uint
+    let centsRate: uint
+    impl AccrualOps(mult)
+    impl RedemptionOps(centsRate)
+
+    mut fn init(mut businessFareStats: BusinessFareStats) {
+        this.mult = 3u
+        this.centsRate = 2u
+        businessFareStats.bookingsCount = businessFareStats.bookingsCount + 1u
+    }
+
+    fn code() -> string = "BUS"
+    fn milesMultiplier() -> uint = this.mult
+    fn centsPerMile() -> uint = this.centsRate
+    static fn getBookingsCount(businessFareStats: BusinessFareStats) -> uint = businessFareStats.bookingsCount
+}
+
+// The running numbers kept for FrequentFlyerAccount as a whole: main creates one and hands it to every FrequentFlyerAccount.
+type FrequentFlyerAccountStats = class {
+    let totalAccounts: uint = 0u
+    let totalMilesIssued: uint = 0u
+    let totalMilesRedeemed: uint = 0u
+    let totalCreditCentsRedeemed: uint = 0u
+}
+
+// A traveler's mileage account. `currentFare` is an INTERFACE-TYPED field,
+// so flySegment()/redeem()/outstandingValueCents() all dispatch through
+// FareClass without knowing which concrete class backs it — and that fare
+// can be swapped at runtime via upgradeFare(). Stats objects on
+// FrequentFlyerAccount form a system-wide ledger shared across every
+// account ever created.
+type FrequentFlyerAccount = class {
+    let holder: string
+    let milesBalance: uint
+    let currentFare: FareClass
+    let frequentFlyerAccountStats: FrequentFlyerAccountStats
+
+    mut fn init(mut *frequentFlyerAccountStats: FrequentFlyerAccountStats, holder: string, *startingFare: FareClass) {
+        this.frequentFlyerAccountStats = frequentFlyerAccountStats
+        this.holder = holder
+        this.milesBalance = 0u
+        this.currentFare = startingFare
+        frequentFlyerAccountStats.totalAccounts = frequentFlyerAccountStats.totalAccounts + 1u
+    }
+
+    // Records a flown segment, crediting miles earned via the current
+    // fare's (interface-dispatched) accrual rule.
+    mut fn flySegment(distanceMiles: uint) -> uint {
+        let earned = this.currentFare.milesEarned(distanceMiles)
+        this.milesBalance = this.milesBalance + earned
+        this.frequentFlyerAccountStats.totalMilesIssued = this.frequentFlyerAccountStats.totalMilesIssued + earned
+        return earned
+    }
+
+    // Redeems miles for credit cents, via the current fare's redemption
+    // rule. Returns 0u (no mutation) if the account doesn't have enough
+    // miles.
+    mut fn redeem(miles: uint) -> uint {
+        if miles > this.milesBalance {
+            return 0u
+        }
+        let creditCents = this.currentFare.creditValueCents(miles)
+        this.milesBalance = this.milesBalance - miles
+        this.frequentFlyerAccountStats.totalMilesRedeemed = this.frequentFlyerAccountStats.totalMilesRedeemed + miles
+        this.frequentFlyerAccountStats.totalCreditCentsRedeemed = this.frequentFlyerAccountStats.totalCreditCentsRedeemed + creditCents
+        return creditCents
+    }
+
+    // Swaps the fare this account earns/redeems through — reassigning an
+    // interface-typed field at runtime.
+    mut fn upgradeFare(*newFare: FareClass) -> void {
+        this.currentFare = newFare
+    }
+
+    fn getBalance() -> uint = this.milesBalance
+
+    // Current redeemable value of this account's whole balance, dispatched
+    // through whichever fare is currently assigned.
+    mut fn outstandingValueCents() -> uint = this.currentFare.creditValueCents(this.milesBalance)
+
+    static fn getTotalAccounts(frequentFlyerAccountStats: FrequentFlyerAccountStats) -> uint = frequentFlyerAccountStats.totalAccounts
+    static fn getTotalMilesIssued(frequentFlyerAccountStats: FrequentFlyerAccountStats) -> uint = frequentFlyerAccountStats.totalMilesIssued
+    static fn getTotalMilesRedeemed(frequentFlyerAccountStats: FrequentFlyerAccountStats) -> uint = frequentFlyerAccountStats.totalMilesRedeemed
+    static fn getTotalCreditCentsRedeemed(frequentFlyerAccountStats: FrequentFlyerAccountStats) -> uint = frequentFlyerAccountStats.totalCreditCentsRedeemed
+}
+
+// Picks whichever of two fare classes earns MORE miles for a given
+// distance — dispatches through TWO interface-typed parameters at once.
+// Ties favor the first argument.
+fn betterFareForDistance(mut *a: FareClass, mut *b: FareClass, distanceMiles: uint) -> FareClass {
+    if a.milesEarned(distanceMiles) >= b.milesEarned(distanceMiles) {
+        return a
+    }
+    return b
+}
+
+// Sums the current outstanding redemption value across a roster of
+// accounts, each dispatched through that account's CURRENT fare field.
+fn totalPortfolioCreditCents(mut accounts: FrequentFlyerAccount[]) -> uint {
+    let sum: uint = 0u
+    foreach acct in accounts {
+        sum = sum + acct.outstandingValueCents()
+    }
+    return sum
+}

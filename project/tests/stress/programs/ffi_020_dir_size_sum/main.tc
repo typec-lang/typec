@@ -1,0 +1,213 @@
+//@exit 42
+// ffi_020_dir_size_sum — recursive "du -s"-style directory size summation.
+//
+// Builds a 3-level directory tree (root, root/a, root/a/b, plus an empty
+// root/c) whose file sizes come from a pure, seedless formula. Every
+// expected total (byte sum, file count, max file size) is re-derived
+// algebraically from that formula — never hard-coded — and cross-checked
+// against TWO independent real filesystem walks: a full recursive walk from
+// the root, and a manual fold of shallow (non-recursive) summaries of each
+// subtree. The two must agree exactly. Cleans up unconditionally.
+//
+// Features: std.fs (mkdir/writeText/listDir/isDir/isFile/stat/exists/remove),
+// std.os (cwd), std.time (fixed-Instant diffDays/ISO-8601 round trip +
+// Duration unit conversions), sibling library import, recursion, Result/
+// Status variant matching, all-explicit struct literals throughout.
+
+from std.common import Result, Status
+from std.fs.fs import fs
+from std.os import os
+from std.time import Instant, NANOS_PER_SEC, SECS_PER_DAY, diffDays,
+    formatISO8601, parseISO8601, fromSecs, millis, secs
+from duwalk import DirStats, fileSizeFor, expectedSizeSum, expectedMaxSize,
+    seedFiles, removeFiles, dirStats, dirStatsShallow, combineStats, statsEqual
+
+let const BASE: string = "./ffi020_scratch"
+let const DIR_A: string = "./ffi020_scratch/a"
+let const DIR_B: string = "./ffi020_scratch/a/b"
+let const DIR_C: string = "./ffi020_scratch/c"
+
+let const ROOT_COUNT: uint = 4u
+let const A_COUNT: uint = 3u
+let const B_COUNT: uint = 2u
+
+// Global file indices are contiguous across the whole tree: root owns
+// [0, ROOT_COUNT), a owns [ROOT_COUNT, ROOT_COUNT+A_COUNT), b owns the rest.
+let const A_START: uint = ROOT_COUNT
+let const B_START: uint = ROOT_COUNT + A_COUNT
+let const TOTAL_FILES: uint = ROOT_COUNT + A_COUNT + B_COUNT
+
+// Fixed-instant time invariants — never time.now()/monotonic(), so results
+// are identical on every run.
+fn timeInvariantsHold() -> bool {
+    let const baseSecs: uint = 1700000000u
+    let t1: Instant = {nanos: baseSecs * NANOS_PER_SEC}
+    let t2: Instant = {nanos: (baseSecs + SECS_PER_DAY) * NANOS_PER_SEC}
+
+    if diffDays(t1, t2) != 1 { return false }
+
+    let stamp = formatISO8601(t1)
+    if stamp.length() != 20u { return false }
+
+    match parseISO8601(stamp) {
+        Result.Ok(back) { if back.nanos != t1.nanos { return false } }
+        Result.Err(_) { return false }
+    }
+
+    let dur = fromSecs(3600u)
+    if millis(dur) != 3600000u { return false }
+    if secs(dur) != 3600.0 { return false }
+    return true
+}
+
+fn main() -> int {
+    let failCode = 0
+
+    // Clean slate: refuse to run against leftovers from a previous crash.
+    if fs.exists(BASE) { failCode = 1 }
+
+    if failCode == 0 {
+        match fs.mkdir(BASE) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+    }
+    if failCode == 0 {
+        match fs.mkdir(DIR_A) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 3 }
+        }
+    }
+    if failCode == 0 {
+        match fs.mkdir(DIR_B) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 4 }
+        }
+    }
+    if failCode == 0 {
+        match fs.mkdir(DIR_C) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 5 }
+        }
+    }
+
+    // Seed each directory. Each seedFiles call's own return total is
+    // cross-checked against the pure formula immediately.
+    if failCode == 0 {
+        match seedFiles(BASE, "r", 0u, ROOT_COUNT) {
+            Result.Ok(total) { if total != expectedSizeSum(0u, ROOT_COUNT) { failCode = 6 } }
+            Result.Err(_) { failCode = 7 }
+        }
+    }
+    if failCode == 0 {
+        match seedFiles(DIR_A, "a", A_START, A_COUNT) {
+            Result.Ok(total) { if total != expectedSizeSum(A_START, A_COUNT) { failCode = 8 } }
+            Result.Err(_) { failCode = 9 }
+        }
+    }
+    if failCode == 0 {
+        match seedFiles(DIR_B, "b", B_START, B_COUNT) {
+            Result.Ok(total) { if total != expectedSizeSum(B_START, B_COUNT) { failCode = 10 } }
+            Result.Err(_) { failCode = 11 }
+        }
+    }
+
+    // Full recursive walk from the root.
+    let whole: DirStats = {fileCount: 0u, totalSize: 0u, maxSize: 0u}
+    if failCode == 0 {
+        match dirStats(BASE) {
+            Result.Ok(s) { whole = s }
+            Result.Err(_) { failCode = 12 }
+        }
+    }
+
+    // Cross-check 1: recursive walk matches the pure, formula-derived totals
+    // over the whole contiguous index range — a genuine algebraic invariant,
+    // no magic constants.
+    if failCode == 0 && whole.fileCount != TOTAL_FILES { failCode = 13 }
+    if failCode == 0 && whole.totalSize != expectedSizeSum(0u, TOTAL_FILES) { failCode = 14 }
+    if failCode == 0 && whole.maxSize != expectedMaxSize(0u, TOTAL_FILES) { failCode = 15 }
+
+    // Cross-check 2: recursion into DIR_A must itself equal the combined
+    // (a's own files) + (b's files, one level deeper) — same contiguous
+    // range property, applied one level down.
+    let subA: DirStats = {fileCount: 0u, totalSize: 0u, maxSize: 0u}
+    if failCode == 0 {
+        match dirStats(DIR_A) {
+            Result.Ok(s) { subA = s }
+            Result.Err(_) { failCode = 16 }
+        }
+    }
+    if failCode == 0 && subA.fileCount != A_COUNT + B_COUNT { failCode = 17 }
+    if failCode == 0 && subA.totalSize != expectedSizeSum(A_START, A_COUNT + B_COUNT) { failCode = 18 }
+
+    // DIR_C was created empty — its recursive summary must be all zeros.
+    let subC: DirStats = {fileCount: 0u, totalSize: 0u, maxSize: 0u}
+    if failCode == 0 {
+        match dirStats(DIR_C) {
+            Result.Ok(s) { subC = s }
+            Result.Err(_) { failCode = 19 }
+        }
+    }
+    if failCode == 0 && (subC.fileCount != 0u || subC.totalSize != 0u) { failCode = 20 }
+
+    // Cross-check 3: the whole equals a MANUAL fold — root's own files
+    // (shallow, non-recursive) combined with the independently-recursed
+    // subtrees A and C — built from a second, structurally different code
+    // path than dirStats(BASE) itself, yet must land on the exact same
+    // struct.
+    let rootOwn: DirStats = {fileCount: 0u, totalSize: 0u, maxSize: 0u}
+    if failCode == 0 {
+        match dirStatsShallow(BASE) {
+            Result.Ok(s) { rootOwn = s }
+            Result.Err(_) { failCode = 21 }
+        }
+    }
+    if failCode == 0 {
+        let manual = combineStats(rootOwn, combineStats(subA, subC))
+        if !statsEqual(manual, whole) { failCode = 22 }
+    }
+
+    // std.os sanity — the relative "./..." paths above resolve against a
+    // real, non-empty working directory.
+    if failCode == 0 && os.cwd().length() == 0u { failCode = 23 }
+
+    // std.time: fixed-instant arithmetic, independent of the filesystem work
+    // above.
+    if failCode == 0 && !timeInvariantsHold() { failCode = 24 }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let removedB = removeFiles(DIR_B, "b", B_START, B_COUNT)
+    let rmB = fs.remove(DIR_B)
+    let removedA = removeFiles(DIR_A, "a", A_START, A_COUNT)
+    let rmA = fs.remove(DIR_A)
+    let rmC = fs.remove(DIR_C)
+    let removedRoot = removeFiles(BASE, "r", 0u, ROOT_COUNT)
+    let rmBase = fs.remove(BASE)
+
+    if failCode == 0 {
+        match removedB { Status.Done() { } Status.Failed(_) { failCode = 25 } }
+    }
+    if failCode == 0 {
+        match rmB { Status.Done() { } Status.Failed(_) { failCode = 26 } }
+    }
+    if failCode == 0 {
+        match removedA { Status.Done() { } Status.Failed(_) { failCode = 27 } }
+    }
+    if failCode == 0 {
+        match rmA { Status.Done() { } Status.Failed(_) { failCode = 28 } }
+    }
+    if failCode == 0 {
+        match rmC { Status.Done() { } Status.Failed(_) { failCode = 29 } }
+    }
+    if failCode == 0 {
+        match removedRoot { Status.Done() { } Status.Failed(_) { failCode = 30 } }
+    }
+    if failCode == 0 {
+        match rmBase { Status.Done() { } Status.Failed(_) { failCode = 31 } }
+    }
+    if failCode == 0 && fs.exists(BASE) { failCode = 32 }
+
+    if failCode != 0 { return failCode }
+    return 42
+}

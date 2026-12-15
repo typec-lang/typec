@@ -1,0 +1,113 @@
+// base32lib.tc — hand-rolled RFC 4648 base32 codec (bit-accumulator, not
+// byte-triplet unrolling) plus a length+checksum framing format on top.
+// Exercises: charAt, substring, indexOf, split (caller-side), toInt, cat.
+
+let const B32_ALPHABET: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+fn valueToChar(v: uint) -> string = B32_ALPHABET.charAt(v)
+fn charToValue(c: string) -> uint = B32_ALPHABET.indexOf(c)
+fn isValidB32Char(c: string) -> bool = B32_ALPHABET.indexOf(c) < B32_ALPHABET.length()
+
+// 8 bits in per byte, 5 bits out per symbol — one running accumulator, no
+// per-remainder unrolling.
+fn encodeBytes(data: byte[]) -> string {
+    let result: string = ""
+    let buffer: uint = 0u
+    let bits: uint = 0u
+    foreach b in data {
+        buffer = (buffer << 8u) | (b as uint)
+        bits = bits + 8u
+        while bits >= 5u {
+            bits = bits - 5u
+            result = result.cat(valueToChar((buffer >> bits) & 0x1Fu))
+        }
+    }
+    if bits > 0u {
+        result = result.cat(valueToChar((buffer << (5u - bits)) & 0x1Fu))
+    }
+    while result.length() % 8u != 0u {
+        result = result.cat("=")
+    }
+    return result
+}
+
+fn encodeText(s: string) -> string = encodeBytes(s.bytes())
+
+// Trailing '=' run length.
+fn paddingCountOf(s: string) -> uint {
+    let n = s.length()
+    let count: uint = 0u
+    while count < n && s.charAt(n - 1u - count) == "=" {
+        count = count + 1u
+    }
+    return count
+}
+
+// Inverse bit flow: 5 bits in per symbol, 8 bits out per byte.
+fn decodeToBytes(s: string) -> byte[] {
+    let out: byte[] = []
+    let buffer: uint = 0u
+    let bits: uint = 0u
+    let n = s.length()
+    let i: uint = 0u
+    while i < n {
+        let c = s.charAt(i)
+        if c != "=" {
+            buffer = (buffer << 5u) | charToValue(c)
+            bits = bits + 5u
+            if bits >= 8u {
+                bits = bits - 8u
+                out.push(((buffer >> bits) & 0xFFu) as byte)
+            }
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+// Well-formed iff length % 8 == 0, padding run in {0,1,3,4,6} (2/5/7 are
+// impossible — they'd imply a non-integral encoded-bit count), and every
+// non-padding char is in the alphabet.
+fn isValidEncoded(s: string) -> bool {
+    let n = s.length()
+    if n % 8u != 0u { return false }
+    let pads = paddingCountOf(s)
+    if pads != 0u && pads != 1u && pads != 3u && pads != 4u && pads != 6u { return false }
+    let dataLen = n - pads
+    let i: uint = 0u
+    while i < dataLen {
+        if !isValidB32Char(s.charAt(i)) { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+fn bytesEqual(a: byte[], b: byte[]) -> bool {
+    if a.length != b.length { return false }
+    foreach idx, x in a {
+        if x != b[idx] { return false }
+    }
+    return true
+}
+
+// Batch-encode a whole string array (e.g. straight off a `.split(...)`).
+fn encodeMessages(msgs: string[]) -> string[] {
+    let out: string[] = []
+    foreach m in msgs { out.push(encodeText(m)) }
+    return out
+}
+
+// Length-prefixed framing: "<byteLen>:<base32>", built with cat; unpacked
+// with indexOf + substring + toInt.
+fn packMessage(s: string) -> string {
+    let lenStr = "" + s.bytes().length
+    return lenStr.cat(":").cat(encodeText(s))
+}
+
+// Returns (declaredByteLength, encodedPayload).
+fn unpackMessage(packed: string) -> (uint, string) {
+    let sep = packed.indexOf(":")
+    let declared = packed.substring(0u, sep).toInt() as uint
+    let encoded = packed.substring(sep + 1u, packed.length())
+    return (declared, encoded)
+}

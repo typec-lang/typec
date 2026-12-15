@@ -1,0 +1,135 @@
+// lambdalib.tc — a tiny "lambda calculus lite" expression language:
+// numbers, variables, let-bindings (with shadowing), if/then/else,
+// binary arithmetic, and named builtin application — evaluated over an
+// association-list environment (prepend-on-bind, so newest shadows oldest).
+
+type Op = variant {
+    Add(), Sub(), Mul(), Div()
+}
+
+type Expr = variant {
+    Num(value: f64),
+    Var(name: string),
+    Let(name: string, valueExpr: Expr, bodyExpr: Expr),
+    BinOp(op: Op, lhs: Expr, rhs: Expr),
+    If(cond: Expr, thenExpr: Expr, elseExpr: Expr),
+    Call(fname: string, arg: Expr)
+}
+
+type EvalResult = variant {
+    Ok(value: f64),
+    Err(msg: string)
+}
+
+type Binding = struct {
+    name: string,
+    value: f64
+}
+
+// Tallies which builtins actually fired, threaded through eval by reference.
+type CallStats = class {
+    let absCount: uint
+    let sqCount: uint
+    let negCount: uint
+    let doubleCount: uint
+
+    mut fn init() {
+        this.absCount = 0u
+        this.sqCount = 0u
+        this.negCount = 0u
+        this.doubleCount = 0u
+    }
+}
+
+fn lookup(env: Binding[], name: string) -> EvalResult {
+    foreach b in env {
+        if b.name == name {
+            return EvalResult.Ok(b.value)
+        }
+    }
+    return EvalResult.Err("unbound var: " + name)
+}
+
+fn extend(*env: Binding[], name: string, value: f64) -> Binding[] {
+    let nb: Binding = {name, value}
+    return [nb, ...env]
+}
+
+fn applyOp(op: Op, l: f64, r: f64) -> EvalResult = match op {
+    Op.Add() => EvalResult.Ok(l + r),
+    Op.Sub() => EvalResult.Ok(l - r),
+    Op.Mul() => EvalResult.Ok(l * r),
+    Op.Div() => if r == 0.0 => EvalResult.Err("div by zero") else EvalResult.Ok(l / r)
+}
+
+// Named builtin dispatch — match STATEMENT form (string patterns, no `=>`).
+fn applyBuiltin(fname: string, arg: f64, mut stats: CallStats) -> EvalResult {
+    match fname {
+        "abs" {
+            stats.absCount = stats.absCount + 1u
+            return EvalResult.Ok(if arg < 0.0 => -arg else arg)
+        }
+        "square" {
+            stats.sqCount = stats.sqCount + 1u
+            return EvalResult.Ok(arg * arg)
+        }
+        "neg" {
+            stats.negCount = stats.negCount + 1u
+            return EvalResult.Ok(-arg)
+        }
+        "double" {
+            stats.doubleCount = stats.doubleCount + 1u
+            return EvalResult.Ok(arg + arg)
+        }
+        _ {
+            return EvalResult.Err("unknown builtin: " + fname)
+        }
+    }
+}
+
+// Recursive evaluator — match EXPRESSION form throughout.
+fn eval(e: Expr, env: Binding[], mut stats: CallStats) -> EvalResult = match e {
+    Expr.Num(value) => EvalResult.Ok(value),
+    Expr.Var(name) => lookup(env, name),
+    Expr.Let(name, valueExpr, bodyExpr) => match eval(valueExpr, env, stats) {
+        EvalResult.Err(msg) => EvalResult.Err(msg),
+        EvalResult.Ok(v) => eval(bodyExpr, extend(env, name, v), stats)
+    },
+    Expr.BinOp(op, lhs, rhs) => match eval(lhs, env, stats) {
+        EvalResult.Err(msg) => EvalResult.Err(msg),
+        EvalResult.Ok(lv) => match eval(rhs, env, stats) {
+            EvalResult.Err(msg2) => EvalResult.Err(msg2),
+            EvalResult.Ok(rv) => applyOp(op, lv, rv)
+        }
+    },
+    Expr.If(cond, thenExpr, elseExpr) => match eval(cond, env, stats) {
+        EvalResult.Err(msg) => EvalResult.Err(msg),
+        EvalResult.Ok(cv) => if cv != 0.0 => eval(thenExpr, env, stats) else eval(elseExpr, env, stats)
+    },
+    Expr.Call(fname, arg) => match eval(arg, env, stats) {
+        EvalResult.Err(msg) => EvalResult.Err(msg),
+        EvalResult.Ok(av) => applyBuiltin(fname, av, stats)
+    }
+}
+
+// Structural node count — used as an invariant, not a magic constant.
+fn size(e: Expr) -> uint = match e {
+    Expr.Num(_) => 1u,
+    Expr.Var(_) => 1u,
+    Expr.Let(_, valueExpr, bodyExpr) => 1u + size(valueExpr) + size(bodyExpr),
+    Expr.BinOp(_, lhs, rhs) => 1u + size(lhs) + size(rhs),
+    Expr.If(cond, thenExpr, elseExpr) => 1u + size(cond) + size(thenExpr) + size(elseExpr),
+    Expr.Call(_, arg) => 1u + size(arg)
+}
+
+fn isErr(r: EvalResult) -> bool = r is EvalResult.Err
+
+fn okValue(r: EvalResult) -> f64 {
+    let ok = (r as? EvalResult.Ok)!
+    return ok.value
+}
+
+fn errMsg(r: EvalResult) -> string {
+    let err = (r as? EvalResult.Err)!
+    return err.msg
+}

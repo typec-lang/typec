@@ -1,0 +1,120 @@
+//@exit 42
+// Features: spawn/await (fixed worker pool, fewer workers than chunks),
+// channel send/recv with status (a job-queue channel drained via
+// ChannelStatus.Closed, plus result/stat channels), select-statement
+// fan-in over two channels, deterministic parallel word count where
+// workers PULL chunk indices from a shared job queue rather than one
+// process per chunk.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from wc import WordCount, PartialResult, buildLines, tokenize, countWordsInLines, mergeCounts, sumCounts, findCount, longestWord, numChunksFor, chunkLines, poolWorker
+
+fn main() -> int {
+    let lines: string[] = buildLines()
+    let const chunkSize: uint = 3u
+    let const numChunks: uint = numChunksFor(lines.length, chunkSize)
+    let const numWorkers: uint = 3u
+
+    // Serial oracle: fold the SAME chunk/count functions directly over
+    // every line with no concurrency at all -- the independent ground
+    // truth the parallel run is checked against.
+    let oracleEntries: WordCount[] = []
+    let oracleTotalWords: uint = 0u
+    foreach c: uint in 0u, numChunks {
+        let chunk = chunkLines(lines, c * chunkSize, chunkSize)
+        let localEntries = countWordsInLines(chunk)
+        oracleTotalWords = oracleTotalWords + sumCounts(localEntries)
+        oracleEntries = mergeCounts(oracleEntries, localEntries)
+    }
+
+    // Job queue: one entry per chunk index, buffered so filling it never
+    // blocks, closed right away so every pool worker's recv loop
+    // terminates on ChannelStatus.Closed once the queue drains.
+    let jobChan: channel<uint> = channel<uint>(numChunks)
+    foreach c: uint in 0u, numChunks {
+        let pushStatus = jobChan.send(c)
+        if pushStatus != ChannelStatus.Ok { return 1 }
+    }
+    jobChan.close()
+
+    let resultChan: channel<PartialResult> = channel<PartialResult>(numChunks)
+    let statChan: channel<uint> = channel<uint>(numChunks)
+
+    let workers: process<uint>[] = []
+    foreach w: uint in 0u, numWorkers {
+        workers.push(spawn poolWorker(lines, chunkSize, jobChan, resultChan, statChan))
+    }
+
+    // Fan-in via select: merge partial word-count tables and accumulate
+    // per-chunk line counts until every chunk has flushed exactly one of
+    // each. Which worker handled which chunk (and arrival order across
+    // the two channels) is irrelevant -- mergeCounts is a commutative and
+    // associative reduce.
+    let mergedEntries: WordCount[] = []
+    let statSum: uint = 0u
+    let chunkIdxSum: uint = 0u
+    let received: uint = 0u
+    let const totalExpected: uint = numChunks * 2u
+    while received < totalExpected {
+        select {
+            partial << resultChan {
+                mergedEntries = mergeCounts(mergedEntries, partial.entries)
+                chunkIdxSum = chunkIdxSum + partial.chunkIdx
+                received = received + 1u
+            }
+            lineCount << statChan {
+                statSum = statSum + lineCount
+                received = received + 1u
+            }
+        }
+    }
+
+    // --- reduced table matches the serial oracle exactly ------------------
+    if mergedEntries.length != oracleEntries.length { return 2 }
+    if sumCounts(mergedEntries) != oracleTotalWords { return 3 }
+    foreach e in oracleEntries {
+        if findCount(mergedEntries, e.word) != e.count { return 4 }
+    }
+
+    // --- independent path #2: per-chunk line counts received over statChan
+    if statSum != lines.length { return 5 }
+
+    // --- independent path #3: each worker's own returned local word
+    //     total, reachable only via spawn/await, never over either
+    //     channel -- confirms the pool's return values are not corrupted
+    //     even though workers process a scheduler-defined number of
+    //     chunks each -------------------------------------------------
+    let awaitedTotal: uint = 0u
+    foreach p in workers {
+        let (localWords, status) = p.await()
+        if status != ProcessStatus.Ok { return 6 }
+        awaitedTotal = awaitedTotal + localWords
+    }
+    if awaitedTotal != oracleTotalWords { return 7 }
+
+    // --- chunkIdx integrity: every chunk index was pulled from the queue
+    //     exactly once, so they sum to the Gauss sum
+    //     0 + 1 + ... + (numChunks - 1) --------------------------------
+    let const expectedIdxSum: uint = (numChunks * (numChunks - 1u)) / 2u
+    if chunkIdxSum != expectedIdxSum { return 8 }
+
+    // --- structural invariant: the longest word in the merged table must
+    //     match the longest word recomputed straight from the oracle ------
+    if longestWord(mergedEntries) != longestWord(oracleEntries) { return 9 }
+
+    // --- the job queue was already drained and closed before any worker
+    //     ran: a further recv must report Closed, never resurrect a job
+    //     or hang -----------------------------------------------------
+    let (_, jobDrainStatus) = jobChan.recv()
+    if jobDrainStatus != ChannelStatus.Closed { return 10 }
+
+    // --- result/stat channels: close then confirm the same Closed
+    //     contract holds for them too ----------------------------------
+    resultChan.close()
+    statChan.close()
+    let (_, resultDrainStatus) = resultChan.recv()
+    if resultDrainStatus != ChannelStatus.Closed { return 11 }
+    let (_, statDrainStatus) = statChan.recv()
+    if statDrainStatus != ChannelStatus.Closed { return 12 }
+
+    return 42
+}

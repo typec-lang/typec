@@ -1,0 +1,97 @@
+//@exit 42
+// Features: classes with init (Block, Slab, SlabAllocator), a structural
+// interface (Allocator) implemented by SlabAllocator and driven through
+// an interface-typed variable, nullable class returns (alloc() -> Block?,
+// exercised via plain if/return), and new T[](n) preallocation (Slab's
+// used/freeStack arrays). Checks are algebraic invariants over the
+// allocator's own bookkeeping and the deterministic LIFO reuse order.
+from slablib import Block, Slab, Allocator, SlabAllocator
+
+fn main() -> int {
+    let blocksPerSlab = 4u
+    let maxSlabs = 3u
+    let sa = new SlabAllocator(blocksPerSlab, maxSlabs)
+    let ialloc: Allocator = sa
+
+    // fresh allocator: one slab, nothing used
+    if ialloc.totalCapacity() != blocksPerSlab || ialloc.usedCount() != 0u { return 1 }
+
+    // filling slab 0 hands out blocks 0..n-1 in order
+    let held: Block[] = []
+    foreach i: uint in 0u, blocksPerSlab {
+        let b = ialloc.alloc(100 + (i as int))
+        if b == null { return 2 }
+        let blk = b!
+        if blk.slabIndex != 0u || blk.blockIndex != i { return 3 }
+        held.push(blk)
+    }
+    if ialloc.usedCount() != blocksPerSlab || ialloc.totalCapacity() != blocksPerSlab { return 4 }
+
+    // next alloc must grow a new slab (index 1), block 0
+    let overflow = ialloc.alloc(200)
+    if overflow == null { return 5 }
+    let ob = overflow!
+    if ob.slabIndex != 1u || ob.blockIndex != 0u { return 6 }
+    held.push(ob)
+    if ialloc.totalCapacity() != 2u * blocksPerSlab { return 7 }
+    if ialloc.usedCount() != blocksPerSlab + 1u { return 8 }
+
+    // free once, then reject a double-free of the same handle
+    if !ialloc.free(held[0u]) { return 9 }
+    if ialloc.usedCount() != blocksPerSlab { return 10 }
+    if ialloc.free(held[0u]) { return 11 }
+
+    // re-alloc reuses the freed slot (LIFO, first-fit prefers slab 0)
+    let reused = ialloc.alloc(300)
+    if reused == null { return 12 }
+    let rb = reused!
+    if rb.slabIndex != 0u || rb.blockIndex != 0u { return 13 }
+    if rb.globalId() != rb.slabIndex * 4096u + rb.blockIndex { return 14 }
+    held[0u] = rb
+
+    // saturate up to the hard cap; count must match closed-form capacity
+    let maxCapacity = maxSlabs * blocksPerSlab
+    let before = ialloc.usedCount()
+    let extra: Block[] = []
+    let iterCount: uint = 0u
+    while true {
+        let r = ialloc.alloc(500 + (iterCount as int))
+        if r == null { break }
+        extra.push(r!)
+        iterCount += 1u
+        if iterCount > maxCapacity { return 15 }
+    }
+    if iterCount != maxCapacity - before { return 16 }
+    if ialloc.usedCount() != maxCapacity || ialloc.slabCount() != maxSlabs { return 17 }
+    if ialloc.totalCapacity() != maxSlabs * blocksPerSlab { return 18 }
+    let exhausted = ialloc.alloc(999)
+    if exhausted != null { return 19 }
+
+    // every live handle's globalId is unique
+    let allBlocks: Block[] = held.concat(extra)
+    let total = allBlocks.length
+    foreach i: uint in 0u, total {
+        foreach j: uint in i + 1u, total {
+            if allBlocks[i].globalId() == allBlocks[j].globalId() { return 20 }
+        }
+    }
+
+    // draining returns usedCount to zero; slabs persist; a handle into a
+    // slab that was never created is rejected, not crashed on
+    foreach b in held {
+        if !ialloc.free(b) { return 21 }
+    }
+    foreach b in extra {
+        if !ialloc.free(b) { return 22 }
+    }
+    if ialloc.usedCount() != 0u || ialloc.totalCapacity() != maxSlabs * blocksPerSlab { return 23 }
+    let bogus = new Block(99u, 0u, 0)
+    if ialloc.free(bogus) { return 24 }
+
+    // allocCount/freeCount are a plain running sum of successful calls
+    let expectedAllocs = blocksPerSlab + 1u + 1u + iterCount
+    let expectedFrees = 1u + held.length + extra.length
+    if sa.allocCount != expectedAllocs || sa.freeCount != expectedFrees { return 25 }
+
+    return 42
+}

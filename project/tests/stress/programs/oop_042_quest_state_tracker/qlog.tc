@@ -1,0 +1,229 @@
+// qlog.tc — quest state tracking library for oop_042_quest_state_tracker.
+//
+// QuestState models a finite state machine (NotStarted -> InProgress ->
+// Completed | Failed) shared by every quest type. The QuestProgress impl
+// bundle provides the reusable state-transition + percent-progress logic,
+// bound to whatever (current, target, state) fields the host class
+// supplies. Three nominally distinct quest classes (FetchQuest, KillQuest,
+// EscortQuest) each compose the SAME bundle but layer their own
+// domain-specific rules on top (EscortQuest can additionally be force-failed
+// by an external event, independent of advance()). All three implement the
+// structural Quest interface with pure reads (id/title/state/progressPct)
+// alongside mutating advance()/fail(); each quest class also keeps a
+// creation counter, independent per class. A handful of free functions drive
+// a heterogeneous Quest[] purely through the interface.
+
+type QuestState = enum {
+    NotStarted,
+    InProgress,
+    Completed,
+    Failed
+}
+
+type Quest = interface {
+    fn id() -> uint
+    fn title() -> string
+    fn state() -> QuestState
+    fn progressPct() -> uint
+    mut fn advance(amount: uint) -> void
+    mut fn fail() -> void
+}
+
+// Reusable progress state machine: current/target counters + a QuestState.
+// bump() advances current (clamped at target), flips NotStarted ->
+// InProgress on first progress, and flips straight to Completed once
+// current reaches target (even in the same call). A quest already
+// Completed or Failed silently ignores further bumps.
+type QuestProgress = impl (current: uint, target: uint, state: QuestState) {
+    mut fn bump(amount: uint) -> void {
+        if this.state == QuestState.Completed || this.state == QuestState.Failed {
+            return
+        }
+        if this.state == QuestState.NotStarted {
+            this.state = QuestState.InProgress
+        }
+        this.current = this.current + amount
+        if this.current > this.target {
+            this.current = this.target
+        }
+        if this.current == this.target {
+            this.state = QuestState.Completed
+        }
+    }
+
+    mut fn percent() -> uint {
+        if this.target == 0u {
+            return 100u
+        }
+        return (this.current * 100u) / this.target
+    }
+
+    // Force-fail unless already Completed (a finished quest can't un-finish).
+    mut fn giveUp() -> void {
+        if this.state != QuestState.Completed {
+            this.state = QuestState.Failed
+        }
+    }
+}
+
+// The running numbers kept for FetchQuest as a whole: main creates one and hands it to every FetchQuest.
+type FetchQuestStats = class {
+    let created: uint = 0u
+}
+
+// Fetch N of an item.
+type FetchQuest = class Quest {
+    let qid: uint
+    let questTitle: string
+    let current: uint
+    let target: uint
+    let phase: QuestState
+
+    impl QuestProgress(current, target, phase)
+
+    mut fn init(mut fetchQuestStats: FetchQuestStats, qid: uint, questTitle: string, target: uint) {
+        this.qid = qid
+        this.questTitle = questTitle
+        this.current = 0u
+        this.target = target
+        this.phase = QuestState.NotStarted
+        fetchQuestStats.created = fetchQuestStats.created + 1u
+    }
+
+    fn id() -> uint = this.qid
+    fn title() -> string = this.questTitle
+    fn state() -> QuestState = this.phase
+    fn progressPct() -> uint = this.percent()
+    mut fn advance(amount: uint) -> void { this.bump(amount) }
+    mut fn fail() -> void { this.giveUp() }
+}
+
+// The running numbers kept for KillQuest as a whole: main creates one and hands it to every KillQuest.
+type KillQuestStats = class {
+    let created: uint = 0u
+}
+
+// Kill N monsters.
+type KillQuest = class Quest {
+    let qid: uint
+    let questTitle: string
+    let current: uint
+    let target: uint
+    let phase: QuestState
+
+    impl QuestProgress(current, target, phase)
+
+    mut fn init(mut killQuestStats: KillQuestStats, qid: uint, questTitle: string, target: uint) {
+        this.qid = qid
+        this.questTitle = questTitle
+        this.current = 0u
+        this.target = target
+        this.phase = QuestState.NotStarted
+        killQuestStats.created = killQuestStats.created + 1u
+    }
+
+    fn id() -> uint = this.qid
+    fn title() -> string = this.questTitle
+    fn state() -> QuestState = this.phase
+    fn progressPct() -> uint = this.percent()
+    mut fn advance(amount: uint) -> void { this.bump(amount) }
+    mut fn fail() -> void { this.giveUp() }
+}
+
+// The running numbers kept for EscortQuest as a whole: main creates one and hands it to every EscortQuest.
+type EscortQuestStats = class {
+    let created: uint = 0u
+}
+
+// Escort a target across waypoints; can additionally be failed directly by
+// an external event (the escortee dying), independent of advance() — once
+// that happens, further advance() calls are ignored even though the
+// underlying state machine would otherwise still accept a bump().
+type EscortQuest = class Quest {
+    let qid: uint
+    let questTitle: string
+    let current: uint
+    let target: uint
+    let phase: QuestState
+    let escorteeAlive: bool
+
+    impl QuestProgress(current, target, phase)
+
+    mut fn init(mut escortQuestStats: EscortQuestStats, qid: uint, questTitle: string, target: uint) {
+        this.qid = qid
+        this.questTitle = questTitle
+        this.current = 0u
+        this.target = target
+        this.phase = QuestState.NotStarted
+        this.escorteeAlive = true
+        escortQuestStats.created = escortQuestStats.created + 1u
+    }
+
+    fn id() -> uint = this.qid
+    fn title() -> string = this.questTitle
+    fn state() -> QuestState = this.phase
+    fn progressPct() -> uint = this.percent()
+
+    mut fn advance(amount: uint) -> void {
+        if !this.escorteeAlive {
+            return
+        }
+        this.bump(amount)
+    }
+
+    mut fn fail() -> void { this.giveUp() }
+
+    // Domain-specific event outside the Quest contract: the escortee dies,
+    // which force-fails the quest regardless of progress so far.
+    mut fn escorteeDied() -> void {
+        this.escorteeAlive = false
+        this.giveUp()
+    }
+}
+
+// -- free helpers driving a heterogeneous Quest[] purely through the
+//    interface --
+
+fn countByState(quests: Quest[], target: QuestState) -> uint {
+    let n = 0u
+    foreach q in quests {
+        if q.state() == target {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn totalPercent(quests: Quest[]) -> uint {
+    let sum = 0u
+    foreach q in quests {
+        sum = sum + q.progressPct()
+    }
+    return sum
+}
+
+fn findById(*quests: Quest[], targetId: uint) -> Quest? {
+    foreach q in quests {
+        if q.id() == targetId {
+            return q
+        }
+    }
+    return null
+}
+
+fn advanceAll(mut quests: Quest[], amount: uint) -> void {
+    foreach q in quests {
+        q.advance(amount)
+    }
+}
+
+fn titlesOf(quests: Quest[]) -> string {
+    let s = ""
+    foreach idx, q in quests {
+        if idx > 0u {
+            s = s + ", "
+        }
+        s = s + q.title()
+    }
+    return s
+}

@@ -1,0 +1,208 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std._ffi.json import stdjson, JsonHandle
+
+// Witness: forged and replayed indexes.
+
+fn run() -> uint {
+    let ha = stdjson.parse("{\"a\":1,\"b\":[10,20,30],\"c\":{\"d\":4}}")
+    if ha == null {
+        println("FAIL: parse A null")
+        return 1u
+    }
+    let docA = ha!
+    let (rootA, okA) = stdjson.root(docA)
+    if !okA {
+        println("FAIL: no root A")
+        return 1u
+    }
+    if rootA != 0u {
+        println("FAIL: root A is not index 0")
+        return 1u
+    }
+    if stdjson.kind(docA, rootA) != 7 {
+        println("FAIL: real root kind")
+        return 1u
+    }
+
+    // a genuine index deep inside A
+    let (cIdx, okC) = stdjson.obj_get(docA, rootA, "c")
+    if !okC {
+        println("FAIL: A.c missing")
+        return 1u
+    }
+    let (dIdx, okD) = stdjson.obj_get(docA, cIdx, "d")
+    if !okD {
+        println("FAIL: A.c.d missing")
+        return 1u
+    }
+    if dIdx == 0u {
+        println("FAIL: A.c.d is the root index")
+        return 1u
+    }
+    let (dv, okDv) = stdjson.as_uint(docA, dIdx)
+    if !okDv {
+        println("FAIL: A.c.d absent")
+        return 1u
+    }
+    if dv != 4u {
+        println("FAIL: A.c.d value")
+        return 1u
+    }
+
+    // === 1. out-of-range index -> absent ===
+    if stdjson.kind(docA, 999999999u) != -1 {
+        println("FAIL: out-of-range index accepted")
+        return 1u
+    }
+    if stdjson.as_string(docA, 3735928559u) != null {
+        println("FAIL: out-of-range as_string returned a string")
+        return 1u
+    }
+    let (osz, okOsz) = stdjson.node_size(docA, 18446744073709551615u)
+    if okOsz {
+        println("FAIL: out-of-range node_size present")
+        return 1u
+    }
+    if osz != 0 {
+        println("FAIL: out-of-range node_size value")
+        return 1u
+    }
+    // index+1 would wrap to 0 here; the bounds check runs first
+    let (ofst, ocnt, oflt, okIb) = stdjson.iter_begin(docA, 18446744073709551615u)
+    if okIb {
+        println("FAIL: out-of-range iter_begin ok")
+        return 1u
+    }
+    if ofst != 0u || ocnt != 0u || oflt {
+        println("FAIL: out-of-range iter_begin payload")
+        return 1u
+    }
+    if stdjson.serialize(docA, 999999999u, false) != null {
+        println("FAIL: out-of-range serialize returned text")
+        return 1u
+    }
+
+    // === 2. A's index replayed against another document ===
+    // B has a single value, so A's deep index is out of B's pool.
+    let hb = stdjson.parse("1")
+    if hb == null {
+        println("FAIL: parse B null")
+        return 1u
+    }
+    let docB = hb!
+    if stdjson.kind(docB, dIdx) != -1 {
+        println("FAIL: A's index resolved against small B")
+        return 1u
+    }
+    let (bv, okBv) = stdjson.as_uint(docB, dIdx)
+    if okBv {
+        println("FAIL: A's index read a value out of small B")
+        return 1u
+    }
+    if bv != 0u {
+        println("FAIL: small-B read produced a value")
+        return 1u
+    }
+    // B's own root still works.
+    let (brt, okBrt) = stdjson.root(docB)
+    if !okBrt {
+        println("FAIL: B lost its root")
+        return 1u
+    }
+    let (bro, okBro) = stdjson.as_uint(docB, brt)
+    if !okBro {
+        println("FAIL: B root absent")
+        return 1u
+    }
+    if bro != 1u {
+        println("FAIL: B root value")
+        return 1u
+    }
+
+    // C is big enough that A's index lands inside C's OWN pool. Every value
+    // C holds is 777, so whatever comes back proves which document answered.
+    let hc = stdjson.parse("[777,777,777,777,777,777,777,777,777,777,777,777,777,777,777,777]")
+    if hc == null {
+        println("FAIL: parse C null")
+        return 1u
+    }
+    let docC = hc!
+    if stdjson.kind(docC, dIdx) != 2 {
+        println("FAIL: A's index is not a uint inside C")
+        return 1u
+    }
+    let (cv, okCv) = stdjson.as_uint(docC, dIdx)
+    if !okCv {
+        println("FAIL: A's index not resolvable inside C's pool")
+        return 1u
+    }
+    if cv != 777u {
+        println("FAIL: A's value leaked through C's handle, got " + cv)
+        return 1u
+    }
+
+    // === 3. a failed parse has an empty pool ===
+    let he = stdjson.parse("{not-json")
+    if he == null {
+        println("FAIL: parse E null")
+        return 1u
+    }
+    let docE = he!
+    if stdjson.parse_ok(docE) {
+        println("FAIL: bad input parsed")
+        return 1u
+    }
+    if stdjson.parse_error_msg(docE) == null {
+        println("FAIL: no error message")
+        return 1u
+    }
+    let (epos, okEpos) = stdjson.parse_error_pos(docE)
+    if !okEpos {
+        println("FAIL: no error position")
+        return 1u
+    }
+    let (ert, okErt) = stdjson.root(docE)
+    if okErt {
+        println("FAIL: failed parse has a root")
+        return 1u
+    }
+    if ert != 0u {
+        println("FAIL: failed-parse root filler")
+        return 1u
+    }
+    if stdjson.kind(docE, 0u) != -1 {
+        println("FAIL: failed parse index 0 has a kind")
+        return 1u
+    }
+    if stdjson.as_string(docE, 0u) != null {
+        println("FAIL: failed parse index 0 gave a string")
+        return 1u
+    }
+    if stdjson.serialize(docE, 0u, false) != null {
+        println("FAIL: failed parse serialized")
+        return 1u
+    }
+    let (ek, ev, en, okEs) = stdjson.obj_iter_step(docE, 0u)
+    if okEs {
+        println("FAIL: failed parse stepped an iterator")
+        return 1u
+    }
+    if ek != null || ev != 0u || en != 0u {
+        println("FAIL: failed-parse step payload")
+        return 1u
+    }
+
+    println("ok: forged indexes rejected")
+    return 0u
+}
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("forged-handle-rejected", "json-v2 forged-handle-rejected", t_run)
+    let set = new UnitSet("layer2/json_v2_forged_handle_rejected", "json-v2 forged-handle-rejected", [t1])
+    return set.run()
+}

@@ -1,0 +1,130 @@
+//@exit 42
+// Features: spawn/await (per-generation shard workers), channel send/recv
+// with status (post-close drain probe), select-based fan-in merge of shard
+// streams, a multi-generation Collatz "lens" simulation cross-checked
+// against a purely sequential oracle.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from collatzlib import collatzStep, stepsToOne, evolveSerial, shardWorker
+
+fn main() -> int {
+    let const START: uint[] = [2u, 3u, 5u, 6u, 7u, 9u, 10u, 11u, 12u, 13u, 14u, 15u]
+    let const N: uint = START.length
+    let const K: uint = 3u
+    let const SHARD: uint = N / K
+    let const GENERATIONS: uint = 4u
+
+    // Structural invariant of the stopping-time lens: 1 is the fixed point,
+    // and for every other value steps(v) == 1 + steps(step(v)).
+    if stepsToOne(1u) != 0u {
+        return 1
+    }
+    foreach v in START {
+        if v != 1u {
+            let direct: uint = stepsToOne(v)
+            let recursive: uint = 1u + stepsToOne(collatzStep(v))
+            if direct != recursive {
+                return 2
+            }
+        }
+    }
+
+    // Independent sequential oracle over the whole generational evolution.
+    let (expSum, expOdd, expMax) = evolveSerial(START, GENERATIONS)
+
+    // Parallel generational simulation: each generation shards the current
+    // population across K spawned workers. Each worker advances its shard
+    // one Collatz step, streaming every result back over its own channel.
+    let population: uint[] = [...START]
+    let gen: uint = 0u
+    while gen < GENERATIONS {
+        let ch0: channel<uint> = channel<uint>(SHARD)
+        let ch1: channel<uint> = channel<uint>(SHARD)
+        let ch2: channel<uint> = channel<uint>(SHARD)
+        let shard0: uint[] = population.slice(0u, SHARD)
+        let shard1: uint[] = population.slice(SHARD, SHARD * 2u)
+        let shard2: uint[] = population.slice(SHARD * 2u, N)
+
+        let p0 = spawn shardWorker(0u, shard0, ch0.getSender())
+        let p1 = spawn shardWorker(1u, shard1, ch1.getSender())
+        let p2 = spawn shardWorker(2u, shard2, ch2.getSender())
+
+        // Select-based fan-in: whichever shard channel is ready fires next.
+        // Rebuilding the next population by simple append is safe because
+        // every downstream lens (sum, odd-count, max) is order-independent.
+        let nextPopulation: uint[] = []
+        let received: uint = 0u
+        while received < N {
+            select {
+                a << ch0 {
+                    nextPopulation.push(a)
+                    received = received + 1u
+                }
+                b << ch1 {
+                    nextPopulation.push(b)
+                    received = received + 1u
+                }
+                c << ch2 {
+                    nextPopulation.push(c)
+                    received = received + 1u
+                }
+            }
+        }
+
+        let (r0, st0) = p0.await()
+        let (r1, st1) = p1.await()
+        let (r2, st2) = p2.await()
+        if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok {
+            return 3
+        }
+
+        // Cross-check: the sum-lens the workers reported through await()
+        // must equal the sum of exactly the values just merged via select.
+        let mergedSum: uint = 0u
+        foreach v in nextPopulation {
+            mergedSum = mergedSum + v
+        }
+        let reportedSum: uint = r0.sumLens + r1.sumLens + r2.sumLens
+        if mergedSum != reportedSum {
+            return 4
+        }
+        if r0.count + r1.count + r2.count != N {
+            return 5
+        }
+
+        // Explicit recv-with-status probe: once this generation's channel
+        // is drained and closed, a further recv must report Closed.
+        ch0.close()
+        let (_, drainStatus) = ch0.recv()
+        if drainStatus != ChannelStatus.Closed {
+            return 6
+        }
+
+        population = nextPopulation
+        gen = gen + 1u
+    }
+
+    let finalSum: uint = 0u
+    let finalOdd: uint = 0u
+    let finalMax: uint = 0u
+    foreach v in population {
+        finalSum = finalSum + v
+        if v % 2u == 1u {
+            finalOdd = finalOdd + 1u
+        }
+        if v > finalMax {
+            finalMax = v
+        }
+    }
+
+    if finalSum != expSum {
+        return 7
+    }
+    if finalOdd != expOdd {
+        return 8
+    }
+    if finalMax != expMax {
+        return 9
+    }
+
+    return 42
+}

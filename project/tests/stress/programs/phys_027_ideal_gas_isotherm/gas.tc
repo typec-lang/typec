@@ -1,0 +1,78 @@
+// gas.tc — ideal gas law (P*V = n*R*T) and isothermal (Boyle's-law) process
+// library. A quasi-static volume change at fixed temperature is simulated by
+// stepping volume in small increments and RE-DERIVING pressure from the
+// ideal gas law at every step (never integrating pressure itself), so any
+// drift away from Boyle's law P*V = n*R*T can only ever be floating-point
+// noise, never simulation error. Work of expansion/compression is
+// accumulated with the midpoint rule and cross-checked against the
+// closed-form isothermal work integral W = n*R*T * ln(V1/V0).
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+from std.math import log, absF
+
+let const R: f64 = 8.314462618   // universal gas constant, J / (mol*K)
+
+type GasState = struct {
+    n: f64,   // amount of substance, mol
+    t: f64,   // absolute temperature, K
+    v: f64,   // volume, m^3
+    p: f64    // pressure, Pa
+}
+
+type IsothermSummary = struct {
+    finalState: GasState,
+    workNumeric: f64,
+    workAnalytic: f64,
+    pressureMonotone: bool,
+    boyleHeld: bool,
+    maxBoyleDrift: f64
+}
+
+// Pressure from the ideal gas law at fixed n, t, v.
+fn pressureOf(n: f64, t: f64, v: f64) -> f64 = n * R * t / v
+
+// Build a fully self-consistent state: p is always DERIVED, never chosen
+// independently of n, t, v.
+fn makeState(n: f64, t: f64, v: f64) -> GasState {
+    let p = pressureOf(n, t, v)
+    return {n, t, v, p}
+}
+
+// Boyle's-law product for a single state: p*v, constant across an isotherm.
+fn boyleProduct(s: GasState) -> f64 = s.p * s.v
+
+// Move a state's volume by one increment dv, re-deriving pressure from
+// scratch via the ideal gas law (not an incremental/ODE-style update).
+fn stepVolume(s: GasState, dv: f64) -> GasState = makeState(s.n, s.t, s.v + dv)
+
+// Quasi-statically move the volume from v0 to v1 at fixed n, t over `steps`
+// increments, accumulating work via the midpoint rule and checking, at
+// every single step, that Boyle's law holds and that pressure moves
+// monotonically opposite to volume (expansion lowers p, compression raises
+// it).
+fn simulateIsotherm(n: f64, t: f64, v0: f64, v1: f64, steps: uint) -> IsothermSummary {
+    let const dv = (v1 - v0) / (steps as f64)
+    let const nRT = n * R * t
+    let expanding = v1 > v0
+    let s = makeState(n, t, v0)
+    let work = 0.0
+    let monotone = true
+    let boyleOk = true
+    let maxDrift = 0.0
+    foreach i: uint in 0u, steps {
+        let pMid = pressureOf(n, t, s.v + dv / 2.0)
+        work = work + pMid * dv
+        let next = stepVolume(s, dv)
+        if expanding {
+            if next.p > s.p { monotone = false }
+        } else {
+            if next.p < s.p { monotone = false }
+        }
+        let drift = absF(next.p * next.v - nRT) / nRT
+        if drift > maxDrift { maxDrift = drift }
+        if drift > 1e-6 { boyleOk = false }
+        s = next
+    }
+    let workAnalytic = nRT * log(v1 / v0)
+    return {finalState: s, workNumeric: work, workAnalytic: workAnalytic, pressureMonotone: monotone, boyleHeld: boyleOk, maxBoyleDrift: maxDrift}
+}

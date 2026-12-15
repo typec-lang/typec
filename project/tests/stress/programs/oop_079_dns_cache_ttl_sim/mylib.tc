@@ -1,0 +1,141 @@
+// mylib.tc — DNS record + cache library for the TTL-cache stress program.
+//
+// A virtual (non-wall-clock) `now: uint` clock drives everything; the caller
+// advances it explicitly, so the whole simulation is deterministic.
+
+type Expirable = interface {
+    fn isExpired(now: uint) -> bool
+    fn timeLeft(now: uint) -> int
+}
+
+// Shared TTL bookkeeping, mixed into any host with (insertedAt, ttl) fields.
+// Param names deliberately MATCH the host class field names below.
+type TtlOps = impl (insertedAt: uint, ttl: uint) {
+    fn isExpired(now: uint) -> bool = now >= this.insertedAt + this.ttl
+
+    fn timeLeft(now: uint) -> int {
+        let expiry = this.insertedAt + this.ttl
+        if now >= expiry {
+            return 0
+        }
+        return (expiry - now) as int
+    }
+}
+
+// The running numbers kept for DnsRecord as a whole: main creates one and hands it to every DnsRecord.
+type DnsRecordStats = class {
+    let created: uint = 0u
+}
+
+type DnsRecord = class Expirable {
+    let name: string
+    let ip: string
+    let ttl: uint
+    let insertedAt: uint
+
+    impl TtlOps(insertedAt, ttl)
+
+    mut fn init(mut dnsRecordStats: DnsRecordStats, name: string, ip: string, ttl: uint, insertedAt: uint) {
+        this.name = name
+        this.ip = ip
+        this.ttl = ttl
+        this.insertedAt = insertedAt
+        dnsRecordStats.created = dnsRecordStats.created + 1u
+    }
+
+    mut fn refresh(ip: string, ttl: uint, now: uint) -> void {
+        this.ip = ip
+        this.ttl = ttl
+        this.insertedAt = now
+    }
+}
+
+// Count how many entries of an arbitrary Expirable collection are expired at
+// virtual time `now` — dispatched purely through the interface, never the
+// concrete class.
+fn countExpired(items: Expirable[], now: uint) -> uint {
+    let n: uint = 0u
+    foreach item in items {
+        let e: Expirable = item
+        if e.isExpired(now) {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// The running numbers kept for DnsCache as a whole: main creates one and hands it to every DnsCache.
+type DnsCacheStats = class {
+    let inserts: uint = 0u
+    let hits: uint = 0u
+    let misses: uint = 0u
+    let evictions: uint = 0u
+}
+
+type DnsCache = class {
+    let names: string[]
+    let records: DnsRecord[]
+    let dnsRecordStats: DnsRecordStats
+    let dnsCacheStats: DnsCacheStats
+
+    mut fn init(mut *dnsRecordStats: DnsRecordStats, mut *dnsCacheStats: DnsCacheStats) {
+        this.dnsRecordStats = dnsRecordStats
+        this.dnsCacheStats = dnsCacheStats
+        this.names = []
+        this.records = []
+    }
+
+    mut fn indexOfName(name: string) -> int {
+        let i: uint = 0u
+        while i < this.names.length {
+            if this.names[i] == name {
+                return i as int
+            }
+            i = i + 1u
+        }
+        return -1
+    }
+
+    // Insert a fresh entry, or refresh an existing one in place (a refresh
+    // never creates a new DnsRecord — dnsRecordStats.created stays put).
+    mut fn insert(name: string, ip: string, ttl: uint, now: uint) -> void {
+        let idx = this.indexOfName(name)
+        if idx >= 0 {
+            this.records[idx as uint].refresh(ip, ttl, now)
+        } else {
+            this.names.push(name)
+            this.records.push(new DnsRecord(this.dnsRecordStats, name, ip, ttl, now))
+        }
+        this.dnsCacheStats.inserts = this.dnsCacheStats.inserts + 1u
+    }
+
+    mut fn *lookup(name: string, now: uint) -> DnsRecord? {
+        let idx = this.indexOfName(name)
+        if idx < 0 {
+            this.dnsCacheStats.misses = this.dnsCacheStats.misses + 1u
+            return null
+        }
+        let ui = idx as uint
+        let rec = this.records[ui]
+        let e: Expirable = rec
+        if e.isExpired(now) {
+            this.names.remove(ui)
+            this.records.remove(ui)
+            this.dnsCacheStats.evictions = this.dnsCacheStats.evictions + 1u
+            this.dnsCacheStats.misses = this.dnsCacheStats.misses + 1u
+            return null
+        }
+        this.dnsCacheStats.hits = this.dnsCacheStats.hits + 1u
+        return rec
+    }
+
+    fn size() -> uint = this.records.length
+
+    fn *asExpirables() -> Expirable[] {
+        let out: Expirable[] = []
+        foreach r in this.records {
+            out.push(r)
+        }
+        return out
+    }
+}

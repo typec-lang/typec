@@ -1,0 +1,94 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// K worker processes each produce a sorted list (returned as a flat uint[] via
+// await — a single array value, not a nested tuple). The coordinator performs a
+// sequential K-way merge by repeatedly selecting the minimum head across all list
+// cursors. The merged output is fully sorted and deterministic regardless of which
+// worker finished first (await is sequenced, and the merge reads finalized arrays).
+// Mix: processes/channels (await of an array result) + classes (a Cursor holder is
+// avoided; we use parallel arrays) + recursion-free merge + sorting invariant assert.
+
+fn makeSorted(base: uint, count: uint, step: uint) -> uint[] {
+    let out: uint[] = []
+    let i: uint = 0u
+    while i < count {
+        out.push(base + i * step)
+        i = i + 1u
+    }
+    return out
+}
+
+fn t_merge_k_sorted_lists(mut rn: TestUnit) {
+    // 3 sorted lists:
+    //  L0: 1,4,7,10        (base 1 step 3, 4 items)
+    //  L1: 2,5,8           (base 2 step 3, 3 items)
+    //  L2: 3,6,9,12,15     (base 3 step 3, 5 items)
+    let p0 = spawn makeSorted(1u, 4u, 3u)
+    let p1 = spawn makeSorted(2u, 3u, 3u)
+    let p2 = spawn makeSorted(3u, 5u, 3u)
+
+    let (l0, s0) = p0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    let (l1, s1) = p1.await()
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    let (l2, s2) = p2.await()
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+
+    // K-way merge via repeated min over three cursors
+    let i0: uint = 0u
+    let i1: uint = 0u
+    let i2: uint = 0u
+    let merged: uint[] = []
+    let big: uint = 1000000u
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    let totalLen: uint = l0.length + l1.length + l2.length
+    while merged.length < totalLen {
+        let v0: uint = big
+        let v1: uint = big
+        let v2: uint = big
+        if i0 < l0.length { v0 = l0[i0] }
+        if i1 < l1.length { v1 = l1[i1] }
+        if i2 < l2.length { v2 = l2[i2] }
+        // pick smallest
+        if v0 <= v1 && v0 <= v2 {
+            merged.push(v0)
+            i0 = i0 + 1u
+        } else if v1 <= v0 && v1 <= v2 {
+            merged.push(v1)
+            i1 = i1 + 1u
+        } else {
+            merged.push(v2)
+            i2 = i2 + 1u
+        }
+    }
+
+    // expected sorted merge:
+    // 1,2,3,4,5,6,7,8,9,10,12,15  (12 items)
+    rn.assertEq(merged.length, 12u)
+    rn.assertEq(merged[0u], 1u)
+    rn.assertEq(merged[1u], 2u)
+    rn.assertEq(merged[2u], 3u)
+    rn.assertEq(merged[9u], 10u)
+    rn.assertEq(merged[10u], 12u)
+    rn.assertEq(merged[11u], 15u)
+
+    // verify the sorted invariant explicitly
+    let sortedOk: bool = true
+    let k: uint = 1u
+    while k < merged.length {
+        if merged[k] < merged[k - 1u] {
+            sortedOk = false
+        }
+        k = k + 1u
+    }
+    rn.assertEq(sortedOk, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("merge-k-sorted-lists", "merge K sorted lists via repeated min", t_merge_k_sorted_lists)
+    let set = new UnitSet("layer2/pipe_merge_k_sorted_lists", "pipe merge k sorted lists", [t1])
+    return set.run()
+}

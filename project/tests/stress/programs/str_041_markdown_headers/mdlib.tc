@@ -1,0 +1,286 @@
+// mdlib.tc — a tiny ATX-style Markdown header analyzer.
+//
+// Parses "#".."######" headings out of a document, builds GitHub-style
+// slugs (with de-duplication on repeated titles), checks heading-depth
+// nesting rules (MD001: no level skipping), renders a linked table of
+// contents, and cross-checks numbered section titles ("2.1 Usage")
+// against their actual heading depth.
+//
+// Exercises string builtins (charAt, substring, split, indexOf, toInt,
+// cat) and string arrays throughout.
+
+type Heading = struct {
+    level: uint,
+    text: string,
+    slug: string
+}
+
+// --- low-level char classification (via charCodeAt, not raw </> on strings) --
+
+fn isLowerAlphaCode(code: uint) -> bool = code >= 97u && code <= 122u
+fn isDigitCode(code: uint) -> bool = code >= 48u && code <= 57u
+
+// --- heading detection -------------------------------------------------------
+
+// Number of leading '#' characters, but only counted as a heading if the run
+// is 1-6 long and followed by a space (valid ATX syntax); 0 = not a heading.
+fn headingLevel(line: string) -> uint {
+    let n: uint = line.length()
+    let count: uint = 0u
+    while count < n && line.charAt(count) == "#" {
+        count = count + 1u
+    }
+    if count == 0u || count > 6u {
+        return 0u
+    }
+    if count >= n || line.charAt(count) != " " {
+        return 0u
+    }
+    return count
+}
+
+// --- slugging -----------------------------------------------------------------
+
+// GitHub-style slug: lowercase, letters/digits kept as-is, any run of other
+// characters collapses to a single '-', with no leading/trailing '-'.
+fn slugify(text: string) -> string {
+    let lower = text.toLowerCase()
+    let n: uint = lower.length()
+    let result: string = ""
+    let pendingHyphen: bool = false
+    let wroteAny: bool = false
+    let i: uint = 0u
+    while i < n {
+        let code = lower.charCodeAt(i)
+        if isLowerAlphaCode(code) || isDigitCode(code) {
+            if pendingHyphen && wroteAny {
+                result = result.cat("-")
+            }
+            result = result.cat(lower.charAt(i))
+            pendingHyphen = false
+            wroteAny = true
+        } else {
+            pendingHyphen = true
+        }
+        i = i + 1u
+    }
+    return result
+}
+
+// De-duplicate slugs GitHub-style: repeats get "-1", "-2", ... suffixes in
+// order of appearance. Returns exactly one final anchor per input heading.
+fn dedupeSlugs(headings: Heading[]) -> string[] {
+    let seen: string[] = []
+    let seenCount: uint[] = []
+    let out: string[] = []
+    foreach h in headings {
+        let idx = seen.indexOf(h.slug)
+        if idx >= seen.length {
+            seen.push(h.slug)
+            seenCount.push(0u)
+            out.push(h.slug)
+        } else {
+            let c = seenCount[idx] + 1u
+            seenCount[idx] = c
+            out.push(h.slug.cat("-").cat(c))
+        }
+    }
+    return out
+}
+
+// --- document parsing -----------------------------------------------------------
+
+fn parseHeadings(doc: string) -> Heading[] {
+    let headings: Heading[] = []
+    let lines = doc.split("\n")
+    foreach line in lines {
+        let level = headingLevel(line)
+        if level == 0u {
+            continue
+        }
+        let text = line.substring(level + 1u, line.length())
+        headings.push({level: level, text: text, slug: slugify(text)})
+    }
+    return headings
+}
+
+// --- structural queries ---------------------------------------------------------
+
+fn countByLevel(headings: Heading[], level: uint) -> uint {
+    let n: uint = 0u
+    foreach h in headings {
+        if h.level == level {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn maxDepth(headings: Heading[]) -> uint {
+    let m: uint = 0u
+    foreach h in headings {
+        if h.level > m {
+            m = h.level
+        }
+    }
+    return m
+}
+
+// MD001-style rule: a heading may only be at most one level deeper than the
+// heading immediately before it (no skipping straight from H1 to H3, etc).
+fn validateNesting(headings: Heading[]) -> bool {
+    let prev: uint = 0u
+    foreach h in headings {
+        if prev != 0u && h.level > prev + 1u {
+            return false
+        }
+        prev = h.level
+    }
+    return true
+}
+
+fn countMatches(arr: string[], target: string) -> uint {
+    let c: uint = 0u
+    foreach s in arr {
+        if s == target {
+            c = c + 1u
+        }
+    }
+    return c
+}
+
+fn allUnique(arr: string[]) -> bool {
+    let n: uint = arr.length
+    let i: uint = 0u
+    while i < n {
+        let j = i + 1u
+        while j < n {
+            if arr[i] == arr[j] {
+                return false
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// --- table of contents -----------------------------------------------------------
+
+// One Markdown link line per heading, indented two spaces per level below
+// the shallowest possible heading (level 1).
+fn buildToc(headings: Heading[], slugs: string[]) -> string[] {
+    let out: string[] = []
+    let i: uint = 0u
+    foreach h in headings {
+        let pad = " ".repeat((h.level - 1u) * 2u)
+        let line = pad.cat("- [").cat(h.text).cat("](#").cat(slugs[i]).cat(")")
+        out.push(line)
+        i = i + 1u
+    }
+    return out
+}
+
+// --- numbered-section cross-check -------------------------------------------------
+
+fn trimSpaces(s: string) -> string {
+    let n: uint = s.length()
+    let start: uint = 0u
+    while start < n && s.charAt(start) == " " {
+        start = start + 1u
+    }
+    let end: uint = n
+    while end > start && s.charAt(end - 1u) == " " {
+        end = end - 1u
+    }
+    return s.substring(start, end)
+}
+
+// The leading dotted number token of a heading title, e.g. "2.1" out of
+// "2.1 Basic Usage", or "1" out of "1. Getting Started" (a trailing '.' is
+// stripped). "" if the title does not start with a digit.
+fn sectionNumber(text: string) -> string {
+    let tokens = text.split(" ")
+    if tokens.length == 0u {
+        return ""
+    }
+    let tok = tokens[0u]
+    let tn: uint = tok.length()
+    if tn > 0u && tok.charAt(tn - 1u) == "." {
+        tok = tok.substring(0u, tn - 1u)
+    }
+    if tok.length() == 0u || !isDigitCode(tok.charCodeAt(0u)) {
+        return ""
+    }
+    return tok
+}
+
+// Depth implied by a dotted section number ("2.1.1" -> 3, "1" -> 1).
+fn numberDepth(numStr: string) -> uint {
+    if numStr.length() == 0u {
+        return 0u
+    }
+    return numStr.split(".").length
+}
+
+// Top-level (depth-1) section numbers, in document order.
+fn topLevelNumbers(headings: Heading[]) -> int[] {
+    let out: int[] = []
+    foreach h in headings {
+        let num = sectionNumber(h.text)
+        if num.length() > 0u && numberDepth(num) == 1u {
+            out.push(num.toInt())
+        }
+    }
+    return out
+}
+
+// Count of non-blank (post-trim) lines across the whole document.
+fn countNonBlankLines(doc: string) -> uint {
+    let n: uint = 0u
+    let lines = doc.split("\n")
+    foreach line in lines {
+        if trimSpaces(line).length() > 0u {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Non-blank line count strictly inside the section owned by the FIRST
+// heading whose title equals headingText, up to (excluding) the next
+// heading at the same-or-shallower level, or end of document.
+fn sectionLineCount(doc: string, headingText: string) -> uint {
+    let lines = doc.split("\n")
+    let total: uint = lines.length
+    let targetLevel: uint = 0u
+    let startIdx: uint = total
+    let i: uint = 0u
+    while i < total {
+        let lvl = headingLevel(lines[i])
+        if lvl != 0u && startIdx == total {
+            let txt = lines[i].substring(lvl + 1u, lines[i].length())
+            if txt == headingText {
+                targetLevel = lvl
+                startIdx = i
+            }
+        }
+        i = i + 1u
+    }
+    if startIdx == total {
+        return 0u
+    }
+    let count: uint = 0u
+    let j = startIdx + 1u
+    while j < total {
+        let lvl = headingLevel(lines[j])
+        if lvl != 0u && lvl <= targetLevel {
+            break
+        }
+        if trimSpaces(lines[j]).length() > 0u {
+            count = count + 1u
+        }
+        j = j + 1u
+    }
+    return count
+}

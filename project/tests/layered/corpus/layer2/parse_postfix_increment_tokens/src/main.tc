@@ -1,0 +1,168 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Tokenize a stream distinguishing maximal-munch operators `++`, `--`, `+=`, `+`,
+// `-`, `=` plus identifiers. Then interpret a sequence of postfix-increment /
+// decrement statements (`x++; x--`) against an Env to a final value. Mix: variant
+// (Token), class (Lexer, Env), enum (TokKind), string-enum-free, is/as!, recursion-free.
+
+type Token = variant {
+    Ident(name: string),
+    Inc(),       // ++
+    Dec(),       // --
+    PlusEq(),    // +=
+    Plus(),      // +
+    Minus(),     // -
+    Assign(),    // =
+    Num(v: int)
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+fn isAlpha(c: uint) -> bool = (c >= 65u && c <= 90u) || (c >= 97u && c <= 122u) || c == 95u
+
+type Lexer = class {
+    let src: string
+    let pos: uint
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+    }
+    mut fn at(i: uint) -> uint {
+        if i < this.src.length() {
+            return this.src.charCodeAt(i)
+        }
+        return 0u
+    }
+    mut fn tokenize() -> Token[] {
+        let out: Token[] = []
+        let n = this.src.length()
+        while this.pos < n {
+            let c = this.at(this.pos)
+            if c == 32u || c == 59u || c == 10u {  // space, ';', newline
+                this.pos = this.pos + 1u
+                continue
+            }
+            if isAlpha(c) {
+                let s = this.pos
+                while this.pos < n && isAlpha(this.at(this.pos)) {
+                    this.pos = this.pos + 1u
+                }
+                let name = this.src.substring(s, this.pos)
+                out.push(Token.Ident(name))
+                continue
+            }
+            if isDigit(c) {
+                let v = 0
+                while this.pos < n && isDigit(this.at(this.pos)) {
+                    v = v * 10 + ((this.at(this.pos) - 48u) as int)
+                    this.pos = this.pos + 1u
+                }
+                out.push(Token.Num(v))
+                continue
+            }
+            let c2 = this.at(this.pos + 1u)
+            if c == 43u {  // '+'
+                if c2 == 43u {
+                    this.pos = this.pos + 2u
+                    out.push(Token.Inc())
+                } else if c2 == 61u {
+                    this.pos = this.pos + 2u
+                    out.push(Token.PlusEq())
+                } else {
+                    this.pos = this.pos + 1u
+                    out.push(Token.Plus())
+                }
+                continue
+            }
+            if c == 45u {  // '-'
+                if c2 == 45u {
+                    this.pos = this.pos + 2u
+                    out.push(Token.Dec())
+                } else {
+                    this.pos = this.pos + 1u
+                    out.push(Token.Minus())
+                }
+                continue
+            }
+            if c == 61u {  // '='
+                this.pos = this.pos + 1u
+                out.push(Token.Assign())
+                continue
+            }
+            this.pos = this.pos + 1u
+        }
+        return out
+    }
+}
+
+fn kindCode(t: Token) -> uint {
+    if t is Token.Ident { return 0u }
+    if t is Token.Inc { return 1u }
+    if t is Token.Dec { return 2u }
+    if t is Token.PlusEq { return 3u }
+    if t is Token.Plus { return 4u }
+    if t is Token.Minus { return 5u }
+    if t is Token.Assign { return 6u }
+    return 7u  // Num
+}
+
+// interpret: start x at 0, apply `x++`, `x--`, `x += <num>` statements
+fn interp(toks: Token[]) -> int {
+    let x = 0
+    let i = 0u
+    let n = toks.length
+    while i < n {
+        // expect an ident
+        if toks[i] is Token.Ident {
+            i = i + 1u
+            if i < n {
+                let op = toks[i]
+                if op is Token.Inc {
+                    x = x + 1
+                    i = i + 1u
+                } else if op is Token.Dec {
+                    x = x - 1
+                    i = i + 1u
+                } else if op is Token.PlusEq {
+                    i = i + 1u
+                    if i < n && toks[i] is Token.Num {
+                        let nm = (toks[i] as? Token.Num)!
+                        x = x + nm.v
+                        i = i + 1u
+                    }
+                } else {
+                    i = i + 1u
+                }
+            }
+        } else {
+            i = i + 1u
+        }
+    }
+    return x
+}
+
+fn t_postfix(mut rn: TestUnit) {
+    let toks = new Lexer("x++ y++ z-- w += 5").tokenize()
+    // tokens: Ident Inc Ident Inc Ident Dec Ident PlusEq Num = 9
+    rn.assertEq<uint>(toks.length, 9u)
+    rn.assertEq<uint>(kindCode(toks[0u]), 0u)  // Ident
+    rn.assertEq<uint>(kindCode(toks[1u]), 1u)  // Inc
+    rn.assertEq<uint>(kindCode(toks[5u]), 2u)  // Dec
+    rn.assertEq<uint>(kindCode(toks[7u]), 3u)  // PlusEq
+    rn.assertEq<uint>(kindCode(toks[8u]), 7u)  // Num
+
+    // maximal munch: "+++" -> Inc, Plus
+    let m = new Lexer("+++").tokenize()
+    rn.assertEq<uint>(m.length, 2u)
+    rn.assertEq<uint>(kindCode(m[0u]), 1u)  // Inc
+    rn.assertEq<uint>(kindCode(m[1u]), 4u)  // Plus
+
+    // interpret x++ x++ x++ x-- x += 10  -> 0 +1+1+1-1 +10 = 12
+    let prog = new Lexer("x++ x++ x++ x-- x += 10").tokenize()
+    rn.assertEq<int>(interp(prog), 12)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_postfix_increment_tokens", "++/-- token recognition", t_postfix)
+    let set = new UnitSet("layer2/parse_postfix_increment_tokens", "postfix increment tokens", [t1])
+    return set.run()
+}

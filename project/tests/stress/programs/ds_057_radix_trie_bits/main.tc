@@ -1,0 +1,130 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Builds a bitwise radix trie (routing-table style longest-prefix-match
+// table, see radixtrie.tc) over 6 overlapping byte-prefixes and checks:
+// (1) empty-table invariants, (2) insertPrefix's new-vs-overwrite return
+// value and its effect (or non-effect) on count(), (3) bestMatch(key) for
+// EVERY key 0..255 cross-checked against an independently written linear
+// scan over the same prefix list, (4) that every bestMatch hit round-trips
+// through findExact (the returned prefix/len really is a stored entry),
+// (5) findExact against every inserted prefix, and (6) findExact's two
+// distinct miss modes: a live path with no value on it, and a path that
+// was never created at all.
+
+from radixtrie import RadixTrie, LpmEntry, PrefixTable, KEY_BITS
+
+type PrefixSpec = struct {
+    prefixVal: uint,
+    prefixLen: uint,
+    value: int
+}
+
+// A small routing table with two "supernet / subnet" overlaps, so the
+// longest-prefix-match logic actually has something to disambiguate:
+//   0000_0000 / 2  -> 100   (covers 0..63)
+//   0100_0000 / 2  -> 200   (covers 64..127)
+//   0101_0000 / 4  -> 250   (covers 80..95,  more specific than the above)
+//   1000_0000 / 1  -> 300   (covers 128..255)
+//   1100_0000 / 4  -> 350   (covers 192..207, more specific than the above)
+//   1100_1010 / 8  -> 999   (covers 202 only, most specific of all)
+let local const SPECS: PrefixSpec[] = [
+    {prefixVal: 0u, prefixLen: 2u, value: 100},
+    {prefixVal: 64u, prefixLen: 2u, value: 200},
+    {prefixVal: 80u, prefixLen: 4u, value: 250},
+    {prefixVal: 128u, prefixLen: 1u, value: 300},
+    {prefixVal: 192u, prefixLen: 4u, value: 350},
+    {prefixVal: 202u, prefixLen: 8u, value: 999}
+]
+
+local fn topBits(key: uint, len: uint) -> uint {
+    if len == 0u {
+        return 0u
+    }
+    return key >> (KEY_BITS - len)
+}
+
+// Independent longest-prefix-match, computed as a plain linear scan over
+// SPECS — deliberately not sharing any code path with radixtrie.tc's
+// trie-descent bestMatch().
+local fn bruteMatch(key: uint) -> (bool, uint, int) {
+    let bestLen = 0u
+    let bestValue = 0
+    let found = false
+    foreach spec in SPECS {
+        let keyTop = topBits(key, spec.prefixLen)
+        let specTop = topBits(spec.prefixVal, spec.prefixLen)
+        if keyTop == specTop {
+            if !found || spec.prefixLen > bestLen {
+                found = true
+                bestLen = spec.prefixLen
+                bestValue = spec.value
+            }
+        }
+    }
+    return (found, bestLen, bestValue)
+}
+
+fn main() -> int {
+    let trie = new RadixTrie()
+
+    // 1. empty-table invariants
+    if trie.count() != 0u { return 1 }
+    if trie.bestMatch(0u) != null { return 2 }
+    if trie.findExact(0u, 1u) != null { return 3 }
+
+    // 2. load the table; every one of these prefixes is fresh
+    foreach spec in SPECS {
+        let wasNew = trie.insertPrefix(spec.prefixVal, spec.prefixLen, spec.value)
+        if !wasNew { return 4 }
+    }
+    if trie.count() != SPECS.length { return 5 }
+
+    // 3. re-inserting an already-stored exact prefix must report
+    //    "not new" and must not grow count()
+    let reinsertNew = trie.insertPrefix(SPECS[0u].prefixVal, SPECS[0u].prefixLen, 111)
+    if reinsertNew { return 6 }
+    if trie.count() != SPECS.length { return 7 }
+    // restore the original value before the cross-checks below
+    trie.insertPrefix(SPECS[0u].prefixVal, SPECS[0u].prefixLen, SPECS[0u].value)
+
+    // 4. bestMatch cross-checked against the brute-force scan for every
+    //    possible byte key, plus a round-trip through findExact on every hit
+    foreach k: uint in 0u, 256u {
+        let (bFound, bLen, bValue) = bruteMatch(k)
+        let m = trie.bestMatch(k)
+        if bFound {
+            if m == null { return 8 }
+            let entry = m!
+            if entry.prefixLen != bLen { return 9 }
+            if entry.value != bValue { return 10 }
+            let exact = trie.findExact(entry.prefix, entry.prefixLen)
+            if exact == null { return 11 }
+            let exactEntry = exact!
+            if exactEntry.value != entry.value { return 12 }
+        } else {
+            if m != null { return 13 }
+        }
+    }
+
+    // 5. findExact must hit every inserted spec exactly
+    foreach spec in SPECS {
+        let fe = trie.findExact(spec.prefixVal, spec.prefixLen)
+        if fe == null { return 14 }
+        let e = fe!
+        if e.value != spec.value { return 15 }
+        if e.prefixLen != spec.prefixLen { return 16 }
+    }
+
+    // 6a. findExact miss mode #1: a node exists on the path (created while
+    //     descending toward "0000_0000/2") but never had a value set on it
+    //     — the 1-bit prefix "0/1" was never itself inserted as an entry.
+    if trie.findExact(0u, 1u) != null { return 17 }
+
+    // 6b. findExact miss mode #2: the path doesn't exist at all past depth
+    //     2 on the all-zero branch — "0000_000/7" descends one bit deeper
+    //     than any insert ever reached down that branch.
+    if trie.findExact(0u, 7u) != null { return 18 }
+
+    return 42
+}

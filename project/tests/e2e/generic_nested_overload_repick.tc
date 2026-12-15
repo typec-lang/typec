@@ -1,0 +1,82 @@
+// Runtime guard: a NESTED overloaded call inside a generic body re-resolves for the
+// instantiation, not just the outermost one.
+//
+// The checker resolves an overload once, while T is still abstract, and stamps the choice —
+// so codegen re-picks against the concrete argument types of each instantiation.
+// That re-pick calls expr_sem on the arguments, which can call the re-pick again, so it was
+// guarded by a single in-progress FLAG. The flag was too coarse: while the OUTER call was being
+// re-resolved, an argument that is itself an overloaded call skipped its own re-pick and
+// reported the checker's stamped return type — the textually-first (int) overload.
+//
+// So `addVal(acc, mulVal(a, b))` in an f64 instantiation saw arg types (f64, int), matched
+// neither candidate, and kept the int `addVal`: f64 bit patterns were added as integers and
+// 7.0 came back as 4.9e18. Arguments are strict subexpressions, so the guard is now
+// per-expression and nesting re-resolves correctly.
+//
+// The same corruption reached one more hop through a LOCAL: `let s = addT(a, b)` takes its
+// type from the checker's stamp too, so `addT(total, s)` re-picked against a bogus `s: int`
+// even after the nesting fix. Codegen now records an inferred local's corrected type at its
+// binding. Both halves are exercised below.
+//@exit 42
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+fn mulVal(a: int, b: int) -> int = a * b
+fn mulVal(a: f64, b: f64) -> f64 = a * b
+fn negVal(a: int) -> int = 0 - a
+fn negVal(a: f64) -> f64 = 0.0 - a
+
+// the shape that broke: an overloaded call as an ARGUMENT to another overloaded call,
+// with the other argument a T-typed local rather than a concrete container read
+fn weightedSum<T: int | f64>(values: T[], weights: T[]) -> T {
+    let acc: T = mulVal(values[0u], weights[0u])
+    let i: uint = 1u
+    while i < values.length {
+        acc = addVal(acc, mulVal(values[i], weights[i]))
+        i = i + 1u
+    }
+    return acc
+}
+
+// three levels deep — one level of nesting was never the real limit
+fn deep<T: int | f64>(a: T, b: T) -> T = addVal(a, negVal(addVal(b, b)))
+
+// the same corruption laundered through an inferred LOCAL rather than direct nesting
+fn viaLocal<T: int | f64>(values: T[], weights: T[]) -> T {
+    let acc: T = mulVal(values[0u], weights[0u])
+    let i: uint = 1u
+    while i < values.length {
+        let s = mulVal(values[i], weights[i])   // type comes from the checker's stamped overload
+        acc = addVal(acc, s)
+        i = i + 1u
+    }
+    return acc
+}
+
+fn main() -> int {
+    let fv: f64[] = [1.5, 2.5, 3.5]
+    let fw: f64[] = [1.0, 1.5, 0.5]
+    // 1.5*1.0 + 2.5*1.5 + 3.5*0.5 = 1.5 + 3.75 + 1.75 = 7.0
+    let fs = weightedSum(fv, fw)
+    if fs != 7.0 { return 1 }
+
+    // the int instantiation was always correct — it is the one the checker happened to stamp,
+    // so it has to keep working after the fix
+    let iv: int[] = [2, 3, 4]
+    let iw: int[] = [1, 2, 3]
+    if weightedSum(iv, iw) != 20 { return 2 }
+
+    // 10.0 + -(2.0+2.0) = 6.0
+    if deep(10.0, 2.0) != 6.0 { return 3 }
+    if deep(10, 2) != 6 { return 4 }
+
+    // a single-element run never enters the loop, so it exercises only the seeding call
+    let one: f64[] = [4.0]
+    if weightedSum(one, one) != 16.0 { return 5 }
+
+    // the local hop: `s` is inferred from an overloaded call and then feeds another one
+    if viaLocal(fv, fw) != 7.0 { return 6 }
+    if viaLocal(iv, iw) != 20 { return 7 }
+
+    return 42
+}

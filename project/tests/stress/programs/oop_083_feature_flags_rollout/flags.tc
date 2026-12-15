@@ -1,0 +1,177 @@
+// flags.tc — feature-flag rollout primitives for oop_083_feature_flags_rollout.
+//
+// Three independently-implemented flag kinds (an all-or-nothing kill switch,
+// a percentage-based rollout keyed by a deterministic hash bucket, and an
+// explicit allow-list) all implement the structural `Flag` interface and
+// share one impl bundle (`Audited`) for per-instance evaluation bookkeeping.
+// Each class also keeps its own independent tallies (created /
+// evaluated / enabled), giving two independent counting mechanisms
+// (per-instance via the bundle, per-class via stats objects) that main.tc
+// cross-checks against each other.
+
+type Flag = interface {
+    fn name() -> string
+    mut fn isEnabledFor(userId: uint) -> bool
+    mut fn evaluationRate() -> uint
+}
+
+// Deterministic rollout bucket. (userId * 37u) % 100u is a bijection over
+// 0..99 because gcd(37, 100) == 1 -- as userId ranges over 0..99, every
+// bucket 0..99 is hit exactly once. That gives an exact, checkable
+// invariant: among users 0..99, a flag rolled out at percent p enables
+// exactly p of them, no matter which p.
+fn rolloutBucket(userId: uint) -> uint = (userId * 37u) % 100u
+
+// Shared evaluation bookkeeping, mixed into every flag kind. Field names
+// match the host classes' own fields exactly.
+type Audited = impl (evalCount: uint, enabledCount: uint) {
+    mut fn recordEval(enabled: bool) -> void {
+        this.evalCount = this.evalCount + 1u
+        if enabled {
+            this.enabledCount = this.enabledCount + 1u
+        }
+    }
+    mut fn evaluationRate() -> uint {
+        if this.evalCount == 0u {
+            return 0u
+        }
+        return (this.enabledCount * 100u) / this.evalCount
+    }
+}
+
+// The running numbers kept for BooleanFlag as a whole: main creates one and hands it to every BooleanFlag.
+type BooleanFlagStats = class {
+    let createdCount: uint = 0u
+    let totalEvaluations: uint = 0u
+    let totalEnabled: uint = 0u
+}
+
+// -- BooleanFlag: an all-or-nothing switch, ignores the requesting user --
+type BooleanFlag = class Flag {
+    let id: string
+    let on: bool
+    let evalCount: uint
+    let enabledCount: uint
+    let booleanFlagStats: BooleanFlagStats
+    impl Audited(evalCount, enabledCount)
+
+    mut fn init(mut *booleanFlagStats: BooleanFlagStats, id: string, on: bool) {
+        this.booleanFlagStats = booleanFlagStats
+        this.id = id
+        this.on = on
+        this.evalCount = 0u
+        this.enabledCount = 0u
+        booleanFlagStats.createdCount = booleanFlagStats.createdCount + 1u
+    }
+
+    fn name() -> string = this.id
+
+    mut fn isEnabledFor(userId: uint) -> bool {
+        let result = this.on
+        this.recordEval(result)
+        this.booleanFlagStats.totalEvaluations = this.booleanFlagStats.totalEvaluations + 1u
+        if result {
+            this.booleanFlagStats.totalEnabled = this.booleanFlagStats.totalEnabled + 1u
+        }
+        return result
+    }
+}
+
+// The running numbers kept for PercentageFlag as a whole: main creates one and hands it to every PercentageFlag.
+type PercentageFlagStats = class {
+    let createdCount: uint = 0u
+    let totalEvaluations: uint = 0u
+    let totalEnabled: uint = 0u
+}
+
+// -- PercentageFlag: gradual rollout by deterministic hash bucket --
+type PercentageFlag = class Flag {
+    let id: string
+    let percent: uint
+    let evalCount: uint
+    let enabledCount: uint
+    let percentageFlagStats: PercentageFlagStats
+    impl Audited(evalCount, enabledCount)
+
+    mut fn init(mut *percentageFlagStats: PercentageFlagStats, id: string, percent: uint) {
+        this.percentageFlagStats = percentageFlagStats
+        this.id = id
+        this.percent = percent
+        this.evalCount = 0u
+        this.enabledCount = 0u
+        percentageFlagStats.createdCount = percentageFlagStats.createdCount + 1u
+    }
+
+    fn name() -> string = this.id
+
+    mut fn isEnabledFor(userId: uint) -> bool {
+        let result = rolloutBucket(userId) < this.percent
+        this.recordEval(result)
+        this.percentageFlagStats.totalEvaluations = this.percentageFlagStats.totalEvaluations + 1u
+        if result {
+            this.percentageFlagStats.totalEnabled = this.percentageFlagStats.totalEnabled + 1u
+        }
+        return result
+    }
+}
+
+// The running numbers kept for AllowListFlag as a whole: main creates one and hands it to every AllowListFlag.
+type AllowListFlagStats = class {
+    let createdCount: uint = 0u
+    let totalEvaluations: uint = 0u
+    let totalEnabled: uint = 0u
+}
+
+// -- AllowListFlag: enabled only for an explicit roster of user IDs --
+type AllowListFlag = class Flag {
+    let id: string
+    let allowed: uint[]
+    let evalCount: uint
+    let enabledCount: uint
+    let allowListFlagStats: AllowListFlagStats
+    impl Audited(evalCount, enabledCount)
+
+    mut fn init(mut *allowListFlagStats: AllowListFlagStats, id: string, *allowed: uint[]) {
+        this.allowListFlagStats = allowListFlagStats
+        this.id = id
+        this.allowed = allowed
+        this.evalCount = 0u
+        this.enabledCount = 0u
+        allowListFlagStats.createdCount = allowListFlagStats.createdCount + 1u
+    }
+
+    fn name() -> string = this.id
+
+    mut fn isEnabledFor(userId: uint) -> bool {
+        let result = this.allowed.contains(userId)
+        this.recordEval(result)
+        this.allowListFlagStats.totalEvaluations = this.allowListFlagStats.totalEvaluations + 1u
+        if result {
+            this.allowListFlagStats.totalEnabled = this.allowListFlagStats.totalEnabled + 1u
+        }
+        return result
+    }
+}
+
+// -- helpers operating purely through the Flag interface --
+
+// Number of flags enabled for a given user, across a mixed roster of
+// flag kinds. Dispatches through the interface, never the concrete class.
+fn countEnabledForUser(mut flags: Flag[], userId: uint) -> uint {
+    let n = 0u
+    foreach f in flags {
+        if f.isEnabledFor(userId) { n = n + 1u }
+    }
+    return n
+}
+
+// Sum of each flag's current evaluationRate() (a 0..100 percent), again
+// purely through the interface -- used by main.tc to cross-check the
+// per-instance bundle bookkeeping against expected values.
+fn totalEvaluationsAcross(mut flags: Flag[]) -> uint {
+    let total = 0u
+    foreach f in flags {
+        total = total + f.evaluationRate()
+    }
+    return total
+}

@@ -1,0 +1,85 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a Backend-typed array),
+// stats objects (per-class counters accumulated across many instances via
+// init()/handle()), impl bundles (LoadOps, a load/capacity overload
+// tracker shared by every Server). Drives a round-robin balancer across
+// four servers — one deliberately unhealthy — with a request count that is
+// an exact multiple of the healthy-backend count, so distribution fairness,
+// routing order, and counter totals are all checkable as algebraic
+// invariants derived from the input rather than hardcoded magic numbers.
+from balancer import Backend, Server, RoundRobinBalancer, ServerStats, RoundRobinBalancerStats
+
+fn main() -> int {
+    let serverStats = new ServerStats()
+    let roundRobinBalancerStats = new RoundRobinBalancerStats()
+    let s1 = new Server(serverStats, 1u, 2, true)      // tiny capacity -> will overload
+    let s2 = new Server(serverStats, 2u, 100, true)
+    let s3 = new Server(serverStats, 3u, 100, false)   // unhealthy: must never be routed to
+    let s4 = new Server(serverStats, 4u, 100, true)
+
+    let backends: Backend[] = [s1, s2, s3, s4]
+
+    // -- stats objects: totalCreated aggregates every Server ever init'd,
+    //    across four separately-constructed instances --
+    if serverStats.totalCreated != backends.length { return 1 }
+
+    let healthyIds: uint[] = []
+    foreach b in backends {
+        if b.isHealthy() {
+            healthyIds.push(b.getId())
+        }
+    }
+    if healthyIds.length != 3u { return 2 }
+
+    let lb = new RoundRobinBalancer(roundRobinBalancerStats, backends)
+    if roundRobinBalancerStats.totalBalancers != 1u { return 3 }
+
+    let const requestCount: uint = healthyIds.length * 3u   // exact multiple -> perfectly even spread
+    let responses: uint[] = []
+    foreach i: uint in 0u, requestCount {
+        let req: uint = i + 1u
+        let resp: uint = lb.dispatch(req)
+        responses.push(resp)
+    }
+    if responses.length != requestCount { return 4 }
+
+    // -- interface dispatch correctness: each response encodes
+    //    (routedServerId * 1000 + requestNumber); the routed id must match
+    //    the healthy-id list cycled in order, entirely independent of the
+    //    backends' array position --
+    foreach i, resp in responses {
+        let expectedId: uint = healthyIds[i % healthyIds.length]
+        let expectedReq: uint = i + 1u
+        if resp / 1000u != expectedId { return 5 }
+        if resp % 1000u != expectedReq { return 6 }
+    }
+
+    // -- fairness: requestCount is an exact multiple of the healthy count,
+    //    so round-robin must give each healthy backend precisely
+    //    requestCount / healthyIds.length dispatches, and the unhealthy one
+    //    exactly zero --
+    let const perBackend: uint = requestCount / healthyIds.length
+    foreach idx, b in backends {
+        let got: uint = lb.getDispatchCount(idx)
+        if b.isHealthy() {
+            if got != perBackend { return 7 }
+        } else {
+            if got != 0u { return 8 }
+        }
+    }
+
+    // -- stats objects: totalHandled aggregates handle() calls across every
+    //    Server instance and must equal every dispatched request --
+    if serverStats.totalHandled != requestCount { return 9 }
+
+    // -- impl bundle (LoadOps): isOverloaded() must equal the independently
+    //    recomputed (load >= capacity) even though load/capacity are only
+    //    ever mutated through the mixin's addLoad(), never directly by main --
+    if s1.getLoadValue() != (perBackend as int) { return 10 }
+    if !s1.isOverloaded() { return 11 }    // capacity=2, load=perBackend(3) -> overloaded
+    if s2.isOverloaded() { return 12 }     // capacity=100, load=perBackend(3) -> fine
+    if s4.isOverloaded() { return 13 }
+    if s3.getLoadValue() != 0 { return 14 }   // never routed to
+
+    return 42
+}

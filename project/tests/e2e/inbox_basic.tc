@@ -1,0 +1,62 @@
+// inbox<T>: one receiver that owns its loop. A logger drains every line that waits and writes
+// them as one batch, with a select on a flush channel; tryRecv sees a waiting message; the
+// receive end moves to the process that receives, and after the close it hears Closed.
+//@exit 42
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+fn logger(rx: inbox<string>, flush: receiver<int>) -> int {
+    let batches = 0
+    let lines = 0
+    while true {
+        let (line, st) = rx.recv()                  /* wait for one line */
+        if st != ChannelStatus.Ok { return batches * 1000 + lines }
+        let n = 1
+        let more = true
+        while more {                                /* then everything else already waiting */
+            let (next, st2) = rx.tryRecv()
+            if st2 == ChannelStatus.Ok { n = n + 1 } else { more = false }
+        }
+        lines = lines + n
+        batches = batches + 1                       /* one write() per batch */
+        select {
+            f << flush { batches = batches + 0 }
+            _ { batches = batches + 0 }
+        }
+    }
+    return 0
+}
+
+fn sum(rx: inbox<int>) -> int {
+    let total = 0
+    while true {
+        let done = false
+        select {
+            v << rx { total = total + v }
+            _ { done = true }
+        }
+        if done { return total }
+    }
+    return total
+}
+
+fn main() -> int {
+    let (tx, rx) = inbox<string>(64u)
+    let flush = channel<int>(1u)
+    let i = 0
+    while i < 50 { let s = tx.send("line")  i = i + 1 }    /* waiting before the logger starts */
+    let p = spawn logger(rx, flush.getReceiver())
+    i = 0
+    while i < 150 { let s = tx.send("line")  i = i + 1 }
+    tx.close()
+    let (r, st) = p.await()
+    if st != ProcessStatus.Ok || r % 1000 != 200 || r / 1000 < 1 || r / 1000 > 200 { return 1 }
+
+    let (ti, ri) = inbox<int>(8u)
+    let a = ti.send(20)
+    let b = ti.send(22)
+    let (v0, s0) = ri.tryRecv()
+    if s0 != ChannelStatus.Ok || v0 != 20 { return 2 }
+    let total = sum(ri)
+    if total != 22 { return 3 }
+    return 42
+}

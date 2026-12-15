@@ -1,0 +1,147 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Tiny TF-IDF: tokenizes a 4-document corpus, builds a term-frequency /
+// document-frequency / inverse-document-frequency pipeline, and checks
+// structural invariants of the scoring plus a search-style query ranking
+// (df values are chosen as powers of two dividing the corpus size, so the
+// log2 idf values are exact) and a snippet/profile round trip.
+from tfidflib import tokenize, uniqueTerms, termCount, vocabulary, documentFrequency, termFrequency, inverseDocFrequency, scoreDocument, bestMatchingDoc, capitalizeTerm, snippet, formatDocProfile, parseDocProfile, closeF, stringArraysEqual
+
+fn main() -> int {
+    let raw0 = "the cat sat on the mat"
+    let raw1 = "the dog sat on the log"
+    let raw2 = "the cat chased the dog"
+    let raw3 = "birds fly over the mat"
+
+    let doc0 = tokenize(raw0)
+    let doc1 = tokenize(raw1)
+    let doc2 = tokenize(raw2)
+    let doc3 = tokenize(raw3)
+    let docs: string[][] = [doc0, doc1, doc2, doc3]
+
+    // check 1: tokenize hand-traced, and drops empty pieces from runs of
+    // extra spaces.
+    if !stringArraysEqual(doc0, ["the", "cat", "sat", "on", "the", "mat"]) { return 1 }
+    if !stringArraysEqual(tokenize("  the   cat  "), ["the", "cat"]) { return 1 }
+    if tokenize("").length != 0u { return 1 }
+
+    // check 2: uniqueTerms hand-traced on doc0 -- the repeated "the"
+    // collapses to a single entry.
+    if !stringArraysEqual(uniqueTerms(doc0), ["the", "cat", "sat", "on", "mat"]) { return 2 }
+
+    // check 3: termCount partition invariant -- summing every unique
+    // term's count in a doc must reproduce the doc's total token count.
+    let ci: uint = 0u
+    while ci < docs.length {
+        let d = docs[ci]
+        let uniques = uniqueTerms(d)
+        let sum: uint = 0u
+        let ui: uint = 0u
+        while ui < uniques.length {
+            sum = sum + termCount(d, uniques[ui])
+            ui = ui + 1u
+        }
+        if sum != d.length { return 3 }
+        ci = ci + 1u
+    }
+
+    // check 4: vocabulary hand-traced across the corpus, first-occurrence
+    // order (document order, then within-document order).
+    let vocab = vocabulary(docs)
+    let expectedVocab: string[] = ["the", "cat", "sat", "on", "mat", "dog", "log", "chased", "birds", "fly", "over"]
+    if !stringArraysEqual(vocab, expectedVocab) { return 4 }
+
+    // check 5: documentFrequency hand-traced -- "the" is in all 4 docs,
+    // "cat"/"dog" in 2 each, "log"/"chased" in exactly 1.
+    if documentFrequency(docs, "the") != 4u { return 5 }
+    if documentFrequency(docs, "cat") != 2u { return 5 }
+    if documentFrequency(docs, "dog") != 2u { return 5 }
+    if documentFrequency(docs, "log") != 1u { return 5 }
+    if documentFrequency(docs, "chased") != 1u { return 5 }
+    if documentFrequency(docs, "nonexistent") != 0u { return 5 }
+
+    // check 6: idf hand-traced -- every df here divides the 4-document
+    // corpus exactly, so log2(4/df) lands on an exact value.
+    if !closeF(inverseDocFrequency(4u, 4u), 0.0) { return 6 }
+    if !closeF(inverseDocFrequency(4u, 2u), 1.0) { return 6 }
+    if !closeF(inverseDocFrequency(4u, 1u), 2.0) { return 6 }
+    if !closeF(inverseDocFrequency(4u, 0u), 0.0) { return 6 }
+
+    // check 7: idf is non-increasing in df across the whole vocabulary --
+    // a term appearing in more documents never scores a higher idf than
+    // one appearing in fewer.
+    let vi: uint = 0u
+    while vi < vocab.length {
+        let vj: uint = 0u
+        while vj < vocab.length {
+            let dfi = documentFrequency(docs, vocab[vi])
+            let dfj = documentFrequency(docs, vocab[vj])
+            if dfi > dfj {
+                if inverseDocFrequency(4u, dfi) > inverseDocFrequency(4u, dfj) { return 7 }
+            }
+            vj = vj + 1u
+        }
+        vi = vi + 1u
+    }
+
+    // check 8: term frequency hand-traced -- "the" is 2 of doc0's 6
+    // tokens, "cat" is 1 of doc2's 5, and an absent term scores 0.
+    if !closeF(termFrequency(doc0, "the"), 2.0 / 6.0) { return 8 }
+    if !closeF(termFrequency(doc2, "cat"), 1.0 / 5.0) { return 8 }
+    if !closeF(termFrequency(doc3, "cat"), 0.0) { return 8 }
+
+    // check 9: scoreDocument hand-traced against the query ["cat", "dog"]
+    // -- doc0/doc1 each contain exactly one query term at weight 1/6 (idf
+    // 1.0), doc2 contains both at weight 1/5, doc3 contains neither.
+    let query: string[] = ["cat", "dog"]
+    let s0 = scoreDocument(doc0, query, docs)
+    let s1 = scoreDocument(doc1, query, docs)
+    let s2 = scoreDocument(doc2, query, docs)
+    let s3 = scoreDocument(doc3, query, docs)
+    if !closeF(s0, 1.0 / 6.0) { return 9 }
+    if !closeF(s1, 1.0 / 6.0) { return 9 }
+    if !closeF(s2, 2.0 / 5.0) { return 9 }
+    if !closeF(s3, 0.0) { return 9 }
+    if !closeF(s0, s1) { return 9 }
+    if s2 <= s0 || s2 <= s1 { return 9 }
+    if s3 >= s0 { return 9 }
+
+    // check 10: bestMatchingDoc picks the clear winner -- doc index 2.
+    if bestMatchingDoc(docs, query) != 2u { return 10 }
+
+    // check 11: a query naming only the corpus-wide term "the" (idf 0.0)
+    // scores every document at exactly 0.0, and the earliest document
+    // wins the resulting tie.
+    let stopQuery: string[] = ["the"]
+    if !closeF(scoreDocument(doc0, stopQuery, docs), 0.0) { return 11 }
+    if !closeF(scoreDocument(doc3, stopQuery, docs), 0.0) { return 11 }
+    if bestMatchingDoc(docs, stopQuery) != 0u { return 11 }
+
+    // check 12: capitalizeTerm hand-traced, including the empty edge case.
+    if capitalizeTerm("cat") != "Cat" { return 12 }
+    if capitalizeTerm("dog") != "Dog" { return 12 }
+    if capitalizeTerm("") != "" { return 12 }
+
+    // check 13: snippet hand-traced against raw0 -- an interior match with
+    // a symmetric radius, a match near the end clipped by text length, and
+    // a miss returning "".
+    if snippet(raw0, "cat", 3u) != "he cat sa" { return 13 }
+    if snippet(raw0, "mat", 5u) != " the mat" { return 13 }
+    if snippet(raw0, "xyz", 3u) != "" { return 13 }
+
+    // check 14: formatDocProfile / parseDocProfile round trip on doc0's
+    // profile -- exact serialized form plus a total-count round trip that
+    // must reproduce the doc's token count.
+    let profile0 = formatDocProfile(doc0)
+    if profile0 != "the:2,cat:1,sat:1,on:1,mat:1" { return 14 }
+    let (entries0, total0) = parseDocProfile(profile0)
+    if entries0 != 5u { return 14 }
+    if total0 != doc0.length { return 14 }
+
+    // check 15: empty-document edge case for the profile round trip.
+    if formatDocProfile([]) != "" { return 15 }
+    let (emptyEntries, emptyTotal) = parseDocProfile("")
+    if emptyEntries != 0u || emptyTotal != 0u { return 15 }
+
+    return 42
+}

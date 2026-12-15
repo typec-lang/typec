@@ -1,0 +1,129 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Builds a two-level (sparse/dense) index over 60 bulk-loaded odd keys, then
+// self-checks point lookups (present, absent, out-of-range), coarse-index
+// range sums that must genuinely SKIP non-overlapping blocks, in-place
+// update, and structural KeyValueIndex dispatch — all verified against
+// independently loop-computed expectations, never the library's own math.
+from twolevel import TwoLevelIndex, KeyValueIndex
+
+let const N = 60u
+let const CAP = 8u
+
+// key(i) = 2i+1: strictly increasing odd keys, 1..119.
+fn keyFor(i: uint) -> int = (i * 2u + 1u) as int
+// value(i) = i*i: independent of the index's own arithmetic.
+fn valFor(i: uint) -> int = (i * i) as int
+
+// Sum of valFor(i) for i in [loI, hiI) — a plain loop that deliberately
+// shares no code with TwoLevelIndex/Block, so it is an independent oracle.
+fn expectedRangeSum(loI: uint, hiI: uint) -> int {
+    let total = 0
+    let i = loI
+    while i < hiI {
+        total = total + valFor(i)
+        i = i + 1u
+    }
+    return total
+}
+
+// Round-trips a lookup through the structural KeyValueIndex interface
+// (not the concrete TwoLevelIndex type).
+fn checkViaInterface(mut store: KeyValueIndex, key: int, expected: int) -> int {
+    let v = store.get(key)
+    if v == null { return 1 }
+    if v! != expected { return 2 }
+    if store.size() == 0u { return 3 }
+    return 0
+}
+
+fn main() -> int {
+    let keys: int[] = new int[](N, 0)
+    let vals: int[] = new int[](N, 0)
+    foreach i: uint in 0u, N {
+        keys[i] = keyFor(i)
+        vals[i] = valFor(i)
+    }
+
+    let idx = new TwoLevelIndex(keys, vals, CAP)
+
+    // 1: total element count survives the bulk build.
+    if idx.size() != N { return 1 }
+
+    // 2: block count must be the ceiling of N/CAP — checked via the
+    // DEFINING property of ceiling division, not by re-deriving the same
+    // formula the library uses internally.
+    let bc = idx.blockCount()
+    if bc * CAP < N { return 2 }
+    if (bc - 1u) * CAP >= N { return 2 }
+
+    // 3: every inserted key resolves to its exact value.
+    foreach i: uint in 0u, N {
+        let got = idx.get(keyFor(i))
+        if got == null { return 3 }
+        if got! != valFor(i) { return 3 }
+    }
+
+    // 4: even keys were never inserted — every one must miss.
+    foreach i: uint in 0u, N {
+        let evenKey = (i * 2u) as int
+        if idx.get(evenKey) != null { return 4 }
+    }
+
+    // 5: a key below the global minimum still lands in a real block (the
+    //    sparse level doesn't reject it early) but must still miss.
+    if idx.get(-5) != null { return 5 }
+
+    // 6: a key above the global maximum must miss WITHOUT ever descending
+    //    into a block (checked exactly via scannedCount() in step 7).
+    if idx.get(500) != null { return 6 }
+
+    // 7: scannedCount() must equal exactly the number of get() calls that
+    //    landed in a real block: N (step 3) + N (step 4) + 1 (step 5) + 0
+    //    (step 6, out-of-range short-circuits before scanning a block).
+    if idx.scannedCount() != N + N + 1u { return 7 }
+
+    // 8: a full-range sum must touch every block and match an
+    //    independently-computed total.
+    let (fullSum, fullTouched) = idx.sumRange(keyFor(0u), keyFor(N - 1u))
+    if fullTouched != bc { return 8 }
+    if fullSum != expectedRangeSum(0u, N) { return 8 }
+
+    // 9: a range confined to exactly one block's key span must touch
+    //    exactly one block — proving the sparse level actually SKIPS the
+    //    rest, rather than degenerating into a full scan — and its sum
+    //    must match the independent partial total.
+    let blockLo = 3u * CAP
+    let blockHi = blockLo + CAP - 1u
+    let (partSum, partTouched) = idx.sumRange(keyFor(blockLo), keyFor(blockHi))
+    if partTouched != 1u { return 9 }
+    if partSum != expectedRangeSum(blockLo, blockHi + 1u) { return 9 }
+
+    // 10: in-place update of a present key.
+    let updIdx = 30u
+    let oldVal = valFor(updIdx)
+    let newVal = -999
+    if !idx.update(keyFor(updIdx), newVal) { return 10 }
+    let after = idx.get(keyFor(updIdx))
+    if after == null { return 10 }
+    if after! != newVal { return 10 }
+
+    // 11: the full-range sum must shift by exactly the update's delta.
+    let (sumAfterUpdate, _) = idx.sumRange(keyFor(0u), keyFor(N - 1u))
+    let delta = newVal - oldVal
+    if sumAfterUpdate != fullSum + delta { return 11 }
+
+    // 12: updating a key that was never inserted fails cleanly, with no
+    //     side effect on size or the full-range sum.
+    if idx.update(-2, 777) { return 12 }
+    if idx.size() != N { return 12 }
+    let (sumAfterNoop, _) = idx.sumRange(keyFor(0u), keyFor(N - 1u))
+    if sumAfterNoop != sumAfterUpdate { return 12 }
+
+    // 13: structural dispatch through the KeyValueIndex interface sees
+    //     the same, already-updated state as the concrete class.
+    let rc = checkViaInterface(idx, keyFor(updIdx), newVal)
+    if rc != 0 { return 13 }
+
+    return 42
+}

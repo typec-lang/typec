@@ -1,0 +1,59 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A coroutine acts as the pipeline source, yielding successive squares. The main
+// process drives the coroutine, pushing each produced item onto a channel feeding
+// a single worker process that accumulates a running sum. When the source is
+// exhausted main closes the channel; the worker replies with the total on a reply
+// channel. Single producer => the sum is deterministic. Mix: coroutines (source)
+// + processes/channels (worker) + recursion (none) + closures (none).
+
+cfn squares() -> uint {
+    let i = 1u
+    while true {
+        yield i * i
+        i = i + 1u
+    }
+}
+
+fn summer(inp: channel<uint>, reply: channel<uint>) -> void {
+    let total: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + v
+        }
+    }
+    reply.send(total)
+}
+
+fn t_pipeline_with_coroutine_source(mut rn: TestUnit) {
+    let pipe = channel<uint>(8)
+    let reply = channel<uint>(1)
+    spawn summer(pipe, reply)
+
+    let src = coro squares
+    let n: uint = 0u
+    while n < 6u {
+        let v = src() as uint   // 1,4,9,16,25,36
+        pipe.send(v)
+        n = n + 1u
+    }
+    pipe.close()
+
+    let (total, st) = reply.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    // 1+4+9+16+25+36 = 91
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 91u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-with-coroutine-source", "coroutine source feeds a worker, sum", t_pipeline_with_coroutine_source)
+    let set = new UnitSet("layer2/pipe_pipeline_with_coroutine_source", "pipe pipeline with coroutine source", [t1])
+    return set.run()
+}

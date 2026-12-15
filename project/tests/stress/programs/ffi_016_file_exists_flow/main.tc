@@ -1,0 +1,153 @@
+//@exit 42
+// ffi_016_file_exists_flow — deterministic job-routing pipeline driven by
+// std.fs.exists() state transitions: stage jobs into pending/, read each
+// back, route to done/ or failed/ by on-disk checksum parity, and assert
+// the existence flip at every step (pending -> gone, exactly one of
+// done/failed -> appears). Cross-checks disk tallies against a pure
+// expectation, brackets the run with std.time.monotonic, sanity-checks
+// std.os.cwd(), and cleans up unconditionally.
+//
+// Features: std.fs (exists/isDir/mkdirAll/rename/remove/listDir,
+// readText/writeText), std.os (os.cwd), std.time (time.monotonic),
+// Result/Status pattern matching, sibling library import.
+
+from std.common import Result, Status
+from std.fs.fs import fs, readText, writeText
+from std.os import os
+from std.time import time
+from flowlib import buildJobs, expectedEvenCount, routeJob
+
+local fn mkdirsOk(dirs: string[]) -> bool {
+    foreach d in dirs {
+        match fs.mkdirAll(d) {
+            Status.Done() { }
+            Status.Failed(_) { return false }
+        }
+        if !fs.isDir(d) {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() -> int {
+    let const base = "./ffi016_scratch"
+    let pending = base + "/pending"
+    let done = base + "/done"
+    let failed = base + "/failed"
+    let const n: uint = 8u
+    let failCode = 0
+
+    if fs.exists(base) {
+        failCode = 1
+    }
+    let dirs: string[] = [pending, done, failed]
+    if failCode == 0 && !mkdirsOk(dirs) {
+        failCode = 2
+    }
+
+    let jobs = buildJobs(n)
+    let tBefore = time.monotonic()
+
+    // Stage: nothing exists anywhere before the write, only pending/ after.
+    if failCode == 0 {
+        foreach j in jobs {
+            let p = pending + "/" + j.name
+            if fs.exists(p) || fs.exists(done + "/" + j.name) || fs.exists(failed + "/" + j.name) {
+                failCode = 3
+            }
+            if failCode == 0 {
+                match writeText(p, j.content) {
+                    Status.Done() { }
+                    Status.Failed(_) { failCode = 4 }
+                }
+            }
+            if failCode == 0 && !fs.exists(p) {
+                failCode = 5
+            }
+        }
+    }
+
+    // Route: read back, move by checksum parity, verify the existence flip.
+    let doneSeen: uint = 0u
+    let failedSeen: uint = 0u
+    if failCode == 0 {
+        foreach j in jobs {
+            let p = pending + "/" + j.name
+            let onDisk = match readText(p) {
+                Result.Ok(text) => text,
+                Result.Err(_) => ""
+            }
+            if onDisk != j.content {
+                failCode = 6
+            }
+            if failCode == 0 {
+                let (even, moved) = routeJob(p, done, failed, j.name, onDisk)
+                let target = if even => done + "/" + j.name else failed + "/" + j.name
+                let other = if even => failed + "/" + j.name else done + "/" + j.name
+                if !moved || fs.exists(p) || !fs.exists(target) || fs.exists(other) {
+                    failCode = 7
+                }
+                else if even {
+                    doneSeen = doneSeen + 1u
+                }
+                else {
+                    failedSeen = failedSeen + 1u
+                }
+            }
+        }
+    }
+
+    let tAfter = time.monotonic()
+    if failCode == 0 && tAfter.nanos < tBefore.nanos {
+        failCode = 8
+    }
+
+    if failCode == 0 {
+        let expectedDone = expectedEvenCount(jobs)
+        if doneSeen != expectedDone || failedSeen != n - expectedDone {
+            failCode = 9
+        }
+    }
+
+    if failCode == 0 {
+        let doneOk = match fs.listDir(done) { Result.Ok(e) => e.length == doneSeen, Result.Err(_) => false }
+        let failedOk = match fs.listDir(failed) { Result.Ok(e) => e.length == failedSeen, Result.Err(_) => false }
+        let pendingOk = match fs.listDir(pending) { Result.Ok(e) => e.length == 0u, Result.Err(_) => false }
+        if !doneOk || !failedOk || !pendingOk {
+            failCode = 10
+        }
+    }
+
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != os.cwd() {
+            failCode = 11
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    foreach j in jobs {
+        let leftovers: string[] = [done + "/" + j.name, failed + "/" + j.name]
+        foreach lp in leftovers {
+            if fs.exists(lp) {
+                match fs.remove(lp) { Status.Done() { } Status.Failed(_) { cleanupOk = false } }
+            }
+        }
+    }
+    let cleanupDirs: string[] = [pending, done, failed, base]
+    foreach d in cleanupDirs {
+        if fs.exists(d) {
+            match fs.remove(d) { Status.Done() { } Status.Failed(_) { cleanupOk = false } }
+        }
+    }
+    if failCode == 0 && (!cleanupOk || fs.exists(base)) {
+        failCode = 12
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

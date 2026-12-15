@@ -1,0 +1,139 @@
+// clamplib.tc -- a union-constrained clamp/bounce toolkit shared by three
+// numeric domains (int score deltas, uint inventory counts, f64 sensor
+// readings). Every generic here is constrained with `T: int | uint | f64`,
+// so a raw operator on T is illegal -- every comparison and every add/sub
+// is routed through a per-type overloaded helper below (dispatch picked
+// per monomorphization, the documented union-constraint pattern).
+
+// ---- per-type overloaded scalar helpers (union-constraint dispatch) ----
+
+fn ltVal(a: int, b: int) -> bool = a < b
+fn ltVal(a: uint, b: uint) -> bool = a < b
+fn ltVal(a: f64, b: f64) -> bool = a < b
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: uint, b: uint) -> uint = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+fn subVal(a: int, b: int) -> int = a - b
+fn subVal(a: uint, b: uint) -> uint = a - b
+fn subVal(a: f64, b: f64) -> f64 = a - b
+
+fn toF64Val(a: int) -> f64 = a as f64
+fn toF64Val(a: uint) -> f64 = a as f64
+fn toF64Val(a: f64) -> f64 = a
+
+// ---- generic functions over T: int | uint | f64 ----
+
+// Clamp a single value into [lo, hi]. The safety net every other
+// function in this file eventually routes through.
+fn clamp<T: int | uint | f64>(*x: T, *lo: T, *hi: T) -> T {
+    if ltVal(x, lo) {
+        return lo
+    }
+    if ltVal(hi, x) {
+        return hi
+    }
+    return x
+}
+
+// Clamp every element of an array, returning a new array of the same
+// length (never mutates the input).
+fn clampArray<T: int | uint | f64>(*arr: T[], *lo: T, *hi: T) -> T[] {
+    let out: T[] = []
+    foreach v in arr {
+        out.push(clamp(v, lo, hi))
+    }
+    return out
+}
+
+// How many elements fell outside [lo, hi] before clamping.
+fn countOutOfRange<T: int | uint | f64>(arr: T[], lo: T, hi: T) -> uint {
+    let n: uint = 0u
+    foreach v in arr {
+        if ltVal(v, lo) || ltVal(hi, v) {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Bounce a value off whichever wall it overshot: reflected = lo + (lo - x)
+// on the low side, hi - (x - hi) on the high side. Always finished off
+// with clamp() as a defensive safety net (a value that overshoots by more
+// than the range width would otherwise land outside [lo, hi] again).
+// The intermediate results are deliberately NOT bound through an annotated
+// `let`: an un-annotated overloaded result is fed straight into the nested
+// generic call clamp<T>(...). That is the harder shape — the overload has to
+// stay undecided until monomorphization AND its type has to survive into the
+// enclosing generic call.
+fn reflect<T: int | uint | f64>(*x: T, *lo: T, *hi: T) -> T {
+    if ltVal(x, lo) {
+        return clamp(addVal(lo, subVal(lo, x)), lo, hi)
+    }
+    if ltVal(hi, x) {
+        return clamp(subVal(hi, subVal(x, hi)), lo, hi)
+    }
+    return x
+}
+
+// Arithmetic mean of an array, expressed as f64 regardless of T.
+fn meanAsF64<T: int | uint | f64>(arr: T[]) -> f64 {
+    let total: f64 = 0.0
+    foreach v in arr {
+        total = total + toF64Val(v)
+    }
+    return total / (arr.length as f64)
+}
+
+// ---- union-constrained generic class ----
+
+// Bounded<T> accumulates values pushed through its own [lo, hi] window,
+// remembering the clamped history and how many pushes actually needed
+// clamping. Every intra-class helper call below goes to a MODULE-LEVEL
+// generic function (clamp / meanAsF64), never `this.otherMethod()` --
+// same-class self-calls on a generic class are a known typec codegen gap.
+type Bounded<T: int | uint | f64> = class {
+    let lo: T
+    let hi: T
+    let history: T[]
+    let clampedCount: uint
+
+    mut fn init(*lo: T, *hi: T) {
+        this.lo = lo
+        this.hi = hi
+        this.history = []
+        this.clampedCount = 0u
+    }
+
+    mut fn *push(*x: T) -> T {
+        let wasOut = ltVal(x, this.lo) || ltVal(this.hi, x)
+        let result = clamp(x, this.lo, this.hi)
+        this.history.push(result)
+        if wasOut {
+            this.clampedCount = this.clampedCount + 1u
+        }
+        return result
+    }
+
+    fn count() -> uint = this.history.length
+
+    fn clampedTotal() -> uint = this.clampedCount
+
+    fn *low() -> T = this.lo
+
+    fn *high() -> T = this.hi
+
+    fn *values() -> T[] = this.history
+
+    mut fn meanValue() -> f64 = meanAsF64(this.history)
+}
+
+// Builds a Bounded<T>, pushing every element of `arr` through it in order.
+fn boundedFromArray<T: int | uint | f64>(*lo: T, *hi: T, *arr: T[]) -> Bounded<T> {
+    let b = new Bounded<T>(lo, hi)
+    foreach v in arr {
+        b.push(v)
+    }
+    return b
+}

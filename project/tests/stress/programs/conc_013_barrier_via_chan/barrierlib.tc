@@ -1,0 +1,113 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic per-id seed; kept small (1..20) so round sums stay modest
+// across a handful of rounds.
+fn genValue(id: uint) -> uint {
+    let h: uint = (id * 2654435761u + 999331u) % 1000000007u
+    return (h % 20u) + 1u
+}
+
+type Arrival = struct {
+    id: uint,
+    round: uint,
+    val: uint
+}
+
+type Trace = struct {
+    id: uint,
+    round: uint,
+    val: uint
+}
+
+// Barrier coordinator side of one round: blocks until all `n` workers have
+// arrived, cross-checks each contributed value against `oracle` (every id
+// must appear exactly once, tagged with the current round, carrying the
+// value the sequential model predicts), then releases every worker at once
+// by broadcasting the combined sum -- no worker can observe the sum before
+// every worker has arrived.
+fn barrierRound(n: uint, round: uint, arrive: receiver<Arrival>, release: sender<uint>, oracle: uint[]) -> (uint, bool) {
+    let seen: bool[] = []
+    foreach k: uint in 0u, n { seen.push(false) }
+    let sum: uint = 0u
+    let ok: bool = true
+    foreach k: uint in 0u, n {
+        let (a, status) = arrive.recv()
+        if status != ChannelStatus.Ok { ok = false }
+        if status != ChannelStatus.Ok { throw "status not Ok" }
+        if a.round != round { ok = false }
+        if a.id >= n {
+            ok = false
+        } else {
+            if seen[a.id] { ok = false }
+            seen[a.id] = true
+            if a.val != oracle[a.id] { ok = false }
+        }
+        sum = sum + a.val
+    }
+    foreach k: uint in 0u, n {
+        if release.send(sum) != ChannelStatus.Ok { ok = false }
+    }
+    return (sum, ok)
+}
+
+// Fan-in monitor for the post-release trace: each worker publishes its
+// post-round value on one of two channels (split by id parity), merged
+// here via select. Verifies every id reports exactly once, tagged with the
+// current round, and that the value matches the (now-advanced) oracle --
+// i.e. every worker really did fold in the SAME broadcast sum, proving the
+// barrier released everyone together rather than piecemeal.
+fn traceRound(n: uint, round: uint, traceA: receiver<Trace>, traceB: receiver<Trace>, oracle: uint[]) -> bool {
+    let seen: bool[] = []
+    foreach k: uint in 0u, n { seen.push(false) }
+    let ok: bool = true
+    let count: uint = 0u
+    while count < n {
+        select {
+            t << traceA {
+                count = count + 1u
+                if t.round != round { ok = false }
+                if t.id >= n {
+                    ok = false
+                } else {
+                    if seen[t.id] { ok = false }
+                    seen[t.id] = true
+                    if t.val != oracle[t.id] { ok = false }
+                }
+            }
+            t << traceB {
+                count = count + 1u
+                if t.round != round { ok = false }
+                if t.id >= n {
+                    ok = false
+                } else {
+                    if seen[t.id] { ok = false }
+                    seen[t.id] = true
+                    if t.val != oracle[t.id] { ok = false }
+                }
+            }
+        }
+    }
+    foreach k: uint in 0u, n {
+        if !seen[k] { ok = false }
+    }
+    return ok
+}
+
+// One worker's lifecycle across `rounds` barrier synchronizations: arrive,
+// block on release, fold in the broadcast sum, publish a trace event,
+// repeat. Returns the value after the final round. Channel failures are
+// folded into a large offset so they surface as a value mismatch at the
+// await call site instead of silently vanishing.
+fn worker(id: uint, rounds: uint, arrive: sender<Arrival>, release: receiver<uint>, trace: sender<Trace>) -> uint {
+    let val: uint = genValue(id)
+    let bad: uint = 0u
+    foreach r: uint in 0u, rounds {
+        if arrive.send({id: id, round: r, val: val}) != ChannelStatus.Ok { bad = bad + 1u }
+        let (roundSum, status) = release.recv()
+        if status != ChannelStatus.Ok { bad = bad + 1u }
+        if status != ChannelStatus.Ok { throw "status not Ok" }
+        val = val + roundSum
+        if trace.send({id: id, round: r, val: val}) != ChannelStatus.Ok { bad = bad + 1u }
+    }
+    return val + bad * 1000000000u
+}

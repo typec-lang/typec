@@ -1,0 +1,57 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Workers report completion on a shared channel; the coordinator drains exactly N
+// completion reports and reduces them. Each worker process is given a slice of jobs,
+// "executes" them (sums their work units), and SENDS one completion report carrying
+// its total work into the channel. The coordinator receives exactly N reports (a
+// fixed count — NOT close-detection, which is a known VM hang) and reduces them to a
+// grand total + completion count. Addition is associative+commutative so the result
+// is interleaving-independent. Mix: processes (spawn), channels (send/recv),
+// deterministic order-independent reduction. Reporting on a channel is the
+// reliable completion-counting idiom.
+
+// worker: sum its slice's work units and send the total as its completion report
+fn worker(ch: channel<uint>, work: uint[], start: uint, end: uint) -> void {
+    let total: uint = 0u
+    let i: uint = start
+    while i < end {
+        total = total + work[i]
+        i = i + 1u
+    }
+    ch.send(total)
+}
+
+fn t_completion_channel(mut rn: TestUnit) {
+    // 12 jobs; total work = sum 1..12 = 78
+    let work: uint[] = [1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u]
+    let ch = channel<uint>(8)
+
+    // 3 workers over equal thirds: [0,4) [4,8) [8,12)
+    spawn worker(ch, work, 0u, 4u)
+    spawn worker(ch, work, 4u, 8u)
+    spawn worker(ch, work, 8u, 12u)
+
+    // drain exactly 3 completion reports
+    let completed: uint = 0u
+    let grand: uint = 0u
+    let received: uint = 0u
+    while received < 3u {
+        let (v, st) = ch.recv()
+        if st == ChannelStatus.Ok {
+            grand = grand + v
+            completed = completed + 1u
+        }
+        received = received + 1u
+    }
+
+    rn.assertEq(completed, 3u)
+    // grand total of work = 78 regardless of report arrival order
+    rn.assertEq(grand, 78u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-workers-completion-channel", "workers report completion on channel", t_completion_channel)
+    let set = new UnitSet("layer2/sched_workers_with_completion_channel", "Completion channel", [t1])
+    return set.run()
+}

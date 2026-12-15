@@ -1,0 +1,249 @@
+// shieldlib.tc — a layered defense system for oop_048_health_shield_armor.
+//
+// Three impl bundles model the three defense layers a unit can stack:
+//   HealthPool   — the underlying hp/maxHp pool (heal/applyDamage/isAlive)
+//   ShieldPool   — a regenerating energy shield that absorbs damage 1:1
+//                  until depleted, then lets the remainder through
+//   ArmorPlate   — a flat PERCENTAGE damage reduction (armorPct out of 100)
+//
+// Three nominally distinct classes compose different subsets, and each
+// class's own `takeDamage` authors the pipeline order by chaining mixin
+// calls itself:
+//   Trooper = Armor -> Shield -> Health   (all three layers, in that order)
+//   Drone   =          Shield -> Health   (no armor plating at all)
+//   Bunker  = Armor ->           Health   (no shield generator at all)
+// Trooper's takeDamage is the deepest composition point: it calls into
+// THREE different impl bundles from one authored method body. All three
+// classes implement the same structural `Combatant` interface, whose
+// `pure fn isAlive()` is satisfied entirely by the HealthPool bundle (never
+// authored directly by the class), so purity has to see through the mixin.
+// Interface-typed variables/arrays exercise dispatch across the mix.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type Combatant = interface {
+    fn name() -> string
+    fn isAlive() -> bool
+    mut fn takeDamage(amount: int) -> int
+    mut fn describe() -> string
+}
+
+// Hit-point tracking, reused by every class below.
+type HealthPool = impl (hp: int, maxHp: int) {
+    mut fn heal(amount: int) -> void {
+        this.hp = this.hp + amount
+        if this.hp > this.maxHp {
+            this.hp = this.maxHp
+        }
+    }
+
+    mut fn applyDamage(amount: int) -> void {
+        this.hp = this.hp - amount
+        if this.hp < 0 {
+            this.hp = 0
+        }
+    }
+
+    fn isAlive() -> bool = this.hp > 0
+
+    mut fn healthPercent() -> f64 = (this.hp as f64) / (this.maxHp as f64) * 100.0
+}
+
+// A regenerating barrier: absorbs damage 1:1 up to its current charge,
+// then lets any excess through to whatever layer comes next.
+type ShieldPool = impl (shield: int, maxShield: int) {
+    // Returns the leftover damage that the shield could NOT absorb.
+    mut fn absorb(amount: int) -> int {
+        if amount <= 0 {
+            return 0
+        }
+        if this.shield >= amount {
+            this.shield = this.shield - amount
+            return 0
+        }
+        let leftover = amount - this.shield
+        this.shield = 0
+        return leftover
+    }
+
+    mut fn rechargeShield(amount: int) -> void {
+        this.shield = this.shield + amount
+        if this.shield > this.maxShield {
+            this.shield = this.maxShield
+        }
+    }
+}
+
+// Flat PERCENTAGE damage reduction, reused verbatim by Trooper and Bunker
+// (two unrelated nominal classes sharing the exact same formula).
+type ArmorPlate = impl (armorPct: int) {
+    mut fn mitigate(amount: int) -> int {
+        let reduction = (amount * this.armorPct) / 100
+        let dmg = amount - reduction
+        return if dmg > 0 => dmg else 0
+    }
+}
+
+// The running numbers kept for Trooper as a whole: main creates one and hands it to every Trooper.
+type TrooperStats = class {
+    let count: uint = 0u
+}
+
+// Armor + Shield + Health — the full three-layer stack.
+type Trooper = class Combatant {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let shield: int
+    let maxShield: int
+    let armorPct: int
+
+    impl HealthPool(hp, maxHp)
+    impl ShieldPool(shield, maxShield)
+    impl ArmorPlate(armorPct)
+
+    mut fn init(mut trooperStats: TrooperStats, entName: string, hp: int, shield: int, armorPct: int) {
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.shield = shield
+        this.maxShield = shield
+        this.armorPct = armorPct
+        trooperStats.count = trooperStats.count + 1u
+    }
+
+    fn name() -> string = this.entName
+
+    // Composes THREE different mixins in one authored method: mitigate()
+    // from ArmorPlate feeds absorb() from ShieldPool, whose leftover feeds
+    // applyDamage() from HealthPool.
+    mut fn takeDamage(amount: int) -> int {
+        let afterArmor = this.mitigate(amount)
+        let afterShield = this.absorb(afterArmor)
+        this.applyDamage(afterShield)
+        return afterShield
+    }
+
+    fn describe() -> string = this.entName + " [trooper] hp=" + this.hp + "/" + this.maxHp + " shield=" + this.shield + "/" + this.maxShield + " armor=" + this.armorPct + "%"
+
+    // Class-only accessors, outside the Combatant contract.
+    fn currentHp() -> int = this.hp
+    fn currentShield() -> int = this.shield
+}
+
+// The running numbers kept for Drone as a whole: main creates one and hands it to every Drone.
+type DroneStats = class {
+    let count: uint = 0u
+}
+
+// Shield + Health only — no armor plating.
+type Drone = class Combatant {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let shield: int
+    let maxShield: int
+
+    impl HealthPool(hp, maxHp)
+    impl ShieldPool(shield, maxShield)
+
+    mut fn init(mut droneStats: DroneStats, entName: string, hp: int, shield: int) {
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.shield = shield
+        this.maxShield = shield
+        droneStats.count = droneStats.count + 1u
+    }
+
+    fn name() -> string = this.entName
+
+    mut fn takeDamage(amount: int) -> int {
+        let afterShield = this.absorb(amount)
+        this.applyDamage(afterShield)
+        return afterShield
+    }
+
+    fn describe() -> string = this.entName + " [drone] hp=" + this.hp + "/" + this.maxHp + " shield=" + this.shield + "/" + this.maxShield
+
+    fn currentHp() -> int = this.hp
+    fn currentShield() -> int = this.shield
+}
+
+// The running numbers kept for Bunker as a whole: main creates one and hands it to every Bunker.
+type BunkerStats = class {
+    let count: uint = 0u
+}
+
+// Armor + Health only — no shield generator.
+type Bunker = class Combatant {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let armorPct: int
+
+    impl HealthPool(hp, maxHp)
+    impl ArmorPlate(armorPct)
+
+    mut fn init(mut bunkerStats: BunkerStats, entName: string, hp: int, armorPct: int) {
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.armorPct = armorPct
+        bunkerStats.count = bunkerStats.count + 1u
+    }
+
+    fn name() -> string = this.entName
+
+    mut fn takeDamage(amount: int) -> int {
+        let afterArmor = this.mitigate(amount)
+        this.applyDamage(afterArmor)
+        return afterArmor
+    }
+
+    fn describe() -> string = this.entName + " [bunker] hp=" + this.hp + "/" + this.maxHp + " armor=" + this.armorPct + "%"
+
+    fn currentHp() -> int = this.hp
+}
+
+// -- library helpers operating purely through the Combatant interface --
+
+fn aliveCount(units: Combatant[]) -> uint {
+    let n = 0u
+    foreach u in units {
+        if u.isAlive() {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn totalDamageAll(mut units: Combatant[], amount: int) -> int {
+    let total = 0
+    foreach u in units {
+        total = total + u.takeDamage(amount)
+    }
+    return total
+}
+
+fn describeAll(mut units: Combatant[]) -> string {
+    let s = ""
+    foreach idx, u in units {
+        if idx > 0u {
+            s = s + " | "
+        }
+        s = s + u.describe()
+    }
+    return s
+}
+
+fn findByName(*units: Combatant[], targetName: string) -> Combatant? {
+    foreach u in units {
+        if u.name() == targetName {
+            return u
+        }
+    }
+    return null
+}

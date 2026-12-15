@@ -1,0 +1,156 @@
+// binpack.tc — a small hand-rolled BINARY container format (not text/CSV):
+// a 4-byte magic + little-endian uint64 record count header, followed by
+// fixed-width 18-byte records (id: uint64 LE, sign byte, magnitude: uint64
+// LE, flag byte). Every multi-byte field is packed/unpacked with explicit
+// shifts and masks — the point of the theme is real byte-level encoding,
+// not delegating to a text format.
+//
+// Pure encode/decode/generator functions live here (no I/O); main.tc does
+// the actual file writing/reading and self-checks the roundtrip.
+
+let const MAGIC0: byte = 84 as byte   // 'T'
+let const MAGIC1: byte = 67 as byte   // 'C'
+let const MAGIC2: byte = 66 as byte   // 'B'
+let const MAGIC3: byte = 49 as byte   // '1'
+
+let const HEADER_SIZE: uint = 12u     // 4 magic bytes + 8-byte LE record count
+let const RECORD_SIZE: uint = 18u     // 8 (id) + 1 (sign) + 8 (magnitude) + 1 (flag)
+
+type Record = struct {
+    id: uint,
+    delta: int,
+    flag: byte
+}
+
+// --- Little-endian uint64 <-> byte[8] ---
+
+fn encodeU64LE(v: uint) -> byte[] {
+    let out: byte[] = new byte[](8u, 0)
+    let x = v
+    foreach i: uint in 0u, 8u {
+        out[i] = (x & 0xFFu) as byte
+        x = x >> 8u
+    }
+    return out
+}
+
+fn decodeU64LE(buf: byte[], offset: uint) -> uint {
+    let result: uint = 0u
+    foreach i: uint in 0u, 8u {
+        let b = buf[offset + i] as uint
+        result = result | (b << (i * 8u))
+    }
+    return result
+}
+
+// --- Record <-> 18-byte frame ---
+
+fn encodeRecord(r: Record) -> byte[] {
+    let out: byte[] = new byte[](RECORD_SIZE, 0)
+    let idBytes = encodeU64LE(r.id)
+    foreach i: uint in 0u, 8u {
+        out[i] = idBytes[i]
+    }
+    let neg = r.delta < 0
+    let magnitude: uint = if neg => (-r.delta) as uint else r.delta as uint
+    out[8u] = if neg => (1 as byte) else (0 as byte)
+    let magBytes = encodeU64LE(magnitude)
+    foreach i: uint in 0u, 8u {
+        out[9u + i] = magBytes[i]
+    }
+    out[17u] = r.flag
+    return out
+}
+
+fn decodeRecord(buf: byte[], offset: uint) -> Record {
+    let id = decodeU64LE(buf, offset)
+    let signByte = buf[offset + 8u]
+    let magnitude = decodeU64LE(buf, offset + 9u)
+    let delta: int = if signByte == (1 as byte) => -(magnitude as int) else magnitude as int
+    let flag = buf[offset + 17u]
+    return {id: id, delta: delta, flag: flag}
+}
+
+fn recordsEqual(a: Record, b: Record) -> bool = a.id == b.id && a.delta == b.delta && a.flag == b.flag
+
+// --- Whole-file container <-> Record[] ---
+
+fn buildFile(records: Record[]) -> byte[] {
+    let n = records.length
+    let total = HEADER_SIZE + n * RECORD_SIZE
+    let out: byte[] = new byte[](total, 0)
+    out[0u] = MAGIC0
+    out[1u] = MAGIC1
+    out[2u] = MAGIC2
+    out[3u] = MAGIC3
+    let countBytes = encodeU64LE(n)
+    foreach i: uint in 0u, 8u {
+        out[4u + i] = countBytes[i]
+    }
+    foreach idx, r in records {
+        let recBytes = encodeRecord(r)
+        let base = HEADER_SIZE + idx * RECORD_SIZE
+        foreach j: uint in 0u, RECORD_SIZE {
+            out[base + j] = recBytes[j]
+        }
+    }
+    return out
+}
+
+fn verifyMagic(buf: byte[]) -> bool {
+    return buf.length >= HEADER_SIZE
+        && buf[0u] == MAGIC0 && buf[1u] == MAGIC1
+        && buf[2u] == MAGIC2 && buf[3u] == MAGIC3
+}
+
+fn parseRecordCount(buf: byte[]) -> uint = decodeU64LE(buf, 4u)
+
+fn parseRecords(buf: byte[]) -> Record[] {
+    let n = parseRecordCount(buf)
+    let out: Record[] = []
+    foreach i: uint in 0u, n {
+        let base = HEADER_SIZE + i * RECORD_SIZE
+        out.push(decodeRecord(buf, base))
+    }
+    return out
+}
+
+// Byte offset where record index i starts inside the packed file.
+fn recordOffset(i: uint) -> uint = HEADER_SIZE + i * RECORD_SIZE
+
+// --- Deterministic generator (pure — no I/O, no clock, no randomness) ---
+
+fn genId(i: uint) -> uint = i * 7u + 3u
+
+// Mixes i into a signed range [-1000, 1000], deterministically alternating
+// sign so the roundtrip exercises both branches of the sign-magnitude codec.
+fn genDelta(i: uint) -> int {
+    let mag = ((i * 131u + 17u) % 1001u) as int
+    return if (i % 2u) == 0u => mag else -mag
+}
+
+fn genFlag(i: uint) -> byte = ((i * 3u + 1u) % 5u) as byte
+
+fn genRecord(i: uint) -> Record = {id: genId(i), delta: genDelta(i), flag: genFlag(i)}
+
+fn genRecords(n: uint) -> Record[] {
+    let out: Record[] = []
+    foreach i: uint in 0u, n {
+        out.push(genRecord(i))
+    }
+    return out
+}
+
+// Order-sensitive fold over a Record[]; used as a structural cross-check
+// that decode(encode(records)) == records without comparing byte buffers.
+fn checksum(records: Record[]) -> uint {
+    let h: uint = 5381u
+    foreach r in records {
+        h = h * 33u + r.id
+        let mag: uint = if r.delta < 0 => (-r.delta) as uint else r.delta as uint
+        h = h * 33u + mag
+        h = h ^ ((if r.delta < 0 => 1u else 0u) << 7u)
+        h = h * 33u + (r.flag as uint)
+    }
+    return h
+}

@@ -1,0 +1,234 @@
+// cardlib.tc — a small card-battle engine: a deterministic deck, a
+// variant of player actions (Draw/Play/Discard/Attack/Heal/EndTurn), and a
+// Battle class that applies an action log against a player + monster,
+// tracking hp and card-location invariants (every card is always in
+// exactly one of hand/deck/discardPile).
+
+type Suit = enum { Hearts, Diamonds, Clubs, Spades }
+
+type Card = struct {
+    suit: Suit,
+    rank: uint      // 1..13 (Ace..King)
+}
+
+fn sameCard(a: Card, b: Card) -> bool = a.suit == b.suit && a.rank == b.rank
+
+fn suitName(s: Suit) -> string {
+    return match s {
+        Suit.Hearts => "H",
+        Suit.Diamonds => "D",
+        Suit.Clubs => "C",
+        Suit.Spades => "S"
+    }
+}
+
+// A queued player action. Hearts-suited PlayCard heals; any other suit
+// deals direct damage equal to its rank. Attack/Heal are "item" effects
+// independent of the hand.
+type Action = variant {
+    Draw(count: uint),
+    PlayCard(card: Card),
+    DiscardCard(card: Card),
+    Attack(power: uint),
+    Heal(amount: uint),
+    EndTurn()
+}
+
+// match expression — renders one action as a short human label.
+fn describeAction(a: Action) -> string {
+    return match a {
+        Action.Draw(count) => "draw " + count,
+        Action.PlayCard(card) => "play " + suitName(card.suit) + card.rank,
+        Action.DiscardCard(card) => "discard " + suitName(card.suit) + card.rank,
+        Action.Attack(power) => "attack " + power,
+        Action.Heal(amount) => "heal " + amount,
+        Action.EndTurn() => "end turn"
+    }
+}
+
+// is-checks — coarse action categories (EndTurn belongs to neither).
+fn isEconomyAction(a: Action) -> bool = a is Action.Draw || a is Action.DiscardCard
+fn isCombatAction(a: Action) -> bool = a is Action.PlayCard || a is Action.Attack || a is Action.Heal
+
+// is-check + as! narrowing — sum of direct-item attack power in a log.
+fn totalAttackPower(actions: Action[]) -> uint {
+    let total: uint = 0u
+    foreach a in actions {
+        if a is Action.Attack {
+            let att = (a as? Action.Attack)!
+            total = total + att.power
+        }
+    }
+    return total
+}
+
+// is-check + as! narrowing — sum of direct-item heal amount in a log.
+fn totalHealAmount(actions: Action[]) -> uint {
+    let total: uint = 0u
+    foreach a in actions {
+        if a is Action.Heal {
+            let h = (a as? Action.Heal)!
+            total = total + h.amount
+        }
+    }
+    return total
+}
+
+// is-check + as! narrowing — sum of requested draw counts in a log.
+fn totalDrawRequested(actions: Action[]) -> uint {
+    let total: uint = 0u
+    foreach a in actions {
+        if a is Action.Draw {
+            let d = (a as? Action.Draw)!
+            total = total + d.count
+        }
+    }
+    return total
+}
+
+// is-check + as! narrowing — the cards actually played, in order.
+fn cardsPlayed(*actions: Action[]) -> Card[] {
+    let result: Card[] = []
+    foreach a in actions {
+        if a is Action.PlayCard {
+            let p = (a as? Action.PlayCard)!
+            result.push(p.card)
+        }
+    }
+    return result
+}
+
+fn sumHeartsRank(cards: Card[]) -> uint {
+    let total: uint = 0u
+    foreach c in cards {
+        if c.suit == Suit.Hearts { total = total + c.rank }
+    }
+    return total
+}
+
+fn sumNonHeartsRank(cards: Card[]) -> uint {
+    let total: uint = 0u
+    foreach c in cards {
+        if c.suit != Suit.Hearts { total = total + c.rank }
+    }
+    return total
+}
+
+// match statement — side-effecting tally of the whole log by kind.
+fn tally(actions: Action[]) -> (uint, uint, uint, uint, uint, uint) {
+    let drawN: uint = 0u
+    let playN: uint = 0u
+    let discardN: uint = 0u
+    let attackN: uint = 0u
+    let healN: uint = 0u
+    let endN: uint = 0u
+    foreach a in actions {
+        match a {
+            Action.Draw(count) { drawN = drawN + 1u }
+            Action.PlayCard(card) { playN = playN + 1u }
+            Action.DiscardCard(card) { discardN = discardN + 1u }
+            Action.Attack(power) { attackN = attackN + 1u }
+            Action.Heal(amount) { healN = healN + 1u }
+            Action.EndTurn() { endN = endN + 1u }
+        }
+    }
+    return (drawN, playN, discardN, attackN, healN, endN)
+}
+
+// The battle itself: one player (hp-capped) versus one monster (hp
+// floored at zero), driven turn-by-turn by an Action log.
+type Battle = class {
+    let playerHp: int
+    let playerMaxHp: int
+    let monsterHp: int
+    let hand: Card[]
+    let deck: Card[]
+    let discardPile: Card[]
+    let turnCount: uint
+
+    mut fn init(playerHp: int, playerMaxHp: int, monsterHp: int, *deck: Card[]) {
+        this.playerHp = playerHp
+        this.playerMaxHp = playerMaxHp
+        this.monsterHp = monsterHp
+        this.hand = []
+        this.deck = deck
+        this.discardPile = []
+        this.turnCount = 0u
+    }
+
+    fn totalCards() -> uint = this.hand.length + this.deck.length + this.discardPile.length
+
+    mut fn findInHand(card: Card) -> uint {
+        let i: uint = 0u
+        while i < this.hand.length {
+            if sameCard(this.hand[i], card) { return i }
+            i = i + 1u
+        }
+        return this.hand.length
+    }
+
+    // match expression — dispatches to the per-kind handler and returns
+    // its log label.
+    mut fn apply(action: Action) -> string {
+        return match action {
+            Action.Draw(count) => this.doDraw(count),
+            Action.PlayCard(card) => this.doPlay(card),
+            Action.DiscardCard(card) => this.doDiscard(card),
+            Action.Attack(power) => this.doAttack(power),
+            Action.Heal(amount) => this.doHeal(amount),
+            Action.EndTurn() => this.doEndTurn()
+        }
+    }
+
+    mut fn doDraw(count: uint) -> string {
+        let drawn: uint = 0u
+        while drawn < count && this.deck.length > 0u {
+            let c = this.deck.remove(0u)
+            this.hand.push(c)
+            drawn = drawn + 1u
+        }
+        return "draw:" + drawn
+    }
+
+    mut fn doPlay(card: Card) -> string {
+        let idx = this.findInHand(card)
+        if idx == this.hand.length { return "play:miss" }
+        let c = this.hand.remove(idx)
+        this.discardPile.push(c)
+        if c.suit == Suit.Hearts {
+            let healed = c.rank
+            this.playerHp = this.playerHp + (healed as int)
+            if this.playerHp > this.playerMaxHp { this.playerHp = this.playerMaxHp }
+            return "play:heal:" + healed
+        }
+        let dmg = c.rank
+        this.monsterHp = this.monsterHp - (dmg as int)
+        if this.monsterHp < 0 { this.monsterHp = 0 }
+        return "play:dmg:" + dmg
+    }
+
+    mut fn doDiscard(card: Card) -> string {
+        let idx = this.findInHand(card)
+        if idx == this.hand.length { return "discard:miss" }
+        let c = this.hand.remove(idx)
+        this.discardPile.push(c)
+        return "discard:ok"
+    }
+
+    mut fn doAttack(power: uint) -> string {
+        this.monsterHp = this.monsterHp - (power as int)
+        if this.monsterHp < 0 { this.monsterHp = 0 }
+        return "attack:" + power
+    }
+
+    mut fn doHeal(amount: uint) -> string {
+        this.playerHp = this.playerHp + (amount as int)
+        if this.playerHp > this.playerMaxHp { this.playerHp = this.playerMaxHp }
+        return "heal:" + amount
+    }
+
+    mut fn doEndTurn() -> string {
+        this.turnCount = this.turnCount + 1u
+        return "endturn:" + this.turnCount
+    }
+}

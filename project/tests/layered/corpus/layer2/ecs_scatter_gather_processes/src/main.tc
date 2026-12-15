@@ -1,0 +1,62 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Scatter entity "power" values to 3 worker processes (one slice each); each
+// worker gathers its slice's local max AND local sum, sending a tagged struct
+// back. The coordinator reduces to a GLOBAL max (commutative/associative) and a
+// global sum. Both aggregates are order-independent. Mix: processes/channels,
+// struct payload, scatter/gather, reduction.
+
+type Partial = struct {
+    worker: uint,
+    localMax: int,
+    localSum: int
+}
+
+// worker scans powers[from..to) (exclusive)
+fn workerScan(ch: channel<Partial>, worker: uint, powers: int[], from: uint, to: uint) -> void {
+    let mx = powers[from]
+    let sm = 0
+    let i = from
+    while i < to {
+        let v = powers[i]
+        if v > mx { mx = v }
+        sm += v
+        i += 1u
+    }
+    ch.send({worker: worker, localMax: mx, localSum: sm})
+}
+
+fn t_scatter_gather(mut rn: TestUnit) {
+    // 9 powers split into 3 slices of 3
+    let powers: int[] = [12, 45, 7, 33, 60, 21, 9, 50, 18]
+    // slice0 [0,3): 12,45,7 max45 sum64
+    // slice1 [3,6): 33,60,21 max60 sum114
+    // slice2 [6,9): 9,50,18 max50 sum77
+    // global max = 60 ; global sum = 255
+    let ch = channel<Partial>(4)
+    spawn workerScan(ch, 0u, powers, 0u, 3u)
+    spawn workerScan(ch, 1u, powers, 3u, 6u)
+    spawn workerScan(ch, 2u, powers, 6u, 9u)
+
+    let gMax = -1000000
+    let gSum = 0
+    let seen: uint = 0u
+    while seen < 3u {
+        let (r, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        if r.localMax > gMax { gMax = r.localMax }
+        gSum += r.localSum
+        seen += 1u
+    }
+
+    rn.assertEq(gMax, 60)
+    rn.assertEq(gSum, 255)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_scatter_gather_processes", "scatter/gather max+sum", t_scatter_gather)
+    let set = new UnitSet("layer2/ecs_scatter_gather_processes", "ECS scatter gather processes", [t1])
+    return set.run()
+}

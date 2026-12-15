@@ -1,0 +1,88 @@
+//@exit 42
+// phys_033_pendulum_energy_conservation — large-angle (nonlinear) pendulum;
+// energy conservation as the central invariant, symplectic vs naive Euler.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from nlpendulum import PendulumParams, PendulumState, EnergyBreakdown, SimResult, Trig, PI
+from nlpendulum import fabs, sqrtNewton, sinCos, energyOf, bottomSpeedFromEnergy
+from nlpendulum import symplecticStep, naiveEulerStep, initialState
+from nlpendulum import simulateSymplectic, simulateNaiveEuler
+
+fn main() -> int {
+    // 1: trig kernel invariant -- sin^2 + cos^2 == 1 (energyOf leans on this
+    //    for every potential-energy evaluation, so it must be trustworthy)
+    let angles: f64[] = [0.0, 0.3, 1.0, PI / 2.0, 1.2, 2.5, PI]
+    foreach a in angles {
+        let tr = sinCos(a)
+        if fabs(tr.s * tr.s + tr.c * tr.c - 1.0) > 1e-12 { return 1 }
+    }
+
+    // 2: sqrt kernel invariant -- sqrt(x)^2 == x (used by bottomSpeedFromEnergy)
+    let xs: f64[] = [2.0, 9.81, 0.637642, 123.456]
+    foreach v in xs {
+        let r = sqrtNewton(v)
+        if fabs(r * r - v) > 1e-12 * v { return 2 }
+    }
+
+    let p: PendulumParams = {g: 9.81, armLen: 1.0, mass: 2.0}
+    let const theta0 = 1.2   // ~68.8 degrees -- squarely in the nonlinear regime
+
+    // 3: released from rest, all energy is potential, none is kinetic
+    let st0 = initialState(theta0)
+    let eb0 = energyOf(st0, p)
+    if fabs(eb0.ke) > 1e-15 { return 3 }
+    if fabs(eb0.total - eb0.pe) > 1e-15 { return 3 }
+
+    // 4: the energy breakdown is self-consistent (ke + pe == total) at
+    //    several points along a real trajectory, not only at t = 0
+    let sample = st0
+    foreach i in 0, 5 {
+        sample = symplecticStep(sample, p, 0.01)
+        let eb = energyOf(sample, p)
+        if fabs(eb.ke + eb.pe - eb.total) > 1e-12 { return 4 }
+    }
+
+    // 5: energy scales linearly with mass at a fixed kinematic state -- the
+    //    equation of motion is mass-independent, so whatever (theta, omega)
+    //    a trajectory reaches, tripling the mass must triple ke, pe and total
+    let heavier: PendulumParams = {g: p.g, armLen: p.armLen, mass: p.mass * 3.0}
+    let ebLight = energyOf(sample, p)
+    let ebHeavy = energyOf(sample, heavier)
+    if fabs(ebHeavy.ke - 3.0 * ebLight.ke) > 1e-9 * ebLight.ke { return 5 }
+    if fabs(ebHeavy.pe - 3.0 * ebLight.pe) > 1e-9 * ebLight.pe { return 5 }
+    if fabs(ebHeavy.total - 3.0 * ebLight.total) > 1e-9 * ebLight.total { return 5 }
+
+    // 6: symplectic Euler keeps energy in a tight band around e0 over a long
+    //    integration -- bounded oscillation, not systematic drift
+    let const dtFine = 1e-4
+    let const stepsFine: uint = 20000u
+    let fine = simulateSymplectic(p, theta0, dtFine, stepsFine)
+    if fine.maxDrift > 5e-3 * fine.e0 { return 6 }
+
+    // 7: amplitude stays essentially within the release angle -- a direct
+    //    consequence of (6): without energy gain the pendulum can't swing
+    //    higher than where it started
+    if fine.maxTheta > theta0 * 1.02 { return 7 }
+
+    // 8: peak angular speed matches what energy conservation predicts for
+    //    the bottom of the swing (theta = 0), where ALL energy is kinetic
+    let expectedBottomSpeed = bottomSpeedFromEnergy(p, theta0)
+    if fabs(fine.maxAbsOmega - expectedBottomSpeed) > 1e-2 * expectedBottomSpeed { return 8 }
+
+    // 9: naive (fully-explicit) Euler is energy-unstable where symplectic
+    //    Euler is not -- identical physics, identical step size, wildly
+    //    different long-run energy behaviour
+    let const dtCoarse = 1e-2
+    let const stepsCoarse: uint = 2000u
+    let stable = simulateSymplectic(p, theta0, dtCoarse, stepsCoarse)
+    let unstable = simulateNaiveEuler(p, theta0, dtCoarse, stepsCoarse)
+    if stable.maxDrift > 0.3 * stable.e0 { return 9 }
+    if unstable.maxDrift < 5.0 * stable.maxDrift { return 9 }
+
+    // 10: halving the step size shrinks the symplectic energy drift --
+    //     convergence, not a coincidence of one particular dt
+    let coarser = simulateSymplectic(p, theta0, 2e-3, 1000u)
+    let finer = simulateSymplectic(p, theta0, 1e-3, 2000u)
+    if finer.maxDrift > coarser.maxDrift * 0.75 { return 10 }
+
+    return 42
+}

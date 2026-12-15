@@ -1,0 +1,340 @@
+// mylib.tc — an order-lifecycle engine for oop_014_order_lifecycle.
+//
+// An `Order` interface lets state-machine logic (pay/ship/deliver/cancel)
+// dispatch through an interface-typed variable (a single local handle, and
+// an `Order[]` array) regardless of which concrete order class backs it.
+// The payment ledger (paid/total bookkeeping) lives in one impl bundle
+// (LedgerOps) shared by every order class; the raw state-slot bookkeeping
+// lives in a second impl bundle (TransitionOps). Each concrete class
+// authors its OWN pay()/ship()/deliver()/cancel(), applying a
+// class-specific business rule (partial payments allowed for standard
+// stock, exact single-shot payment for rush orders, a "return" carve-out
+// for membership orders cancelled after shipping) before delegating the
+// actual bookkeeping to the shared impls — composing a class-authored rule
+// with a shared mixin in one body. Each order class keeps its own
+// `created` counter; a `Fulfillment` class carries a system-wide
+// ledger (payments processed/rejected, shipped, delivered, cancelled,
+// returned, invalid-transition attempts, total revenue) shared across
+// every order in the system.
+
+type OrderState = enum as byte {
+    Created = 0,
+    Paid = 1,
+    Shipped = 2,
+    Delivered = 3,
+    Cancelled = 4
+}
+
+type OrderLine = struct {
+    sku: string,
+    qty: uint,
+    price: int
+}
+
+type Order = interface {
+    fn orderId() -> string
+    fn state() -> OrderState
+    fn total() -> int
+    fn amountPaid() -> int
+    mut fn pay(amount: int) -> bool
+    mut fn ship() -> bool
+    mut fn deliver() -> bool
+    mut fn cancel() -> bool
+}
+
+// Payment bookkeeping, reused by every order class below.
+type LedgerOps = impl (paid: int, orderTotal: int) {
+    fn isFullyPaid() -> bool = this.paid >= this.orderTotal
+    mut fn applyPayment(amount: int) -> void { this.paid = this.paid + amount }
+}
+
+// Raw state-slot bookkeeping, reused by every order class below.
+type TransitionOps = impl (st: OrderState) {
+    mut fn moveTo(target: OrderState) -> void { this.st = target }
+    fn isState(s: OrderState) -> bool = this.st == s
+}
+
+// System-wide lifecycle ledger: main creates one and hands it to every order, of
+// every class, so each member is a counter shared across all orders in the system.
+type Fulfillment = class {
+    let paymentsProcessed: uint = 0u
+    let paymentsRejected: uint = 0u
+    let shipped: uint = 0u
+    let delivered: uint = 0u
+    let cancelled: uint = 0u
+    let returned: uint = 0u
+    let invalidTransitions: uint = 0u
+    let totalRevenue: int = 0
+}
+
+local fn sumLines(lines: OrderLine[]) -> int {
+    let total = 0
+    foreach l in lines {
+        total = total + l.price * (l.qty as int)
+    }
+    return total
+}
+
+// Sum of (total - paid) across every non-cancelled order — dispatches
+// purely through the `Order` interface.
+fn totalOutstandingValue(orders: Order[]) -> int {
+    let sum = 0
+    foreach o in orders {
+        if o.state() != OrderState.Cancelled {
+            sum = sum + (o.total() - o.amountPaid())
+        }
+    }
+    return sum
+}
+
+fn countInState(orders: Order[], s: OrderState) -> uint {
+    let count = 0u
+    foreach o in orders {
+        if o.state() == s {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// The running numbers kept for StandardOrder as a whole: main creates one and hands it to every StandardOrder.
+type StandardOrderStats = class {
+    let created: uint = 0u
+}
+
+// Plain stock order: payments may arrive in installments; cancellation is
+// allowed any time before shipping, but never after.
+type StandardOrder = class Order {
+    let id: string
+    let lines: OrderLine[]
+    let grandTotal: int
+    let paidAmt: int
+    let st: OrderState
+    let fulfillment: Fulfillment
+
+    impl LedgerOps(paidAmt, grandTotal)
+    impl TransitionOps(st)
+
+    mut fn init(mut *fulfillment: Fulfillment, mut standardOrderStats: StandardOrderStats, id: string, *lines: OrderLine[]) {
+        this.fulfillment = fulfillment
+        this.id = id
+        this.lines = lines
+        this.grandTotal = sumLines(lines)
+        this.paidAmt = 0
+        this.st = OrderState.Created
+        standardOrderStats.created = standardOrderStats.created + 1u
+    }
+
+    fn orderId() -> string = this.id
+    fn state() -> OrderState = this.st
+    fn total() -> int = this.grandTotal
+    fn amountPaid() -> int = this.paidAmt
+
+    mut fn pay(amount: int) -> bool {
+        if this.st != OrderState.Created || amount <= 0 {
+            this.fulfillment.paymentsRejected = this.fulfillment.paymentsRejected + 1u
+            return false
+        }
+        this.applyPayment(amount)
+        if this.isFullyPaid() {
+            this.moveTo(OrderState.Paid)
+        }
+        this.fulfillment.paymentsProcessed = this.fulfillment.paymentsProcessed + 1u
+        this.fulfillment.totalRevenue = this.fulfillment.totalRevenue + amount
+        return true
+    }
+
+    mut fn ship() -> bool {
+        if !this.isState(OrderState.Paid) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Shipped)
+        this.fulfillment.shipped = this.fulfillment.shipped + 1u
+        return true
+    }
+
+    mut fn deliver() -> bool {
+        if !this.isState(OrderState.Shipped) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Delivered)
+        this.fulfillment.delivered = this.fulfillment.delivered + 1u
+        return true
+    }
+
+    mut fn cancel() -> bool {
+        if this.isState(OrderState.Shipped) || this.isState(OrderState.Delivered) || this.isState(OrderState.Cancelled) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Cancelled)
+        this.fulfillment.cancelled = this.fulfillment.cancelled + 1u
+        return true
+    }
+}
+
+// The running numbers kept for RushOrder as a whole: main creates one and hands it to every RushOrder.
+type RushOrderStats = class {
+    let created: uint = 0u
+}
+
+// Rush order: must be paid in full with a single call (no installments);
+// once paid it is committed and can no longer be cancelled.
+type RushOrder = class Order {
+    let id: string
+    let lines: OrderLine[]
+    let grandTotal: int
+    let paidAmt: int
+    let st: OrderState
+    let fulfillment: Fulfillment
+
+    impl LedgerOps(paidAmt, grandTotal)
+    impl TransitionOps(st)
+
+    mut fn init(mut *fulfillment: Fulfillment, mut rushOrderStats: RushOrderStats, id: string, *lines: OrderLine[], rushFee: int) {
+        this.fulfillment = fulfillment
+        this.id = id
+        this.lines = lines
+        this.grandTotal = sumLines(lines) + rushFee
+        this.paidAmt = 0
+        this.st = OrderState.Created
+        rushOrderStats.created = rushOrderStats.created + 1u
+    }
+
+    fn orderId() -> string = this.id
+    fn state() -> OrderState = this.st
+    fn total() -> int = this.grandTotal
+    fn amountPaid() -> int = this.paidAmt
+
+    // Composes a class-authored admission rule (exact amount, single shot)
+    // with LedgerOps' payment application.
+    mut fn pay(amount: int) -> bool {
+        if this.st != OrderState.Created || amount != this.grandTotal {
+            this.fulfillment.paymentsRejected = this.fulfillment.paymentsRejected + 1u
+            return false
+        }
+        this.applyPayment(amount)
+        this.moveTo(OrderState.Paid)
+        this.fulfillment.paymentsProcessed = this.fulfillment.paymentsProcessed + 1u
+        this.fulfillment.totalRevenue = this.fulfillment.totalRevenue + amount
+        return true
+    }
+
+    mut fn ship() -> bool {
+        if !this.isState(OrderState.Paid) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Shipped)
+        this.fulfillment.shipped = this.fulfillment.shipped + 1u
+        return true
+    }
+
+    mut fn deliver() -> bool {
+        if !this.isState(OrderState.Shipped) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Delivered)
+        this.fulfillment.delivered = this.fulfillment.delivered + 1u
+        return true
+    }
+
+    // Rush orders commit at payment time — cancellation only while unpaid.
+    mut fn cancel() -> bool {
+        if !this.isState(OrderState.Created) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Cancelled)
+        this.fulfillment.cancelled = this.fulfillment.cancelled + 1u
+        return true
+    }
+}
+
+// The running numbers kept for MembershipOrder as a whole: main creates one and hands it to every MembershipOrder.
+type MembershipOrderStats = class {
+    let created: uint = 0u
+}
+
+// Membership order: payments may arrive in installments (like standard
+// stock), but carries a loyalty perk — cancelling after shipping is
+// accepted as a RETURN (tallied separately from an ordinary pre-ship
+// cancellation) rather than rejected outright.
+type MembershipOrder = class Order {
+    let id: string
+    let lines: OrderLine[]
+    let grandTotal: int
+    let paidAmt: int
+    let st: OrderState
+    let fulfillment: Fulfillment
+
+    impl LedgerOps(paidAmt, grandTotal)
+    impl TransitionOps(st)
+
+    mut fn init(mut *fulfillment: Fulfillment, mut membershipOrderStats: MembershipOrderStats, id: string, *lines: OrderLine[]) {
+        this.fulfillment = fulfillment
+        this.id = id
+        this.lines = lines
+        this.grandTotal = sumLines(lines)
+        this.paidAmt = 0
+        this.st = OrderState.Created
+        membershipOrderStats.created = membershipOrderStats.created + 1u
+    }
+
+    fn orderId() -> string = this.id
+    fn state() -> OrderState = this.st
+    fn total() -> int = this.grandTotal
+    fn amountPaid() -> int = this.paidAmt
+
+    mut fn pay(amount: int) -> bool {
+        if this.st != OrderState.Created || amount <= 0 {
+            this.fulfillment.paymentsRejected = this.fulfillment.paymentsRejected + 1u
+            return false
+        }
+        this.applyPayment(amount)
+        if this.isFullyPaid() {
+            this.moveTo(OrderState.Paid)
+        }
+        this.fulfillment.paymentsProcessed = this.fulfillment.paymentsProcessed + 1u
+        this.fulfillment.totalRevenue = this.fulfillment.totalRevenue + amount
+        return true
+    }
+
+    mut fn ship() -> bool {
+        if !this.isState(OrderState.Paid) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Shipped)
+        this.fulfillment.shipped = this.fulfillment.shipped + 1u
+        return true
+    }
+
+    mut fn deliver() -> bool {
+        if !this.isState(OrderState.Shipped) {
+            this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+            return false
+        }
+        this.moveTo(OrderState.Delivered)
+        this.fulfillment.delivered = this.fulfillment.delivered + 1u
+        return true
+    }
+
+    mut fn cancel() -> bool {
+        if this.isState(OrderState.Shipped) {
+            this.moveTo(OrderState.Cancelled)
+            this.fulfillment.returned = this.fulfillment.returned + 1u
+            return true
+        }
+        if this.isState(OrderState.Created) || this.isState(OrderState.Paid) {
+            this.moveTo(OrderState.Cancelled)
+            this.fulfillment.cancelled = this.fulfillment.cancelled + 1u
+            return true
+        }
+        this.fulfillment.invalidTransitions = this.fulfillment.invalidTransitions + 1u
+        return false
+    }
+}

@@ -1,0 +1,150 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_undo_redo_editor — a tiny text editor with undo/redo. The document is a
+// CLASS holding a uint[] buffer (codepoint-ish tokens, kept numeric for exact
+// asserts). Edit operations are a VARIANT (InsertAt/DeleteAt/Replace); each op is
+// invertible. Two stacks (undo/redo) hold applied ops. A closure computes an
+// inverse op. A length-reporting process echoes the final buffer length.
+//
+// Features: class, variant ops, undo/redo stacks (arrays), closures (inverse +
+// applier), recursion (none), processes/channel, match-via-is, Result-free design.
+
+type Edit = variant {
+    InsertAt(pos: uint, value: uint),
+    DeleteAt(pos: uint, value: uint),   // value = the token that was there (for inverse)
+    Replace(pos: uint, oldv: uint, newv: uint)
+}
+
+type Document = class {
+    let buf: uint[]
+    let undoStack: Edit[]
+    let redoStack: Edit[]
+    mut fn init() {
+        this.buf = []
+        this.undoStack = []
+        this.redoStack = []
+    }
+    fn length() -> uint = this.buf.length
+    fn at(i: uint) -> uint = this.buf[i]
+
+    // forward-apply an op to the buffer (no stack bookkeeping)
+    mut fn applyRaw(e: Edit) -> void {
+        if e is Edit.InsertAt {
+            let ins = (e as? Edit.InsertAt)!
+            this.buf.insert(ins.pos, ins.value)
+        } else if e is Edit.DeleteAt {
+            let del = (e as? Edit.DeleteAt)!
+            this.buf.remove(del.pos)
+        } else {
+            let rep = (e as? Edit.Replace)!
+            this.buf[rep.pos] = rep.newv
+        }
+    }
+
+    // apply + record for undo, clearing redo
+    mut fn apply(*e: Edit) -> void {
+        this.applyRaw(e)
+        this.undoStack.push(e)
+        this.redoStack = []
+    }
+
+    mut fn undo() -> bool {
+        if this.undoStack.length == 0u { return false }
+        let last = this.undoStack.pop()
+        // inverse closure
+        let inverse = fn(op: Edit) -> Edit {
+            if op is Edit.InsertAt {
+                let i = (op as? Edit.InsertAt)!
+                return Edit.DeleteAt(i.pos, i.value)
+            }
+            if op is Edit.DeleteAt {
+                let d = (op as? Edit.DeleteAt)!
+                return Edit.InsertAt(d.pos, d.value)
+            }
+            let r = (op as? Edit.Replace)!
+            return Edit.Replace(r.pos, r.newv, r.oldv)
+        }
+        let inv = inverse(last)
+        this.applyRaw(inv)
+        this.redoStack.push(last)
+        return true
+    }
+
+    mut fn redo() -> bool {
+        if this.redoStack.length == 0u { return false }
+        let op = this.redoStack.pop()
+        this.applyRaw(op)
+        this.undoStack.push(op)
+        return true
+    }
+}
+
+// length-reporting process (flat scalar)
+fn reportLen(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_editor(mut rn: TestUnit) {
+    let doc = new Document()
+
+    // build "ABC" as tokens 65,66,67 by inserting at the end
+    doc.apply(Edit.InsertAt(0u, 65u))   // [65]
+    doc.apply(Edit.InsertAt(1u, 66u))   // [65,66]
+    doc.apply(Edit.InsertAt(2u, 67u))   // [65,66,67]
+    rn.assertEq(doc.length(), 3u)
+    rn.assertEq(doc.at(0u), 65u)
+    rn.assertEq(doc.at(2u), 67u)
+
+    // replace middle 66 -> 90 ('Z')
+    doc.apply(Edit.Replace(1u, 66u, 90u))   // [65,90,67]
+    rn.assertEq(doc.at(1u), 90u)
+
+    // delete the first token (65), recording its value for inverse
+    doc.apply(Edit.DeleteAt(0u, 65u))   // [90,67]
+    rn.assertEq(doc.length(), 2u)
+    rn.assertEq(doc.at(0u), 90u)
+
+    // undo the delete -> [65,90,67]
+    rn.assertEq(doc.undo(), true)
+    rn.assertEq(doc.length(), 3u)
+    rn.assertEq(doc.at(0u), 65u)
+    rn.assertEq(doc.at(1u), 90u)
+
+    // undo the replace -> [65,66,67]
+    rn.assertEq(doc.undo(), true)
+    rn.assertEq(doc.at(1u), 66u)
+
+    // redo the replace -> [65,90,67]
+    rn.assertEq(doc.redo(), true)
+    rn.assertEq(doc.at(1u), 90u)
+
+    // a fresh apply clears the redo stack, so further redo fails
+    doc.apply(Edit.InsertAt(3u, 33u))   // [65,90,67,33]
+    rn.assertEq(doc.redo(), false)
+    rn.assertEq(doc.length(), 4u)
+    rn.assertEq(doc.at(3u), 33u)
+
+    // final buffer = [65,90,67,33]; length reported by a process
+    let ch = channel<uint>(1)
+    spawn reportLen(ch, doc.length())
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 4u)
+
+    // also assert the exact content sum 65+90+67+33 = 255
+    let sum = 0u
+    let i: uint = 0u
+    while i < doc.length() {
+        sum = sum + doc.at(i)
+        i = i + 1u
+    }
+    rn.assertEq(sum, 255u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-undo-redo-editor", "document class+edit variant+undo/redo stacks+inverse closure+process", t_editor)
+    let set = new UnitSet("layer2/mix_undo_redo_editor", "undo/redo editor kitchen sink", [t1])
+    return set.run()
+}

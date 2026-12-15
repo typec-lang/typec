@@ -1,0 +1,103 @@
+from std.testing.test import TestUnit, UnitSet
+
+// ATM withdrawal FSM with an insufficient-funds branch.
+// States: Idle, CardIn, Authed, Done. Events (variant):
+//   InsertCard(), EnterPin(uint), Withdraw(uint), Eject().
+// Flow: Idle+InsertCard -> CardIn; CardIn+EnterPin(correct) -> Authed (wrong pin
+// stays CardIn and counts a pinFail); Authed+Withdraw(amount<=balance) dispenses and
+// stays Authed; Withdraw over balance is rejected (counts a denial, no dispense);
+// Eject -> Idle. Assert dispensed total, balance, pin failures, denials, final state.
+// Mix: enum (states), variant (events w/ payloads), class (ATM), match-via-is.
+
+type AState = enum {
+    Idle,
+    CardIn,
+    Authed,
+    Done
+}
+
+type AEvent = variant {
+    InsertCard(),
+    EnterPin(pin: uint),
+    Withdraw(amount: uint),
+    Eject()
+}
+
+type ATM = class {
+    let state: AState
+    let balance: uint
+    let pin: uint
+    let dispensed: uint
+    let pinFails: uint
+    let denials: uint
+
+    mut fn init(balance: uint, pin: uint) -> void {
+        this.state = AState.Idle
+        this.balance = balance
+        this.pin = pin
+        this.dispensed = 0u
+        this.pinFails = 0u
+        this.denials = 0u
+    }
+
+    mut fn step(ev: AEvent) -> void {
+        if ev is AEvent.InsertCard {
+            if this.state == AState.Idle {
+                this.state = AState.CardIn
+            }
+        } else if ev is AEvent.EnterPin {
+            let p = (ev as? AEvent.EnterPin)!
+            if this.state == AState.CardIn {
+                if p.pin == this.pin {
+                    this.state = AState.Authed
+                } else {
+                    this.pinFails = this.pinFails + 1u
+                }
+            }
+        } else if ev is AEvent.Withdraw {
+            let w = (ev as? AEvent.Withdraw)!
+            if this.state == AState.Authed {
+                if w.amount <= this.balance {
+                    this.balance = this.balance - w.amount
+                    this.dispensed = this.dispensed + w.amount
+                } else {
+                    this.denials = this.denials + 1u   // insufficient funds
+                }
+            }
+        } else {
+            // Eject
+            this.state = AState.Idle
+        }
+    }
+
+    mut fn drive(events: AEvent[]) -> void {
+        foreach ev in events {
+            this.step(ev)
+        }
+    }
+}
+
+fn t_atm(mut rn: TestUnit) {
+    let atm = new ATM(200u, 1234u)
+    let events: AEvent[] = [
+        AEvent.InsertCard(),       // CardIn
+        AEvent.EnterPin(0000u),    // wrong -> pinFails=1
+        AEvent.EnterPin(1234u),    // Authed
+        AEvent.Withdraw(50u),      // dispensed=50, balance=150
+        AEvent.Withdraw(200u),     // insufficient -> denials=1
+        AEvent.Withdraw(150u),     // dispensed=200, balance=0
+        AEvent.Eject()             // Idle
+    ]
+    atm.drive(events)
+    rn.assertEq(atm.dispensed, 200u)
+    rn.assertEq(atm.balance, 0u)
+    rn.assertEq(atm.pinFails, 1u)
+    rn.assertEq(atm.denials, 1u)
+    rn.assertEq(atm.state == AState.Idle, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-atm-withdraw", "ATM flow incl insufficient-funds branch", t_atm)
+    let set = new UnitSet("layer2/fsm_atm_withdraw_flow", "ATM withdraw FSM", [t1])
+    return set.run()
+}

@@ -1,0 +1,179 @@
+//@exit 42
+// Features: nullable BASIC types (int?, f64?, bool?), ?? nullish coalescing
+// (single- and multi-level chains), ! denull, ?. optional-chain access
+// (including a 2-level chain through an array of nullable structs holding a
+// nullable nested struct field), and explicit null checks with BOTH
+// branches doing real work -- over a running min/max ("band") tracker for a
+// gappy price feed, merged across shards and reduced to pick extremes.
+from pricetrack import Quote, Band, RangeTracker, Ticker, absF64, emptyTracker, effectiveVolume, isQuoteLive, betterBound, foldQuote, scanQuotes, mergeTrackers, bandOf, spreadOf, averagePrice, clampToBand, pickPricier
+
+fn main() -> int {
+    // ---- shard A: a gappy feed with explicit and inferred staleness -------
+    let q1: Quote = {price: 10.0, volume: 2, stale: false}
+    let q2: Quote = {price: null, volume: 5, stale: false}
+    let q3: Quote = {price: 15.0, volume: null, stale: null}
+    let q4: Quote = {price: 8.0, volume: 3, stale: true}
+    let q5: Quote = {price: null, volume: null, stale: null}
+    let q6: Quote = {price: 20.0, volume: 4, stale: false}
+    let quotesA: Quote[] = [q1, q2, q3, q4, q5, q6]
+
+    let trackerA = scanQuotes(quotesA)
+    if trackerA.ticks != 7 { return 1 }
+    if trackerA.total != 115.0 { return 2 }
+    if trackerA.lo == null {
+        return 3
+    } else {
+        if trackerA.lo! != 10.0 { return 4 }
+    }
+    if trackerA.hi == null {
+        return 5
+    } else {
+        if trackerA.hi! != 20.0 { return 6 }
+    }
+
+    let bandA = bandOf(trackerA)
+    if bandA == null {
+        return 7
+    } else {
+        if bandA!.lo != 10.0 { return 8 }
+        if bandA!.hi != 20.0 { return 9 }
+    }
+
+    let spreadA = spreadOf(trackerA)
+    if spreadA == null {
+        return 10
+    } else {
+        if spreadA! != 10.0 { return 11 }
+    }
+
+    // average is checked algebraically (avg * ticks == total) rather than
+    // against a hardcoded repeating decimal.
+    let avgA = averagePrice(trackerA)
+    if avgA == null {
+        return 12
+    } else {
+        if absF64(avgA! * (trackerA.ticks as f64) - trackerA.total) > 1e-9 { return 13 }
+    }
+
+    // ---- shard B: a second, independent feed -------------------------------
+    let r1: Quote = {price: 5.0, volume: 1, stale: false}
+    let r2: Quote = {price: 25.0, volume: 2, stale: null}
+    let r3: Quote = {price: null, volume: null, stale: false}
+    let quotesB: Quote[] = [r1, r2, r3]
+
+    let trackerB = scanQuotes(quotesB)
+    if trackerB.lo == null || trackerB.hi == null { return 14 }
+    if trackerB.lo! != 5.0 { return 15 }
+    if trackerB.hi! != 25.0 { return 16 }
+    if trackerB.ticks != 3 { return 17 }
+    if trackerB.total != 55.0 { return 18 }
+
+    // ---- merging shards widens the band and sums the accumulators ---------
+    let merged = mergeTrackers(trackerA, trackerB)
+    if merged.lo == null || merged.hi == null { return 19 }
+    if merged.lo! != 5.0 { return 20 }
+    if merged.hi! != 25.0 { return 21 }
+    if merged.ticks != trackerA.ticks + trackerB.ticks { return 22 }
+    if merged.total != trackerA.total + trackerB.total { return 23 }
+    if averagePrice(merged) != 17.0 { return 24 }
+
+    // merging with a wholly-empty tracker (both bounds null) is a no-op --
+    // exercises the both-null branch of betterBound end to end.
+    let mergedWithEmpty = mergeTrackers(trackerA, emptyTracker())
+    if mergedWithEmpty.lo == null || mergedWithEmpty.hi == null { return 25 }
+    if mergedWithEmpty.lo! != trackerA.lo! { return 26 }
+    if mergedWithEmpty.hi! != trackerA.hi! { return 27 }
+    if mergedWithEmpty.ticks != trackerA.ticks { return 28 }
+
+    // ---- an all-gap tracker carries no band, spread, or average -----------
+    let empty = emptyTracker()
+    if bandOf(empty) != null { return 29 }
+    if spreadOf(empty) != null { return 30 }
+    if averagePrice(empty) != null { return 31 }
+
+    // ---- clamping into an observed band, and into caller defaults ---------
+    if clampToBand(5.0, trackerA, 0.0, 100.0) != 10.0 { return 32 }
+    if clampToBand(25.0, trackerA, 0.0, 100.0) != 20.0 { return 33 }
+    if clampToBand(15.0, trackerA, 0.0, 100.0) != 15.0 { return 34 }
+    if clampToBand(1.0, empty, 2.0, 50.0) != 2.0 { return 35 }
+    if clampToBand(5.0, empty, 2.0, 50.0) != 5.0 { return 36 }
+
+    // ---- isQuoteLive / effectiveVolume: direct tri-state checks -----------
+    let liveInferred: Quote = {price: 10.0, volume: null, stale: null}
+    let deadInferred: Quote = {price: null, volume: null, stale: null}
+    let deadExplicit: Quote = {price: 10.0, volume: null, stale: true}
+    let liveExplicit: Quote = {price: null, volume: null, stale: false}
+    if !isQuoteLive(liveInferred) { return 37 }
+    if isQuoteLive(deadInferred) { return 38 }
+    if isQuoteLive(deadExplicit) { return 39 }
+    if !isQuoteLive(liveExplicit) { return 40 }
+    if effectiveVolume(null) != 1 { return 41 }
+    if effectiveVolume(7) != 7 { return 43 }
+
+    // ---- standalone nullable bool / int / f64 checks -----------------------
+    let liveFlag: bool? = true
+    let unknownFlag: bool? = null
+    if unknownFlag == null {
+        // expected: unknown liveness is genuinely absent
+    } else {
+        return 44
+    }
+    if liveFlag! != true { return 45 }
+
+    let rawVol: int? = 9
+    let backupVol: int? = null
+    if (rawVol ?? 0) != 9 { return 46 }
+    if (backupVol ?? 0) != 0 { return 47 }
+
+    let missingPrice: f64? = null
+    if missingPrice == null {
+        if (missingPrice ?? -1.0) != -1.0 { return 48 }
+    } else {
+        return 49
+    }
+
+    // ---- a sparse rack of Ticker?: 2-level ?. chains + reserve fallback ---
+    let qAcme: Quote = {price: 20.0, volume: 4, stale: false}
+    let tickerAcme: Ticker = {symbol: "ACME", latest: qAcme, reserve: null}
+    let qNova: Quote = {price: null, volume: 2, stale: null}
+    let tickerNova: Ticker = {symbol: "NOVA", latest: qNova, reserve: 3}
+    let qOmega: Quote = {price: 25.0, volume: null, stale: null}
+    let tickerOmega: Ticker = {symbol: "OMEGA", latest: qOmega, reserve: null}
+    let tickerZeta: Ticker = {symbol: "ZETA", latest: null, reserve: 6}
+    let tickers: Ticker?[] = [tickerAcme, null, tickerZeta, tickerNova, tickerOmega]
+
+    // 2-level chain: tickers[i]? -> latest? -> price
+    if (tickers[0]?.latest?.price ?? -1.0) != 20.0 { return 50 }
+    if (tickers[1]?.latest?.price ?? -1.0) != -1.0 { return 51 }
+    if (tickers[2]?.latest?.price ?? -1.0) != -1.0 { return 52 }
+    if (tickers[3]?.latest?.price ?? -1.0) != -1.0 { return 53 }
+    if (tickers[4]?.latest?.price ?? -1.0) != 25.0 { return 54 }
+
+    // same values via the prototype method (its own internal ?. chain)
+    if (tickers[0]?.latestPrice() ?? -1.0) != 20.0 { return 55 }
+    if (tickers[3]?.latestPrice() ?? -1.0) != -1.0 { return 56 }
+
+    // three-deep ?? fallback: own volume, else reserve, else caller default
+    if (tickers[0]?.latestVolume(99) ?? -1) != 4 { return 57 }
+    if (tickers[1]?.latestVolume(99) ?? -1) != -1 { return 58 }
+    if (tickers[2]?.latestVolume(99) ?? -1) != 6 { return 59 }
+    if (tickers[3]?.latestVolume(99) ?? -1) != 2 { return 60 }
+    if (tickers[4]?.latestVolume(99) ?? -1) != 99 { return 61 }
+
+    // reduce the rack to the priciest live ticker -- both null-ticker and
+    // null-price branches of pickPricier fire along the way.
+    let start: Ticker? = null
+    let winner = start
+    foreach t in tickers {
+        winner = pickPricier(winner, t)
+    }
+    if winner == null {
+        return 62
+    } else {
+        if winner!.symbol != "OMEGA" { return 63 }
+        if (winner!.latest?.price ?? -1.0) != 25.0 { return 64 }
+    }
+    if pickPricier(null, null) != null { return 65 }
+
+    return 42
+}

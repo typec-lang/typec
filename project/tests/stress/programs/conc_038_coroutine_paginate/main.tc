@@ -1,0 +1,214 @@
+//@exit 42
+// Features: coroutine (cfn/yield/return lifecycle: state/alive/reset/finish)
+// used to paginate a finite record stream, spawn/await, channel send/recv
+// with status, select-statement k-way fan-in merge of concurrently
+// paginated shards (each shard driven by its own private coroutine).
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from paginate import Page, PageMsg, TOTAL_DOMAIN, PAGE_SIZE, NUM_WORKERS, TOTAL_PAGES, PAGES_PER_WORKER, ceilDiv, rangeChecksum, pageGen, pageWorker
+
+fn main() -> int {
+    // The two derived constants must actually be derivable from the base
+    // ones, not just hand-picked -- re-check both formulas at runtime.
+    if TOTAL_PAGES != ceilDiv(TOTAL_DOMAIN, PAGE_SIZE) {
+        return 1
+    }
+    if PAGES_PER_WORKER * NUM_WORKERS != TOTAL_PAGES {
+        return 2
+    }
+
+    // --- Part 1: direct, non-concurrent coroutine lifecycle + pagination ---
+    let co = coro pageGen
+    if !co.alive {
+        return 3
+    }
+
+    let totalItems: uint = 0u
+    let totalChecksum: int = 0
+    let firstPage: Page = {pageIndex: 0u, startIdx: 0u, count: 0u, checksum: 0}
+    foreach c: uint in 0u, TOTAL_PAGES {
+        let pg: Page = co()
+        if pg.pageIndex != c {
+            return 4
+        }
+        if pg.startIdx != c * PAGE_SIZE {
+            return 5
+        }
+        let expectedCount: uint = if c == TOTAL_PAGES - 1u => TOTAL_DOMAIN - c * PAGE_SIZE else PAGE_SIZE
+        if pg.count != expectedCount {
+            return 6
+        }
+        if pg.checksum != rangeChecksum(pg.startIdx, pg.count) {
+            return 7
+        }
+        if c == 0u {
+            firstPage = pg
+        }
+        totalItems = totalItems + pg.count
+        totalChecksum = totalChecksum + pg.checksum
+    }
+    if totalItems != TOTAL_DOMAIN {
+        return 8
+    }
+    let const totalDomainChecksum: int = rangeChecksum(0u, TOTAL_DOMAIN)
+    if totalChecksum != totalDomainChecksum {
+        return 9
+    }
+    // Every real page has been drained but the terminating return has not
+    // been consumed yet -- the coroutine must still be Suspended.
+    if !co.alive {
+        return 10
+    }
+
+    let sentinel: Page = co()
+    if sentinel.pageIndex != TOTAL_PAGES || sentinel.count != 0u {
+        return 11
+    }
+    if co.alive {
+        return 12
+    }
+
+    co = coro pageGen
+    if !co.alive {
+        return 13
+    }
+    let againFirst: Page = co()
+    if againFirst.pageIndex != firstPage.pageIndex || againFirst.startIdx != firstPage.startIdx {
+        return 14
+    }
+    if againFirst.count != firstPage.count || againFirst.checksum != firstPage.checksum {
+        return 15
+    }
+
+    while co.alive { co() }
+    if co.alive {
+        return 16
+    }
+
+    // --- Part 2: sharded, concurrent pagination -----------------------------
+    // Each of NUM_WORKERS workers owns a private pageGen coroutine,
+    // fast-forwarded past the pages owned by earlier workers, then drains
+    // exactly PAGES_PER_WORKER pages of its own -- together the three
+    // shards partition the page sequence [0, TOTAL_PAGES) with no overlap
+    // and no gap.
+    let ch0: channel<PageMsg> = channel<PageMsg>(PAGES_PER_WORKER)
+    let ch1: channel<PageMsg> = channel<PageMsg>(PAGES_PER_WORKER)
+    let ch2: channel<PageMsg> = channel<PageMsg>(PAGES_PER_WORKER)
+    let ctrl0: channel<bool> = channel<bool>(1u)
+    let ctrl1: channel<bool> = channel<bool>(1u)
+    let ctrl2: channel<bool> = channel<bool>(1u)
+
+    let p0 = spawn pageWorker(0u, 0u, PAGES_PER_WORKER, ch0.getSender(), ctrl0.getReceiver())
+    let p1 = spawn pageWorker(1u, PAGES_PER_WORKER, PAGES_PER_WORKER, ch1.getSender(), ctrl1.getReceiver())
+    let p2 = spawn pageWorker(2u, PAGES_PER_WORKER * 2u, PAGES_PER_WORKER, ch2.getSender(), ctrl2.getReceiver())
+
+    // Explicit send-with-status: release every worker's start gate.
+    let g0: ChannelStatus = ctrl0.send(true)
+    let g1: ChannelStatus = ctrl1.send(true)
+    let g2: ChannelStatus = ctrl2.send(true)
+    if g0 != ChannelStatus.Ok || g1 != ChannelStatus.Ok || g2 != ChannelStatus.Ok {
+        return 17
+    }
+
+    // Select-based fan-in: arrival order is scheduler-dependent, but every
+    // PageMsg carries its own global pageIndex, so a "seen" table makes the
+    // merge order-independent and deterministic.
+    let seen: bool[] = new bool[](TOTAL_PAGES, false)
+    let received: uint = 0u
+    let mergedItems: uint = 0u
+    let mergedChecksum: int = 0
+    while received < TOTAL_PAGES {
+        select {
+            m0 << ch0 {
+                if m0.pageIndex >= TOTAL_PAGES || seen[m0.pageIndex] {
+                    return 18
+                }
+                seen[m0.pageIndex] = true
+                mergedItems = mergedItems + m0.count
+                mergedChecksum = mergedChecksum + m0.checksum
+                received = received + 1u
+            }
+            m1 << ch1 {
+                if m1.pageIndex >= TOTAL_PAGES || seen[m1.pageIndex] {
+                    return 19
+                }
+                seen[m1.pageIndex] = true
+                mergedItems = mergedItems + m1.count
+                mergedChecksum = mergedChecksum + m1.checksum
+                received = received + 1u
+            }
+            m2 << ch2 {
+                if m2.pageIndex >= TOTAL_PAGES || seen[m2.pageIndex] {
+                    return 20
+                }
+                seen[m2.pageIndex] = true
+                mergedItems = mergedItems + m2.count
+                mergedChecksum = mergedChecksum + m2.checksum
+                received = received + 1u
+            }
+        }
+    }
+
+    // Duplicate/gap detection: every page index in [0, TOTAL_PAGES) must
+    // have been seen exactly once.
+    foreach i: uint in 0u, TOTAL_PAGES {
+        if !seen[i] {
+            return 21
+        }
+    }
+    if mergedItems != TOTAL_DOMAIN {
+        return 22
+    }
+    if mergedChecksum != totalDomainChecksum {
+        return 23
+    }
+
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok {
+        return 24
+    }
+    if r0.pagesSent != PAGES_PER_WORKER || r1.pagesSent != PAGES_PER_WORKER || r2.pagesSent != PAGES_PER_WORKER {
+        return 25
+    }
+    if r0.sendFailures != 0u || r1.sendFailures != 0u || r2.sendFailures != 0u {
+        return 26
+    }
+    if !r0.gotGo || !r1.gotGo || !r2.gotGo {
+        return 27
+    }
+
+    let awaitedItems: uint = r0.itemsSent + r1.itemsSent + r2.itemsSent
+    let awaitedChecksum: int = r0.checksumTotal + r1.checksumTotal + r2.checksumTotal
+    if awaitedItems != TOTAL_DOMAIN {
+        return 28
+    }
+    if awaitedChecksum != totalDomainChecksum {
+        return 29
+    }
+
+    // Each worker's own shard must independently equal a fresh sequential
+    // fold over exactly its assigned record window. Worker 2 owns the tail
+    // shard, including the partial final page, so its window is shorter
+    // than PAGES_PER_WORKER * PAGE_SIZE would otherwise suggest.
+    if r0.checksumTotal != rangeChecksum(0u, PAGES_PER_WORKER * PAGE_SIZE) {
+        return 30
+    }
+    if r1.checksumTotal != rangeChecksum(PAGES_PER_WORKER * PAGE_SIZE, PAGES_PER_WORKER * PAGE_SIZE) {
+        return 31
+    }
+    let const worker2Start: uint = PAGES_PER_WORKER * 2u * PAGE_SIZE
+    if r2.checksumTotal != rangeChecksum(worker2Start, TOTAL_DOMAIN - worker2Start) {
+        return 32
+    }
+
+    // Explicit recv-with-status: after close, a drained closed channel must
+    // report Closed rather than Ok/Empty.
+    ch0.close()
+    let (drainVal, drainStatus) = ch0.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 33
+    }
+
+    return 42
+}

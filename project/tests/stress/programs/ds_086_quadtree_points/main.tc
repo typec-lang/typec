@@ -1,0 +1,208 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Theme: point quadtree over a bounded 2D region. Checks: insert-count
+// tracking, out-of-boundary rejection, range-query id-set / uniqueness
+// cross-checked against an independent brute-force scan, subtree pruning
+// on a disjoint query, and nearest-in-radius agreement (including the
+// null-when-nothing-in-range case) against a brute-force nearest scan.
+
+from quadtree import Point, Rect, PointIndex, QuadTree, rectContains
+
+// Independent linear scan sharing no code path with the tree's own
+// traversal/pruning: ids of every dataset point that falls in `range`.
+local fn bruteQuery(points: Point[], range: Rect) -> int[] {
+    let buf: int[] = new int[](points.length, 0)
+    let n = 0u
+    foreach i: uint in 0u, points.length {
+        if rectContains(range, points[i]) {
+            buf[n] = points[i].id
+            n = n + 1u
+        }
+    }
+    return buf.slice(0u, n)
+}
+
+// Ids are unique per dataset, so matching length + one-way containment
+// implies set equality.
+local fn sameIdSet(a: int[], b: int[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach v in a {
+        if !b.contains(v) {
+            return false
+        }
+    }
+    return true
+}
+
+local fn idsUnique(ids: int[]) -> bool {
+    foreach i: uint in 0u, ids.length {
+        foreach j: uint in i + 1u, ids.length {
+            if ids[i] == ids[j] {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Independent brute-force nearest-within-radius scan.
+local fn bruteNearest(*points: Point[], cx: f64, cy: f64, radius: f64) -> Point? {
+    let best: Point? = null
+    let bestDist: f64 = 0.0
+    foreach p in points {
+        let dx = p.x - cx
+        let dy = p.y - cy
+        let d2 = dx * dx + dy * dy
+        if d2 <= radius * radius {
+            if best is null || d2 < bestDist {
+                best = p
+                bestDist = d2
+            }
+        }
+    }
+    return best
+}
+
+local fn sameNullableId(a: Point?, b: Point?) -> bool {
+    if a is null && b is null {
+        return true
+    }
+    if a is null || b is null {
+        return false
+    }
+    return a!.id == b!.id
+}
+
+fn main() -> int {
+    let boundary: Rect = {cx: 50.0, cy: 50.0, hw: 50.0, hh: 50.0}
+    let tree = new QuadTree(boundary, 4u)
+
+    // Check 1: a fresh tree is empty and every query surface is null-safe.
+    if tree.count() != 0u {
+        return 1
+    }
+    if tree.query(boundary).length != 0u {
+        return 1
+    }
+    if tree.nearestInRadius(50.0, 50.0, 10.0) != null {
+        return 1
+    }
+
+    // 20 points, deliberately clustered in the NW quadrant so a capacity
+    // of 4 forces at least one subdivision.
+    let dataset: Point[] = [
+        {x: 10.0, y: 10.0, id: 0},
+        {x: 20.0, y: 15.0, id: 1},
+        {x: 5.0, y: 40.0, id: 2},
+        {x: 45.0, y: 5.0, id: 3},
+        {x: 48.0, y: 48.0, id: 4},
+        {x: 52.0, y: 10.0, id: 5},
+        {x: 80.0, y: 20.0, id: 6},
+        {x: 65.0, y: 45.0, id: 7},
+        {x: 30.0, y: 60.0, id: 8},
+        {x: 10.0, y: 80.0, id: 9},
+        {x: 40.0, y: 95.0, id: 10},
+        {x: 55.0, y: 55.0, id: 11},
+        {x: 70.0, y: 70.0, id: 12},
+        {x: 90.0, y: 90.0, id: 13},
+        {x: 60.0, y: 85.0, id: 14},
+        {x: 25.0, y: 25.0, id: 15},
+        {x: 15.0, y: 15.0, id: 16},
+        {x: 12.0, y: 12.0, id: 17},
+        {x: 0.0, y: 0.0, id: 18},
+        {x: 99.9, y: 99.9, id: 19}
+    ]
+
+    foreach p in dataset {
+        if !tree.insert(p) {
+            return 2
+        }
+    }
+
+    // Check 2: count tracks every insert; the structural interface handle
+    // agrees with the concrete class handle.
+    let asIndex: PointIndex = tree
+    if tree.count() != dataset.length || asIndex.count() != tree.count() {
+        return 3
+    }
+
+    // Check 3: a point clearly outside the boundary is rejected without
+    // affecting count.
+    let outside: Point = {x: 150.0, y: 50.0, id: 999}
+    if tree.insert(outside) {
+        return 4
+    }
+    if tree.count() != dataset.length {
+        return 4
+    }
+
+    // Check 4: full-boundary query returns every point exactly once,
+    // agreeing with brute force, via both the concrete and interface handle.
+    let gotAll = tree.query(boundary)
+    let idsAll: int[] = new int[](gotAll.length, 0)
+    foreach i: uint in 0u, gotAll.length {
+        idsAll[i] = gotAll[i].id
+    }
+    if idsAll.length != dataset.length || !idsUnique(idsAll) {
+        return 5
+    }
+    if !sameIdSet(idsAll, bruteQuery(dataset, boundary)) {
+        return 5
+    }
+    if asIndex.query(boundary).length != gotAll.length {
+        return 5
+    }
+
+    // Check 5: a sub-region query (the NW quadrant) matches brute force,
+    // exercising the tree's pruning of non-intersecting subtrees.
+    let nwRect: Rect = {cx: 25.0, cy: 25.0, hw: 25.0, hh: 25.0}
+    let gotNw = tree.query(nwRect)
+    let idsNw: int[] = new int[](gotNw.length, 0)
+    foreach i: uint in 0u, gotNw.length {
+        idsNw[i] = gotNw[i].id
+    }
+    if !idsUnique(idsNw) || !sameIdSet(idsNw, bruteQuery(dataset, nwRect)) {
+        return 6
+    }
+    // Every returned point must genuinely satisfy the query predicate
+    // itself (not just agree with brute force on the id set).
+    foreach p in gotNw {
+        if !rectContains(nwRect, p) {
+            return 6
+        }
+    }
+
+    // Check 6: a query region entirely outside the tree's own boundary
+    // (root-level prune) returns empty, agreeing with brute force.
+    let farRect: Rect = {cx: 500.0, cy: 500.0, hw: 10.0, hh: 10.0}
+    let gotFar = tree.query(farRect)
+    if gotFar.length != 0u || bruteQuery(dataset, farRect).length != 0u {
+        return 7
+    }
+
+    // Check 7: nearest-in-radius agrees with brute force both when a
+    // match exists (large radius from the cluster center) and when none
+    // does (tiny radius over empty space).
+    let nearWide = tree.nearestInRadius(50.0, 50.0, 100.0)
+    let bruteWide = bruteNearest(dataset, 50.0, 50.0, 100.0)
+    if nearWide == null || !sameNullableId(nearWide, bruteWide) {
+        return 8
+    }
+
+    let nearEmpty = tree.nearestInRadius(1.0, 1.0, 0.1)
+    let bruteEmpty = bruteNearest(dataset, 1.0, 1.0, 0.1)
+    if nearEmpty != null || bruteEmpty != null {
+        return 8
+    }
+
+    // Check 8: nearest-in-radius centered exactly on a stored point with a
+    // tight radius must return that same point.
+    let nearExact = tree.nearestInRadius(10.0, 10.0, 0.5)
+    if nearExact == null || nearExact!.id != 0 {
+        return 9
+    }
+
+    return 42
+}

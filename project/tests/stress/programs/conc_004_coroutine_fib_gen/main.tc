@@ -1,0 +1,120 @@
+//@exit 42
+// Features: coroutine-based Fibonacci generator (cfn/yield), coroutine
+// state/alive/reset()/finish() lifecycle, a live coroutine threaded across
+// separate helper calls, spawn/await, channel send/recv with status,
+// select-based k-way fan-in merge of per-process coroutine-driven partial
+// sums, deterministic static range partitioning.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from fiblib import FibChunk, ShardResult, fibGen, advance, drainSum, fibRangeSum, fibWorker
+
+fn main() -> int {
+    // --- Part 1: direct, non-concurrent coroutine lifecycle checks --------
+    let co = coro fibGen
+    if !co.alive { return 1 }
+
+    let v0 = co()
+    let v1 = co()
+    let v2 = co()
+    // Structural invariant of the sequence, not a magic constant: every
+    // term is the sum of the two before it.
+    if v2 != v0 + v1 { return 3 }
+
+    co = coro fibGen
+    let v0Again = co()
+    if v0Again != v0 { return 5 }   // reset restarts the body from the top
+
+
+    // A live generator threaded across two separate helper calls (advance,
+    // then drainSum) must land on the same partial sum as the purely
+    // iterative ground truth over the same window.
+    let const probeStart: uint = 5u
+    let const probeCount: uint = 4u
+    let probeGen = coro fibGen
+    advance(probeGen, probeStart)
+    let probeSum: uint = drainSum(probeGen, probeCount)
+    if probeSum != fibRangeSum(probeStart, probeCount) { return 7 }
+
+    // --- Part 2: sharded, concurrent generation ----------------------------
+    let const numWorkers: uint = 3u
+    let const shardSize: uint = 12u
+    let const numChunks: uint = 3u
+    let const chunkSize: uint = 4u
+    let const totalDomain: uint = numWorkers * shardSize
+    let const totalMessages: uint = numWorkers * numChunks
+
+    // Independent, purely sequential ground truth over the whole domain.
+    let const expectedSum: uint = fibRangeSum(0u, totalDomain)
+
+    let ch0: channel<FibChunk> = channel<FibChunk>(numChunks)
+    let ch1: channel<FibChunk> = channel<FibChunk>(numChunks)
+    let ch2: channel<FibChunk> = channel<FibChunk>(numChunks)
+    let ctrl0: channel<bool> = channel<bool>(1u)
+    let ctrl1: channel<bool> = channel<bool>(1u)
+    let ctrl2: channel<bool> = channel<bool>(1u)
+
+    let p0 = spawn fibWorker(0u, 0u, numChunks, chunkSize, ch0.getSender(), ctrl0.getReceiver())
+    let p1 = spawn fibWorker(1u, shardSize, numChunks, chunkSize, ch1.getSender(), ctrl1.getReceiver())
+    let p2 = spawn fibWorker(2u, shardSize * 2u, numChunks, chunkSize, ch2.getSender(), ctrl2.getReceiver())
+
+    // Explicit send-with-status: release every worker's start gate.
+    let g0: ChannelStatus = ctrl0.send(true)
+    let g1: ChannelStatus = ctrl1.send(true)
+    let g2: ChannelStatus = ctrl2.send(true)
+    if g0 != ChannelStatus.Ok || g1 != ChannelStatus.Ok || g2 != ChannelStatus.Ok { return 8 }
+
+    // K-way merge via select: whichever worker channel is ready fires next.
+    // Addition over uint chunk sums is commutative/associative, so the
+    // merged total is identical no matter which arrival order select picks.
+    let received: uint = 0u
+    let mergedSum: uint = 0u
+    let countByWorker: uint[] = [0u, 0u, 0u]
+    while received < totalMessages {
+        select {
+            c0 << ch0 {
+                mergedSum = mergedSum + c0.sum
+                countByWorker[0u] = countByWorker[0u] + 1u
+                received = received + 1u
+            }
+            c1 << ch1 {
+                mergedSum = mergedSum + c1.sum
+                countByWorker[1u] = countByWorker[1u] + 1u
+                received = received + 1u
+            }
+            c2 << ch2 {
+                mergedSum = mergedSum + c2.sum
+                countByWorker[2u] = countByWorker[2u] + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if mergedSum != expectedSum { return 9 }
+    if countByWorker[0u] != numChunks || countByWorker[1u] != numChunks || countByWorker[2u] != numChunks { return 10 }
+
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok { return 11 }
+    if r0.chunksSent != numChunks || r1.chunksSent != numChunks || r2.chunksSent != numChunks { return 12 }
+    if r0.sendFailures != 0u || r1.sendFailures != 0u || r2.sendFailures != 0u { return 13 }
+    if !r0.gotGo || !r1.gotGo || !r2.gotGo { return 14 }
+
+    // Cross-check: the sequential fold, the select-merged channel total, and
+    // the sum of each awaited worker's own running total must all agree.
+    let awaitedSum: uint = r0.total + r1.total + r2.total
+    if awaitedSum != expectedSum { return 15 }
+
+    // A fourth, per-shard-independent route: each worker's own total must
+    // match a fresh sequential fold over exactly its assigned window.
+    if r0.total != fibRangeSum(0u, shardSize) || r1.total != fibRangeSum(shardSize, shardSize) || r2.total != fibRangeSum(shardSize * 2u, shardSize) {
+        return 16
+    }
+
+    // Explicit recv-with-status: after close, a drained closed channel must
+    // report Closed rather than Ok/Empty.
+    ch0.close()
+    let (drainVal, drainStatus) = ch0.recv()
+    if drainStatus != ChannelStatus.Closed { return 17 }
+
+    return 42
+}

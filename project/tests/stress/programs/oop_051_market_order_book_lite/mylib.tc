@@ -1,0 +1,318 @@
+// mylib.tc — a price/time-priority limit order book for
+// oop_051_market_order_book_lite.
+//
+// An `Order` interface lets the matching engine dispatch purely through
+// interface-typed values (a single local handle, and `Order[]` arrays held
+// by the `Book`) regardless of which concrete order class backs each entry.
+// Two concrete classes implement it: `LimitOrder` (plain resting order —
+// its entire remaining quantity is fillable in one match) and
+// `IcebergOrder` (only a small "peak" quantity is exposed at a time; once
+// the peak is exhausted it automatically refreshes from the hidden
+// reserve, forcing the matching engine into several partial fills against
+// a single resting order). Both share one `FillTracking` impl bundle for
+// the fill/cancel bookkeeping every order needs, composing it with their
+// own class-specific `applyFill` rule (iceberg peak refresh vs. a plain
+// pass-through). Each order class keeps its own `created` counter;
+// a `MarketStats` class carries system-wide counters (trades,
+// volume, notional, cancellations) shared across every order in the book.
+
+type Side = enum as byte {
+    Buy = 0,
+    Sell = 1
+}
+
+type OrderStatus = enum as byte {
+    Open = 0,
+    PartiallyFilled = 1,
+    Filled = 2,
+    Cancelled = 3
+}
+
+type Order = interface {
+    fn id() -> uint
+    fn side() -> Side
+    fn limitPrice() -> int
+    fn originalQty() -> uint
+    fn remaining() -> uint
+    fn filled() -> uint
+    fn status() -> OrderStatus
+    fn maxFillable() -> uint
+    mut fn applyFill(qty: uint) -> void
+    mut fn cancel() -> bool
+}
+
+// Fill/cancel bookkeeping shared by every order class below. Impl param
+// names deliberately match the host classes' field names exactly.
+type FillTracking = impl (remainingQty: uint, filledQty: uint, st: OrderStatus) {
+    mut fn doFill(qty: uint) -> void {
+        this.filledQty = this.filledQty + qty
+        this.remainingQty = this.remainingQty - qty
+        if this.remainingQty == 0u {
+            this.st = OrderStatus.Filled
+        } else {
+            this.st = OrderStatus.PartiallyFilled
+        }
+    }
+
+    mut fn markCancelled() -> bool {
+        if this.st == OrderStatus.Filled || this.st == OrderStatus.Cancelled {
+            return false
+        }
+        this.st = OrderStatus.Cancelled
+        return true
+    }
+}
+
+// The running numbers kept for MarketStats as a whole: main creates one and hands it to the code that uses it.
+type MarketStatsStats = class {
+    let totalTrades: uint = 0u
+    let totalVolume: uint = 0u
+    let totalNotional: int = 0
+    let cancelledCount: uint = 0u
+    let rejectedCancels: uint = 0u
+}
+
+// System-wide ledger. Never instantiated — every member is a
+// counter shared across all orders, of every class, in the book.
+type MarketStats = class {
+    mut fn init() {}
+}
+
+// The running numbers kept for LimitOrder as a whole: main creates one and hands it to every LimitOrder.
+type LimitOrderStats = class {
+    let created: uint = 0u
+}
+
+// Plain resting order: its whole remaining quantity is available to a
+// single match.
+type LimitOrder = class Order {
+    let orderId: uint
+    let sd: Side
+    let px: int
+    let origQty: uint
+    let remainingQty: uint
+    let filledQty: uint
+    let st: OrderStatus
+
+    impl FillTracking(remainingQty, filledQty, st)
+
+    mut fn init(mut limitOrderStats: LimitOrderStats, orderId: uint, sd: Side, px: int, qty: uint) {
+        this.orderId = orderId
+        this.sd = sd
+        this.px = px
+        this.origQty = qty
+        this.remainingQty = qty
+        this.filledQty = 0u
+        this.st = OrderStatus.Open
+        limitOrderStats.created = limitOrderStats.created + 1u
+    }
+
+    fn id() -> uint = this.orderId
+    fn side() -> Side = this.sd
+    fn limitPrice() -> int = this.px
+    fn originalQty() -> uint = this.origQty
+    fn remaining() -> uint = this.remainingQty
+    fn filled() -> uint = this.filledQty
+    fn status() -> OrderStatus = this.st
+    fn maxFillable() -> uint = this.remainingQty
+
+    mut fn applyFill(qty: uint) -> void {
+        this.doFill(qty)
+    }
+
+    mut fn cancel() -> bool = this.markCancelled()
+}
+
+// The running numbers kept for IcebergOrder as a whole: main creates one and hands it to every IcebergOrder.
+type IcebergOrderStats = class {
+    let created: uint = 0u
+}
+
+// Iceberg order: only `peakSize` units are ever exposed at once. Each fill
+// eats into the visible peak; once it hits zero (and the order is not yet
+// fully done) it is refreshed from the hidden reserve, so a single large
+// iceberg forces the matching engine into several partial fills.
+type IcebergOrder = class Order {
+    let orderId: uint
+    let sd: Side
+    let px: int
+    let origQty: uint
+    let remainingQty: uint
+    let filledQty: uint
+    let st: OrderStatus
+    let peakSize: uint
+    let visibleQty: uint
+    let refreshCount: uint
+
+    impl FillTracking(remainingQty, filledQty, st)
+
+    mut fn init(mut icebergOrderStats: IcebergOrderStats, orderId: uint, sd: Side, px: int, qty: uint, peakSize: uint) {
+        this.orderId = orderId
+        this.sd = sd
+        this.px = px
+        this.origQty = qty
+        this.remainingQty = qty
+        this.filledQty = 0u
+        this.st = OrderStatus.Open
+        this.peakSize = peakSize
+        this.visibleQty = if peakSize < qty => peakSize else qty
+        this.refreshCount = 0u
+        icebergOrderStats.created = icebergOrderStats.created + 1u
+    }
+
+    fn id() -> uint = this.orderId
+    fn side() -> Side = this.sd
+    fn limitPrice() -> int = this.px
+    fn originalQty() -> uint = this.origQty
+    fn remaining() -> uint = this.remainingQty
+    fn filled() -> uint = this.filledQty
+    fn status() -> OrderStatus = this.st
+    fn maxFillable() -> uint = this.visibleQty
+    fn refreshes() -> uint = this.refreshCount
+
+    mut fn applyFill(qty: uint) -> void {
+        this.doFill(qty)
+        this.visibleQty = this.visibleQty - qty
+        if this.visibleQty == 0u && this.remainingQty > 0u {
+            this.visibleQty = if this.peakSize < this.remainingQty => this.peakSize else this.remainingQty
+            this.refreshCount = this.refreshCount + 1u
+        }
+    }
+
+    mut fn cancel() -> bool = this.markCancelled()
+}
+
+// True iff `orders` is sorted by limitPrice() — descending when
+// `descending` is true (bid side: best/highest price first), ascending
+// otherwise (ask side: best/lowest price first). Dispatches purely
+// through the `Order` interface.
+local fn isSortedByPrice(orders: Order[], descending: bool) -> bool {
+    let n = orders.length
+    if n < 2u {
+        return true
+    }
+    foreach i: uint in 0u, n - 1u {
+        let a = orders[i].limitPrice()
+        let b = orders[i + 1u].limitPrice()
+        if descending {
+            if a < b {
+                return false
+            }
+        } else {
+            if a > b {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// The book itself: two interface-typed arrays (bids kept best-price-first
+// descending, asks best-price-first ascending), continuous matching on
+// every submission, and price/time-priority insertion.
+type Book = class {
+    let bids: Order[]
+    let asks: Order[]
+    let marketStatsStats: MarketStatsStats
+
+    mut fn init(mut *marketStatsStats: MarketStatsStats) {
+        this.marketStatsStats = marketStatsStats
+        this.bids = []
+        this.asks = []
+    }
+
+    mut fn submit(mut *o: Order) -> void {
+        if o.side() == Side.Buy {
+            this.insertBid(o)
+        } else {
+            this.insertAsk(o)
+        }
+        this.matchLoop()
+    }
+
+    mut fn insertBid(*o: Order) -> void {
+        let idx = this.bids.length
+        foreach i, existing in this.bids {
+            if o.limitPrice() > existing.limitPrice() {
+                idx = i
+                break
+            }
+        }
+        this.bids.insert(idx, o)
+    }
+
+    mut fn insertAsk(*o: Order) -> void {
+        let idx = this.asks.length
+        foreach i, existing in this.asks {
+            if o.limitPrice() < existing.limitPrice() {
+                idx = i
+                break
+            }
+        }
+        this.asks.insert(idx, o)
+    }
+
+    mut fn matchLoop() -> void {
+        while this.bids.length > 0u && this.asks.length > 0u {
+            let bestBid = this.bids[0u]
+            let bestAsk = this.asks[0u]
+            if bestBid.limitPrice() < bestAsk.limitPrice() {
+                break
+            }
+            let tradePrice = bestAsk.limitPrice()
+            let bidRoom = bestBid.maxFillable()
+            let askRoom = bestAsk.maxFillable()
+            let fillQty = if bidRoom < askRoom => bidRoom else askRoom
+
+            bestBid.applyFill(fillQty)
+            bestAsk.applyFill(fillQty)
+
+            this.marketStatsStats.totalTrades = this.marketStatsStats.totalTrades + 1u
+            this.marketStatsStats.totalVolume = this.marketStatsStats.totalVolume + fillQty
+            this.marketStatsStats.totalNotional = this.marketStatsStats.totalNotional + tradePrice * (fillQty as int)
+
+            if bestBid.remaining() == 0u {
+                this.bids.remove(0u)
+            }
+            if bestAsk.remaining() == 0u {
+                this.asks.remove(0u)
+            }
+        }
+    }
+
+    mut fn cancelOrder(id: uint) -> bool {
+        foreach i, o in this.bids {
+            if o.id() == id {
+                let ok = o.cancel()
+                if ok {
+                    this.bids.remove(i)
+                    this.marketStatsStats.cancelledCount = this.marketStatsStats.cancelledCount + 1u
+                } else {
+                    this.marketStatsStats.rejectedCancels = this.marketStatsStats.rejectedCancels + 1u
+                }
+                return ok
+            }
+        }
+        foreach i, o in this.asks {
+            if o.id() == id {
+                let ok = o.cancel()
+                if ok {
+                    this.asks.remove(i)
+                    this.marketStatsStats.cancelledCount = this.marketStatsStats.cancelledCount + 1u
+                } else {
+                    this.marketStatsStats.rejectedCancels = this.marketStatsStats.rejectedCancels + 1u
+                }
+                return ok
+            }
+        }
+        this.marketStatsStats.rejectedCancels = this.marketStatsStats.rejectedCancels + 1u
+        return false
+    }
+
+    fn depthBid() -> uint = this.bids.length
+    fn depthAsk() -> uint = this.asks.length
+    fn *bidAt(idx: uint) -> Order = this.bids[idx]
+    fn *askAt(idx: uint) -> Order = this.asks[idx]
+    mut fn bidsSorted() -> bool = isSortedByPrice(this.bids, true)
+    mut fn asksSorted() -> bool = isSortedByPrice(this.asks, false)
+}

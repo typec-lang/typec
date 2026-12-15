@@ -1,0 +1,119 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+// Theme: undo/redo command history over a small in-memory document — each
+// Command variant carries its own exact inverse payload, so applying a full
+// edit sequence and then undoing it must be the identity, and undoing then
+// redoing must reproduce the post-edit state exactly (the algebraic
+// invariants this program checks, rather than any single magic constant).
+from history import Command, History, applyCommand, invert, describe, isDestructive, sumInsertedValues, makeInsert, makeDeleteAt, makeSetAt
+
+fn intArraysEqual(a: int[], b: int[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach i, v in a {
+        if v != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() -> int {
+    // Document starts as the ASCII codes for "ABCDE".
+    let doc: int[] = [65, 66, 67, 68, 69]
+    let original: int[] = doc.slice(0u, doc.length)
+
+    let hist = new History()
+
+    // Each factory reads current `doc` state so every command carries
+    // enough payload to be perfectly self-invertible.
+    let c1 = makeInsert(2u, 88)                // insert 'X' at index 2
+    hist.perform(doc, c1)
+    // doc: A B X C D E
+
+    let c2 = makeDeleteAt(doc, 0u)              // delete 'A' at index 0
+    hist.perform(doc, c2)
+    // doc: B X C D E
+
+    let c3 = makeSetAt(doc, 4u, 90)             // set index 4 ('E') to 'Z'
+    hist.perform(doc, c3)
+    // doc: B X C D Z
+
+    let afterAll: int[] = [66, 88, 67, 68, 90]
+    if !intArraysEqual(doc, afterAll) { return 1 }
+
+    if hist.undoCount() != 3u { return 2 }
+    if hist.canRedo() { return 3 }
+
+    // is-checks over the three constructors actually built.
+    if !(c1 is Command.Insert) { return 4 }
+    if c1 is Command.Delete || c1 is Command.SetValue { return 5 }
+    if !(c2 is Command.Delete) { return 6 }
+    if !(c3 is Command.SetValue) { return 7 }
+
+    // isDestructive() dispatches on is-checks internally.
+    if isDestructive(c1) { return 8 }
+    if !isDestructive(c2) { return 9 }
+    if !isDestructive(c3) { return 10 }
+
+    // as! narrowing extracts the exact payload back out.
+    let insPayload = (c1 as? Command.Insert)!
+    if insPayload.pos != 2u || insPayload.value != 88 { return 11 }
+    let delPayload = (c2 as? Command.Delete)!
+    if delPayload.pos != 0u || delPayload.value != 65 { return 12 }
+    let setPayload = (c3 as? Command.SetValue)!
+    if setPayload.oldValue != 69 || setPayload.newValue != 90 { return 13 }
+
+    // match-expression descriptions.
+    if describe(c1) != "insert@2" { return 14 }
+    if describe(c2) != "delete@0" { return 15 }
+    if describe(c3) != "set@4" { return 16 }
+
+    // invert() (expression-form match) is its own inverse: inverting
+    // twice reproduces the original payload.
+    let backAndForth = invert(invert(c3))
+    let bafPayload = (backAndForth as? Command.SetValue)!
+    if bafPayload.oldValue != setPayload.oldValue || bafPayload.newValue != setPayload.newValue { return 17 }
+
+    // Core invariant: undoing every performed command restores the exact
+    // original document.
+    let u1 = hist.undo(doc)
+    let u2 = hist.undo(doc)
+    let u3 = hist.undo(doc)
+    if !(u1 && u2 && u3) { return 18 }
+    if !intArraysEqual(doc, original) { return 19 }
+    if hist.canUndo() { return 20 }
+    if hist.redoCount() != 3u { return 21 }
+
+    // Undoing past the bottom of the stack fails cleanly and changes nothing.
+    let u4 = hist.undo(doc)
+    if u4 { return 22 }
+    if !intArraysEqual(doc, original) { return 23 }
+
+    // Redoing all three replays the forward edits exactly, in original order.
+    let r1 = hist.redo(doc)
+    let r2 = hist.redo(doc)
+    let r3 = hist.redo(doc)
+    if !(r1 && r2 && r3) { return 24 }
+    if !intArraysEqual(doc, afterAll) { return 25 }
+    if hist.canRedo() { return 26 }
+
+    // A fresh edit after settling undo/redo invalidates any pending redo.
+    hist.undo(doc)                              // undo the SetValue -> doc: B X C D E
+    let c4 = makeInsert(0u, 100)
+    hist.perform(doc, c4)
+    if hist.canRedo() { return 27 }
+    let expectAfterC4: int[] = [100, 66, 88, 67, 68, 69]
+    if !intArraysEqual(doc, expectAfterC4) { return 28 }
+
+    // sumInsertedValues (is-check + as! narrowing over a whole log) sees
+    // both Insert commands still on the undo stack (c1's 88 and c4's 100),
+    // ignoring the Delete entry (c2) sitting between them.
+    if hist.undoCount() != 3u { return 29 }
+    let total = sumInsertedValues(hist.undoStack)
+    if total != 188 { return 30 }
+
+    return 42
+}

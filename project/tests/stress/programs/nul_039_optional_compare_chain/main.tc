@@ -1,0 +1,107 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??`, `!` denull,
+// multi-hop `?.` chains, null checks with real work on BOTH branches.
+// A linked chain of sensor readings compared against `?.`-reached
+// lookahead nodes; every check cross-verifies against an independent
+// computation, never a hand-picked magic constant.
+
+from mylib import Link, buildChain, chainLength, compareOpt, maxOpt, nearlyEqualOpt,
+    sensorOk, effectiveMeasurement, sumKnownMeasurements, foldAllOk
+
+fn main() -> int {
+    let ids: uint[] = [1u, 2u, 3u, 4u, 5u, 6u, 7u]
+    let rawValues: int[] = [10, 25, 15, 40, 40, 5, 90]
+    let measurements: f64[] = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]
+    let reported: bool[] = [true, true, false, true, true, false, true]
+    let withinRange: bool[] = [true, true, true, false, true, true, true]
+    let n = rawValues.length
+
+    let head = buildChain(ids, rawValues, measurements, reported, withinRange)
+    if chainLength(head) != n { return 1 }
+
+    // Walk the chain comparing each node to its 1-hop and 2-hop `?.`
+    // lookaheads; a lookahead beyond the tail is null ("unknown").
+    let asc1: uint = 0u
+    let desc1: uint = 0u
+    let eq1: uint = 0u
+    let unk1: uint = 0u
+    let unk2: uint = 0u
+    let signedSum1: int = 0
+    let overallMax: int? = null
+    let cur: Link? = head
+    while cur != null {
+        let node = cur!
+        overallMax = maxOpt(overallMax, node.rawValue)
+        let cmp1 = compareOpt(node.rawValue, node.next?.rawValue)
+        if cmp1 is null {
+            unk1 = unk1 + 1u
+        } else {
+            let v = cmp1!
+            if v < 0 { asc1 = asc1 + 1u }
+            else if v > 0 { desc1 = desc1 + 1u }
+            else { eq1 = eq1 + 1u }
+        }
+        signedSum1 = signedSum1 + (cmp1 ?? 0)
+        if compareOpt(node.rawValue, node.next?.next?.rawValue) is null { unk2 = unk2 + 1u }
+        cur = cur?.next
+    }
+    if asc1 + desc1 + eq1 + unk1 != n { return 2 }
+    if unk1 != 1u { return 3 }  // only the tail lacks a 1-hop lookahead
+    if unk2 != 2u { return 4 }  // last two nodes lack a 2-hop lookahead
+
+    // Independent single-pass scan of the plain array cross-checks both
+    // the tally and the max, without repeating the chain-walk code.
+    let expMax = rawValues[0u]
+    let expAsc1: uint = 0u
+    let expDesc1: uint = 0u
+    let expEq1: uint = 0u
+    let expUnk1: uint = 0u
+    let i: uint = 0u
+    while i < n {
+        if rawValues[i] > expMax { expMax = rawValues[i] }
+        if i + 1u >= n { expUnk1 = expUnk1 + 1u }
+        else if rawValues[i] < rawValues[i + 1u] { expAsc1 = expAsc1 + 1u }
+        else if rawValues[i] > rawValues[i + 1u] { expDesc1 = expDesc1 + 1u }
+        else { expEq1 = expEq1 + 1u }
+        i = i + 1u
+    }
+    if expAsc1 != asc1 || expDesc1 != desc1 || expEq1 != eq1 || expUnk1 != unk1 { return 5 }
+    if signedSum1 != (desc1 as int) - (asc1 as int) { return 6 }
+    if overallMax is null || overallMax! != expMax { return 7 }
+
+    // compareOpt / maxOpt algebra: null absorbs, opposite operands negate.
+    let sample = rawValues[2u]
+    if maxOpt(sample, null) is null || maxOpt(sample, null)! != sample { return 8 }
+    let cab = compareOpt(rawValues[1u], rawValues[3u])
+    let cba = compareOpt(rawValues[3u], rawValues[1u])
+    if cab is null || cba is null || cab! + cba! != 0 { return 9 }
+
+    // Three-valued fold over bool?: one explicit out-of-range sensor
+    // decides the whole chain, even amid unreported (unknown) ones.
+    let healthy = foldAllOk(reported, withinRange)
+    if healthy is null || healthy! { return 10 }
+    // With no explicit bad sensor in range, one unknown taints the fold.
+    if foldAllOk(reported.slice(0u, 3u), withinRange.slice(0u, 3u)) != null { return 11 }
+    if !(sensorOk(reported[2u], withinRange[2u]) ?? true) { return 12 }
+
+    // f64? readings: present iff reported, self-consistent under a
+    // null-safe approximate-equality check.
+    let em0 = effectiveMeasurement(reported[0u], measurements[0u])
+    if em0 is null || em0! != measurements[0u] { return 13 }
+    if effectiveMeasurement(reported[2u], measurements[2u]) != null { return 14 }
+    let selfCmp = nearlyEqualOpt(em0, em0, 0.0001)
+    if selfCmp is null || !(selfCmp!) { return 15 }
+
+    // Sum of known measurements, cross-checked against a direct scan.
+    let total = sumKnownMeasurements(head)
+    let expTotal = 0.0
+    let p: uint = 0u
+    while p < n {
+        if reported[p] { expTotal = expTotal + measurements[p] }
+        p = p + 1u
+    }
+    let diff = if total < expTotal => expTotal - total else total - expTotal
+    if diff > 0.0000001 { return 16 }
+
+    return 42
+}

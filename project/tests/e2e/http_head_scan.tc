@@ -1,0 +1,80 @@
+//@exit 0
+// http_head_scan: a well-formed head is scanned; an incomplete one returns 0;
+// a malformed one returns max uint: a Content-Length that is empty, not all
+// digits, too large or disagreeing with another, chunked not last, or both
+// framing headers together. List values match whole tokens only.
+from std._ffi.stdsocket import socket
+
+let const BAD: uint = 18446744073709551615u
+
+fn scan(head: string, mut out: uint[]) -> uint {
+    let b = head.bytes()
+    return socket.http_head_scan(b, 0u, b.length, out)
+}
+
+fn main() -> int {
+    let out: uint[] = []
+    out.resize(6u, 0u)
+
+    let ok = scan("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 12\r\n\r\n", out)
+    if ok != 49u { return 1 }
+    if out[0] != 4u { return 2 }
+    if out[3] != 12u { return 3 }
+
+    if scan("GET / HTTP/1.1\r\nHost: x\r\n", out) != 0u { return 4 }
+
+    if scan("POST /p HTTP/1.1\r\nContent-Length: 12abc\r\n\r\n", out) != BAD { return 5 }
+    if scan("POST /p HTTP/1.1\r\nContent-Length: abc\r\n\r\n", out) != BAD { return 6 }
+    if scan("POST /p HTTP/1.1\r\nContent-Length:\r\n\r\n", out) != BAD { return 7 }
+    if scan("POST /p HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n", out) != BAD { return 8 }
+
+    let same = scan("POST /p HTTP/1.1\r\nContent-Length: 7\r\nContent-Length: 7 \r\n\r\n", out)
+    if same == BAD || same == 0u { return 9 }
+    if out[3] != 7u { return 10 }
+    if scan("POST /p HTTP/1.1\r\nContent-Length: 7\r\nContent-Length: 8\r\n\r\n", out) != BAD { return 11 }
+
+    if scan("POST /p HTTP/1.1\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n", out) != BAD { return 12 }
+
+    let te = scan("POST /p HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", out)
+    if te == BAD || te == 0u { return 13 }
+    if (out[4] & 1u) != 1u { return 14 }
+    if scan("POST /p HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", out) != BAD { return 15 }
+    if scan("POST /p HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", out) != BAD { return 16 }
+
+    let enc = scan("GET / HTTP/1.1\r\nAccept-Encoding: brotli, gzip;q=0.5\r\nConnection: notclose\r\n\r\n", out)
+    if enc == BAD || enc == 0u { return 17 }
+    if (out[4] & 4u) != 0u { return 18 }
+    if (out[4] & 8u) != 8u { return 19 }
+    if (out[4] & 2u) != 0u { return 20 }
+
+    let enc2 = scan("GET / HTTP/1.1\r\nAccept-Encoding: gzip;q=1.0, br\r\nConnection: keep-alive, close\r\n\r\n", out)
+    if enc2 == BAD || enc2 == 0u { return 21 }
+    if (out[4] & 4u) != 4u { return 22 }
+    if (out[4] & 2u) != 2u { return 23 }
+
+    let tabs = scan("POST /p HTTP/1.1\r\nContent-Length:\t18446744073709551615\t\r\nTransfer-Encoding: Chunked\r\n\r\n", out)
+    if tabs != BAD { return 24 }
+    if scan("POST /p HTTP/1.1\r\nContent-Length:\t18446744073709551615\t\r\n\r\n", out) != BAD { return 25 }
+    let edge = scan("POST /p HTTP/1.1\r\nContent-Length:\t18446744073709551614\t\r\n\r\n", out)
+    if edge == BAD || edge == 0u { return 26 }
+    if out[3] != 18446744073709551614u { return 32 }
+    if scan("POST /p HTTP/1.1\r\nTransfer-Encoding: chunked , chunked\r\n\r\n", out) != BAD { return 33 }
+    let cased = scan("POST /p HTTP/1.1\r\nTransfer-Encoding: Chunked\r\nConnection: CLOSE\r\n\r\n", out)
+    if cased == BAD || cased == 0u { return 27 }
+    if (out[4] & 3u) != 3u { return 28 }
+
+    if scan("POST /p HTTP/1.1\r\nContent-Length : 5\r\n\r\n", out) != BAD { return 29 }
+    if scan("GET\r\nContent-Length: 5\r\n\r\n", out) != BAD { return 30 }
+    if scan("GET / HTTP/1.1\r\n: x\r\n\r\n", out) != BAD { return 31 }
+
+    // a byte[] out array is refused, not written as words
+    let narrow: byte[] = []
+    narrow.resize(6u, 0)
+    narrow[0] = 7u as byte
+    if scan("GET / HTTP/1.1\r\nHost: x\r\n\r\n", out) == 0u { return 34 }
+    let b2 = "GET / HTTP/1.1\r\nHost: x\r\n\r\n".bytes()
+    if socket.http_head_scan(b2, 0u, b2.length, narrow) != 0u { return 35 }
+    if (narrow[0] as uint) != 7u { return 36 }
+
+    return 0
+}

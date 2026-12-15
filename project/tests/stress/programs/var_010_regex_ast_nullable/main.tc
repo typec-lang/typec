@@ -1,0 +1,142 @@
+//@exit 42
+// Features: variants w/ payload ctors (Regex), match statement (Counter.tally
+// recursive descent) AND match expression (nullable/derive/size), is-checks,
+// as! narrowing, sibling import.
+// Theme: a small Brzozowski-derivative regex engine over an explicit AST.
+// `nullable(r)` (does r accept the empty string?) is both a base case and,
+// via `derive(r, c)` (the residual regex after consuming one char), the
+// engine for full-string matching. Checks verify nullable() against the
+// algebraic definition of each combinator (Concat/Alt/Star), matches()
+// against hand-picked accept/reject strings for six regexes built from the
+// same six combinators, the *shape* of individual derivative steps via
+// is-checks + as! narrowing (never eyeballing the AST), and a structural
+// invariant: an independently-computed node count (size()) must equal a
+// per-constructor tally recursively accumulated by a class method
+// (Counter.tally, a match statement) walking the very same tree.
+from regex import Regex, lit, then, either, star, opt, plus1, nullable, derive, matches, size, Counter
+
+fn main() -> int {
+    // six regexes built from the six combinators:
+    let r1 = lit("a")            // a
+    let r2 = star(lit("a"))      // a*
+    let r3 = then(lit("a"), lit("b"))     // ab
+    let r4 = either(lit("a"), lit("b"))   // a|b
+    let r5 = plus1(r4)           // (a|b)+  ==  (a|b)(a|b)*
+    let r6 = opt(r3)             // (ab)?
+
+    // ---- nullable(): matches the algebraic definition per combinator ----
+    if nullable(r1) != false { return 1 }
+    if nullable(r2) != true { return 2 }
+    if nullable(r3) != false { return 3 }
+    if nullable(r4) != false { return 4 }
+    if nullable(r5) != false { return 5 }
+    if nullable(r6) != true { return 6 }
+
+    // ---- matches(): r1 = "a" -------------------------------------------
+    if matches(r1, "a") != true { return 7 }
+    if matches(r1, "b") != false { return 8 }
+    if matches(r1, "") != false { return 9 }
+    if matches(r1, "aa") != false { return 10 }
+
+    // ---- matches(): r2 = "a*" --------------------------------------------
+    if matches(r2, "") != true { return 11 }
+    if matches(r2, "aaaa") != true { return 12 }
+    if matches(r2, "aab") != false { return 13 }
+
+    // ---- matches(): r3 = "ab" ---------------------------------------------
+    if matches(r3, "ab") != true { return 14 }
+    if matches(r3, "a") != false { return 15 }
+    if matches(r3, "ba") != false { return 16 }
+    if matches(r3, "abab") != false { return 17 }
+
+    // ---- matches(): r4 = "a|b" ---------------------------------------------
+    if matches(r4, "a") != true { return 18 }
+    if matches(r4, "b") != true { return 19 }
+    if matches(r4, "c") != false { return 20 }
+
+    // ---- matches(): r5 = "(a|b)+" ------------------------------------------
+    if matches(r5, "ababab") != true { return 21 }
+    if matches(r5, "") != false { return 22 }
+    if matches(r5, "abc") != false { return 23 }
+    if matches(r5, "a") != true { return 24 }
+
+    // ---- matches(): r6 = "(ab)?" -------------------------------------------
+    if matches(r6, "") != true { return 25 }
+    if matches(r6, "ab") != true { return 26 }
+    if matches(r6, "a") != false { return 27 }
+
+    // ---- AST shape of r3 via is-check + as! narrowing ----------------------
+    // NOTE (compiler anomaly, see tests/stress/repros/inline-as-narrow-field-corrupt):
+    // chaining a field access directly onto an inline `as!` narrowing —
+    // `(expr as! Ctor).field` with no intermediate `let` — reads corrupted
+    // data (confirmed for `string` fields and nested variant-typed fields).
+    // Binding the narrowing to a local first, then reading `.field` off
+    // that local on its own line, works correctly — that is the pattern
+    // used throughout this file.
+    if !(r3 is Regex.Concat) { return 28 }
+    let r3c = (r3 as? Regex.Concat)!
+    if !(r3c.lhs is Regex.Char) { return 29 }
+    let r3lhsChar = (r3c.lhs as? Regex.Char)!
+    if r3lhsChar.c != "a" { return 30 }
+    if !(r3c.rhs is Regex.Char) { return 31 }
+    let r3rhsChar = (r3c.rhs as? Regex.Char)!
+    if r3rhsChar.c != "b" { return 32 }
+
+    // ---- single-step derivative shapes, hand-verified against the
+    //      derivative rules rather than eyeballing matches() alone --------
+    // d(Char('a'), 'a') == Eps
+    let da_a = derive(r1, "a")
+    if !(da_a is Regex.Eps) { return 33 }
+    // d(Char('a'), 'b') == Empty
+    let da_b = derive(r1, "b")
+    if !(da_b is Regex.Empty) { return 34 }
+
+    // d(Star(Char('a')), 'a') == Concat(Eps, Star(Char('a')))
+    let d2a = derive(r2, "a")
+    if !(d2a is Regex.Concat) { return 35 }
+    let d2ac = (d2a as? Regex.Concat)!
+    if !(d2ac.lhs is Regex.Eps) { return 36 }
+    if !(d2ac.rhs is Regex.Star) { return 37 }
+    let d2aStar = (d2ac.rhs as? Regex.Star)!
+    if !(d2aStar.inner is Regex.Char) { return 38 }
+    let d2aStarChar = (d2aStar.inner as? Regex.Char)!
+    if d2aStarChar.c != "a" { return 39 }
+
+    // d(Alt(Char('a'), Char('b')), 'a') == Alt(Eps, Empty)
+    let d4a = derive(r4, "a")
+    if !(d4a is Regex.Alt) { return 40 }
+    let d4aAlt = (d4a as? Regex.Alt)!
+    if !(d4aAlt.lhs is Regex.Eps) { return 41 }
+    if !(d4aAlt.rhs is Regex.Empty) { return 42 }
+
+    // ---- size(): independently-computed node count per combinator ----------
+    if size(r1) != 1u { return 43 }
+    if size(r2) != 2u { return 44 }
+    if size(r3) != 3u { return 45 }
+    if size(r4) != 3u { return 46 }
+    if size(r5) != 8u { return 47 }
+    if size(r6) != 5u { return 48 }
+
+    // ---- structural invariant: Counter.tally (match statement, recursive
+    //      descent, mutates `this`) must reproduce size() exactly, and its
+    //      per-constructor breakdown must match the known shape of r5 =
+    //      Concat(Alt(Char,Char), Star(Alt(Char,Char))) ----------------------
+    let c = new Counter()
+    c.tally(r5)
+    if c.total() != size(r5) { return 49 }
+    if c.concats != 1u { return 50 }
+    if c.alts != 2u { return 51 }
+    if c.chars != 4u { return 52 }
+    if c.stars != 1u { return 53 }
+    if c.empties != 0u { return 54 }
+    if c.epss != 0u { return 55 }
+
+    // ---- determinism: rebuilding r3 from scratch gives the same size and
+    //      the same matches() verdict ----------------------------------------
+    let r3b = then(lit("a"), lit("b"))
+    if size(r3b) != size(r3) { return 56 }
+    if matches(r3b, "ab") != matches(r3, "ab") { return 57 }
+    if matches(r3b, "a") != matches(r3, "a") { return 58 }
+
+    return 42
+}

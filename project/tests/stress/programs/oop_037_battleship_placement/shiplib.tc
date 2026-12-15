@@ -1,0 +1,216 @@
+// shiplib.tc — battleship-style fleet placement on a grid board.
+//
+// A `Placement` interface lets Board dispatch geometry/metadata queries
+// through an interface-typed parameter/variable regardless of the concrete
+// ship class. The actual cell-footprint math (turning row/col/length/
+// orientation into the list of occupied cells) is factored into a single
+// `impl` bundle (Footprint) shared by every ship class below, so the
+// geometry rule lives in exactly one place. Per-class counters plus
+// a shared ledger (FleetRegistry) track how many ships of each kind
+// — and in total — have ever been constructed, independent of whether they
+// were successfully placed on any board.
+
+type Cell = struct {
+    row: uint,
+    col: uint
+}
+
+type Placement = interface {
+    mut fn cells() -> Cell[]
+    mut fn size() -> uint
+    mut fn label() -> string
+}
+
+// Shared footprint math, reused by every ship class below: a run of
+// `length` consecutive cells starting at (row, col), extending along
+// columns if `horizontal`, along rows otherwise.
+type Footprint = impl (row: uint, col: uint, length: uint, horizontal: bool) {
+    fn footprintCells() -> Cell[] {
+        let result: Cell[] = []
+        foreach k: uint in 0u, this.length {
+            if this.horizontal {
+                result.push({row: this.row, col: this.col + k})
+            } else {
+                result.push({row: this.row + k, col: this.col})
+            }
+        }
+        return result
+    }
+}
+
+// The running numbers kept for FleetRegistry as a whole: main creates one and hands it to the code that uses it.
+type FleetRegistryStats = class {
+    let totalShipsBuilt: uint = 0u
+}
+
+// Central ledger: every ship constructed by any class below is tallied
+// here, regardless of whether it ever gets placed on a board.
+type FleetRegistry = class {
+    static fn recordBuilt(mut fleetRegistryStats: FleetRegistryStats) -> void {
+        fleetRegistryStats.totalShipsBuilt = fleetRegistryStats.totalShipsBuilt + 1u
+    }
+
+    static fn getTotalShipsBuilt(fleetRegistryStats: FleetRegistryStats) -> uint = fleetRegistryStats.totalShipsBuilt
+}
+
+// The running numbers kept for Cruiser as a whole: main creates one and hands it to every Cruiser.
+type CruiserStats = class {
+    let instanceCount: uint = 0u
+}
+
+type Cruiser = class Placement {
+    let row: uint
+    let col: uint
+    let length: uint
+    let horizontal: bool
+    let shipLabel: string
+
+    impl Footprint(row, col, length, horizontal)
+
+    mut fn init(mut fleetRegistryStats: FleetRegistryStats, mut cruiserStats: CruiserStats, row: uint, col: uint, length: uint, horizontal: bool, shipLabel: string) {
+        this.row = row
+        this.col = col
+        this.length = length
+        this.horizontal = horizontal
+        this.shipLabel = shipLabel
+        cruiserStats.instanceCount = cruiserStats.instanceCount + 1u
+        FleetRegistry.recordBuilt(fleetRegistryStats)
+    }
+
+    fn cells() -> Cell[] = this.footprintCells()
+    fn size() -> uint = this.length
+    fn label() -> string = this.shipLabel
+
+    static fn getInstanceCount(cruiserStats: CruiserStats) -> uint = cruiserStats.instanceCount
+}
+
+// The running numbers kept for Submarine as a whole: main creates one and hands it to every Submarine.
+type SubmarineStats = class {
+    let instanceCount: uint = 0u
+}
+
+type Submarine = class Placement {
+    let row: uint
+    let col: uint
+    let length: uint
+    let horizontal: bool
+    let shipLabel: string
+
+    impl Footprint(row, col, length, horizontal)
+
+    mut fn init(mut fleetRegistryStats: FleetRegistryStats, mut submarineStats: SubmarineStats, row: uint, col: uint, length: uint, horizontal: bool, shipLabel: string) {
+        this.row = row
+        this.col = col
+        this.length = length
+        this.horizontal = horizontal
+        this.shipLabel = shipLabel
+        submarineStats.instanceCount = submarineStats.instanceCount + 1u
+        FleetRegistry.recordBuilt(fleetRegistryStats)
+    }
+
+    fn cells() -> Cell[] = this.footprintCells()
+    fn size() -> uint = this.length
+    fn label() -> string = this.shipLabel
+
+    static fn getInstanceCount(submarineStats: SubmarineStats) -> uint = submarineStats.instanceCount
+}
+
+// The running numbers kept for Board as a whole: main creates one and hands it to every Board.
+type BoardStats = class {
+    let boardsCreated: uint = 0u
+}
+
+// A square board that accepts ships behind the Placement interface. Rejects
+// placements that fall outside the grid or overlap an already-occupied
+// cell; on success, every cell of the ship's footprint is marked occupied.
+type Board = class {
+    let dim: uint
+    let grid: bool[][]
+    let ships: Placement[]
+
+    mut fn init(mut boardStats: BoardStats, dim: uint) {
+        this.dim = dim
+        let g: bool[][] = []
+        foreach i: uint in 0u, dim {
+            let r: bool[] = []
+            foreach j: uint in 0u, dim {
+                r.push(false)
+            }
+            g.push(r)
+        }
+        this.grid = g
+        this.ships = []
+        boardStats.boardsCreated = boardStats.boardsCreated + 1u
+    }
+
+    mut fn tryPlace(mut *ship: Placement) -> bool {
+        let footprint: Cell[] = ship.cells()
+        foreach c in footprint {
+            if c.row >= this.dim || c.col >= this.dim {
+                return false
+            }
+            if this.grid[c.row][c.col] {
+                return false
+            }
+        }
+        foreach c in footprint {
+            this.grid[c.row][c.col] = true
+        }
+        this.ships.push(ship)
+        return true
+    }
+
+    fn shipCount() -> uint = this.ships.length
+
+    mut fn totalShipCells() -> uint {
+        let sum = 0u
+        foreach s in this.ships {
+            sum = sum + s.size()
+        }
+        return sum
+    }
+
+    mut fn occupiedCount() -> uint {
+        let count = 0u
+        foreach r in this.grid {
+            foreach cell in r {
+                if cell {
+                    count = count + 1u
+                }
+            }
+        }
+        return count
+    }
+
+    static fn getBoardsCreated(boardStats: BoardStats) -> uint = boardStats.boardsCreated
+}
+
+// Structural check: does `cells` describe exactly the horizontal run of
+// `length` cells starting at (row, col)?
+fn isHorizontalRun(cells: Cell[], row: uint, col: uint, length: uint) -> bool {
+    if cells.length != length {
+        return false
+    }
+    foreach i: uint in 0u, length {
+        let c = cells[i]
+        if c.row != row || c.col != col + i {
+            return false
+        }
+    }
+    return true
+}
+
+// Structural check: does `cells` describe exactly the vertical run of
+// `length` cells starting at (row, col)?
+fn isVerticalRun(cells: Cell[], row: uint, col: uint, length: uint) -> bool {
+    if cells.length != length {
+        return false
+    }
+    foreach i: uint in 0u, length {
+        let c = cells[i]
+        if c.col != col || c.row != row + i {
+            return false
+        }
+    }
+    return true
+}

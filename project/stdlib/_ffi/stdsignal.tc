@@ -1,0 +1,73 @@
+/**
+ * Low-level OS signal API.
+ *
+ * This is the FFI floor for `std.signal`. User code never imports this.
+ *
+ * Design: signal delivery is converted, host-side, into MESSAGES. Registering
+ * interest in a signal installs a host handler that — when the signal fires —
+ * does only an async-signal-safe write into a runtime-owned queue. The Type-C
+ * side then drains that queue by polling `signal_poll()`, which suspends until
+ * a signal is pending (just like an async fd read). This keeps interpreted
+ * bytecode entirely OUT of the async-signal-unsafe handler context: the public
+ * `std.signal` layer turns `signal_poll()` into a `receiver<Signal>` channel,
+ * so handling a SIGINT is a normal `recv`/`select`.
+ *
+ * Signal numbers are the portable subset the runtime guarantees across
+ * Linux/macOS/Windows-where-applicable. The C side maps these stable ids to
+ * the platform's real signal numbers:
+ *   SIG_INT  = 2    (Ctrl-C)
+ *   SIG_TERM = 15   (graceful terminate)
+ *   SIG_HUP  = 1    (hangup; no-op on Windows)
+ *   SIG_USR1 = 10
+ *   SIG_USR2 = 12
+ * (Passing an unsupported id returns -ENOTSUP.)
+ *
+ * Return conventions (match the rest of the FFI floor):
+ *   - Status codes: 0 on success, negative errno on error
+ *
+ * NOTE: requires a host C library registered as "stdsignal". The Type-C side
+ * is complete; the C implementation is owner-provided.
+ */
+
+extern signal from "stdsignal" = {
+
+    /**
+     * Start trapping a signal: install the host handler that enqueues a message
+     * when this signal fires. Idempotent per signal id.
+     * @param sig - portable signal id (SIG_* above)
+     * Returns 0 on success, -ENOTSUP if unsupported on this platform,
+     * negative errno on other error.
+     */
+    fn signal_notify(sig: int) -> int
+
+    /**
+     * Set a signal to its default OS disposition (stop trapping; default action,
+     * e.g. terminate on SIGTERM). Returns 0 on success, negative errno on error.
+     */
+    fn signal_reset(sig: int) -> int
+
+    /**
+     * Ignore a signal entirely (SIG_IGN). Returns 0 on success, negative errno.
+     */
+    fn signal_ignore(sig: int) -> int
+
+    /**
+     * Drain one pending signal from the runtime queue. Suspends the calling
+     * process until a trapped signal is pending (other processes keep running).
+     * Returns the portable signal id (SIG_*) of the next pending signal,
+     * or negative errno on error.
+     */
+    fn signal_poll() -> int
+
+    /**
+     * Non-blocking variant of signal_poll.
+     * Returns the pending signal id (> 0), 0 if none pending, or negative errno.
+     */
+    fn signal_try_poll() -> int
+
+    /**
+     * Raise a signal in the current process (for testing/self-signaling).
+     * Returns 0 on success, negative errno on error.
+     */
+    fn signal_raise(sig: int) -> int
+}

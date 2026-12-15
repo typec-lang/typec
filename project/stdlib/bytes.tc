@@ -1,0 +1,258 @@
+// std.bytes — growable byte buffer.
+//
+// Pure Type-C over `byte[]`. The substrate under binary IO and the encoding
+// codecs: a single growable buffer with a write cursor (append) and an
+// independent read cursor, plus endian-aware multi-byte helpers.
+//
+//     from bytes import ByteBuffer, Endian
+//
+// Dependency-light: only Result for the read path.
+
+from std.common import Result
+
+// Endianness for multi-byte reads/writes.
+type Endian = enum {
+    Little,
+    Big
+}
+
+// STDLIB-TODO: `ByteBuffer` should implement `Writer` (std.fs) so it
+// composes as an in-memory sink for fs/net `copy(reader, buffer)`. std.fs is a
+// LATER batch, so we DO NOT import Writer yet and declare ByteBuffer as a plain
+// class. Structurally it already matches: write/flush/close exist below. Once
+// `std.fs.Writer` lands, change `class` -> `class Writer` (no method changes).
+type ByteBuffer = class {
+    // Backing store. `store.length` is the capacity; `len` is the number of
+    // bytes actually written (the logical length). `readPos` is the read cursor.
+    let store: byte[]
+    let len: uint
+    let readPos: uint
+
+    mut fn init() {
+        this.store = new byte[](16u, 0)
+        this.len = 0u
+        this.readPos = 0u
+    }
+
+    mut fn init(initialCapacity: uint) {
+        let cap = if initialCapacity > 0u => initialCapacity else 1u
+        this.store = new byte[](cap, 0)
+        this.len = 0u
+        this.readPos = 0u
+    }
+
+    mut fn init(fromBytes: byte[]) {
+        let n = fromBytes.length
+        let cap = if n > 0u => n else 1u
+        this.store = new byte[](cap, 0)
+        for let i: uint = 0u; i < n; i = i + 1u {
+            this.store[i] = fromBytes[i]
+        }
+        this.len = n
+        this.readPos = 0u
+    }
+
+    // --- queries ----------------------------------------------------------
+
+    fn length() -> uint = this.len
+
+    // Copy of the live contents (not the spare capacity).
+    fn toBytes() -> byte[] {
+        let out = new byte[](this.len, 0)
+        for let i: uint = 0u; i < this.len; i = i + 1u {
+            out[i] = this.store[i]
+        }
+        return out
+    }
+
+    mut fn clear() -> void {
+        this.len = 0u
+        this.readPos = 0u
+    }
+
+    mut fn remaining() -> uint = if this.readPos < this.len => this.len - this.readPos else 0u
+
+    // --- growth -----------------------------------------------------------
+
+    // Ensure the backing store can hold at least `needed` total bytes,
+    // doubling capacity until it fits.
+    mut fn ensureCapacity(needed: uint) -> void {
+        let cap = this.store.length
+        if cap >= needed {
+            return
+        }
+        let newCap = if cap > 0u => cap else 1u
+        while newCap < needed {
+            newCap = newCap * 2u
+        }
+        this.store.resize(newCap, 0)
+    }
+
+    // --- write cursor (append) -------------------------------------------
+
+    mut fn writeByte(b: byte) -> void {
+        this.ensureCapacity(this.len + 1u)
+        this.store[this.len] = b
+        this.len = this.len + 1u
+    }
+
+    mut fn writeBytes(data: byte[]) -> void {
+        let n = data.length
+        this.ensureCapacity(this.len + n)
+        for let i: uint = 0u; i < n; i = i + 1u {
+            this.store[this.len] = data[i]
+            this.len = this.len + 1u
+        }
+    }
+
+    // UTF-8 bytes of the string (string.bytes() returns the UTF-8 encoding).
+    mut fn writeString(s: string) -> void {
+        this.writeBytes(s.bytes())
+    }
+
+    mut fn writeU16(v: uint, e: Endian) -> void {
+        let b0 = (v & 0xFFu) as byte
+        let b1 = ((v >> 8u) & 0xFFu) as byte
+        if e == Endian.Little {
+            this.writeByte(b0)
+            this.writeByte(b1)
+        } else {
+            this.writeByte(b1)
+            this.writeByte(b0)
+        }
+    }
+
+    mut fn writeU32(v: uint, e: Endian) -> void {
+        let b0 = (v & 0xFFu) as byte
+        let b1 = ((v >> 8u) & 0xFFu) as byte
+        let b2 = ((v >> 16u) & 0xFFu) as byte
+        let b3 = ((v >> 24u) & 0xFFu) as byte
+        if e == Endian.Little {
+            this.writeByte(b0)
+            this.writeByte(b1)
+            this.writeByte(b2)
+            this.writeByte(b3)
+        } else {
+            this.writeByte(b3)
+            this.writeByte(b2)
+            this.writeByte(b1)
+            this.writeByte(b0)
+        }
+    }
+
+    mut fn writeU64(v: uint, e: Endian) -> void {
+        let b0 = (v & 0xFFu) as byte
+        let b1 = ((v >> 8u) & 0xFFu) as byte
+        let b2 = ((v >> 16u) & 0xFFu) as byte
+        let b3 = ((v >> 24u) & 0xFFu) as byte
+        let b4 = ((v >> 32u) & 0xFFu) as byte
+        let b5 = ((v >> 40u) & 0xFFu) as byte
+        let b6 = ((v >> 48u) & 0xFFu) as byte
+        let b7 = ((v >> 56u) & 0xFFu) as byte
+        if e == Endian.Little {
+            this.writeByte(b0)
+            this.writeByte(b1)
+            this.writeByte(b2)
+            this.writeByte(b3)
+            this.writeByte(b4)
+            this.writeByte(b5)
+            this.writeByte(b6)
+            this.writeByte(b7)
+        } else {
+            this.writeByte(b7)
+            this.writeByte(b6)
+            this.writeByte(b5)
+            this.writeByte(b4)
+            this.writeByte(b3)
+            this.writeByte(b2)
+            this.writeByte(b1)
+            this.writeByte(b0)
+        }
+    }
+
+    // --- read cursor ------------------------------------------------------
+    // Underflow (remaining() < needed) returns Result.Err(-1).
+
+    mut fn readByte() -> Result<byte, int> {
+        if this.remaining() < 1u {
+            return Result.Err(-1)
+        }
+        let b = this.store[this.readPos]
+        this.readPos = this.readPos + 1u
+        return Result.Ok(b)
+    }
+
+    mut fn readBytes(n: uint) -> Result<byte[], int> {
+        if this.remaining() < n {
+            return Result.Err(-1)
+        }
+        let out = new byte[](n, 0)
+        for let i: uint = 0u; i < n; i = i + 1u {
+            out[i] = this.store[this.readPos]
+            this.readPos = this.readPos + 1u
+        }
+        return Result.Ok(out)
+    }
+
+    mut fn readU16(e: Endian) -> Result<uint, int> {
+        if this.remaining() < 2u {
+            return Result.Err(-1)
+        }
+        let b0 = (this.store[this.readPos]) as uint
+        let b1 = (this.store[this.readPos + 1u]) as uint
+        this.readPos = this.readPos + 2u
+        let v = if e == Endian.Little => b0 | (b1 << 8u) else b1 | (b0 << 8u)
+        return Result.Ok(v)
+    }
+
+    mut fn readU32(e: Endian) -> Result<uint, int> {
+        if this.remaining() < 4u {
+            return Result.Err(-1)
+        }
+        let b0 = (this.store[this.readPos]) as uint
+        let b1 = (this.store[this.readPos + 1u]) as uint
+        let b2 = (this.store[this.readPos + 2u]) as uint
+        let b3 = (this.store[this.readPos + 3u]) as uint
+        this.readPos = this.readPos + 4u
+        let v = if e == Endian.Little
+            => b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u)
+            else b3 | (b2 << 8u) | (b1 << 16u) | (b0 << 24u)
+        return Result.Ok(v)
+    }
+
+    mut fn readU64(e: Endian) -> Result<uint, int> {
+        if this.remaining() < 8u {
+            return Result.Err(-1)
+        }
+        let b0 = (this.store[this.readPos]) as uint
+        let b1 = (this.store[this.readPos + 1u]) as uint
+        let b2 = (this.store[this.readPos + 2u]) as uint
+        let b3 = (this.store[this.readPos + 3u]) as uint
+        let b4 = (this.store[this.readPos + 4u]) as uint
+        let b5 = (this.store[this.readPos + 5u]) as uint
+        let b6 = (this.store[this.readPos + 6u]) as uint
+        let b7 = (this.store[this.readPos + 7u]) as uint
+        this.readPos = this.readPos + 8u
+        let v = if e == Endian.Little
+            => b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u)
+               | (b4 << 32u) | (b5 << 40u) | (b6 << 48u) | (b7 << 56u)
+            else b7 | (b6 << 8u) | (b5 << 16u) | (b4 << 24u)
+               | (b3 << 32u) | (b2 << 40u) | (b1 << 48u) | (b0 << 56u)
+        return Result.Ok(v)
+    }
+
+    // --- Writer surface ----------------------------------------
+    // STDLIB-TODO: these satisfy std.fs.Writer structurally. For an in-memory
+    // buffer, write appends; flush/close are no-ops. Wire up once Writer exists.
+    mut fn write(data: byte[]) -> void {
+        this.writeBytes(data)
+    }
+
+    mut fn flush() -> void {
+        // no-op for an in-memory buffer
+    }
+
+    mut fn close() -> void {
+        // no-op for an in-memory buffer
+    }
+}

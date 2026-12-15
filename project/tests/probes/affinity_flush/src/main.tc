@@ -1,0 +1,68 @@
+from std.concurrent.primitives import ProcessStatus
+from std.io import println
+
+// Aims the batch flush at the root. The steal path bounces a stolen root back
+// (steal_route_pin), and the flush routes an affinity process to main's inbox
+// instead of splicing it into the GLOBAL queue, whose consumers take without
+// the pin. This probe is what that filter is measured against: with it absent,
+// the root ran on pool workers in 10/10 instrumented runs, 192-305 dispatches
+// each, because a pool worker's own deque pops never route it home.
+//
+// The geometry that puts the root in the flushed half:
+//   1. The root spawns 60 plain children. The first num_workers scatter to the
+//      global queue; the rest land on main's deque, spawner first (oldest).
+//   2. The root burns a quantum and preempts. Main pushes it YOUNGEST onto the
+//      deque and rotates to the oldest entry — the spawner.
+//   3. The spawner spawns 20 more children. Each push lands younger than the
+//      root; at depth 64 the flush pops the youngest half — positions 33..64 —
+//      and the root sits inside it.
+//
+// Detected from the instrumented build: a dispatch event for the root's pid on
+// a worker id other than the main worker's.
+//
+//   build/bin/typec -c tests/probes/affinity_flush -o /tmp/af.tvbc
+//   TV_WORKERS=4 TV_SCHED_INSTRUMENT_FILE=/tmp/af.jsonl build-si/bin/typev /tmp/af.tvbc
+fn burn(n: uint) -> uint {
+    let acc: uint = 0
+    foreach i: uint in 0, n, 1 {
+        acc = acc + i
+    }
+    return acc
+}
+
+fn burst(n: uint) -> uint {
+    let procs: process<uint>[] = []
+    foreach i: uint in 0, n, 1 {
+        procs.push(spawn burn(2000000u))
+    }
+    let total: uint = 0
+    foreach i: uint in 0, n, 1 {
+        let (val, status) = procs[i].await()
+        if status != ProcessStatus.Ok { throw "status not Ok" }
+        total = total + val
+    }
+    return total
+}
+
+fn main() -> uint {
+    let n: uint = 60
+    let procs: process<uint>[] = []
+    foreach i: uint in 0, 4, 1 {
+        procs.push(spawn burn(2000000u))
+    }
+    procs.push(spawn burst(20u))
+    foreach i: uint in 5, n, 1 {
+        procs.push(spawn burn(2000000u))
+    }
+
+    let heat: uint = burn(3000000u)
+
+    let total: uint = 0
+    foreach i: uint in 0, n, 1 {
+        let (val, status) = procs[i].await()
+        if status != ProcessStatus.Ok { throw "status not Ok" }
+        total = total + val
+    }
+    println("done " + (total + heat))
+    return 0
+}

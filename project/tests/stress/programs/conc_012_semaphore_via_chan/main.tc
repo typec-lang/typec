@@ -1,0 +1,106 @@
+//@exit 42
+// Features: spawn/await (semaphore-guarded worker pool), channel send/recv
+// with status (a channel<uint> token pool used as a counting semaphore --
+// acquire=recv, release=send-back), select-based fan-in event monitor,
+// deterministic mutual-exclusion + capacity invariants that must hold under
+// ANY scheduling interleaving.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from semlib import Event, genValue, oracleSum, applyEvent, worker
+
+fn main() -> int {
+    let const permits: uint = 3u
+    let const workerCount: uint = 6u
+    let const groupEvents: uint = (workerCount / 2u) * 2u
+
+    // Sequential ground truth, computed before any process is spawned.
+    let const expectedSum: uint = oracleSum(workerCount)
+
+    // The semaphore: a channel<uint> pre-loaded with `permits` distinct
+    // slot tokens. Acquire = recv (blocks when the pool is empty);
+    // release = send the SAME token back. At most `permits` tokens can be
+    // checked out at once, so at most `permits` workers can be inside the
+    // critical section concurrently.
+    let sem: channel<uint> = channel<uint>(permits)
+    foreach i: uint in 0u, permits {
+        if sem.send(i) != ChannelStatus.Ok { return 1 }
+    }
+
+    // Event channels smaller than each group's total events, so real
+    // send-side backpressure stacks on top of the semaphore contention.
+    let eventsA: channel<Event> = channel<Event>(permits)
+    let eventsB: channel<Event> = channel<Event>(permits)
+
+    let workers: process<uint>[] = []
+    foreach id: uint in 0u, workerCount {
+        let dest: sender<Event> = if id % 2u == 0u => eventsA.getSender() else eventsB.getSender()
+        workers.push(spawn worker(id, sem, dest))
+    }
+
+    // Monitor: fan-in via select over both event channels, folding every
+    // event through applyEvent -- the shared invariant check (mutual
+    // exclusion per slot, concurrency never above `permits`) must hold
+    // under ANY interleaving the scheduler produces.
+    let occupied: bool[] = [false, false, false]
+    let activeCount: uint = 0u
+    let safetyOk: bool = true
+    let receivedA: uint = 0u
+    let receivedB: uint = 0u
+    let const totalEvents: uint = workerCount * 2u
+    let received: uint = 0u
+
+    while received < totalEvents {
+        select {
+            e << eventsA {
+                received = received + 1u
+                receivedA = receivedA + 1u
+                let (nextActive, ok) = applyEvent(e, occupied, activeCount, permits)
+                activeCount = nextActive
+                if !ok { safetyOk = false }
+            }
+            e << eventsB {
+                received = received + 1u
+                receivedB = receivedB + 1u
+                let (nextActive, ok) = applyEvent(e, occupied, activeCount, permits)
+                activeCount = nextActive
+                if !ok { safetyOk = false }
+            }
+        }
+    }
+
+    if !safetyOk { return 2 }
+    if activeCount != 0u { return 3 }
+    if receivedA != groupEvents { return 4 }
+    if receivedB != groupEvents { return 5 }
+
+    // Cross-check via spawn/await: each worker's return value (from its id
+    // alone, never from which slot it drew) must total the oracle sum.
+    let awaitedSum: uint = 0u
+    foreach p in workers {
+        let (val, status) = p.await()
+        if status != ProcessStatus.Ok { return 6 }
+        awaitedSum = awaitedSum + val
+    }
+    if awaitedSum != expectedSum { return 7 }
+
+    // Every token must come back: draining now yields exactly `permits`
+    // distinct tokens, each exactly once -- none lost or duplicated.
+    let seenToken: bool[] = [false, false, false]
+    foreach k: uint in 0u, permits {
+        let (tok, drainStatus) = sem.recv()
+        if drainStatus != ChannelStatus.Ok { return 8 }
+        if tok >= permits { return 9 }
+        if seenToken[tok] { return 10 }
+        seenToken[tok] = true
+    }
+    let (_, emptyStatus) = sem.tryRecv()
+    if emptyStatus != ChannelStatus.Empty { return 11 }
+
+    eventsA.close()
+    let (_, closedA) = eventsA.recv()
+    if closedA != ChannelStatus.Closed { return 12 }
+    eventsB.close()
+    let (_, closedB) = eventsB.recv()
+    if closedB != ChannelStatus.Closed { return 13 }
+
+    return 42
+}

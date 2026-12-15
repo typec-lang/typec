@@ -1,0 +1,69 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Workers construct class instances (Job objects with internal state) inside message
+// builders and send them through a channel. The coordinator reduces by invoking a
+// method on each received object (job.score()), summing the results. Sending class
+// instances exercises message storage crossing processes; the reduction is
+// order-independent. Mix: processes/channels (built messages) + classes (Job, Reducer)
+// + methods + multiple producers (fan-in).
+
+type Job = class {
+    let id: uint
+    let units: uint
+    let multiplier: uint
+    mut fn init(id: uint, units: uint, multiplier: uint) {
+        this.id = id
+        this.units = units
+        this.multiplier = multiplier
+    }
+    mut fn score() -> uint {
+        return this.units * this.multiplier
+    }
+}
+
+type Reducer = class {
+    let total: uint
+    mut fn init() {
+        this.total = 0u
+    }
+    mut fn combine(x: uint) -> void {
+        this.total = this.total + x
+    }
+    mut fn get() -> uint {
+        return this.total
+    }
+}
+
+fn jobFactory(out: channel<Job>, base: uint, n: uint) -> void {
+    let i: uint = 0u
+    while i < n {
+        let id: uint = base + i
+        with out.send { return new Job(id, id + 1u, 2u) }   // units=(base+i+1), mult=2
+        i = i + 1u
+    }
+}
+
+fn t_generic_channel_class_payload(mut rn: TestUnit) {
+    let out = channel<Job>(32)
+    spawn jobFactory(out, 0u, 4u)    // units 1,2,3,4 -> scores 2,4,6,8
+    spawn jobFactory(out, 10u, 4u)   // units 11,12,13,14 -> scores 22,24,26,28
+
+    let red = new Reducer()
+    let got: uint = 0u
+    while got < 8u {
+        let (j, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        red.combine(j.score())
+        got = got + 1u
+    }
+    // (2+4+6+8) + (22+24+26+28) = 20 + 100 = 120
+    rn.assertEq(red.get(), 120u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("generic-channel-class-payload", "reduce class payloads via method over a channel", t_generic_channel_class_payload)
+    let set = new UnitSet("layer2/pipe_generic_channel_class_payload", "pipe generic channel class payload", [t1])
+    return set.run()
+}

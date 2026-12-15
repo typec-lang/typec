@@ -1,0 +1,82 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// An Actor interface exposes handle(msg) -> uint and total() -> uint. Two impls:
+// AdderActor (accumulates the message) and DoublerActor (accumulates 2*message).
+// A single producer streams the same messages to BOTH actors (sequentially via
+// per-actor mailboxes), and each actor's running total is read at the end. The
+// combined result is deterministic (single ordered producer per mailbox). Mix:
+// processes/channels + interfaces (Actor) + implementations (two classes) +
+// structs (none) + closures (none).
+
+type Actor = interface {
+    mut fn handle(m: uint) -> void
+    fn total() -> uint
+}
+
+type AdderActor = class Actor {
+    let acc: uint
+    mut fn init() { this.acc = 0u }
+    mut fn handle(m: uint) -> void { this.acc = this.acc + m }
+    fn total() -> uint { return this.acc }
+}
+
+type DoublerActor = class Actor {
+    let acc: uint
+    mut fn init() { this.acc = 0u }
+    mut fn handle(m: uint) -> void { this.acc = this.acc + (m * 2u) }
+    fn total() -> uint { return this.acc }
+}
+
+fn runActor(kind: uint, mailbox: channel<uint>, reply: channel<uint>) -> void {
+    let a: Actor = if kind == 0u => new AdderActor() else new DoublerActor()
+    let done: bool = false
+    while !done {
+        let (m, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            a.handle(m)
+        }
+    }
+    reply.send(a.total())
+}
+
+fn t_interface_actor_dispatch(mut rn: TestUnit) {
+    let mboxA = channel<uint>(16)
+    let mboxD = channel<uint>(16)
+    let reply = channel<uint>(4)
+
+    spawn runActor(0u, mboxA, reply)
+    spawn runActor(1u, mboxD, reply)
+
+    // ordered stream 1..6 to each mailbox (single producer per mailbox)
+    let i: uint = 1u
+    while i <= 6u {
+        mboxA.send(i)
+        mboxD.send(i)
+        i = i + 1u
+    }
+    mboxA.close()
+    mboxD.close()
+
+    // collect both totals (order-independent: we just sum the two replies)
+    let combined: uint = 0u
+    let got: uint = 0u
+    while got < 2u {
+        let (v, st) = reply.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        combined = combined + v
+        got = got + 1u
+    }
+    // adder = 1+2+3+4+5+6 = 21 ; doubler = 2*21 = 42 ; combined = 63
+    rn.assertEq(combined, 63u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interface-actor-dispatch", "two Actor impls dispatch handle(msg)", t_interface_actor_dispatch)
+    let set = new UnitSet("layer2/pipe_interface_actor_dispatch", "pipe interface actor dispatch", [t1])
+    return set.run()
+}

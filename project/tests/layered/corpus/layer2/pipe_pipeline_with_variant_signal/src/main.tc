@@ -1,0 +1,75 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// A single producer interleaves control signals with data on one channel: a
+// Signal variant {Start, Data(v), Stop}. The consumer process is a tiny state
+// machine — it only accumulates Data while RUNNING (after a Start, before a Stop);
+// Data outside the running window is ignored. On Stop it freezes the accumulator;
+// it keeps draining until the channel closes but adds nothing more. Because there
+// is a single ordered producer, the "sum of data before Stop" is deterministic.
+// The consumer returns the frozen sum as a flat scalar via await. Mix:
+// processes/channels + variants (Signal) + match + state machine (bool running) +
+// flat await.
+
+type Signal = variant {
+    Start(),
+    Data(v: uint),
+    Stop()
+}
+
+fn consumer(mailbox: channel<Signal>) -> uint {
+    let sum: uint = 0u
+    let running: bool = false
+    let stopped: bool = false
+    let done: bool = false
+    while !done {
+        let (m, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            match m {
+                Signal.Start()  {
+                    running = true
+                }
+                Signal.Data(v)  {
+                    if running && !stopped {
+                        sum = sum + v
+                    }
+                }
+                Signal.Stop()  {
+                    stopped = true
+                    running = false
+                }
+            }
+        }
+    }
+    return sum
+}
+
+fn t_pipeline_with_variant_signal(mut rn: TestUnit) {
+    let ch = channel<Signal>(32)
+    let p = spawn consumer(ch)
+
+    // 7 (pre-Start, ignored) ; Start ; 3,4,5 (counted=12) ; Stop ; 100 (post-Stop, ignored)
+    ch.send(Signal.Data(7u))
+    ch.send(Signal.Start())
+    ch.send(Signal.Data(3u))
+    ch.send(Signal.Data(4u))
+    ch.send(Signal.Data(5u))
+    ch.send(Signal.Stop())
+    ch.send(Signal.Data(100u))
+    ch.close()
+
+    let (sum, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    // only 3+4+5 = 12 counted (window between Start and Stop)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sum, 12u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-with-variant-signal", "control variant Start/Stop gates data sum", t_pipeline_with_variant_signal)
+    let set = new UnitSet("layer2/pipe_pipeline_with_variant_signal", "pipe pipeline with variant signal", [t1])
+    return set.run()
+}

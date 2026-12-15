@@ -1,0 +1,110 @@
+//@exit 42
+// Features: variants w/ payload ctors (Op, Expr, EvalResult), match
+// statement (string-keyed builtin dispatch) AND match expression
+// (operator dispatch + recursive evaluator + AST size), is-checks,
+// as! narrowing, sibling import.
+// Theme: tiny "lambda calculus lite" — numbers, variables, let-bindings
+// (with shadowing), if/then/else, arithmetic, named builtin application,
+// evaluated over an association-list environment. Checks verify
+// let/shadowing semantics, error propagation (div-by-zero, unbound var),
+// builtin-call bookkeeping, and a structural size invariant walked via
+// is/as! narrowing — instead of eyeballing raw numbers.
+from lambdalib import Expr, Op, EvalResult, CallStats, eval, size, isErr, okValue, errMsg
+
+fn main() -> int {
+    let stats = new CallStats()
+
+    let r1 = eval(Expr.Num(7.0), [], stats)                 // literal
+    if isErr(r1) { return 1 }
+    if okValue(r1) != 7.0 { return 2 }
+
+    // let x = 5 in x * 2  -> 10
+    let prog2 = Expr.Let("x", Expr.Num(5.0), Expr.BinOp(Op.Mul(), Expr.Var("x"), Expr.Num(2.0)))
+    let r2 = eval(prog2, [], stats)
+    if isErr(r2) { return 3 }
+    if okValue(r2) != 10.0 { return 4 }
+
+    // let x = 3 in let x = 10 in x + 1 -> inner x shadows outer -> 11
+    let prog3 = Expr.Let("x", Expr.Num(3.0),
+        Expr.Let("x", Expr.Num(10.0), Expr.BinOp(Op.Add(), Expr.Var("x"), Expr.Num(1.0))))
+    let r3 = eval(prog3, [], stats)
+    if isErr(r3) { return 5 }
+    if okValue(r3) != 11.0 { return 6 }
+
+    let r4 = eval(Expr.Var("ghost"), [], stats)             // unbound var -> Err
+    if !isErr(r4) { return 7 }
+    if !errMsg(r4).contains("ghost") { return 8 }
+
+    let prog5 = Expr.BinOp(Op.Div(), Expr.Num(1.0), Expr.Num(0.0))  // div by zero -> Err
+    let r5 = eval(prog5, [], stats)
+    if !isErr(r5) { return 9 }
+
+    // if (5 - 5) then 1 else 2 -> cond 0.0 (falsy) -> else -> 2.0
+    let prog6 = Expr.If(Expr.BinOp(Op.Sub(), Expr.Num(5.0), Expr.Num(5.0)), Expr.Num(1.0), Expr.Num(2.0))
+    let r6 = eval(prog6, [], stats)
+    if isErr(r6) { return 10 }
+    if okValue(r6) != 2.0 { return 11 }
+
+    // if (2 - 1) then 100 else 200 -> cond 1.0 (truthy) -> then -> 100.0
+    let prog7 = Expr.If(Expr.BinOp(Op.Sub(), Expr.Num(2.0), Expr.Num(1.0)), Expr.Num(100.0), Expr.Num(200.0))
+    let r7 = eval(prog7, [], stats)
+    if isErr(r7) { return 12 }
+    if okValue(r7) != 100.0 { return 13 }
+
+    // square(neg(3)) -> neg(3) = -3, square(-3) = 9
+    let prog8 = Expr.Call("square", Expr.Call("neg", Expr.Num(3.0)))
+    let r8 = eval(prog8, [], stats)
+    if isErr(r8) { return 14 }
+    if okValue(r8) != 9.0 { return 15 }
+
+    let r9 = eval(Expr.Call("abs", Expr.Num(-6.0)), [], stats)
+    if isErr(r9) { return 16 }
+    if okValue(r9) != 6.0 { return 17 }
+
+    let r10 = eval(Expr.Call("double", Expr.Num(4.0)), [], stats)
+    if isErr(r10) { return 18 }
+    if okValue(r10) != 8.0 { return 19 }
+
+    let r11 = eval(Expr.Call("mystery", Expr.Num(1.0)), [], stats)  // unknown builtin -> Err
+    if !isErr(r11) { return 20 }
+
+    // builtin bookkeeping invariant: exactly the calls issued above
+    if stats.absCount != 1u { return 21 }
+    if stats.sqCount != 1u { return 22 }
+    if stats.negCount != 1u { return 23 }
+    if stats.doubleCount != 1u { return 24 }
+    let totalCalls = stats.absCount + stats.sqCount + stats.negCount + stats.doubleCount
+    if totalCalls != 4u { return 25 }
+
+    // structural shape check via is / as! narrowing
+    if !(prog3 is Expr.Let) { return 26 }
+    let outerLet = (prog3 as? Expr.Let)!
+    if outerLet.name != "x" { return 27 }
+    if !(outerLet.valueExpr is Expr.Num) { return 28 }
+    let outerVal = (outerLet.valueExpr as? Expr.Num)!
+    if outerVal.value != 3.0 { return 29 }
+    if !(outerLet.bodyExpr is Expr.Let) { return 30 }
+    let innerLet = (outerLet.bodyExpr as? Expr.Let)!
+    if innerLet.name != "x" { return 31 }
+    if !(innerLet.bodyExpr is Expr.BinOp) { return 32 }
+    let innerBin = (innerLet.bodyExpr as? Expr.BinOp)!
+    if !(innerBin.op is Op.Add) { return 33 }
+    if !(innerBin.lhs is Expr.Var) { return 34 }
+    let innerVar = (innerBin.lhs as? Expr.Var)!
+    if innerVar.name != "x" { return 35 }
+
+    // structural size invariant: size(Let) == 1 + size(value) + size(body)
+    let valSize = size(outerLet.valueExpr)
+    let bodySize = size(outerLet.bodyExpr)
+    if size(prog3) != 1u + valSize + bodySize { return 36 }
+    // hand count: Let(Num, Let(Num, BinOp(Var, Num))) = 7 nodes
+    if size(prog3) != 7u { return 37 }
+
+    // determinism: re-evaluating identical programs is stable
+    let r2b = eval(prog2, [], stats)
+    if okValue(r2b) != okValue(r2) { return 38 }
+    let r8b = eval(prog8, [], stats)
+    if okValue(r8b) != okValue(r8) { return 39 }
+
+    return 42
+}

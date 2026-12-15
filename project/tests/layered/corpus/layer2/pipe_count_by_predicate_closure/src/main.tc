@@ -1,0 +1,57 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A predicate is injected as a closure and applied by each worker to its assigned
+// slice; each worker sends a partial count of matching items on a channel. The
+// reducer sums the partial counts. Counting is order-independent. We run TWO
+// distinct predicates (even, and >50) over the same data to exercise closure
+// injection. Mix: processes/channels + closures (injected predicate) + reduction.
+
+fn countSlice(out: channel<uint>, data: uint[], start: uint, end: uint, pred: fn(uint) -> bool) -> void {
+    let c: uint = 0u
+    let i: uint = start
+    while i < end {
+        if pred(data[i]) {
+            c = c + 1u
+        }
+        i = i + 1u
+    }
+    out.send(c)
+}
+
+fn reduceCount(*data: uint[], *pred: fn(uint) -> bool) -> uint {
+    let out = channel<uint>(8)
+    spawn countSlice(out, data, 0u, 4u, pred)
+    spawn countSlice(out, data, 4u, 8u, pred)
+    spawn countSlice(out, data, 8u, 12u, pred)
+    let total: uint = 0u
+    let got: uint = 0u
+    while got < 3u {
+        let (v, st) = out.recv()
+        if st == ChannelStatus.Ok {
+            total = total + v
+            got = got + 1u
+        }
+    }
+    return total
+}
+
+fn t_count_by_predicate_closure(mut rn: TestUnit) {
+    let data: uint[] = [12u, 7u, 50u, 99u, 4u, 51u, 60u, 3u, 88u, 1u, 100u, 25u]
+
+    let isEven = fn(x: uint) -> bool { return x % 2u == 0u }
+    let evens = reduceCount(data, isEven)
+    // evens: 12,50,4,60,88,100 = 6
+    rn.assertEq(evens, 6u)
+
+    let big = fn(x: uint) -> bool { return x > 50u }
+    let bigs = reduceCount(data, big)
+    // >50: 99,51,60,88,100 = 5
+    rn.assertEq(bigs, 5u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("count-by-predicate-closure", "workers count via injected closure", t_count_by_predicate_closure)
+    let set = new UnitSet("layer2/pipe_count_by_predicate_closure", "pipe count by predicate closure", [t1])
+    return set.run()
+}

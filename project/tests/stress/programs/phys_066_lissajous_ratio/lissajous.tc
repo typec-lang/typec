@@ -1,0 +1,145 @@
+// lissajous.tc — Lissajous-curve simulation library.
+//
+// x(t) = Ax * sin(fx*t + px), y(t) = Ay * sin(fy*t + py)
+//
+// Own sin/cos kernel (range reduction + Taylor series, no std dependency),
+// position/velocity samplers, and a sweep simulator that tracks amplitude
+// bounds, the per-axis simple-harmonic-motion energy identity, and local
+// extrema counts. For an integer frequency fx, sin(fx*t+px) touches its
+// maximum exactly fx times over t in [0, 2*pi) — the defining fingerprint
+// of a Lissajous a:b ratio.
+
+let const PI: f64 = 3.141592653589793
+let const TWO_PI: f64 = 6.283185307179586
+
+type Point2 = struct {
+    x: f64,
+    y: f64
+}
+
+type LissajousParams = struct {
+    ampX: f64,
+    ampY: f64,
+    freqX: f64,
+    freqY: f64,
+    phaseX: f64,
+    phaseY: f64
+}
+
+type SimResult = struct {
+    start: Point2,
+    end: Point2,
+    maxAbsX: f64,
+    maxAbsY: f64,
+    maxEnergyErrX: f64,
+    maxEnergyErrY: f64,
+    maxCountX: uint,
+    minCountX: uint,
+    maxCountY: uint,
+    minCountY: uint
+}
+
+fn absF(x: f64) -> f64 = if x < 0.0 => -x else x
+
+local fn floorF(x: f64) -> f64 {
+    let k = x as int
+    let kf = k as f64
+    if kf > x {
+        return kf - 1.0
+    }
+    return kf
+}
+
+// Reduce an angle to [-pi, pi]
+local fn reduceAngle(x: f64) -> f64 {
+    let k = floorF(x / TWO_PI + 0.5)
+    return x - k * TWO_PI
+}
+
+// Taylor series sine after range reduction; error ~5e-10 on the reduced range
+fn tcSin(x: f64) -> f64 {
+    let r = reduceAngle(x)
+    let r2 = r * r
+    let term = r
+    let sum = r
+    let n = 1
+    while n < 10 {
+        let k = (2 * n) as f64
+        term = -term * r2 / (k * (k + 1.0))
+        sum = sum + term
+        n = n + 1
+    }
+    return sum
+}
+
+fn tcCos(x: f64) -> f64 = tcSin(x + PI / 2.0)
+
+fn position(p: LissajousParams, t: f64) -> Point2 = {
+    x: p.ampX * tcSin(p.freqX * t + p.phaseX),
+    y: p.ampY * tcSin(p.freqY * t + p.phaseY)
+}
+
+// Analytic velocity: d/dt [A sin(f t + phi)] = A f cos(f t + phi)
+fn velocity(p: LissajousParams, t: f64) -> Point2 = {
+    x: p.ampX * p.freqX * tcCos(p.freqX * t + p.phaseX),
+    y: p.ampY * p.freqY * tcCos(p.freqY * t + p.phaseY)
+}
+
+// Sweep t across one full [0, 2*pi] period and gather aggregate statistics:
+// amplitude bounds, the SHM identity (x/A)^2 + (v/(A*f))^2 == 1 per axis,
+// and counts of strict local maxima/minima on each axis.
+fn simulate(p: LissajousParams, steps: uint) -> SimResult {
+    let dt = TWO_PI / (steps as f64)
+    let start = position(p, 0.0)
+    let end = position(p, TWO_PI)
+
+    let maxAbsX = 0.0
+    let maxAbsY = 0.0
+    let maxEnergyErrX = 0.0
+    let maxEnergyErrY = 0.0
+
+    let maxCountX: uint = 0u
+    let minCountX: uint = 0u
+    let maxCountY: uint = 0u
+    let minCountY: uint = 0u
+
+    let xPrev2 = 0.0
+    let xPrev1 = 0.0
+    let yPrev2 = 0.0
+    let yPrev1 = 0.0
+
+    foreach i: uint in 0u, steps + 1u {
+        let t = (i as f64) * dt
+        let pos = position(p, t)
+        let vel = velocity(p, t)
+
+        let ax = absF(pos.x)
+        if ax > maxAbsX { maxAbsX = ax }
+        let ay = absF(pos.y)
+        if ay > maxAbsY { maxAbsY = ay }
+
+        let ux = pos.x / p.ampX
+        let uvx = vel.x / (p.ampX * p.freqX)
+        let errX = absF(ux * ux + uvx * uvx - 1.0)
+        if errX > maxEnergyErrX { maxEnergyErrX = errX }
+
+        let uy = pos.y / p.ampY
+        let uvy = vel.y / (p.ampY * p.freqY)
+        let errY = absF(uy * uy + uvy * uvy - 1.0)
+        if errY > maxEnergyErrY { maxEnergyErrY = errY }
+
+        if i >= 2u {
+            if xPrev1 > xPrev2 && xPrev1 > pos.x { maxCountX = maxCountX + 1u }
+            if xPrev1 < xPrev2 && xPrev1 < pos.x { minCountX = minCountX + 1u }
+            if yPrev1 > yPrev2 && yPrev1 > pos.y { maxCountY = maxCountY + 1u }
+            if yPrev1 < yPrev2 && yPrev1 < pos.y { minCountY = minCountY + 1u }
+        }
+
+        xPrev2 = xPrev1
+        xPrev1 = pos.x
+        yPrev2 = yPrev1
+        yPrev1 = pos.y
+    }
+
+    return {start, end, maxAbsX, maxAbsY, maxEnergyErrX, maxEnergyErrY, maxCountX, minCountX, maxCountY, minCountY}
+}

@@ -1,0 +1,147 @@
+//@exit 42
+// Features: classes (Escrow, Buyer, Seller, Auditor, Arbiter), interfaces
+// (Actor — Escrow is driven purely through Actor-typed variables and an
+// Actor[] array, covering both perform() and label() virtual dispatch),
+// stats objects (escrowStats.created/released/refunded, shared across every
+// instance), and an impl bundle (Ledger, bound onto Escrow's own
+// balance/moved fields). Checks are algebraic: conservation of funds moved,
+// audit-log length as an exact witness of accepted transitions, and
+// locally-tracked expected totals compared against the class's own
+// counters — rather than hand-picked magic numbers.
+from mylib import Escrow, Actor, Buyer, Seller, Auditor, Arbiter, EscrowStats
+
+fn allTrue(results: bool[]) -> bool {
+    foreach r in results {
+        if !r {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() -> int {
+    let escrowStats = new EscrowStats()
+    // --- Scenario A: happy path, arbiter favors the seller -> release ---
+    let escrow1 = new Escrow(escrowStats, 100u)
+    let buyer1 = new Buyer("Alice", 100u)
+    let seller1 = new Seller("Bob")
+    let arbiter1 = new Arbiter("Trent", true)
+    let actorsA: Actor[] = [buyer1, seller1, arbiter1]
+    let resultsA: bool[] = []
+    foreach a in actorsA {
+        resultsA.push(a.perform(escrow1))
+    }
+    if !allTrue(resultsA) {
+        return 1
+    }
+    if !escrow1.close() {
+        return 2
+    }
+    if escrow1.getState() != "CLOSED" {
+        return 3
+    }
+    if escrow1.historyLength() != 4u {
+        return 4
+    }
+
+    // Dispatch through an interface-typed variable on a non-perform method.
+    let asActor: Actor = buyer1
+    if asActor.label() != "Buyer:Alice" {
+        return 5
+    }
+
+    // --- Scenario B: dispute path, arbiter favors the buyer -> refund ---
+    let escrow2 = new Escrow(escrowStats, 50u)
+    let buyer2 = new Buyer("Carol", 50u)
+    let auditor2 = new Auditor("Erin")
+    let arbiter2 = new Arbiter("Dave", false)
+    let actorsB: Actor[] = [buyer2, auditor2, arbiter2]
+    let resultsB: bool[] = []
+    foreach a in actorsB {
+        resultsB.push(a.perform(escrow2))
+    }
+    if !allTrue(resultsB) {
+        return 6
+    }
+    if !escrow2.close() {
+        return 7
+    }
+    if escrow2.getState() != "CLOSED" {
+        return 8
+    }
+    if escrow2.historyLength() != 4u {
+        return 9
+    }
+
+    // --- Scenario C: guarded transitions reject out-of-order/incorrect actions ---
+    let escrow3 = new Escrow(escrowStats, 75u)
+    let seller3 = new Seller("Frank")
+    let arbiter3 = new Arbiter("Gina", true)
+    let wrongBuyer3 = new Buyer("Henry", 999u)
+    let buyer3 = new Buyer("Ivy", 75u)
+
+    if seller3.perform(escrow3) {            // approve before funding
+        return 10
+    }
+    if arbiter3.perform(escrow3) {           // release before approval
+        return 11
+    }
+    if wrongBuyer3.perform(escrow3) {        // wrong funded amount
+        return 12
+    }
+    if escrow3.getState() != "CREATED" {     // none of the above moved state
+        return 13
+    }
+    if escrow3.historyLength() != 0u {       // and none of them logged
+        return 14
+    }
+
+    let actorsC: Actor[] = [buyer3, seller3, arbiter3]
+    let resultsC: bool[] = []
+    foreach a in actorsC {
+        resultsC.push(a.perform(escrow3))
+    }
+    if !allTrue(resultsC) {
+        return 15
+    }
+    if !escrow3.close() {
+        return 16
+    }
+    if escrow3.historyLength() != 4u {
+        return 17
+    }
+
+    // --- Algebraic invariants across all three settled contracts ---
+    // Every fully-settled escrow conserves its balance back to zero, and
+    // total funds moved equal exactly twice the price (one credit in, one
+    // debit out) via the shared Ledger impl bundle.
+    let escrows: Escrow[] = [escrow1, escrow2, escrow3]
+    let prices: uint[] = [100u, 50u, 75u]
+    let totalMoved: uint = 0u
+    foreach i, e in escrows {
+        if e.getBalance() != 0u {
+            return 18
+        }
+        if e.getMoved() != 2u * prices[i] {
+            return 19
+        }
+        totalMoved = totalMoved + e.getMoved()
+    }
+    if totalMoved != 2u * (100u + 50u + 75u) {
+        return 20
+    }
+
+    // Counters, shared across every Escrow instance, must match what
+    // this run actually constructed and settled.
+    if Escrow.totalCreated(escrowStats) != 3u {
+        return 21
+    }
+    if Escrow.totalReleased(escrowStats) != 2u {        // escrow1, escrow3
+        return 22
+    }
+    if Escrow.totalRefunded(escrowStats) != 1u {        // escrow2
+        return 23
+    }
+
+    return 42
+}

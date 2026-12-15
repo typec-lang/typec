@@ -1,0 +1,121 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A small stack/accumulator bytecode VM with jumps, run for 1000 loop
+// iterations to stress the dispatch loop. The program computes:
+//   acc = 0; i = 0; while i < N { acc += i; i += 1 }   -> sum 0..N-1
+// using explicit opcodes and a JumpLt back-edge. A generic Stack<T> backs the
+// VM operands; locals live in a uint[] slot file.
+// Mixes: enums (Op), generics (Stack<T>), classes (VM), structs (Instr), match-free dispatch.
+
+type Op = enum {
+    LoadConst,   // push imm
+    LoadLocal,   // push local[a]
+    StoreLocal,  // local[a] = pop
+    AddLocal,    // local[a] = local[a] + local[b]
+    IncLocal,    // local[a] += imm
+    JumpLtLocal, // if local[a] < local[b] { pc = target }
+    Halt
+}
+
+type Instr = struct {
+    op: Op,
+    a: uint,
+    b: uint,
+    imm: uint,
+    target: uint
+}
+
+fn ins(op: Op, a: uint, b: uint, imm: uint, target: uint) -> Instr {
+    let r: Instr = {op: op, a: a, b: b, imm: imm, target: target}
+    return r
+}
+
+type Stack<T> = class {
+    let data: T[]
+    mut fn init() { this.data = [] }
+    mut fn push(*v: T) -> void { this.data.push(v) }
+    mut fn *pop() -> T { return this.data.pop() }
+    mut fn size() -> uint { return this.data.length }
+}
+
+type VM = class {
+    let locals: uint[]
+    let stack: Stack<uint>
+    let steps: uint
+    mut fn init(nlocals: uint) {
+        this.locals = []
+        foreach k in 0u, nlocals { this.locals.push(0u) }
+        this.stack = new Stack<uint>()
+        this.steps = 0u
+    }
+    mut fn run(prog: Instr[]) -> void {
+        let pc: uint = 0u
+        let n = prog.length
+        while pc < n {
+            let cur = prog[pc]
+            this.steps = this.steps + 1u
+            if cur.op == Op.LoadConst {
+                this.stack.push(cur.imm)
+                pc = pc + 1u
+            } else if cur.op == Op.LoadLocal {
+                this.stack.push(this.locals[cur.a])
+                pc = pc + 1u
+            } else if cur.op == Op.StoreLocal {
+                this.locals[cur.a] = this.stack.pop()
+                pc = pc + 1u
+            } else if cur.op == Op.AddLocal {
+                this.locals[cur.a] = this.locals[cur.a] + this.locals[cur.b]
+                pc = pc + 1u
+            } else if cur.op == Op.IncLocal {
+                this.locals[cur.a] = this.locals[cur.a] + cur.imm
+                pc = pc + 1u
+            } else if cur.op == Op.JumpLtLocal {
+                if this.locals[cur.a] < this.locals[cur.b] {
+                    pc = cur.target
+                } else {
+                    pc = pc + 1u
+                }
+            } else {
+                // Halt
+                pc = n
+            }
+        }
+    }
+    mut fn slot(i: uint) -> uint { return this.locals[i] }
+    mut fn stepCount() -> uint { return this.steps }
+}
+
+fn t_loop(mut rn: TestUnit) {
+    // locals: 0=acc, 1=i, 2=N(1000)
+    // 0: LoadConst 1000 ; 1: StoreLocal N
+    // 2: AddLocal acc, i        (acc += i)   [loop top]
+    // 3: IncLocal i, 1
+    // 4: JumpLtLocal i, N -> 2
+    // 5: Halt
+    let prog: Instr[] = [
+        ins(Op.LoadConst, 0u, 0u, 1000u, 0u),
+        ins(Op.StoreLocal, 2u, 0u, 0u, 0u),
+        ins(Op.AddLocal, 0u, 1u, 0u, 0u),
+        ins(Op.IncLocal, 1u, 0u, 1u, 0u),
+        ins(Op.JumpLtLocal, 1u, 2u, 0u, 2u),
+        ins(Op.Halt, 0u, 0u, 0u, 0u)
+    ]
+    let vm = new VM(3u)
+    vm.run(prog)
+
+    // sum 0..999 == 999*1000/2 == 499500
+    rn.assertEq(vm.slot(0u), 499500u)
+    // i ends at 1000
+    rn.assertEq(vm.slot(1u), 1000u)
+    // steps: 2 setup + 1000*(AddLocal+IncLocal+JumpLt) + 1 final-jump-fall + 1 halt
+    // setup=2, loop body executes 1000 times: each iter AddLocal,IncLocal,JumpLt = 3 ops
+    // the JumpLt jumps back 999 times and falls through on the 1000th.
+    // total executed = 2 + 1000*3 + 1(halt) = 3003
+    rn.assertEq(vm.stepCount(), 3003u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-bc-loop-1000", "1000-iter bytecode loop", t_loop)
+    let set = new UnitSet("layer2/interp_bytecode_loop_1000", "Bytecode loop 1000", [t1])
+    return set.run()
+}

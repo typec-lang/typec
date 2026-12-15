@@ -1,0 +1,161 @@
+// urlcodec.tc -- a small percent-encoding ("URL encode") subset codec plus a
+// query-string builder/parser layered on top of it. Only the RFC 3986
+// "unreserved" set (letters, digits, '-', '_', '.', '~') and space (encoded
+// as '+', form-style) pass through without a '%XX' escape; everything else
+// printable-ASCII round-trips through a hex pair. This is deliberately a
+// SUBSET codec (printable ASCII only) -- matching the theme's name.
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+
+let const HEX_DIGITS: string = "0123456789ABCDEF"
+let const UNRESERVED: string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+// codes 32..126, indexed by (code - 32) -- the inverse of charCodeAt() for
+// this codec's printable-ASCII subset.
+let const PRINTABLE: string =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+fn isUnreserved(c: string) -> bool = UNRESERVED.indexOf(c) < UNRESERVED.length()
+
+fn hexDigitValue(c: string) -> uint = HEX_DIGITS.indexOf(c)
+
+fn isHexDigit(c: string) -> bool = HEX_DIGITS.indexOf(c) < HEX_DIGITS.length()
+
+fn byteToHexPair(code: uint) -> string {
+    let hi = code / 16u
+    let lo = code % 16u
+    return HEX_DIGITS.charAt(hi).cat(HEX_DIGITS.charAt(lo))
+}
+
+fn hexPairToByte(pair: string) -> uint {
+    let hi = hexDigitValue(pair.charAt(0u))
+    let lo = hexDigitValue(pair.charAt(1u))
+    return hi * 16u + lo
+}
+
+// inverse of charCodeAt() over this codec's printable-ASCII subset; codes
+// outside [32,126] fall back to '_' (never produced by encode, since encode
+// only ever feeds back codes it itself read from a printable-ASCII string).
+fn byteToChar(code: uint) -> string {
+    if code < 32u || code > 126u { return "_" }
+    return PRINTABLE.charAt(code - 32u)
+}
+
+// percent-encode: unreserved chars pass through, space becomes '+', every
+// other char becomes '%' + two uppercase hex digits of its char code.
+fn urlEncode(s: string) -> string {
+    let result = ""
+    let i = 0u
+    while i < s.length() {
+        let c = s.charAt(i)
+        result = if c == " " => result.cat("+")
+            else if isUnreserved(c) => result.cat(c)
+            else result.cat("%").cat(byteToHexPair(s.charCodeAt(i)))
+        i = i + 1u
+    }
+    return result
+}
+
+// inverse of urlEncode: '+' -> space, '%XX' -> the byte it names, anything
+// else copies through unchanged.
+fn urlDecode(s: string) -> string {
+    let result = ""
+    let i = 0u
+    while i < s.length() {
+        let c = s.charAt(i)
+        if c == "+" {
+            result = result.cat(" ")
+            i = i + 1u
+        } else if c == "%" && i + 2u < s.length() && isHexDigit(s.charAt(i + 1u)) && isHexDigit(s.charAt(i + 2u)) {
+            result = result.cat(byteToChar(hexPairToByte(s.substring(i + 1u, i + 3u))))
+            i = i + 3u
+        } else {
+            result = result.cat(c)
+            i = i + 1u
+        }
+    }
+    return result
+}
+
+// the exact set of characters urlEncode is allowed to ever emit: unreserved
+// chars, '+', '%', and uppercase hex digits. Used as a structural check on
+// encoder output rather than pinning specific encoded strings.
+fn isEncodedAlphabetChar(c: string) -> bool {
+    return isUnreserved(c) || c == "+" || c == "%" || isHexDigit(c)
+}
+
+// predicted output length of urlEncode(s): 1 char per unreserved-or-space
+// input char, 3 chars ('%XX') per everything else.
+fn predictedEncodedLength(s: string) -> uint {
+    let total = 0u
+    let i = 0u
+    while i < s.length() {
+        let c = s.charAt(i)
+        total = if c == " " || isUnreserved(c) => total + 1u else total + 3u
+        i = i + 1u
+    }
+    return total
+}
+
+fn encodeQueryParam(key: string, value: string) -> string =
+    urlEncode(key).cat("=").cat(urlEncode(value))
+
+// "&"-joins encodeQueryParam(keys[i], values[i]) for every i. Caller
+// guarantees keys.length == values.length.
+fn buildQuery(keys: string[], values: string[]) -> string {
+    let result = ""
+    let i = 0u
+    while i < keys.length {
+        result = if i == 0u => encodeQueryParam(keys[i], values[i])
+            else result.cat("&").cat(encodeQueryParam(keys[i], values[i]))
+        i = i + 1u
+    }
+    return result
+}
+
+fn splitQuery(qs: string) -> string[] = qs.split("&")
+
+fn queryPairKey(pair: string) -> string = urlDecode(pair.substring(0u, pair.indexOf("=")))
+
+fn queryPairValue(pair: string) -> string =
+    urlDecode(pair.substring(pair.indexOf("=") + 1u, pair.length()))
+
+fn parseQueryKeys(qs: string) -> string[] {
+    let pairs = splitQuery(qs)
+    let result: string[] = []
+    let i = 0u
+    while i < pairs.length {
+        result.push(queryPairKey(pairs[i]))
+        i = i + 1u
+    }
+    return result
+}
+
+fn parseQueryValues(qs: string) -> string[] {
+    let pairs = splitQuery(qs)
+    let result: string[] = []
+    let i = 0u
+    while i < pairs.length {
+        result.push(queryPairValue(pairs[i]))
+        i = i + 1u
+    }
+    return result
+}
+
+// URLSearchParams.get()-style lookup: first pair whose decoded key matches,
+// decoded value returned; null if no pair matches.
+fn findQueryValue(qs: string, key: string) -> string? {
+    let pairs = splitQuery(qs)
+    let i = 0u
+    while i < pairs.length {
+        if queryPairKey(pairs[i]) == key { return queryPairValue(pairs[i]) }
+        i = i + 1u
+    }
+    return null
+}
+
+// looks up `key` and parses its decoded value as a decimal int.
+fn queryValueAsInt(qs: string, key: string) -> int {
+    let v = findQueryValue(qs, key)
+    if v is null { return 0 }
+    return v!.toInt()
+}

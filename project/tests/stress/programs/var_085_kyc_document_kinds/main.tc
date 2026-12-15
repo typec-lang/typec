@@ -1,0 +1,130 @@
+//@exit 42
+// Features: variants w/ payload ctors (DocumentKind, KycVerdict), match
+// statement, match expression, is-checks, as! narrowing, sibling import.
+// Theme: KYC document classification. Individual documents are narrowed
+// and checked field-by-field, then a curated batch is cross-tallied two
+// independent ways (a free-function loop in main vs. KycReviewer's own
+// match statement) and derived verdicts are checked against hand-computed
+// algebraic expectations rather than magic constants alone.
+from kycdocs import DocumentKind, KycVerdict, isPhotoId, isProofOfAddress, baseWeight, isExpired, effectiveWeight, verdictScore, KycReviewer
+
+fn main() -> int {
+    // ---- Passport: is-check + as! narrow all three payload fields -----
+    let passport = DocumentKind.Passport("P-1001", "US", 2030u)
+    if !(passport is DocumentKind.Passport) { return 1 }
+    let pp = (passport as? DocumentKind.Passport)!
+    if pp.number != "P-1001" || pp.country != "US" || pp.expiryYear != 2030u { return 2 }
+    if isExpired(passport) || effectiveWeight(passport) != 50u { return 3 }
+
+    // ---- Expired Passport: same ctor, weight collapses to zero --------
+    let oldPassport = DocumentKind.Passport("P-0002", "UK", 2020u)
+    if !isExpired(oldPassport) || effectiveWeight(oldPassport) != 0u { return 4 }
+    if baseWeight(oldPassport) != 50u { return 5 }
+
+    // ---- NationalId: is-check + weight ----------------------------------
+    let natId = DocumentKind.NationalId("N-77", "DE", 2028u)
+    if !(natId is DocumentKind.NationalId) || !isPhotoId(natId) { return 6 }
+    if baseWeight(natId) != 40u { return 7 }
+
+    // ---- DriverLicense: as! narrow the "state" field --------------------
+    let license = DocumentKind.DriverLicense("D-55", "CA", 2019u)
+    if !(license is DocumentKind.DriverLicense) { return 8 }
+    let lic = (license as? DocumentKind.DriverLicense)!
+    if lic.state != "CA" || !isExpired(license) { return 9 }
+
+    // ---- UtilityBill: fresh vs. stale ------------------------------------
+    let freshBill = DocumentKind.UtilityBill("PowerCo", 2u)
+    if !isProofOfAddress(freshBill) || isExpired(freshBill) || effectiveWeight(freshBill) != 15u { return 10 }
+    let staleBill = DocumentKind.UtilityBill("WaterCo", 9u)
+    if !isExpired(staleBill) || effectiveWeight(staleBill) != 0u { return 11 }
+
+    // ---- BankStatement: is-check + weight --------------------------------
+    let stmt = DocumentKind.BankStatement("BankA", 1u)
+    if isPhotoId(stmt) || baseWeight(stmt) != 20u { return 12 }
+
+    // ---- Curated batch: eight documents, four photo-ID, four address ---
+    let docsAll: DocumentKind[] = [
+        DocumentKind.Passport("P-1", "US", 2030u),         // valid, 50
+        DocumentKind.Passport("P-2", "UK", 2020u),         // expired, 0
+        DocumentKind.NationalId("N-1", "DE", 2028u),       // valid, 40
+        DocumentKind.DriverLicense("D-1", "CA", 2019u),    // expired, 0
+        DocumentKind.UtilityBill("PowerCo", 2u),           // valid, 15
+        DocumentKind.UtilityBill("WaterCo", 9u),           // stale, 0
+        DocumentKind.BankStatement("BankA", 1u),           // valid, 20
+        DocumentKind.BankStatement("BankB", 12u)           // stale, 0
+    ]
+
+    // Invariant: isPhotoId / isProofOfAddress partition the batch exactly.
+    let photoCount = 0u
+    let addressCount = 0u
+    let expiredCheck = 0u
+    let trustSum = 0u
+    foreach doc in docsAll {
+        if isPhotoId(doc) { photoCount = photoCount + 1u }
+        if isProofOfAddress(doc) { addressCount = addressCount + 1u }
+        if isExpired(doc) { expiredCheck = expiredCheck + 1u }
+        trustSum = trustSum + effectiveWeight(doc)
+    }
+    if photoCount != 4u || addressCount != 4u || photoCount + addressCount != docsAll.length { return 13 }
+    if expiredCheck != 4u { return 14 }
+    if trustSum != 125u { return 15 }
+
+    // ---- Cross-check against KycReviewer's own match-STATEMENT tally --
+    let reviewer = new KycReviewer()
+    foreach doc in docsAll {
+        reviewer.submit(doc)
+    }
+    if reviewer.total != docsAll.length { return 16 }
+    if reviewer.photoIdCount != photoCount || reviewer.addressProofCount != addressCount { return 17 }
+    if reviewer.expiredCount != expiredCheck || reviewer.trustScore != trustSum { return 18 }
+
+    // ---- Verdict scenario A: exactly-at-threshold approval -------------
+    let revA = new KycReviewer()
+    revA.submit(DocumentKind.Passport("PA", "US", 2030u))
+    revA.submit(DocumentKind.BankStatement("BA", 1u))
+    let verdictA = revA.computeVerdict()
+    if !(verdictA is KycVerdict.Approved) { return 19 }
+    let approvedA = (verdictA as? KycVerdict.Approved)!
+    if approvedA.trustScore != 70u || verdictScore(verdictA) != 70u { return 20 }
+
+    // ---- Verdict scenario B: missing proof of address --------------------
+    let revB = new KycReviewer()
+    revB.submit(DocumentKind.Passport("PB", "US", 2030u))
+    let verdictB = revB.computeVerdict()
+    if !(verdictB is KycVerdict.NeedsMoreInfo) { return 21 }
+    let needsB = (verdictB as? KycVerdict.NeedsMoreInfo)!
+    if needsB.missing != "proof of address" { return 22 }
+
+    // ---- Verdict scenario C: missing photo ID -----------------------------
+    let revC = new KycReviewer()
+    revC.submit(DocumentKind.UtilityBill("PowerCo", 2u))
+    let verdictC = revC.computeVerdict()
+    if !(verdictC is KycVerdict.NeedsMoreInfo) { return 23 }
+    let needsC = (verdictC as? KycVerdict.NeedsMoreInfo)!
+    if needsC.missing != "photo id" { return 24 }
+
+    // ---- Verdict scenario D: an expired document anywhere rejects ------
+    let revD = new KycReviewer()
+    revD.submit(DocumentKind.Passport("PD", "US", 2030u))
+    revD.submit(DocumentKind.BankStatement("BD", 1u))
+    revD.submit(DocumentKind.DriverLicense("LD", "TX", 2019u))
+    let verdictD = revD.computeVerdict()
+    if !(verdictD is KycVerdict.Rejected) { return 25 }
+    let rejectedD = (verdictD as? KycVerdict.Rejected)!
+    if rejectedD.reason != "expired or stale document present" { return 26 }
+
+    // ---- Verdict scenario E: complete but below the trust threshold ----
+    let revE = new KycReviewer()
+    revE.submit(DocumentKind.DriverLicense("LE", "NY", 2030u))
+    revE.submit(DocumentKind.UtilityBill("PowerCo", 2u))
+    let verdictE = revE.computeVerdict()
+    if !(verdictE is KycVerdict.Rejected) { return 27 }
+    let rejectedE = (verdictE as? KycVerdict.Rejected)!
+    if rejectedE.reason != "insufficient trust score" { return 28 }
+
+    // ---- Portfolio invariant: verdictScore sums only the approvals -----
+    let portfolioSum = verdictScore(verdictA) + verdictScore(verdictB) + verdictScore(verdictC) + verdictScore(verdictD) + verdictScore(verdictE)
+    if portfolioSum != 70u { return 29 }
+
+    return 42
+}

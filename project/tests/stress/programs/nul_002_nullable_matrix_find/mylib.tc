@@ -1,0 +1,232 @@
+// mylib.tc — a layered sparse matrix: nullable readings (f64?) and nullable
+// quality flags (bool?), resolved through a chain of "overlay" grids. Each
+// layer's own cell wins if set; otherwise resolution falls through to the
+// parent layer, and so on up to the root. "Find" operations search the
+// EFFECTIVE (fallback-resolved) grid, not just one raw layer.
+
+type Coord = struct { row: uint, col: uint }
+
+type Grid = class {
+    let rows: uint
+    let cols: uint
+    let cells: f64?[]
+    let flags: bool?[]
+    let parent: Grid?
+
+    mut fn init(rows: uint, cols: uint, *cells: f64?[], *flags: bool?[], *parent: Grid?) {
+        this.rows = rows
+        this.cols = cols
+        this.cells = cells
+        this.flags = flags
+        this.parent = parent
+    }
+
+    mut fn rawAt(r: uint, c: uint) -> f64? {
+        return this.cells[r * this.cols + c]
+    }
+
+    mut fn rawFlagAt(r: uint, c: uint) -> bool? {
+        return this.flags[r * this.cols + c]
+    }
+
+    mut fn effectiveAt(r: uint, c: uint) -> f64? {
+        let own = this.rawAt(r, c)
+        if own != null { return own }
+        if this.parent == null { return null }
+        return this.parent!.effectiveAt(r, c)
+    }
+
+    mut fn effectiveFlagAt(r: uint, c: uint) -> bool? {
+        let own = this.rawFlagAt(r, c)
+        if own != null { return own }
+        if this.parent == null { return null }
+        return this.parent!.effectiveFlagAt(r, c)
+    }
+}
+
+// First coordinate (row-major) whose effective reading exceeds `threshold`.
+fn findFirstAbove(g: Grid, threshold: f64) -> Coord? {
+    foreach r: uint in 0u, g.rows {
+        foreach c: uint in 0u, g.cols {
+            let v = g.effectiveAt(r, c)
+            if v == null { continue }
+            if v! > threshold { return {row: r, col: c} }
+        }
+    }
+    return null
+}
+
+// Same search, independently written with while-loops and an explicit
+// denull instead of foreach/continue — cross-checked against the above.
+fn manualFindFirstAbove(g: Grid, threshold: f64) -> Coord? {
+    let r: uint = 0u
+    while r < g.rows {
+        let c: uint = 0u
+        while c < g.cols {
+            let v = g.effectiveAt(r, c)
+            if v != null && v! > threshold { return {row: r, col: c} }
+            c = c + 1u
+        }
+        r = r + 1u
+    }
+    return null
+}
+
+// First coordinate that is missing (null) at every layer of the chain.
+fn findFirstMissing(g: Grid) -> Coord? {
+    foreach r: uint in 0u, g.rows {
+        foreach c: uint in 0u, g.cols {
+            if g.effectiveAt(r, c) == null { return {row: r, col: c} }
+        }
+    }
+    return null
+}
+
+fn rowSum(g: Grid, r: uint) -> f64 {
+    let sum: f64 = 0.0
+    foreach c: uint in 0u, g.cols {
+        sum = sum + (g.effectiveAt(r, c) ?? 0.0)
+    }
+    return sum
+}
+
+fn colSum(g: Grid, c: uint) -> f64 {
+    let sum: f64 = 0.0
+    foreach r: uint in 0u, g.rows {
+        sum = sum + (g.effectiveAt(r, c) ?? 0.0)
+    }
+    return sum
+}
+
+fn gridTotal(g: Grid) -> f64 {
+    let sum: f64 = 0.0
+    foreach r: uint in 0u, g.rows { sum = sum + rowSum(g, r) }
+    return sum
+}
+
+fn gridTotalByCol(g: Grid) -> f64 {
+    let sum: f64 = 0.0
+    foreach c: uint in 0u, g.cols { sum = sum + colSum(g, c) }
+    return sum
+}
+
+// Counts of verified (true) / disputed (false) / unknown (null) effective
+// flags across the whole grid.
+fn countByFlag(g: Grid) -> (uint, uint, uint) {
+    let verified: uint = 0u
+    let disputed: uint = 0u
+    let unknown: uint = 0u
+    foreach r: uint in 0u, g.rows {
+        foreach c: uint in 0u, g.cols {
+            let f = g.effectiveFlagAt(r, c)
+            if f == null {
+                unknown = unknown + 1u
+            } else {
+                if f! { verified = verified + 1u } else { disputed = disputed + 1u }
+            }
+        }
+    }
+    return (verified, disputed, unknown)
+}
+
+// Null-checks BOTH branches, with real work in each.
+fn describeCell(g: Grid, r: uint, c: uint) -> string {
+    let v = g.effectiveAt(r, c)
+    if v == null {
+        return "empty"
+    } else {
+        if v! > 0.0 { return "positive" } else { return "nonpositive" }
+    }
+}
+
+fn describeFlag(g: Grid, r: uint, c: uint) -> string {
+    let f = g.effectiveFlagAt(r, c)
+    if f == null {
+        return "unknown"
+    } else {
+        if f! { return "verified" } else { return "disputed" }
+    }
+}
+
+// Grandparent's OWN raw reading, via a 2-hop `?.` chain.
+fn topParentRaw(g: Grid, r: uint, c: uint) -> f64? {
+    return g.parent?.parent?.rawAt(r, c)
+}
+
+// Same walk, hand-written with explicit null checks on BOTH branches at
+// every hop — cross-checked against the `?.` chain above.
+fn manualTopParentRaw(g: Grid, r: uint, c: uint) -> f64? {
+    if g.parent == null {
+        return null
+    } else {
+        let gp = g.parent!.parent
+        if gp == null {
+            return null
+        } else {
+            return gp!.rawAt(r, c)
+        }
+    }
+}
+
+// Same fallback as Grid.effectiveAt, hand-unrolled through exactly 2 parent
+// hops — cross-checked against the recursive method.
+fn manualEffectiveAt(g: Grid, r: uint, c: uint) -> f64? {
+    let own = g.rawAt(r, c)
+    if own != null {
+        return own
+    } else {
+        let mid = g.parent
+        if mid == null {
+            return null
+        } else {
+            let midOwn = mid!.rawAt(r, c)
+            if midOwn != null {
+                return midOwn
+            } else {
+                let base = mid!.parent
+                if base == null { return null } else { return base!.rawAt(r, c) }
+            }
+        }
+    }
+}
+
+// Flattened index of the first exact `target` in g's OWN (non-fallback) cells.
+fn indexOf(g: Grid, target: f64) -> int? {
+    let total: uint = g.rows * g.cols
+    let i: uint = 0u
+    while i < total {
+        let v = g.cells[i]
+        if v != null && v! == target { return i as int }
+        i = i + 1u
+    }
+    return null
+}
+
+fn coordToIndex(coord: Coord?, cols: uint) -> int? {
+    if coord == null {
+        return null
+    } else {
+        let const cc = coord!
+        return (cc.row * cols + cc.col) as int
+    }
+}
+
+fn coordEq(a: Coord?, b: Coord?) -> bool {
+    if a == null && b == null { return true }
+    if a == null || b == null { return false }
+    let const av = a!
+    let const bv = b!
+    return av.row == bv.row && av.col == bv.col
+}
+
+fn f64OptEq(a: f64?, b: f64?) -> bool {
+    if a == null && b == null { return true }
+    if a == null || b == null { return false }
+    return a! == b!
+}
+
+fn intOptEq(a: int?, b: int?) -> bool {
+    if a == null && b == null { return true }
+    if a == null || b == null { return false }
+    return a! == b!
+}

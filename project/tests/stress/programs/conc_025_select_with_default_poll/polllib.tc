@@ -1,0 +1,67 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One streamed sample from a worker: its position within that worker's own
+// output sequence and the deterministic value computed at that position.
+type Sample = struct {
+    seq: uint,
+    value: uint
+}
+
+// What a worker hands back through await(): the running total of every
+// value it streamed, how many samples it actually sent, how many of those
+// sends reported a non-Ok status, and whether it received its start signal
+// cleanly. Used as an independent cross-check against whatever main.tc
+// accumulates by draining the channel.
+type WorkerReport = struct {
+    total: uint,
+    sent: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Deterministic per-index mixing function (Knuth multiplicative hash +
+// xor-shift fold, masked to 20 bits so sums stay small). No randomness, no
+// wall-clock -- the same index always yields the same value.
+fn mixValue(x: uint) -> uint {
+    let h: uint = x * 2654435761u
+    let m: uint = h ^ (h >> 15u)
+    return m & 0xFFFFFu
+}
+
+// Purely sequential ground truth: sum mixValue(start .. start+count) with no
+// concurrency involved at all. Used by main.tc both to compute expected
+// per-worker totals and to check an algebraic split/merge invariant on
+// itself (folding two adjacent ranges must equal folding their union).
+fn foldRange(start: uint, count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + mixValue(start + i)
+    }
+    return acc
+}
+
+// A worker. Blocks on `ctrl` (an explicit recv-with-status) until told to
+// start, then streams `count` samples covering the domain
+// [start, start + count) over `out` in strictly increasing local-seq order
+// -- each send's status is checked explicitly. Until the start signal
+// arrives, `out` is *provably* empty: nothing on the other end of `ctrl`
+// has fired yet, so a non-blocking poll of `out` from the caller's side can
+// never observe a ready message before the gate is released.
+fn worker(start: uint, count: uint, out: sender<Sample>, ctrl: receiver<bool>) -> WorkerReport {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let total: uint = 0u
+    let sendFailures: uint = 0u
+
+    foreach i: uint in 0u, count {
+        let v: uint = mixValue(start + i)
+        total = total + v
+        let st: ChannelStatus = out.send({seq: i, value: v})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {total: total, sent: count, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

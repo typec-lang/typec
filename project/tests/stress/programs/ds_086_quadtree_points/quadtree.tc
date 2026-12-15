@@ -1,0 +1,154 @@
+// quadtree.tc — a point quadtree over an axis-aligned rectangular region.
+// Points accumulate in each node up to `capacity`; once a node is full, it
+// subdivides into four quadrants (NW, NE, SW, SE) and every further insert
+// that lands in this node's boundary is routed to whichever child contains
+// it. Points already stored before subdivision stay put (the classic
+// Finkel & Bentley "lazy" point-quadtree, not a region quadtree).
+
+type Point = struct {
+    x: f64,
+    y: f64,
+    id: int
+}
+
+// Axis-aligned box in center + half-extent form: covers
+// [cx - hw, cx + hw) x [cy - hh, cy + hh).
+type Rect = struct {
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64
+}
+
+fn rectContains(r: Rect, p: Point) -> bool =
+    p.x >= r.cx - r.hw && p.x < r.cx + r.hw &&
+    p.y >= r.cy - r.hh && p.y < r.cy + r.hh
+
+fn rectIntersects(a: Rect, b: Rect) -> bool =
+    !(b.cx - b.hw >= a.cx + a.hw || b.cx + b.hw <= a.cx - a.hw ||
+      b.cy - b.hh >= a.cy + a.hh || b.cy + b.hh <= a.cy - a.hh)
+
+type PointIndex = interface {
+    mut fn *insert(mut *p: Point) -> bool
+    mut fn count() -> uint
+    fn *query(range: Rect) -> Point[]
+    mut fn *nearestInRadius(cx: f64, cy: f64, radius: f64) -> Point?
+}
+
+type QuadTree = class PointIndex {
+    let boundary: Rect
+    let capacity: uint
+    let points: Point[]
+    let size: uint
+    let divided: bool
+    let nw: QuadTree?
+    let ne: QuadTree?
+    let sw: QuadTree?
+    let se: QuadTree?
+
+    mut fn init(mut *boundary: Rect, capacity: uint) {
+        this.boundary = boundary
+        this.capacity = capacity
+        this.points = new Point[](capacity, {x: 0.0, y: 0.0, id: 0})
+        this.size = 0u
+        this.divided = false
+        this.nw = null
+        this.ne = null
+        this.sw = null
+        this.se = null
+    }
+
+    mut fn subdivide() -> void {
+        let hw = this.boundary.hw / 2.0
+        let hh = this.boundary.hh / 2.0
+        let cx = this.boundary.cx
+        let cy = this.boundary.cy
+        this.nw = new QuadTree({cx: cx - hw, cy: cy - hh, hw: hw, hh: hh}, this.capacity)
+        this.ne = new QuadTree({cx: cx + hw, cy: cy - hh, hw: hw, hh: hh}, this.capacity)
+        this.sw = new QuadTree({cx: cx - hw, cy: cy + hh, hw: hw, hh: hh}, this.capacity)
+        this.se = new QuadTree({cx: cx + hw, cy: cy + hh, hw: hw, hh: hh}, this.capacity)
+        this.divided = true
+    }
+
+    mut fn *insert(mut *p: Point) -> bool {
+        if !rectContains(this.boundary, p) {
+            return false
+        }
+        if this.size < this.capacity {
+            this.points[this.size] = p
+            this.size = this.size + 1u
+            return true
+        }
+        if !this.divided {
+            this.subdivide()
+        }
+        if this.nw!.insert(p) {
+            return true
+        }
+        if this.ne!.insert(p) {
+            return true
+        }
+        if this.sw!.insert(p) {
+            return true
+        }
+        return this.se!.insert(p)
+    }
+
+    mut fn count() -> uint {
+        let total = this.size
+        if this.divided {
+            total = total + this.nw!.count() + this.ne!.count() + this.sw!.count() + this.se!.count()
+        }
+        return total
+    }
+
+    // Appends every stored point inside `range` into `buf` starting at
+    // offset `n`; returns the new offset. Prunes whole subtrees whose
+    // boundary doesn't intersect the query range.
+    fn *collect(range: Rect, mut buf: Point[], n: uint) -> uint {
+        if !rectIntersects(this.boundary, range) {
+            return n
+        }
+        let count = n
+        foreach i: uint in 0u, this.size {
+            if rectContains(range, this.points[i]) {
+                buf[count] = this.points[i]
+                count = count + 1u
+            }
+        }
+        if this.divided {
+            count = this.nw!.collect(range, buf, count)
+            count = this.ne!.collect(range, buf, count)
+            count = this.sw!.collect(range, buf, count)
+            count = this.se!.collect(range, buf, count)
+        }
+        return count
+    }
+
+    fn *query(range: Rect) -> Point[] {
+        let buf: Point[] = new Point[](this.count(), {x: 0.0, y: 0.0, id: 0})
+        let written = this.collect(range, buf, 0u)
+        return buf.slice(0u, written)
+    }
+
+    // Bounding-box prefilter via query(), then an exact circular-distance
+    // check to find the true nearest point within `radius`.
+    fn *nearestInRadius(cx: f64, cy: f64, radius: f64) -> Point? {
+        let searchBox: Rect = {cx: cx, cy: cy, hw: radius, hh: radius}
+        let candidates = this.query(searchBox)
+        let best: Point? = null
+        let bestDist: f64 = 0.0
+        foreach p in candidates {
+            let dx = p.x - cx
+            let dy = p.y - cy
+            let d2 = dx * dx + dy * dy
+            if d2 <= radius * radius {
+                if best is null || d2 < bestDist {
+                    best = p
+                    bestDist = d2
+                }
+            }
+        }
+        return best
+    }
+}

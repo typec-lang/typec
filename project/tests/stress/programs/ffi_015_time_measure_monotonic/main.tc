@@ -1,0 +1,117 @@
+//@exit 42
+// ffi_015_time_measure_monotonic — a deterministic monotonic-clock
+// benchmark harness. Times a handful of prime-counting workloads through a
+// lap-based Stopwatch (std.time.monotonic()), checks the two invariants a
+// monotonic clock must satisfy on ANY machine regardless of actual elapsed
+// time (non-decreasing ticks; per-lap deltas telescoping-sum to the total
+// span, exact under modular uint arithmetic), verifies the workload
+// results themselves against a hand-checkable prime-count table plus a
+// monotonic-count structural invariant, persists a report under ./ via
+// std.fs, round-trips it, and confirms std.os.cwd() sanity. Cleans up its
+// file unconditionally.
+//
+// Features: std.time (monotonic via Stopwatch, fromMillis/millis/secs),
+// std.fs (writeText/readText/exists/remove), std.os (cwd), sibling library
+// import, function-value parameter (higher-order benchmark harness),
+// reverse array indexing, Result/Status pattern matching.
+
+from std.common import Result, Status
+from std.fs.fs import fs, writeText, readText
+from std.os import os
+from std.time import fromMillis, millis, secs
+from bench import Stopwatch, Sample, countPrimesBelow, measure, sumNanos,
+    minNanos, maxNanos, formatReport
+
+fn main() -> int {
+    let const reportPath = "./bench_report.txt"
+    let failCode = 0
+
+    // Clean slate.
+    if fs.exists(reportPath) { failCode = 1 }
+
+    // Duration unit conversions are exact algebra — no clock involved.
+    if failCode == 0 {
+        let d = fromMillis(4000u)
+        if millis(d) != 4000u { failCode = 2 }
+    }
+    if failCode == 0 {
+        let d2 = fromMillis(4000u)
+        if secs(d2) != 4.0 { failCode = 3 }
+    }
+
+    // Run the benchmark: ascending workload sizes, so prime counts must be
+    // non-decreasing regardless of actual timing.
+    let sw = new Stopwatch()
+    let sizes: uint[] = [10u, 20u, 30u, 40u, 500u]
+    let expected: uint[] = [4u, 8u, 10u, 12u]   // hand-checkable primes-below counts
+    let samples: Sample[] = []
+    if failCode == 0 {
+        let i = 0u
+        while i < sizes.length {
+            let s = measure(sw, countPrimesBelow, sizes[i], "n" + sizes[i])
+            samples.push(s)
+            i = i + 1u
+        }
+        if samples.length != sizes.length { failCode = 4 }
+    }
+
+    // Hand-checkable anchors for the four small sizes.
+    if failCode == 0 {
+        let i = 0u
+        while i < expected.length {
+            if samples[i].result != expected[i] { failCode = 5 }
+            i = i + 1u
+        }
+    }
+
+    // Structural invariant for the rest: prime count is non-decreasing as
+    // the bound grows, true for every size regardless of magnitude.
+    if failCode == 0 {
+        let i = 1u
+        while i < samples.length {
+            if samples[i].result < samples[i - 1u].result { failCode = 6 }
+            i = i + 1u
+        }
+    }
+
+    // The monotonic clock must never tick backwards.
+    if failCode == 0 && !sw.isMonotonic() { failCode = 7 }
+
+    // Telescoping sum: per-lap deltas sum to the total span exactly (holds
+    // under modular uint arithmetic even in principle, so it is a genuine
+    // unconditional identity, not a timing-dependent guess).
+    if failCode == 0 && sumNanos(samples) != sw.totalNanos() { failCode = 8 }
+
+    if failCode == 0 && minNanos(samples) > maxNanos(samples) { failCode = 9 }
+    if failCode == 0 && sw.tickCount() != sizes.length { failCode = 10 }
+
+    // Persist a structural report and round-trip it through the filesystem.
+    let report = formatReport(samples)
+    if failCode == 0 {
+        match writeText(reportPath, report) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 11 }
+        }
+    }
+    if failCode == 0 && !fs.exists(reportPath) { failCode = 12 }
+    if failCode == 0 {
+        match readText(reportPath) {
+            Result.Ok(text) { if text != report { failCode = 13 } }
+            Result.Err(_) { failCode = 13 }
+        }
+    }
+
+    if failCode == 0 && os.cwd().length() == 0u { failCode = 14 }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    if fs.exists(reportPath) {
+        match fs.remove(reportPath) {
+            Status.Done() { }
+            Status.Failed(_) { if failCode == 0 { failCode = 15 } }
+        }
+    }
+    if failCode == 0 && fs.exists(reportPath) { failCode = 16 }
+
+    if failCode != 0 { return failCode }
+    return 42
+}

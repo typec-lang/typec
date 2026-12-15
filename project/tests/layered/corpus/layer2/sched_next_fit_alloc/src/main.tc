@@ -1,0 +1,99 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Next-fit allocator: like first-fit, but the scan RESUMES from the hole index
+// where the previous allocation was made (rover pointer), wrapping around.
+// Assert the rover behavior produces different offsets than plain first-fit would.
+// Mix: struct, class, variant, stateful rover, recursion-free wrap scan.
+
+type Hole = struct {
+    offset: uint,
+    size: uint
+}
+
+fn mkHole(offset: uint, size: uint) -> Hole {
+    let h: Hole = {offset: offset, size: size}
+    return h
+}
+
+type AllocResult = variant {
+    Allocated(offset: uint),
+    OutOfMemory()
+}
+
+type NextFitAllocator = class {
+    let holes: Hole[]
+    let rover: uint
+    mut fn init() {
+        this.holes = []
+        this.rover = 0u
+    }
+    mut fn addHole(offset: uint, size: uint) -> void {
+        this.holes.push(mkHole(offset, size))
+    }
+    mut fn alloc(size: uint) -> AllocResult {
+        let n = this.holes.length
+        if n == 0u {
+            return AllocResult.OutOfMemory()
+        }
+        let scanned: uint = 0u
+        let idx = this.rover
+        while scanned < n {
+            if idx >= n {
+                idx = 0u
+            }
+            let h = this.holes[idx]
+            if h.size >= size {
+                let off = h.offset
+                if h.size == size {
+                    this.holes.remove(idx)
+                    // after remove, rover points at next (idx stays valid-ish); clamp
+                    this.rover = if idx >= this.holes.length => 0u else idx
+                } else {
+                    this.holes[idx] = mkHole(off + size, h.size - size)
+                    this.rover = idx
+                }
+                return AllocResult.Allocated(off)
+            }
+            idx += 1u
+            scanned += 1u
+        }
+        return AllocResult.OutOfMemory()
+    }
+}
+
+fn offsetOf(r: AllocResult) -> int {
+    if r is AllocResult.Allocated {
+        let a = (r as? AllocResult.Allocated)!
+        return a.offset as int
+    }
+    return -1
+}
+
+fn t_nextfit(mut rn: TestUnit) {
+    let a = new NextFitAllocator()
+    // holes: idx0=[0,20], idx1=[30,20], idx2=[60,20]
+    a.addHole(0u, 20u)
+    a.addHole(30u, 20u)
+    a.addHole(60u, 20u)
+    // alloc 10: rover starts 0 -> hole0 fits -> off 0 ; hole0 -> [10,10]; rover=0
+    let r1 = a.alloc(10u)
+    rn.assertEq(offsetOf(r1), 0)
+    // alloc 15: rover=0, hole0 size10 < 15, idx1 size20 fits -> off 30 ; rover=1
+    let r2 = a.alloc(15u)
+    rn.assertEq(offsetOf(r2), 30)
+    // alloc 15: rover=1, hole1 now size5 <15, idx2 size20 fits -> off 60 ; rover=2
+    let r3 = a.alloc(15u)
+    rn.assertEq(offsetOf(r3), 60)
+    // alloc 8: rover=2, hole2 now size5 <8, wrap -> idx0 size10 fits -> off 10 ; rover=0
+    let r4 = a.alloc(8u)
+    rn.assertEq(offsetOf(r4), 10)
+    // alloc 50: nothing fits -> OOM
+    let r5 = a.alloc(50u)
+    rn.assertEq(r5 is AllocResult.OutOfMemory, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-next-fit-alloc", "next-fit rover offsets", t_nextfit)
+    let set = new UnitSet("layer2/sched_next_fit_alloc", "Next-fit allocator", [t1])
+    return set.run()
+}

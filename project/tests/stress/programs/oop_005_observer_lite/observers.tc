@@ -1,0 +1,209 @@
+// observers.tc — a tiny observer-pattern core for oop_005_observer_lite.
+//
+// `Subject` is the publisher: an impl bundle (`Subscribable`) gives it
+// subscribe/unsubscribe/notifyAll over a structural `Observer` interface,
+// so `Subject` never knows the concrete observer classes. Three unrelated
+// nominal classes (`CounterObserver`, `ThresholdObserver`, `LoggerObserver`)
+// implement `Observer` differently; `CounterObserver` reuses a second impl
+// bundle (`Tally`) for its running sum/count. Free functions
+// (`sumInts`, `expectedTriggerCount`, `broadcast`) recompute the same
+// invariants independently so main.tc can check the observers' internal
+// state algebraically instead of against magic numbers.
+
+fn absInt(x: int) -> int = if x < 0 => -x else x
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+fn sumInts(values: int[]) -> int {
+    let total = 0
+    foreach v in values {
+        total = total + v
+    }
+    return total
+}
+
+// Reference count of how many deltas would trip a |delta| >= threshold
+// alarm — recomputed independently of ThresholdObserver so main.tc can
+// check the observer's internal `triggered` field against real math.
+fn expectedTriggerCount(deltas: int[], threshold: int) -> uint {
+    let n = 0u
+    foreach d in deltas {
+        if absInt(d) >= threshold {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+type Observer = interface {
+    fn name() -> string
+    mut fn onEvent(kind: string, delta: int) -> void
+}
+
+// Running count/sum, reusable by any host that supplies the two fields.
+type Tally = impl (count: uint, sum: int) {
+    mut fn record(delta: int) -> void {
+        this.count = this.count + 1u
+        this.sum = this.sum + delta
+    }
+
+    mut fn average() -> f64 {
+        if this.count == 0u {
+            return 0.0
+        }
+        return (this.sum as f64) / (this.count as f64)
+    }
+}
+
+// Subscriber-list management, bound to whichever field an observable host
+// names `observers`. Dispatches every call through the structural
+// `Observer` interface — never sees a concrete observer class.
+type Subscribable = impl (observers: Observer[]) {
+    mut fn subscribe(*o: Observer) -> void {
+        this.observers.push(o)
+    }
+
+    mut fn unsubscribe(targetName: string) -> bool {
+        let idx = 0u
+        let found = false
+        foreach i, o in this.observers {
+            if o.name() == targetName {
+                idx = i
+                found = true
+            }
+        }
+        if found {
+            this.observers.remove(idx)
+        }
+        return found
+    }
+
+    mut fn notifyAll(kind: string, delta: int) -> void {
+        foreach o in this.observers {
+            o.onEvent(kind, delta)
+        }
+    }
+
+    fn observerCount() -> uint = this.observers.length
+}
+
+// Broadcasts to an arbitrary observer list gathered outside any Subject —
+// a second, free-function path for interface-typed dispatch.
+fn broadcast(mut observers: Observer[], kind: string, delta: int) -> void {
+    foreach o in observers {
+        o.onEvent(kind, delta)
+    }
+}
+
+// -- the publisher --
+
+// The running numbers kept for Subject as a whole: main creates one and hands it to every Subject.
+type SubjectStats = class {
+    let instances: uint = 0u
+    let totalEvents: uint = 0u
+}
+
+type Subject = class {
+    let value: int
+    let observers: Observer[]
+    let subjectStats: SubjectStats
+
+    impl Subscribable(observers)
+
+    mut fn init(mut *subjectStats: SubjectStats) {
+        this.subjectStats = subjectStats
+        this.value = 0
+        this.observers = []
+        subjectStats.instances = subjectStats.instances + 1u
+    }
+
+    mut fn emit(kind: string, delta: int) -> void {
+        this.value = this.value + delta
+        this.subjectStats.totalEvents = this.subjectStats.totalEvents + 1u
+        this.notifyAll(kind, delta)
+    }
+
+    fn currentValue() -> int = this.value
+}
+
+// -- concrete observers --
+
+// Tallies every delta it sees via the Tally mixin.
+type CounterObserver = class Observer {
+    let obsName: string
+    let count: uint
+    let sum: int
+
+    impl Tally(count, sum)
+
+    mut fn init(obsName: string) {
+        this.obsName = obsName
+        this.count = 0u
+        this.sum = 0
+    }
+
+    fn name() -> string = this.obsName
+
+    mut fn onEvent(kind: string, delta: int) -> void {
+        this.record(delta)
+    }
+}
+
+// The running numbers kept for ThresholdObserver as a whole: main creates one and hands it to every ThresholdObserver.
+type ThresholdObserverStats = class {
+    let instances: uint = 0u
+}
+
+// Counts alarms whose magnitude clears a threshold, independent of the
+// Tally mixin (its own hand-rolled fields), plus a per-class count.
+type ThresholdObserver = class Observer {
+    let obsName: string
+    let threshold: int
+    let processed: uint
+    let triggered: uint
+
+    mut fn init(mut thresholdObserverStats: ThresholdObserverStats, obsName: string, threshold: int) {
+        this.obsName = obsName
+        this.threshold = threshold
+        this.processed = 0u
+        this.triggered = 0u
+        thresholdObserverStats.instances = thresholdObserverStats.instances + 1u
+    }
+
+    fn name() -> string = this.obsName
+
+    mut fn onEvent(kind: string, delta: int) -> void {
+        this.processed = this.processed + 1u
+        if absInt(delta) >= this.threshold {
+            this.triggered = this.triggered + 1u
+        }
+    }
+}
+
+// Appends a "kind:delta" record per event; log text is checked with
+// .contains() by main.tc rather than exact equality.
+type LoggerObserver = class Observer {
+    let obsName: string
+    let log: string
+    let entries: uint
+
+    mut fn init(obsName: string) {
+        this.obsName = obsName
+        this.log = ""
+        this.entries = 0u
+    }
+
+    fn name() -> string = this.obsName
+
+    mut fn onEvent(kind: string, delta: int) -> void {
+        if this.entries > 0u {
+            this.log = this.log + ";"
+        }
+        this.log = this.log + kind + ":" + delta
+        this.entries = this.entries + 1u
+    }
+
+    fn logText() -> string = this.log
+}

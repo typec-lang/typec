@@ -1,0 +1,131 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Precedence-climbing parser+evaluator driven by a precedence TABLE (struct array).
+// Operators: + - (prec 1), * / (prec 2), ^ (prec 3, right-assoc). Mix: struct
+// (OpInfo table entry), class (Parser), recursion (climb), enum (OpId), closures
+// (binary apply via a fn-typed table field).
+
+type OpInfo = struct {
+    code: uint,       // char code of the operator
+    prec: int,
+    rightAssoc: bool,
+    apply: fn(int, int) -> int
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+
+fn ipow(base: int, exp: int) -> int {
+    let r = 1
+    let e = exp
+    while e > 0 {
+        r = r * base
+        e = e - 1
+    }
+    return r
+}
+
+fn buildTable() -> OpInfo[] {
+    let add: OpInfo = { code: 43u, prec: 1, rightAssoc: false, apply: fn(a: int, b: int) -> int { return a + b } }
+    let sub: OpInfo = { code: 45u, prec: 1, rightAssoc: false, apply: fn(a: int, b: int) -> int { return a - b } }
+    let mul: OpInfo = { code: 42u, prec: 2, rightAssoc: false, apply: fn(a: int, b: int) -> int { return a * b } }
+    let div: OpInfo = { code: 47u, prec: 2, rightAssoc: false, apply: fn(a: int, b: int) -> int { return a / b } }
+    let pow: OpInfo = { code: 94u, prec: 3, rightAssoc: true, apply: fn(a: int, b: int) -> int { return ipow(a, b) } }
+    return [add, sub, mul, div, pow]
+}
+
+type Parser = class {
+    let src: string
+    let pos: uint
+    let table: OpInfo[]
+    mut fn init(src: string, *table: OpInfo[]) {
+        this.src = src
+        this.pos = 0u
+        this.table = table
+    }
+    mut fn skip() -> void {
+        let n = this.src.length()
+        while this.pos < n && this.src.charCodeAt(this.pos) == 32u {
+            this.pos = this.pos + 1u
+        }
+    }
+    mut fn peek() -> uint {
+        this.skip()
+        if this.pos < this.src.length() {
+            return this.src.charCodeAt(this.pos)
+        }
+        return 0u
+    }
+    mut fn atom() -> int {
+        this.skip()
+        let n = this.src.length()
+        if this.peek() == 40u {  // '('
+            this.pos = this.pos + 1u
+            let inner = this.parseExpr(0)
+            // consume ')'
+            if this.peek() == 41u {
+                this.pos = this.pos + 1u
+            }
+            return inner
+        }
+        let v = 0
+        while this.pos < n && isDigit(this.src.charCodeAt(this.pos)) {
+            v = v * 10 + ((this.src.charCodeAt(this.pos) - 48u) as int)
+            this.pos = this.pos + 1u
+        }
+        return v
+    }
+    // find table entry for a char code; returns index or -1
+    mut fn lookup(code: uint) -> int {
+        let i = 0u
+        while i < this.table.length {
+            if this.table[i].code == code {
+                return i as int
+            }
+            i = i + 1u
+        }
+        return -1
+    }
+    // precedence climbing
+    mut fn parseExpr(minPrec: int) -> int {
+        let lhs = this.atom()
+        while true {
+            let c = this.peek()
+            let idx = this.lookup(c)
+            if idx < 0 {
+                break
+            }
+            let info = this.table[idx as uint]
+            if info.prec < minPrec {
+                break
+            }
+            // consume operator
+            this.pos = this.pos + 1u
+            let nextMin = if info.rightAssoc => info.prec else info.prec + 1
+            let rhs = this.parseExpr(nextMin)
+            lhs = info.apply(lhs, rhs)
+        }
+        return lhs
+    }
+}
+
+fn evalExpr(s: string) -> int {
+    let p = new Parser(s, buildTable())
+    return p.parseExpr(0)
+}
+
+fn t_prec(mut rn: TestUnit) {
+    rn.assertEq<int>(evalExpr("2 + 3 * 4"), 14)
+    rn.assertEq<int>(evalExpr("2 * 3 + 4"), 10)
+    rn.assertEq<int>(evalExpr("2 ^ 3 ^ 2"), 512)   // right-assoc: 2^(3^2)=2^9
+    rn.assertEq<int>(evalExpr("(2 + 3) * 4"), 20)
+    rn.assertEq<int>(evalExpr("100 - 10 - 5"), 85)  // left-assoc
+    rn.assertEq<int>(evalExpr("2 + 2 ^ 3"), 10)     // 2 + 8
+    rn.assertEq<int>(evalExpr("48 / 2 / 3"), 8)     // left-assoc
+    rn.assertEq<int>(evalExpr("3 * 2 ^ 2 + 1"), 13) // 3*4+1
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_operator_precedence_table", "precedence-climbing w/ table", t_prec)
+    let set = new UnitSet("layer2/parse_operator_precedence_table", "operator precedence table", [t1])
+    return set.run()
+}

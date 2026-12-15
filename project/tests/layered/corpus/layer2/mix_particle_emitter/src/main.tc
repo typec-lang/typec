@@ -1,0 +1,164 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_particle_emitter — an Emitter (class) + a generic Pool<T> + a lifetime
+// coroutine (yields decreasing TTL each tick) + forces (variant Gravity/Wind) +
+// a worker process computing total kinetic energy.
+//
+// Particles have f64 position/velocity and an integer TTL. The Emitter spawns
+// particles into a generic Pool. Each tick applies a force (variant) and decays
+// TTL; dead particles (ttl==0) are removed. A coroutine yields the TTL schedule.
+// A worker process computes the sum of v^2 (proportional to kinetic energy) over
+// the live particles. Asserts: live count after N ticks, a position (_pre), and
+// the kinetic-energy sum (_pre).
+
+type Force = variant {
+    Gravity(g: f64),
+    Wind(ax: f64)
+}
+
+type Particle = struct {
+    px: f64,
+    vx: f64,
+    ttl: uint
+}
+
+// generic object pool
+type Pool<T> = class {
+    let items: T[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn add(*item: T) -> void {
+        this.items.push(item)
+    }
+    fn size() -> uint = this.items.length
+    fn *get(i: uint) -> T = this.items[i]
+    mut fn set(i: uint, *v: T) -> void {
+        this.items[i] = v
+    }
+    mut fn removeAt(i: uint) -> void {
+        this.items.remove(i)
+    }
+}
+
+// apply a force to a velocity (returns the new velocity)
+fn applyForce(vx: f64, f: Force) -> f64 {
+    if f is Force.Gravity {
+        // gravity here pushes along x for simplicity
+        return vx + (f as? Force.Gravity)!.g
+    }
+    return vx + (f as? Force.Wind)!.ax
+}
+
+// lifetime coroutine: yields ttl values 3,2,1
+cfn lifetimeSchedule() -> uint {
+    yield 3u
+    yield 2u
+    return 1u
+}
+
+type Emitter = class {
+    let pool: Pool<Particle>
+    mut fn init() {
+        this.pool = new Pool<Particle>()
+    }
+    mut fn emit(px: f64, vx: f64, ttl: uint) -> void {
+        let p: Particle = {px: px, vx: vx, ttl: ttl}
+        this.pool.add(p)
+    }
+    // one tick: apply force, integrate position, decay ttl, cull dead.
+    mut fn tick(f: Force) -> void {
+        let i: uint = 0u
+        while i < this.pool.size() {
+            let p = this.pool.get(i)
+            let nv = applyForce(p.vx, f)
+            let np: Particle = {px: p.px + nv, vx: nv, ttl: p.ttl - 1u}
+            this.pool.set(i, np)
+            i = i + 1u
+        }
+        // cull dead (ttl==0) — iterate backwards
+        if this.pool.size() > 0u {
+            let j: int = (this.pool.size() as int) - 1
+            while j >= 0 {
+                let pp = this.pool.get(j as uint)
+                if pp.ttl == 0u {
+                    this.pool.removeAt(j as uint)
+                }
+                j = j - 1
+            }
+        }
+    }
+    fn liveCount() -> uint = this.pool.size()
+    fn *poolRef() -> Pool<Particle> = this.pool
+}
+
+// worker process: sum of v^2 over given velocities (kinetic-energy proportional)
+fn kineticSum(vels: f64[]) -> f64 {
+    let s: f64 = 0.0
+    let i: uint = 0u
+    while i < vels.length {
+        s = s + vels[i] * vels[i]
+        i = i + 1u
+    }
+    return s
+}
+
+fn t_emitter(mut rn: TestUnit) {
+    let em = new Emitter()
+
+    // drive ttl values from the coroutine
+    let co = coro lifetimeSchedule
+    let ttl0 = co()
+    let ttl1 = co()
+    let ttl2 = co()
+    rn.assertEq(ttl0, 3u)
+    rn.assertEq(ttl1, 2u)
+    rn.assertEq(ttl2, 1u)
+
+    // emit three particles with the scheduled ttls, all starting at px=0, vx=1.0
+    em.emit(0.0, 1.0, ttl0)   // ttl 3
+    em.emit(0.0, 1.0, ttl1)   // ttl 2
+    em.emit(0.0, 1.0, ttl2)   // ttl 1
+    rn.assertEq(em.liveCount(), 3u)
+
+    // apply a constant Wind force ax = 1.0 each tick. velocity grows by 1 each tick.
+    let wind: Force = Force.Wind(1.0)
+
+    // tick 1: each particle vx 1->2, px 0->2, ttl-1. particle3 (ttl1->0) culled.
+    em.tick(wind)
+    rn.assertEq(em.liveCount(), 2u)
+
+    // tick 2: surviving two vx 2->3, px 2->5, ttl-1. particle2 (ttl2 started, now 0) culled.
+    em.tick(wind)
+    rn.assertEq(em.liveCount(), 1u)
+
+    // tick 3: last particle vx 3->4, px 5->9, ttl 1->0 culled.
+    em.tick(wind)
+    rn.assertEq(em.liveCount(), 0u)
+
+    // re-run with no culling to check exact positions (use large ttl)
+    let em2 = new Emitter()
+    em2.emit(0.0, 1.0, 100u)
+    em2.tick(wind)   // vx 1->2, px 0+2 = 2
+    em2.tick(wind)   // vx 2->3, px 2+3 = 5
+    let pool = em2.poolRef()
+    let p0 = pool.get(0u)
+    rn.assertEq(p0.px, 5.0)
+    rn.assertEq(p0.vx, 3.0)
+
+    // worker computes kinetic sum over velocities [3.0] -> 9.0
+    let vels: f64[] = []
+    vels.push(p0.vx)
+    let proc = spawn kineticSum(vels)
+    let (ke, st) = proc.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(ke, 9.0)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-particle-emitter", "emitter class+generic pool+lifetime coroutine+variant forces+process", t_emitter)
+    let set = new UnitSet("layer2/mix_particle_emitter", "particle emitter kitchen sink", [t1])
+    return set.run()
+}

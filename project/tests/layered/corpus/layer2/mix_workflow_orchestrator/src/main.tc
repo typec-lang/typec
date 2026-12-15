@@ -1,0 +1,132 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_workflow_orchestrator — steps (variant) + a DAG (deps per step) + a
+// state-machine (enum step states) + worker processes executing leaf steps +
+// Result on a missing dependency.
+//
+// A workflow is a DAG of steps. Each step has an op (variant: Const/Add/Mul)
+// and dep indices. We topologically execute: a Const step's value is computed
+// by a worker process (spawn + await flat scalar). Add/Mul combine the values
+// of their two deps. Execution tracks a state enum per step. Asserts: the final
+// output value (hand-derived), all-Done states, and an Err on a bad-dependency
+// workflow.
+
+type Op = variant {
+    Const(value: uint),
+    Add(a: uint, b: uint),   // a, b are step indices
+    Mul(a: uint, b: uint)
+}
+
+type StepState = enum {
+    Pending,
+    Running,
+    Done
+}
+
+type Step = struct {
+    op: Op
+}
+
+type RunResult = variant {
+    Ok(value: uint),
+    Err(reason: string)
+}
+
+// worker process: compute a constant (with a trivial transform) and report it
+fn computeConst(v: uint) -> uint {
+    return v * 2u
+}
+
+// execute the DAG; steps[] indexed; returns the value of the last step.
+fn execute(steps: Step[]) -> RunResult {
+    let n = steps.length
+    let states: StepState[] = []
+    let values: uint[] = []
+    let i: uint = 0u
+    while i < n {
+        states.push(StepState.Pending)
+        values.push(0u)
+        i = i + 1u
+    }
+
+    // execute in index order (DAG built so deps always precede dependents)
+    i = 0u
+    while i < n {
+        states[i] = StepState.Running
+        let op = steps[i].op
+        if op is Op.Const {
+            let c = (op as? Op.Const)!
+            // run the constant through a worker process and await flat scalar
+            let p = spawn computeConst(c.value)
+            let (res, st) = p.await()
+            if st != ProcessStatus.Ok {
+                return RunResult.Err("worker failed")
+            }
+            values[i] = res
+        } else if op is Op.Add {
+            let a = (op as? Op.Add)!
+            if a.a >= i || a.b >= i {
+                return RunResult.Err("forward dependency")
+            }
+            values[i] = values[a.a] + values[a.b]
+        } else {
+            let m = (op as? Op.Mul)!
+            if m.a >= i || m.b >= i {
+                return RunResult.Err("forward dependency")
+            }
+            values[i] = values[m.a] * values[m.b]
+        }
+        states[i] = StepState.Done
+        i = i + 1u
+    }
+
+    // confirm all Done
+    i = 0u
+    while i < n {
+        if states[i] != StepState.Done {
+            return RunResult.Err("not done")
+        }
+        i = i + 1u
+    }
+    return RunResult.Ok(values[n - 1u])
+}
+
+fn t_workflow(mut rn: TestUnit) {
+    // workflow:
+    //   s0 = Const(3) -> worker -> 6
+    //   s1 = Const(5) -> worker -> 10
+    //   s2 = Add(0,1) -> 16
+    //   s3 = Mul(2,0) -> 16 * 6 = 96
+    let steps: Step[] = []
+    steps.push({op: Op.Const(3u)})
+    steps.push({op: Op.Const(5u)})
+    steps.push({op: Op.Add(0u, 1u)})
+    steps.push({op: Op.Mul(2u, 0u)})
+
+    let r = execute(steps)
+    rn.assertEq(r is RunResult.Ok, true)
+    let okr = (r as? RunResult.Ok)!
+    rn.assertEq(okr.value, 96u)
+
+    // simpler workflow: a single Const -> 7*2 = 14
+    let steps2: Step[] = []
+    steps2.push({op: Op.Const(7u)})
+    let r2 = execute(steps2)
+    rn.assertEq(r2 is RunResult.Ok, true)
+    rn.assertEq((r2 as? RunResult.Ok)!.value, 14u)
+
+    // bad workflow: an Add referencing a forward (not-yet-computed) dep
+    let steps3: Step[] = []
+    steps3.push({op: Op.Const(1u)})
+    steps3.push({op: Op.Add(0u, 5u)})  // dep 5 doesn't exist / is forward
+    let r3 = execute(steps3)
+    rn.assertEq(r3 is RunResult.Err, true)
+    rn.assertEq((r3 as? RunResult.Err)!.reason, "forward dependency")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-workflow-orchestrator", "variant steps+DAG+state machine+worker process+result", t_workflow)
+    let set = new UnitSet("layer2/mix_workflow_orchestrator", "workflow orchestrator kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,137 @@
+//@exit 42
+// phys_074_schwarzschild_radius -- Schwarzschild radius r_s = 2*G*M/c^2 for
+// real astronomical bodies (Earth, the Sun, a neutron star), cross-checked
+// against its defining escape-velocity identity (Newtonian v_esc(r_s) == c,
+// the classical heuristic behind Schwarzschild's exact GR result), the
+// photon-sphere / ISCO multiples (1.5*r_s, 3*r_s), linear mass scaling, and
+// confirmed dynamically by simulating radial free-fall under Newtonian
+// 1/r^2 gravity toward the neutron star: as the launch radius r0 grows
+// (5*r_s, 50*r_s, 500*r_s), the free-fall speed measured at the same fixed
+// radius converges monotonically toward the closed-form r0-to-infinity
+// escape velocity there, exactly as energy conservation predicts.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from schwarzschild import Body, SchwarzschildRow, FallResult, G, C_LIGHT, schwarzschildRadius, escapeVelocity, buildTable, freeFall
+from std.math import absF, sqrt
+
+fn main() -> int {
+    // real masses (kg) and radii (m), listed in increasing order of mass
+    let earth: Body = {mass: 5.972e24, radius: 6.371e6}
+    let sun: Body = {mass: 1.989e30, radius: 6.957e8}
+    let neutronStar: Body = {mass: 2.78e30, radius: 1.2e4}
+    let bodies: Body[] = [earth, sun, neutronStar]
+
+    let table = buildTable(bodies)
+
+    // check 1: one row per body
+    if table.length != 3u { return 1 }
+
+    // check 2: every row's stored r_s survives struct packing/unpacking and
+    // still satisfies its own defining formula, recomputed independently
+    foreach row in table {
+        let expected = schwarzschildRadius(row.mass)
+        if absF(row.rs - expected) / expected > 1e-9 { return 2 }
+    }
+
+    // check 3: photon sphere (1.5*r_s) and ISCO (3*r_s) are exact multiples
+    foreach row in table {
+        if absF(row.photonSphere - 1.5 * row.rs) / row.rs > 1e-9 { return 3 }
+        if absF(row.isco - 3.0 * row.rs) / row.rs > 1e-9 { return 3 }
+    }
+
+    // check 4: THE defining identity -- the Newtonian escape velocity
+    // evaluated exactly at r = r_s equals the speed of light. This is the
+    // classical (pre-relativistic) heuristic derivation of r_s.
+    foreach row in table {
+        let vAtRs = escapeVelocity(row.mass, row.rs)
+        if absF(vAtRs - C_LIGHT) / C_LIGHT > 1e-9 { return 4 }
+    }
+
+    // check 5: linear mass scaling -- doubling the mass exactly doubles r_s
+    let sunRow = table[1u]
+    let doubledRs = schwarzschildRadius(sun.mass * 2.0)
+    if absF(doubledRs - 2.0 * sunRow.rs) / sunRow.rs > 1e-9 { return 5 }
+
+    // check 6: table stays sorted by ascending mass, r_s and compactness
+    // together (all three move in lockstep for this body sequence)
+    foreach idx, row in table {
+        if idx > 0u {
+            let prev = table[idx - 1u]
+            if row.mass <= prev.mass { return 6 }
+            if row.rs <= prev.rs { return 6 }
+            if row.compactness <= prev.compactness { return 6 }
+        }
+    }
+
+    // check 7: the neutron star sits at a realistic, genuinely relativistic
+    // compactness (r_s / radius) -- large enough that Newtonian free-fall
+    // toward it actually probes mildly relativistic speeds
+    let nsRow = table[2u]
+    if nsRow.compactness < 0.2 || nsRow.compactness > 0.6 { return 7 }
+
+    // --- dynamic confirmation: free-fall from rest toward the neutron
+    // star's own r_s, stopping just above it, from three widely separated
+    // launch radii ---
+    let rsVal = nsRow.rs
+    let rStop = 1.2 * rsVal
+    let ratio = 0.0002
+    let maxSteps: uint = 60000u
+
+    let r0Near = 5.0 * rsVal
+    let r0Mid = 50.0 * rsVal
+    let r0Far = 500.0 * rsVal
+
+    let runNear = freeFall(nsRow.mass, r0Near, rStop, ratio, maxSteps)
+    let runMid = freeFall(nsRow.mass, r0Mid, rStop, ratio, maxSteps)
+    let runFar = freeFall(nsRow.mass, r0Far, rStop, ratio, maxSteps)
+
+    let runs: FallResult[] = [runNear, runMid, runFar]
+    let r0s: f64[] = [r0Near, r0Mid, r0Far]
+
+    // check 8: every run actually reached rStop within the step budget
+    foreach run in runs {
+        if !run.reached { return 8 }
+    }
+
+    // check 9: falling inward the whole way -- radial velocity stays negative
+    foreach run in runs {
+        if run.finalV >= 0.0 { return 9 }
+    }
+
+    // check 10: never exceeds the speed of light (sanity bound -- rStop sits
+    // safely outside r_s, so even this idealized Newtonian toy model must
+    // stay sub-luminal there)
+    foreach run in runs {
+        if absF(run.finalV) >= C_LIGHT { return 10 }
+    }
+
+    // check 11: energy conservation -- the adaptive semi-implicit-Euler
+    // integrator should track the analytic specific energy closely, scaled
+    // by a fixed reference (G*M/rStop) rather than the starting energy
+    // itself, since energyStart -> 0 as r0 grows and would blow up a naive
+    // relative-error comparison
+    let scale = G * nsRow.mass / rStop
+    foreach run in runs {
+        if absF(run.energyEnd - run.energyStart) / scale > 0.01 { return 11 }
+    }
+
+    // check 12: independent analytic cross-check -- energy conservation
+    // from rest at r0 predicts v(r) = sqrt(2*G*M*(1/r - 1/r0)) at whatever
+    // radius the simulation actually stopped at
+    foreach idx, run in runs {
+        let r0 = r0s[idx]
+        let vAnalytic = sqrt(2.0 * G * nsRow.mass * (1.0 / run.finalR - 1.0 / r0))
+        if absF(absF(run.finalV) - vAnalytic) / vAnalytic > 0.01 { return 12 }
+    }
+
+    // check 13: convergence to the r0 -> infinity limit -- as the launch
+    // radius grows (5*r_s, 50*r_s, 500*r_s), the free-fall speed at rStop
+    // should monotonically approach the closed-form escape velocity there
+    let vInf = escapeVelocity(nsRow.mass, rStop)
+    let diffNear = absF(vInf - absF(runNear.finalV))
+    let diffMid = absF(vInf - absF(runMid.finalV))
+    let diffFar = absF(vInf - absF(runFar.finalV))
+    if diffMid >= diffNear { return 13 }
+    if diffFar >= diffMid { return 13 }
+
+    return 42
+}

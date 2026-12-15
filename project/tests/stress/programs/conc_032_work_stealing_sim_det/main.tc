@@ -1,0 +1,100 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select-based fan-in
+// over two channels. A deterministic work-stealing scheduler is simulated
+// first (pure function, no concurrency); its output then drives a real
+// concurrent execution phase, cross-checked several independent ways.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from stealsim import taskCost, simulate, execWorker, WorkerResult
+
+fn main() -> int {
+    let const numTasks: uint = 20u
+    let const numWorkers: uint = 4u
+    let const initialSizes: uint[] = [14u, 2u, 2u, 2u]
+
+    let (assignment, simSum, ownCount, stealCount, totalSteals) = simulate(numTasks, numWorkers, initialSizes)
+
+    // 1: every task got a real owner (no leftover sentinel).
+    foreach a in assignment {
+        if a >= numWorkers { return 1 }
+    }
+
+    // 2: per-worker steal bookkeeping sums to the reported total.
+    let stealSum: uint = 0u
+    foreach s in stealCount { stealSum = stealSum + s }
+    if stealSum != totalSteals { return 2 }
+
+    // 3: recount each worker's load from the final assignment array; must
+    // match own+stolen tracked live during the sim -- two independent tallies.
+    let countPerWorker: uint[] = []
+    foreach w: uint in 0u, numWorkers { countPerWorker.push(0u) }
+    foreach a in assignment { countPerWorker[a] = countPerWorker[a] + 1u }
+    foreach w: uint in 0u, numWorkers {
+        if countPerWorker[w] != ownCount[w] + stealCount[w] { return 3 }
+    }
+
+    // 4: total simulated cost equals an independently summed cost over
+    // every task id -- the scheduler must not lose or duplicate work.
+    let expectedTotal: uint = 0u
+    foreach i: uint in 0u, numTasks { expectedTotal = expectedTotal + taskCost(i) }
+    let simTotal: uint = 0u
+    foreach s in simSum { simTotal = simTotal + s }
+    if simTotal != expectedTotal { return 4 }
+
+    // 5: work stealing's defining property -- starting wildly unbalanced
+    // (14/2/2/2), stealing drives every worker to an equal final share.
+    foreach w: uint in 0u, numWorkers {
+        if countPerWorker[w] != numTasks / numWorkers { return 5 }
+    }
+
+    // Real concurrent phase: one process per worker, each recomputing
+    // (independently of `simSum`) its assigned cost sum over two channels.
+    let resultChan: channel<WorkerResult> = channel<WorkerResult>(numWorkers)
+    let ackChan: channel<uint> = channel<uint>(numWorkers)
+
+    let workers: process<uint>[] = []
+    foreach w: uint in 0u, numWorkers {
+        workers.push(spawn execWorker(w, assignment, resultChan, ackChan))
+    }
+
+    let received: uint = 0u
+    let acked: uint = 0u
+    let channelSum: uint = 0u
+    let channelCount: uint = 0u
+    let ackIdSum: uint = 0u
+    while received < numWorkers || acked < numWorkers {
+        select {
+            r << resultChan {
+                channelSum = channelSum + r.sum
+                channelCount = channelCount + r.count
+                received = received + 1u
+            }
+            a << ackChan {
+                ackIdSum = ackIdSum + a
+                acked = acked + 1u
+            }
+        }
+    }
+
+    if channelSum != expectedTotal { return 6 }
+    if channelCount != numTasks { return 7 }
+
+    // 8: sum of acked worker ids is the Gauss sum -- every worker acked once.
+    if ackIdSum != numWorkers * (numWorkers - 1u) / 2u { return 8 }
+
+    // 9/10: the await path (independent of the channels) agrees too.
+    let awaitedSum: uint = 0u
+    foreach p in workers {
+        let (localExecSum, status) = p.await()
+        if status != ProcessStatus.Ok { return 9 }
+        awaitedSum = awaitedSum + localExecSum
+    }
+    if awaitedSum != expectedTotal { return 10 }
+
+    // 11: a drained, closed channel reports Closed on recv.
+    resultChan.close()
+    ackChan.close()
+    let (drainVal, drainStatus) = resultChan.recv()
+    if drainStatus != ChannelStatus.Closed { return 11 }
+
+    return 42
+}

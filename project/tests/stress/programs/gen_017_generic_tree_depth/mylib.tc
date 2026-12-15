@@ -1,0 +1,192 @@
+// mylib.tc — a generic binary-tree toolkit built to interrogate structural
+// depth invariants. TreeNode<T> is a nominal generic class, recursive via
+// nullable self-typed children. Forest<T> aggregates several trees of the
+// same element type. Structural functions (depth, size, traversal) are
+// plain unconstrained generics — they never touch T's values, only shape.
+// Functions that need ordering or arithmetic on T (BST insertion, sum,
+// equality) are union-constrained (T: int | f64) and dispatch through
+// overloaded per-type helpers, since a raw operator can't apply to a
+// union-constrained type parameter directly.
+
+type TreeNode<T> = class {
+    let value: T
+    let left: TreeNode<T>?
+    let right: TreeNode<T>?
+
+    mut fn init(*value: T) {
+        this.value = value
+        this.left = null
+        this.right = null
+    }
+}
+
+type Forest<T> = class {
+    let trees: TreeNode<T>[]
+
+    mut fn init() {
+        this.trees = []
+    }
+
+    mut fn addTree(*root: TreeNode<T>) -> void {
+        this.trees.push(root)
+    }
+
+    fn count() -> uint = this.trees.length
+}
+
+// ---- Structural (unconstrained) generics: shape only, any T ----
+
+fn treeDepth<T>(node: TreeNode<T>?) -> uint {
+    if node == null { return 0u }
+    let n = node!
+    let dl = treeDepth(n.left)
+    let dr = treeDepth(n.right)
+    return 1u + (if dl > dr => dl else dr)
+}
+
+fn treeSize<T>(node: TreeNode<T>?) -> uint {
+    if node == null { return 0u }
+    let n = node!
+    return 1u + treeSize(n.left) + treeSize(n.right)
+}
+
+local fn inorderFill<T>(*node: TreeNode<T>?, mut out: T[], idx: uint) -> uint {
+    if node == null { return idx }
+    let n = node!
+    let mid = inorderFill(n.left, out, idx)
+    out.push(n.value)
+    return inorderFill(n.right, out, mid + 1u)
+}
+
+// Inorder traversal into a freshly-allocated array of exactly `size`
+// elements (caller supplies the expected node count).
+fn inorderArray<T>(*node: TreeNode<T>?, size: uint) -> T[] {
+    let out: T[] = []
+    inorderFill(node, out, 0u)
+    return out
+}
+
+fn forestTotalSize<T>(f: Forest<T>) -> uint {
+    let total: uint = 0u
+    foreach t in f.trees {
+        total = total + treeSize(t)
+    }
+    return total
+}
+
+fn forestMaxDepth<T>(f: Forest<T>) -> uint {
+    let best: uint = 0u
+    foreach t in f.trees {
+        let d = treeDepth(t)
+        if d > best {
+            best = d
+        }
+    }
+    return best
+}
+
+fn wrapForest<T>(*a: TreeNode<T>, mut *b: TreeNode<T>) -> Forest<T> {
+    let f = new Forest<T>()
+    f.addTree(a)
+    f.addTree(b)
+    return f
+}
+
+// ---- Union-constrained generics: need ordering / arithmetic on T ----
+
+fn lessVal(a: int, b: int) -> bool = a < b
+fn lessVal(a: f64, b: f64) -> bool = a < b
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+fn eqVal(a: int, b: int) -> bool = a == b
+fn eqVal(a: f64, b: f64) -> bool = a == b
+
+// Ordinary BST insertion: descend by comparison, insert as a new leaf.
+// Equal values are ignored (set semantics), so trees built from arrays
+// with no duplicates keep exactly one node per input value.
+fn insertBST<T: int | f64>(mut *node: TreeNode<T>?, *value: T) -> TreeNode<T> {
+    if node == null {
+        return new TreeNode<T>(value)
+    }
+    let n = node!
+    if lessVal(value, n.value) {
+        n.left = insertBST(n.left, value)
+    } else if lessVal(n.value, value) {
+        n.right = insertBST(n.right, value)
+    }
+    return n
+}
+
+local fn buildBalancedRange<T: int | f64>(*sorted: T[], lo: uint, hi: uint) -> TreeNode<T>? {
+    if lo > hi { return null }
+    let mid = lo + (hi - lo) / 2u
+    let node = new TreeNode<T>(sorted[mid])
+    if mid > lo {
+        node.left = buildBalancedRange(sorted, lo, mid - 1u)
+    }
+    node.right = buildBalancedRange(sorted, mid + 1u, hi)
+    return node
+}
+
+// Builds a height-balanced BST directly from a SORTED array by always
+// rooting on the middle element and recursing on each half. Its depth is
+// the theoretical minimum for n nodes — see minPossibleDepth.
+fn buildBalancedTree<T: int | f64>(*sorted: T[]) -> TreeNode<T>? {
+    if sorted.length == 0u { return null }
+    return buildBalancedRange(sorted, 0u, sorted.length - 1u)
+}
+
+// Sum of every value in a (non-empty) tree.
+fn sumTree<T: int | f64>(*node: TreeNode<T>) -> T {
+    let total: T = node.value
+    if node.left != null {
+        total = addVal(total, sumTree(node.left!))
+    }
+    if node.right != null {
+        total = addVal(total, sumTree(node.right!))
+    }
+    return total
+}
+
+// True iff arr is strictly increasing (used to confirm the BST invariant:
+// inorder traversal always yields sorted order).
+fn isSortedAsc<T: int | f64>(arr: T[]) -> bool {
+    let i: uint = 1u
+    while i < arr.length {
+        if !lessVal(arr[i - 1u], arr[i]) {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+fn arraysEqual<T: int | f64>(a: T[], b: T[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let i: uint = 0u
+    while i < a.length {
+        if !eqVal(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// Minimum possible depth of a BST holding `n` distinct nodes: the smallest
+// d such that a perfect binary tree of depth d can hold n nodes
+// (2^d - 1 >= n). Computed independently of buildBalancedTree, so it can
+// cross-check that construction's actual depth.
+fn minPossibleDepth(n: uint) -> uint {
+    let capacity: uint = 0u
+    let d: uint = 0u
+    while capacity < n {
+        capacity = capacity * 2u + 1u
+        d = d + 1u
+    }
+    return d
+}

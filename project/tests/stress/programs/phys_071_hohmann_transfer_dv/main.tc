@@ -1,0 +1,95 @@
+//@exit 42
+// phys_071_hohmann_transfer_dv — classical two-impulse Hohmann transfer
+// between circular orbits. Checks the closed-form vis-viva delta-v plan
+// against: (1) algebraic invariants (vis-viva self-consistency, Kepler's
+// third law, ascending/descending symmetry), and (2) a real velocity-Verlet
+// integration that actually flies the transfer ellipse from injection to
+// arrival and applies the circularization burn, verifying the simulated
+// spacecraft lands where and how fast the closed form predicts.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from transfer import Vec2, State, CircularOrbit, TransferPlan, absf, vLen, circularOrbit, planHohmann, transferInjectionState, simulateTransfer, specificEnergy, applyTangentialBurn
+
+fn main() -> int {
+    let const mu = 4.0
+    let const r1 = 1.0
+    let const r2 = 4.0
+
+    let orbit1: CircularOrbit = circularOrbit(mu, r1)
+    let orbit2: CircularOrbit = circularOrbit(mu, r2)
+
+    // 1-2: vis-viva self-consistency for a circular orbit: v^2 * r == mu
+    if absf(orbit1.speed * orbit1.speed * r1 - mu) > 1e-9 { return 1 }
+    if absf(orbit2.speed * orbit2.speed * r2 - mu) > 1e-9 { return 2 }
+    // 3: Kepler's third law for a circular orbit (a == r): T^2 / r^3 == 4*pi^2/mu
+    let const TWO_PI_SQ = 39.47841760435743
+    if absf((orbit1.period * orbit1.period) / (r1 * r1 * r1) - TWO_PI_SQ / mu) > 1e-9 { return 3 }
+    // 4: the higher orbit is slower (v ~ 1/sqrt(r))
+    if orbit2.speed >= orbit1.speed { return 4 }
+
+    let plan: TransferPlan = planHohmann(mu, r1, r2)
+
+    // 5: semi-major axis of the transfer ellipse is the mean of the two radii
+    if absf(plan.semiMajorAxis - (r1 + r2) * 0.5) > 1e-9 { return 5 }
+    // 6-7: raising orbit needs a prograde speed-up burn at BOTH ends
+    if plan.dvDeparture <= 0.0 { return 6 }
+    if plan.dvArrival <= 0.0 { return 7 }
+    // 8: departure injection is faster than the departure circular speed
+    // (periapsis of the transfer ellipse is faster than a circular orbit there)
+    if plan.departureSpeed <= orbit1.speed { return 8 }
+    // 9: arrival speed on the ellipse is slower than the target circular speed
+    // (apoapsis of the transfer ellipse is slower than a circular orbit there)
+    if plan.arrivalSpeed >= orbit2.speed { return 9 }
+    // 10: totalDv is exactly the sum of the two burns
+    if absf(plan.totalDv - (plan.dvDeparture + plan.dvArrival)) > 1e-12 { return 10 }
+
+    // 11-13: ascending (r1->r2) and descending (r2->r1) transfers share the
+    // same ellipse, so the burn magnitudes trade places but the total is
+    // identical — a pure algebraic symmetry of the vis-viva formula.
+    let reverse: TransferPlan = planHohmann(mu, r2, r1)
+    if absf(plan.totalDv - reverse.totalDv) > 1e-9 { return 11 }
+    if absf(plan.dvDeparture - reverse.dvArrival) > 1e-9 { return 12 }
+    if absf(plan.dvArrival - reverse.dvDeparture) > 1e-9 { return 13 }
+
+    // --- fly the transfer ellipse for real and check the plan against it ---
+    let start: State = transferInjectionState(r1, plan)
+
+    // 14: the injected state's specific orbital energy matches the
+    // closed-form transfer-ellipse energy -mu/(2a)
+    let energyStart = specificEnergy(start, mu)
+    let energyExpected = 0.0 - mu / (2.0 * plan.semiMajorAxis)
+    if absf(energyStart - energyExpected) > 1e-9 { return 14 }
+
+    let steps = 20000u
+    let dt = plan.transferTime / (steps as f64)
+    let arrived: State = simulateTransfer(mu, start, dt, steps)
+
+    // 15: energy conservation across the whole integrated half-ellipse
+    // (sanity on the integrator itself)
+    if absf(specificEnergy(arrived, mu) - energyStart) > 1e-6 { return 15 }
+    // 16: after exactly one predicted transfer time, the radius reached the
+    // target orbit's radius (apoapsis of the transfer ellipse)
+    let rArrived = vLen(arrived.pos)
+    if absf(rArrived - r2) > 1e-3 { return 16 }
+    // 17-18: a Hohmann half-ellipse sweeps exactly 180 degrees, so the craft
+    // lands diametrically opposite its injection point
+    if absf(arrived.pos.x - (0.0 - r2)) > 1e-3 { return 17 }
+    if absf(arrived.pos.y) > 1e-3 { return 18 }
+    // 19-20: velocity there is tangential (radial component ~0) at the
+    // closed-form arrival speed, still circulating the same direction
+    if absf(arrived.vel.x) > 1e-3 { return 19 }
+    if absf(arrived.vel.y - (0.0 - plan.arrivalSpeed)) > 1e-3 { return 20 }
+
+    // --- circularization burn: match the target circular orbit ---
+    let circularized: State = applyTangentialBurn(arrived, plan.dvArrival)
+    let finalSpeed = vLen(circularized.vel)
+
+    // 21: post-burn speed matches the target circular speed
+    if absf(finalSpeed - orbit2.speed) > 1e-3 { return 21 }
+    // 22: post-burn specific energy matches a circular orbit at r2:
+    // -mu/(2*r2)
+    let circEnergy = specificEnergy(circularized, mu)
+    let circEnergyExpected = 0.0 - mu / (2.0 * r2)
+    if absf(circEnergy - circEnergyExpected) > 1e-3 { return 22 }
+
+    return 42
+}

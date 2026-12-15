@@ -1,0 +1,105 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Vending machine FSM with depleting inventory. States: Idle -> Collecting (coins)
+// -> Dispense | SoldOut. A slot has a price and stock; buying decrements stock; when
+// stock hits 0 the slot's purchase path goes to a SoldOut outcome.
+// Mix: enums (Phase, Outcome), struct (Slot), class (Vendor), variants (Action),
+//      match/is, closures-free dispatch, while-loop.
+
+type Outcome = enum {
+    NeedMore,
+    Dispensed,
+    SoldOut,
+    Refunded
+}
+
+type Slot = struct {
+    price: uint,
+    stock: uint
+}
+
+type Action = variant {
+    Insert(amount: uint),
+    Select(slot: uint),
+    Cancel()
+}
+
+type Vendor = class {
+    let slots: Slot[]
+    let credit: uint
+    let dispensed: uint
+    let refunded: uint
+
+    mut fn init(*slots: Slot[]) {
+        this.slots = slots
+        this.credit = 0u
+        this.dispensed = 0u
+        this.refunded = 0u
+    }
+
+    mut fn handle(a: Action) -> Outcome {
+        if a is Action.Insert {
+            let ins = (a as? Action.Insert)!
+            this.credit = this.credit + ins.amount
+            return Outcome.NeedMore
+        }
+        if a is Action.Cancel {
+            let r = this.credit
+            this.refunded = this.refunded + r
+            this.credit = 0u
+            return Outcome.Refunded
+        }
+        // Select
+        let sel = (a as? Action.Select)!
+        let idx = sel.slot
+        let s = this.slots[idx]
+        if s.stock == 0u {
+            return Outcome.SoldOut
+        }
+        if this.credit < s.price {
+            return Outcome.NeedMore
+        }
+        // dispense: decrement stock, deduct price, return change to credit
+        this.slots[idx] = {price: s.price, stock: s.stock - 1u}
+        this.credit = this.credit - s.price
+        this.dispensed = this.dispensed + 1u
+        return Outcome.Dispensed
+    }
+
+    fn stockOf(idx: uint) -> uint = this.slots[idx].stock
+}
+
+fn t_vending(mut rn: TestUnit) {
+    // slot 0: price 3, stock 2 ; slot 1: price 5, stock 1
+    let slots: Slot[] = [{price: 3u, stock: 2u}, {price: 5u, stock: 1u}]
+    let v = new Vendor(slots)
+
+    // insert 2 then select 0 -> NeedMore (credit 2 < 3)
+    rn.assertEq(v.handle(Action.Insert(2u)) == Outcome.NeedMore, true)
+    rn.assertEq(v.handle(Action.Select(0u)) == Outcome.NeedMore, true)
+
+    // insert 1 more (credit 3) then select 0 -> Dispensed, stock 2->1
+    rn.assertEq(v.handle(Action.Insert(1u)) == Outcome.NeedMore, true)
+    rn.assertEq(v.handle(Action.Select(0u)) == Outcome.Dispensed, true)
+    rn.assertEq(v.stockOf(0u), 1u)
+
+    // buy slot 0 again (need to insert 3): currently credit 0
+    rn.assertEq(v.handle(Action.Insert(3u)) == Outcome.NeedMore, true)
+    rn.assertEq(v.handle(Action.Select(0u)) == Outcome.Dispensed, true)
+    rn.assertEq(v.stockOf(0u), 0u)
+
+    // now slot 0 is sold out
+    rn.assertEq(v.handle(Action.Insert(3u)) == Outcome.NeedMore, true)
+    rn.assertEq(v.handle(Action.Select(0u)) == Outcome.SoldOut, true)
+
+    // cancel refunds the leftover credit (3)
+    rn.assertEq(v.handle(Action.Cancel()) == Outcome.Refunded, true)
+    rn.assertEq(v.refunded, 3u)
+    rn.assertEq(v.dispensed, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-vending-with-inventory", "vending FSM with stock depletion", t_vending)
+    let set = new UnitSet("layer2/fsm_vending_with_inventory", "vending-inventory FSM", [t1])
+    return set.run()
+}

@@ -1,0 +1,169 @@
+/**
+ * dirtree — nested directory-tree builder / independent recursive walker.
+ *
+ * Builds a perfect FANOUT-ary directory tree of depth MAX_DEPTH under a root
+ * path: directory at depth d holds (d+1) files (each file's content is
+ * (d+1) copies of "A") and, if d < MAX_DEPTH, exactly FANOUT child
+ * directories. buildSubtree() returns the stats it produced by construction.
+ * walkTree() re-derives the SAME stats purely by recursively listing the
+ * filesystem (fs.listDir/isDir/isFile/stat) with no knowledge of how the
+ * tree was built — an independent cross-check. expectedStats() derives the
+ * closed-form totals algebraically (geometric sums over depth), a THIRD
+ * independent source of truth. removeTree() tears the whole thing back down.
+ */
+from std.common import Result, Status
+from std.fs.fs import fs, writeText
+
+let const MAX_DEPTH: uint = 3u
+let const FANOUT: uint = 2u
+
+type TreeStats = struct {
+    dirs: uint,
+    files: uint,
+    bytes: uint,
+    depth: uint
+}
+
+// 2^n via repeated doubling.
+fn pow2(n: uint) -> uint {
+    let result: uint = 1u
+    let i: uint = 0u
+    while i < n {
+        result = result * 2u
+        i = i + 1u
+    }
+    return result
+}
+
+// Closed-form expected totals for a perfect FANOUT=2 tree of depth maxDepth:
+// dirs at depth d = 2^d, files at depth d = 2^d * (d+1), bytes at depth d
+// = 2^d * (d+1) * (d+1) (each of the (d+1) files there is (d+1) bytes long).
+fn expectedStats(maxDepth: uint) -> TreeStats {
+    let dirs: uint = 0u
+    let files: uint = 0u
+    let bytes: uint = 0u
+    let d: uint = 0u
+    while d <= maxDepth {
+        let countAtDepth = pow2(d)
+        let filesPerDir = d + 1u
+        dirs = dirs + countAtDepth
+        files = files + countAtDepth * filesPerDir
+        bytes = bytes + countAtDepth * filesPerDir * filesPerDir
+        d = d + 1u
+    }
+    return {dirs: dirs, files: files, bytes: bytes, depth: maxDepth}
+}
+
+// Physically construct the tree, returning the stats produced.
+fn buildSubtree(path: string, depth: uint, maxDepth: uint) -> Result<TreeStats, int> {
+    let filesHere = depth + 1u
+    let content = "A".repeat(depth + 1u)
+    let bytesHere: uint = 0u
+    let i: uint = 0u
+    while i < filesHere {
+        let fname = path + "/f" + i + ".txt"
+        match writeText(fname, content) {
+            Status.Done() { }
+            Status.Failed(errno) { return Result.Err(errno) }
+        }
+        bytesHere = bytesHere + content.bytesLength()
+        i = i + 1u
+    }
+
+    let dirs: uint = 1u
+    let files: uint = filesHere
+    let bytes: uint = bytesHere
+    let deepest: uint = depth
+
+    if depth < maxDepth {
+        let c: uint = 0u
+        while c < FANOUT {
+            let childPath = path + "/c" + c
+            match fs.mkdir(childPath) {
+                Status.Done() { }
+                Status.Failed(errno) { return Result.Err(errno) }
+            }
+            match buildSubtree(childPath, depth + 1u, maxDepth) {
+                Result.Ok(childStats) {
+                    dirs = dirs + childStats.dirs
+                    files = files + childStats.files
+                    bytes = bytes + childStats.bytes
+                    if childStats.depth > deepest {
+                        deepest = childStats.depth
+                    }
+                }
+                Result.Err(e) { return Result.Err(e) }
+            }
+            c = c + 1u
+        }
+    }
+
+    return Result.Ok({dirs: dirs, files: files, bytes: bytes, depth: deepest})
+}
+
+// Recursively re-derive the same stats purely from filesystem listing.
+fn walkTree(path: string, depth: uint) -> Result<TreeStats, int> {
+    let entries: string[] = []
+    match fs.listDir(path) {
+        Result.Ok(e) { entries = e }
+        Result.Err(errno) { return Result.Err(errno) }
+    }
+
+    let dirs: uint = 1u
+    let files: uint = 0u
+    let bytes: uint = 0u
+    let deepest: uint = depth
+
+    foreach name in entries {
+        let childPath = path + "/" + name
+        if fs.isDir(childPath) {
+            match walkTree(childPath, depth + 1u) {
+                Result.Ok(childStats) {
+                    dirs = dirs + childStats.dirs
+                    files = files + childStats.files
+                    bytes = bytes + childStats.bytes
+                    if childStats.depth > deepest {
+                        deepest = childStats.depth
+                    }
+                }
+                Result.Err(e) { return Result.Err(e) }
+            }
+        }
+        else if fs.isFile(childPath) {
+            match fs.stat(childPath) {
+                Result.Ok(info) {
+                    files = files + 1u
+                    bytes = bytes + info.size
+                }
+                Result.Err(e) { return Result.Err(e) }
+            }
+        }
+    }
+
+    return Result.Ok({dirs: dirs, files: files, bytes: bytes, depth: deepest})
+}
+
+// Recursively delete every file and directory under (and including) path.
+fn removeTree(path: string) -> Status<int> {
+    let entries: string[] = []
+    match fs.listDir(path) {
+        Result.Ok(e) { entries = e }
+        Result.Err(errno) { return Status.Failed(errno) }
+    }
+    foreach name in entries {
+        let childPath = path + "/" + name
+        if fs.isDir(childPath) {
+            match removeTree(childPath) {
+                Status.Done() { }
+                Status.Failed(errno) { return Status.Failed(errno) }
+            }
+        }
+        else {
+            match fs.remove(childPath) {
+                Status.Done() { }
+                Status.Failed(errno) { return Status.Failed(errno) }
+            }
+        }
+    }
+    return fs.remove(path)
+}

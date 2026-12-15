@@ -1,0 +1,60 @@
+// A receive arm's body runs after its select has finished, and selects again: the inner
+// select is a new one, and the outer arm's received value stays what it received. Senders
+// are both buffered and parked in another process.
+//@exit 42
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+
+fn producer(a: channel<int>, n: int) -> int {
+    let i = 0
+    while i < n {
+        let s = a.send(i)
+        i = i + 1
+    }
+    return n
+}
+
+fn main() -> int {
+    let a = channel<int>(1u)
+    let b = channel<int>(2u)
+    let out = channel<int>(4u)
+    let full = channel<int>(1u)
+    let sf = full.send(0)
+    let s0 = a.send(5)
+    let s1 = b.send(7)
+
+    let total = 0
+    select {
+        x << a {
+            select {
+                y << b { total = x * 10 + y },
+                full >> x { total = -1 }
+            }
+            if x != 5 { total = -2 }
+        },
+        full >> 1 { total = -3 }
+    }
+    if total != 57 { return 1 }
+
+    let p = spawn producer(a, 30)
+    let sum = 0
+    let i = 0
+    while i < 30 {
+        select {
+            x << a {
+                let inner = select {
+                    z << b => z,
+                    out >> x => 1000,
+                    _ => -5
+                }
+                let (back, s2) = out.recv()
+                if s2 != ChannelStatus.Ok || back != x || inner != 1000 { return 2 }
+                sum = sum + x
+            }
+        }
+        i = i + 1
+    }
+    let (n, ps) = p.await()
+    if ps != ProcessStatus.Ok { throw "status not Ok" }
+    if n != 30 || sum != 435 { return 3 }
+    return 42
+}

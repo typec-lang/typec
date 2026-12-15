@@ -1,0 +1,159 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through an Account-typed local
+// acquired once and re-checked after each transaction, proving reference
+// semantics), stats objects (per-class opened-account counters on
+// CheckingAccount/SavingsAccount, plus a Vault-wide running total of bills
+// ever dispensed), and an impl bundle (BalanceOps) shared by both account
+// classes. Checks favor conservation/algebraic invariants — cash leaving
+// the vault equals cash debited from accounts, declined transactions
+// mutate NOTHING — over hand-picked magic totals wherever the arithmetic
+// allows it.
+from accounts import Account, CheckingAccount, SavingsAccount, CheckingAccountStats, SavingsAccountStats
+from vault import Vault, ATM, buildATM, VaultStats
+
+fn main() -> int {
+    let checkingAccountStats = new CheckingAccountStats()
+    let savingsAccountStats = new SavingsAccountStats()
+    let vaultStats = new VaultStats()
+    let atm = buildATM(vaultStats)
+
+    // Vault built by buildATM(): denoms [50,20,10,5,1] stocked [4,5,5,4,10].
+    // 50*4 + 20*5 + 10*5 + 5*4 + 1*10 = 200+100+50+20+10 = 380.
+    let startCash = atm.cashOnHand()
+    if startCash != 380u { return 1 }
+
+    let openingChk: uint = 500u
+    let limitChk: uint = 200u
+    let openingSav: uint = 300u
+    let minSav: uint = 100u
+
+    let chk = new CheckingAccount(checkingAccountStats, "CHK1", openingChk, limitChk)
+    let sav = new SavingsAccount(savingsAccountStats, "SAV1", openingSav, minSav)
+    if CheckingAccount.getOpened(checkingAccountStats) != 1u { return 2 }
+    if SavingsAccount.getOpened(savingsAccountStats) != 1u { return 3 }
+    if Vault.getTotalDispensed(vaultStats) != 0u { return 4 }
+
+    atm.openAccount(chk)
+    atm.openAccount(sav)
+
+    // -- interface dispatch: look accounts up purely through Account --
+    let maybeChk = atm.findAccount("CHK1")
+    if maybeChk is null { return 5 }
+    let chkHandle: Account = maybeChk
+    if chkHandle.accountId() != "CHK1" { return 6 }
+    if chkHandle.balance() != openingChk { return 7 }
+
+    let maybeSav = atm.findAccount("SAV1")
+    if maybeSav is null { return 8 }
+    let savHandle: Account = maybeSav
+    if savHandle.accountId() != "SAV1" { return 9 }
+    if savHandle.balance() != openingSav { return 10 }
+
+    let missing = atm.findAccount("NOPE")
+    if missing is null {
+        // expected — no such account
+    } else {
+        return 11
+    }
+
+    // -- a zero-amount withdrawal is always declined, mutates nothing --
+    let (okZero, billsZero) = atm.withdraw("CHK1", 0u)
+    if okZero { return 12 }
+    if billsZero != 0u { return 13 }
+
+    // -- successful withdrawal within policy AND vault stock --
+    let amt1: uint = 65u
+    let (ok1, bills1) = atm.withdraw("CHK1", amt1)
+    if !ok1 { return 14 }
+    if chkHandle.balance() != openingChk - amt1 { return 15 }
+    if atm.cashOnHand() != startCash - amt1 { return 16 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 { return 17 }
+
+    // -- over the per-transaction limit: vault COULD make exact change for
+    //    250 (3*50 + 5*20), but account policy must still refuse it, and
+    //    that refusal must leave both balance and vault untouched --
+    let amt2: uint = 250u
+    let (ok2, bills2) = atm.withdraw("CHK1", amt2)
+    if ok2 { return 18 }
+    if bills2 != 0u { return 19 }
+    if chkHandle.balance() != openingChk - amt1 { return 20 }
+    if atm.cashOnHand() != startCash - amt1 { return 21 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 { return 22 }
+
+    // -- savings: violating the minimum-balance floor must be refused,
+    //    even though the vault could still make exact change --
+    let amt3: uint = 250u
+    let (ok3, bills3) = atm.withdraw("SAV1", amt3)
+    if ok3 { return 23 }
+    if savHandle.balance() != openingSav { return 24 }
+    if atm.cashOnHand() != startCash - amt1 { return 25 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 { return 26 }
+
+    // -- a savings withdrawal that respects the minimum-balance floor --
+    let amt4: uint = 150u
+    let (ok4, bills4) = atm.withdraw("SAV1", amt4)
+    if !ok4 { return 27 }
+    if savHandle.balance() != openingSav - amt4 { return 28 }
+    if atm.cashOnHand() != startCash - amt1 - amt4 { return 29 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 + bills4 { return 30 }
+
+    // -- vault-side infeasibility: after the above, remaining cash on hand
+    //    is startCash - amt1 - amt4, strictly less than 180. Account policy
+    //    would happily allow 180 (within limit, balance sufficient), but
+    //    the vault genuinely cannot make exact change for it, so the whole
+    //    transaction must decline without touching the account either --
+    let amt5: uint = 180u
+    let (ok5, bills5) = atm.withdraw("CHK1", amt5)
+    if ok5 { return 31 }
+    if bills5 != 0u { return 32 }
+    if chkHandle.balance() != openingChk - amt1 { return 33 }
+    if atm.cashOnHand() != startCash - amt1 - amt4 { return 34 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 + bills4 { return 35 }
+
+    // -- a smaller amount, still within reach of remaining vault stock,
+    //    succeeds right after the declined one above --
+    let amt6: uint = 40u
+    let (ok6, bills6) = atm.withdraw("CHK1", amt6)
+    if !ok6 { return 36 }
+    if chkHandle.balance() != openingChk - amt1 - amt6 { return 37 }
+    if atm.cashOnHand() != startCash - amt1 - amt4 - amt6 { return 38 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 + bills4 + bills6 { return 39 }
+
+    // -- stats objects are per-CLASS: opening a second CheckingAccount bumps
+    //    ONLY CheckingAccount's counter, never SavingsAccount's --
+    let openedBefore = CheckingAccount.getOpened(checkingAccountStats)
+    let chk2 = new CheckingAccount(checkingAccountStats, "CHK2", 50u, 20u)
+    if CheckingAccount.getOpened(checkingAccountStats) != openedBefore + 1u { return 40 }
+    if SavingsAccount.getOpened(savingsAccountStats) != 1u { return 41 }
+    atm.openAccount(chk2)
+
+    let maybeChk2 = atm.findAccount("CHK2")
+    if maybeChk2 is null { return 43 }
+    let chk2Handle: Account = maybeChk2
+    if chk2Handle.balance() != 50u { return 44 }
+
+    let amt7: uint = 15u
+    let (ok7, bills7) = atm.withdraw("CHK2", amt7)
+    if !ok7 { return 45 }
+    if chk2Handle.balance() != 50u - amt7 { return 46 }
+    if atm.cashOnHand() != startCash - amt1 - amt4 - amt6 - amt7 { return 47 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 + bills4 + bills6 + bills7 { return 48 }
+
+    // -- CHK2's own (tiny) limit still applies, independent of CHK1's --
+    let amt8: uint = 21u
+    let (ok8, bills8) = atm.withdraw("CHK2", amt8)
+    if ok8 { return 49 }
+    if chk2Handle.balance() != 50u - amt7 { return 50 }
+    if atm.cashOnHand() != startCash - amt1 - amt4 - amt6 - amt7 { return 51 }
+    if Vault.getTotalDispensed(vaultStats) != bills1 + bills4 + bills6 + bills7 { return 52 }
+
+    // -- final conservation invariant: value removed from the vault across
+    //    every successful transaction equals cash-on-hand's total drop,
+    //    and bills dispensed sum to the running total --
+    let totalWithdrawn = amt1 + amt4 + amt6 + amt7
+    let totalBills = bills1 + bills4 + bills6 + bills7
+    if atm.cashOnHand() != startCash - totalWithdrawn { return 53 }
+    if Vault.getTotalDispensed(vaultStats) != totalBills { return 54 }
+
+    return 42
+}

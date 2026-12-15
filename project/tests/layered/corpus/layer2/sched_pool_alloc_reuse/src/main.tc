@@ -1,0 +1,91 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Generic object Pool<T>: a backing store plus a free-id stack. acquire() reuses a
+// recycled id if available (LIFO), else grows the store and returns a fresh id.
+// release(id) pushes the id back for reuse. Assert that a released id is handed out
+// by the very next acquire (id reuse), and that the store does not grow.
+// Mix: generics (Pool<T>), class, struct (Particle), variant (Acquired/Grown).
+
+type Particle = struct {
+    x: uint,
+    y: uint
+}
+
+fn mkParticle(x: uint, y: uint) -> Particle {
+    let p: Particle = {x: x, y: y}
+    return p
+}
+
+type Pool<T> = class {
+    let store: T[]
+    let freeIds: uint[]    // recycled ids, LIFO
+    let liveCount: uint
+    mut fn init() {
+        this.store = []
+        this.freeIds = []
+        this.liveCount = 0u
+    }
+    fn capacity() -> uint = this.store.length
+    fn live() -> uint = this.liveCount
+    // acquire returns an id (slot index). reuses a freed id if any.
+    mut fn acquire(*value: T) -> uint {
+        this.liveCount = this.liveCount + 1u
+        if this.freeIds.length > 0u {
+            let id = this.freeIds.pop()
+            this.store[id] = value
+            return id
+        }
+        this.store.push(value)
+        return this.store.length - 1u
+    }
+    fn *get(id: uint) -> T = this.store[id]
+    mut fn set(id: uint, *value: T) -> void {
+        this.store[id] = value
+    }
+    mut fn release(id: uint) -> void {
+        this.freeIds.push(id)
+        this.liveCount = this.liveCount - 1u
+    }
+}
+
+fn t_pool(mut rn: TestUnit) {
+    let pool = new Pool<Particle>()
+    let a = pool.acquire(mkParticle(1u, 1u))   // id 0
+    let b = pool.acquire(mkParticle(2u, 2u))   // id 1
+    let c = pool.acquire(mkParticle(3u, 3u))   // id 2
+    rn.assertEq(a, 0u)
+    rn.assertEq(b, 1u)
+    rn.assertEq(c, 2u)
+    rn.assertEq(pool.capacity(), 3u)
+    rn.assertEq(pool.live(), 3u)
+
+    // release id 1 -> goes onto free stack
+    pool.release(b)
+    rn.assertEq(pool.live(), 2u)
+    // capacity unchanged (no shrink)
+    rn.assertEq(pool.capacity(), 3u)
+
+    // next acquire MUST reuse id 1 (the freed slot), NOT grow the store
+    let d = pool.acquire(mkParticle(9u, 9u))
+    rn.assertEq(d, 1u)             // reused id
+    rn.assertEq(pool.capacity(), 3u)   // no growth
+    rn.assertEq(pool.live(), 3u)
+    // the reused slot now holds the new value
+    rn.assertEq(pool.get(1u).x, 9u)
+    rn.assertEq(pool.get(1u).y, 9u)
+
+    // release two and acquire two: LIFO order -> last freed comes first
+    pool.release(0u)   // free stack: [0]
+    pool.release(2u)   // free stack: [0,2]
+    let e = pool.acquire(mkParticle(5u, 5u))   // pops 2
+    let f = pool.acquire(mkParticle(6u, 6u))   // pops 0
+    rn.assertEq(e, 2u)
+    rn.assertEq(f, 0u)
+    rn.assertEq(pool.capacity(), 3u)   // still no growth
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-pool-alloc-reuse", "pool reuses freed ids", t_pool)
+    let set = new UnitSet("layer2/sched_pool_alloc_reuse", "Pool id reuse", [t1])
+    return set.run()
+}

@@ -1,0 +1,156 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+// structural invariants over magic constants
+//
+// Two independent trig implementations (Q16.16 fixed-point Taylor series
+// vs. an f32 Bhaskara-I rational approximation) are cross-checked against
+// each other, against std.math's f64 oracle, and against algebraic
+// identities (Pythagorean, odd/even symmetry, periodicity, angle-sum) that
+// must hold regardless of the exact rounding of the underlying magic
+// constants (FP_PI, the Bhaskara coefficients 4/180/40500).
+from trig import fpSin, fpCos, fpMul, fpFromF64, fpToF64
+from trig import bhaskaraSinDeg, bhaskaraCosDeg, absInt, absF64, absF32
+from trig import FP_ONE, FP_PI, FP_TWO_PI, FP_HALF_PI
+from std.math import sin as refSin, cos as refCos, PI
+
+fn main() -> int {
+    // check 1: Pythagorean identity sin^2(x)+cos^2(x) == 1 for the
+    // fixed-point Taylor series, swept across several periods so the
+    // angle-wrap logic (FP_TWO_PI) is exercised, not just one cycle.
+    foreach i in -30, 31 {
+        let a = i * (FP_PI / 12)
+        let s = fpSin(a)
+        let c = fpCos(a)
+        let sumSq = fpMul(s, s) + fpMul(c, c)
+        if absInt(sumSq - FP_ONE) > 60 {
+            return 1
+        }
+    }
+
+    // check 2: odd/even symmetry — sin(-x) == -sin(x), cos(-x) == cos(x)
+    foreach i in -30, 31 {
+        let a = i * (FP_PI / 12)
+        if absInt(fpSin(-a) + fpSin(a)) > 30 {
+            return 2
+        }
+        if absInt(fpCos(-a) - fpCos(a)) > 30 {
+            return 3
+        }
+    }
+
+    // check 3: periodicity — sin/cos are unchanged by a full FP_TWO_PI turn
+    foreach i in -10, 11 {
+        let a = i * (FP_PI / 12)
+        if absInt(fpSin(a + FP_TWO_PI) - fpSin(a)) > 30 {
+            return 4
+        }
+        if absInt(fpCos(a + FP_TWO_PI) - fpCos(a)) > 30 {
+            return 5
+        }
+    }
+
+    // check 4: angle-sum identities, cross-checked over a grid of angle
+    // pairs — sin(a+b) == sin(a)cos(b) + cos(a)sin(b),
+    //         cos(a+b) == cos(a)cos(b) - sin(a)sin(b)
+    foreach i in -6, 7 {
+        foreach j in -6, 7 {
+            let a = i * (FP_PI / 7)
+            let b = j * (FP_PI / 9)
+            let sa = fpSin(a)
+            let ca = fpCos(a)
+            let sb = fpSin(b)
+            let cb = fpCos(b)
+            let sinSum = fpMul(sa, cb) + fpMul(ca, sb)
+            let cosSum = fpMul(ca, cb) - fpMul(sa, sb)
+            if absInt(fpSin(a + b) - sinSum) > 40 {
+                return 6
+            }
+            if absInt(fpCos(a + b) - cosSum) > 40 {
+                return 7
+            }
+        }
+    }
+
+    // check 5: the fixed-point Taylor series tracks the f64 std.math
+    // oracle closely, across int/uint mixed index -> radian construction
+    let const SWEEP_N: uint = 61u
+    foreach i: uint in 0u, SWEEP_N {
+        let k: int = (i as int) - 30       // -30 .. 30
+        let rad: f64 = (k as f64) * (PI / 12.0)
+        let afp = fpFromF64(rad)
+        let sErr = absF64(fpToF64(fpSin(afp)) - refSin(rad))
+        let cErr = absF64(fpToF64(fpCos(afp)) - refCos(rad))
+        if sErr > 0.0005 {
+            return 8
+        }
+        if cErr > 0.0005 {
+            return 9
+        }
+    }
+
+    // check 6: fpSin is monotonically non-decreasing across
+    // [-FP_HALF_PI, FP_HALF_PI], where sine has no turning point
+    let monoAngles: int[] = [
+        -FP_HALF_PI, -FP_HALF_PI * 3 / 4, -FP_HALF_PI / 2, -FP_HALF_PI / 4,
+        0, FP_HALF_PI / 4, FP_HALF_PI / 2, FP_HALF_PI * 3 / 4, FP_HALF_PI
+    ]
+    foreach idx: uint in 1u, monoAngles.length {
+        if fpSin(monoAngles[idx - 1u]) > fpSin(monoAngles[idx]) {
+            return 10
+        }
+    }
+
+    // check 7: the f32 Bhaskara-I approximation (a wholly different
+    // algorithm family) tracks the same f64 oracle within its known
+    // ~0.0016 worst-case error bound
+    foreach deg: uint in 0u, 181u, 5u {
+        let degF32: f32 = deg as f32
+        let radF64: f64 = (deg as f64) * PI / 180.0
+        let diff = absF32(bhaskaraSinDeg(degF32) - (refSin(radF64) as f32))
+        if diff > 0.002f {
+            return 11
+        }
+    }
+
+    // check 8: structural invariant baked into Bhaskara's own magic
+    // constants — sin(x) == sin(180 - x) must hold exactly regardless of
+    // the precise values of 4 / 180 / 40500, since the formula is
+    // algebraically symmetric under x -> 180 - x
+    foreach deg: uint in 0u, 181u, 3u {
+        let x: f32 = deg as f32
+        let mirrored: f32 = 180.0f - x
+        if absF32(bhaskaraSinDeg(x) - bhaskaraSinDeg(mirrored)) > 0.0001f {
+            return 12
+        }
+    }
+
+    // check 9: Bhaskara's approximate Pythagorean identity — not exact
+    // (it's an approximation), but bounded — restricted to [0, 90] so
+    // bhaskaraCosDeg's internal (90 - x) argument stays in Bhaskara's
+    // valid [0, 180] domain
+    foreach deg: uint in 0u, 91u, 2u {
+        let x: f32 = deg as f32
+        let s = bhaskaraSinDeg(x)
+        let c = bhaskaraCosDeg(x)
+        let dev = absF32(s * s + c * c - 1.0f)
+        if dev > 0.01f {
+            return 13
+        }
+    }
+
+    // check 10: cross-family agreement — the fixed-point Taylor series and
+    // the f32 Bhaskara approximation, two unrelated derivations, agree with
+    // each other (not just each against the oracle) within the looser of
+    // their two error bounds
+    foreach deg: uint in 0u, 181u, 5u {
+        let radF64: f64 = (deg as f64) * PI / 180.0
+        let afp = fpFromF64(radF64)
+        let sFixed: f32 = fpToF64(fpSin(afp)) as f32
+        let sBhaskara: f32 = bhaskaraSinDeg(deg as f32)
+        if absF32(sFixed - sBhaskara) > 0.003f {
+            return 14
+        }
+    }
+
+    return 42
+}

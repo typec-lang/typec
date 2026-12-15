@@ -1,0 +1,76 @@
+//@exit 0
+// http_chunked_decode: a well-formed body decodes; a chunk size that would wrap
+// the bounds arithmetic (16 hex digits of F after a 1-byte chunk), an oversized
+// size, a truncated body, a size line ending the buffer and a bad terminator
+// are all rejected with 0; a rejected body never reads past the input.
+from std._ffi.stdsocket import socket
+
+fn decode(body: string, mut *dst: byte[], mut *out: uint[]) -> uint {
+    let b = body.bytes()
+    return socket.http_chunked_decode(b, 0u, b.length, dst, out)
+}
+
+fn main() -> int {
+    let dst: byte[] = []
+    dst.resize(16u, 0)
+    let out: uint[] = []
+    out.resize(1u, 0u)
+
+    // two chunks, "20" then "!", terminator: decoded length 3, offset past the end
+    let ok = decode("2\r\n20\r\n1\r\n!\r\n0\r\n\r\n", dst, out)
+    if ok != 18u { return 1 }
+    if out[0] != 3u { return 2 }
+    if (dst[0] as uint) != 50u || (dst[2] as uint) != 33u { return 3 }
+
+    // the wrapping size: after a 1-byte chunk, FFFFFFFFFFFFFFFF
+    let wrap = decode("1\r\nA\r\nFFFFFFFFFFFFFFFF\r\nXXXXXXXX\r\n0\r\n\r\n", dst, out)
+    if wrap != 0u { return 4 }
+
+    // a size larger than the destination
+    let big = decode("20\r\n01234567890123456789012345678901\r\n0\r\n\r\n", dst, out)
+    if big != 0u { return 5 }
+
+    // a body cut before its terminator
+    let cut = decode("2\r\n20\r\n0\r\n", dst, out)
+    if cut != 0u { return 6 }
+
+    // a size with a wrapping-adjacent value that still fits its digits but not the input
+    let far = decode("1\r\nA\r\nFFFFFFFFFFFFFFF\r\n0\r\n\r\n", dst, out)
+    if far != 0u { return 7 }
+
+    // a 17-digit size: read without a digit cap it overflows to 0 and passes as
+    // the terminator; the cap rejects it
+    let over = decode("1\r\nA\r\n10000000000000000\r\n\r\n", dst, out)
+    if over != 0u { return 8 }
+
+    // a size line that ends the buffer: nothing may be copied from past it
+    let fresh: byte[] = []
+    fresh.resize(16u, 7 as byte)
+    let tail = decode("5\r\n", fresh, out)
+    if tail != 0u { return 9 }
+    let i = 0u
+    while i < 16u {
+        if (fresh[i] as uint) != 7u { return 10 }
+        i = i + 1u
+    }
+    let tail1 = decode("5\r\nX", fresh, out)
+    if tail1 != 0u { return 11 }
+    if (fresh[0] as uint) != 7u { return 12 }
+
+    // the terminator must be "0\r\n\r\n": trailers or junk after it are rejected
+    let junk = decode("2\r\n20\r\n0\r\nXY", dst, out)
+    if junk != 0u { return 13 }
+
+    // a chunk whose data is not followed by CRLF
+    let nocrlf = decode("2\r\n20XX0\r\n\r\n", dst, out)
+    if nocrlf != 0u { return 14 }
+
+    // a byte[] out array is refused, not written as a word
+    let narrow: byte[] = []
+    narrow.resize(1u, 0)
+    narrow[0] = 5u as byte
+    let nb = "2\r\n20\r\n0\r\n\r\n".bytes()
+    if socket.http_chunked_decode(nb, 0u, nb.length, dst, narrow) != 0u { return 15 }
+    if (narrow[0] as uint) != 5u { return 16 }
+    return 0
+}

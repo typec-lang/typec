@@ -1,0 +1,104 @@
+// saga.tc — a sequence of compensable ops (charge/reserve/notify) runs
+// forward against a shared ledger; the first failure aborts the run and
+// compensates every previously committed step, in reverse order.
+type SagaOp = variant {
+    Charge(account: string, amount: int),
+    Reserve(item: string, qty: int),
+    Notify(target: string)
+}
+
+type StepRecord = variant {
+    Attempted(name: string),
+    Committed(name: string, value: int),
+    Aborted(name: string, reason: string),
+    Compensated(name: string, revertedValue: int)
+}
+
+type Ledger = struct {
+    balance: int,
+    inventory: int,
+    notifications: int
+}
+
+// match expression: log key / reversal lookup name.
+fn opName(op: SagaOp) -> string = match op {
+    SagaOp.Charge(account, _) => "charge:" + account,
+    SagaOp.Reserve(item, _) => "reserve:" + item,
+    SagaOp.Notify(target) => "notify:" + target
+}
+
+// match expression: magnitude a compensation must undo.
+fn compensationAmount(op: SagaOp) -> int = match op {
+    SagaOp.Charge(_, amount) => amount,
+    SagaOp.Reserve(_, qty) => qty,
+    SagaOp.Notify(_) => 1
+}
+
+// match statement: applies one op forward, mutating the shared ledger.
+fn applyOp(mut ledger: Ledger, op: SagaOp) -> (bool, int, string) {
+    match op {
+        SagaOp.Charge(account, amount) {
+            if amount <= ledger.balance {
+                ledger.balance = ledger.balance - amount
+                return (true, ledger.balance, "")
+            }
+            return (false, 0, "insufficient funds:" + account)
+        }
+        SagaOp.Reserve(item, qty) {
+            if qty <= ledger.inventory {
+                ledger.inventory = ledger.inventory - qty
+                return (true, ledger.inventory, "")
+            }
+            return (false, 0, "insufficient inventory:" + item)
+        }
+        SagaOp.Notify(target) {
+            ledger.notifications = ledger.notifications + 1
+            return (true, ledger.notifications, "")
+        }
+    }
+}
+
+// match statement: undoes one previously-committed op against the ledger.
+fn compensateOp(mut ledger: Ledger, op: SagaOp) -> void {
+    match op {
+        SagaOp.Charge(_, amount) { ledger.balance = ledger.balance + amount }
+        SagaOp.Reserve(_, qty) { ledger.inventory = ledger.inventory + qty }
+        SagaOp.Notify(_) { ledger.notifications = ledger.notifications - 1 }
+    }
+}
+
+// Drives a saga to completion or first failure; on failure, compensates
+// every committed step in reverse order. Returns history + final ledger.
+fn runSaga(ops: SagaOp[], startBalance: int, startInventory: int) -> (StepRecord[], Ledger) {
+    let ledger: Ledger = {balance: startBalance, inventory: startInventory, notifications: 0}
+    let history: StepRecord[] = []
+    let committedOps: SagaOp[] = []
+    let failed = false
+    let i: uint = 0u
+    while i < ops.length && !failed {
+        let op = ops[i]
+        let name = opName(op)
+        history.push(StepRecord.Attempted(name))
+        let (ok, value, reason) = applyOp(ledger, op)
+        if ok {
+            history.push(StepRecord.Committed(name, value))
+            committedOps.push(op)
+        } else {
+            history.push(StepRecord.Aborted(name, reason))
+            failed = true
+        }
+        i = i + 1u
+    }
+    if failed {
+        let j: uint = committedOps.length
+        while j > 0u {
+            j = j - 1u
+            let op = committedOps[j]
+            let name = opName(op)
+            let amt = compensationAmount(op)
+            compensateOp(ledger, op)
+            history.push(StepRecord.Compensated(name, amt))
+        }
+    }
+    return (history, ledger)
+}

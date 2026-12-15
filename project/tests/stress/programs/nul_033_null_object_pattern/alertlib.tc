@@ -1,0 +1,152 @@
+// alertlib.tc — Null Object Pattern applied to a sensor alerting pipeline.
+// A Sensor may or may not carry an AlertChannel configuration, and an
+// AlertChannel that IS present may still leave any of its three fields
+// unset (null). Rather than scattering "is this configured?" checks
+// through the whole pipeline, resolve() normalizes every partially- or
+// fully-absent config down against one canonical "null object"
+// (defaultChannel()) at a single boundary. Downstream logic (classify /
+// summarize) then reads resolved, concrete values with no special-casing
+// — while effectivePriority() deliberately reads a single field straight
+// through a ?. chain WITHOUT going through resolve(), so main.tc can
+// prove the two strategies really do differ on a partially-filled config.
+
+type AlertChannel = struct {
+    priority: int?,      // 1 (low) .. 5 (critical); null = unset
+    threshold: f64?,     // alert threshold; null = use site default
+    muted: bool?         // true/false = explicit; null = "inherit" (tristate)
+}
+
+type Sensor = class {
+    let id: int
+    let reading: f64?          // null = sensor offline / no sample yet
+    let chan: AlertChannel? // null = never configured alerting at all
+
+    mut fn init(id: int, reading: f64?, mut *chan: AlertChannel?) {
+        this.id = id
+        this.reading = reading
+        this.chan = chan
+    }
+}
+
+type AlertLevel = enum {
+    Ok,
+    Warn,
+    Crit,
+    Muted,
+    NoData
+}
+
+// The canonical "null object" for AlertChannel. priority/threshold get
+// concrete standins; muted is deliberately left null so an unset mute
+// setting still reads as "inherit", not "definitely unmuted" — the null
+// object supplies safe defaults per field, not a blanket denial of null.
+fn defaultChannel() -> AlertChannel = {priority: 3, threshold: 75.0, muted: null}
+
+// Field-by-field ?? substitution against the null object. Works whether
+// the whole chan is absent, or present-but-partially-filled.
+fn resolve(ch: AlertChannel?) -> AlertChannel {
+    let d = defaultChannel()
+    if ch == null {
+        return d
+    } else {
+        let const c = ch!
+        return {
+            priority: c.priority ?? d.priority,
+            threshold: c.threshold ?? d.threshold,
+            muted: c.muted ?? d.muted
+        }
+    }
+}
+
+// Raw ?. optional-chain read: no null-object substitution happens here.
+// A missing sensor chan AND a present-but-unset priority field both
+// collapse to the same -1 fallback via ??.
+fn effectivePriority(s: Sensor) -> int = s.chan?.priority ?? -1
+
+// Tristate mute resolution. An explicit true/false always wins outright;
+// an inherited (null) setting defers to a reading-based heuristic: no
+// sample at all, or a physically-impossible negative reading, is treated
+// as sensor noise and auto-muted.
+fn isMuted(s: Sensor, explicitMute: bool?) -> bool {
+    if explicitMute == null {
+        if s.reading == null {
+            return true
+        } else {
+            return s.reading! < 0.0
+        }
+    } else {
+        return explicitMute!
+    }
+}
+
+// Classifies one sensor. NO_DATA short-circuits before anything else is
+// resolved; MUTED is checked before thresholds so a muted-but-critical
+// reading still doesn't count toward the alert tally.
+fn classify(s: Sensor) -> AlertLevel {
+    if s.reading == null {
+        return AlertLevel.NoData
+    } else {
+        let value = s.reading!
+        let resolved = resolve(s.chan)
+        if isMuted(s, resolved.muted) {
+            return AlertLevel.Muted
+        } else {
+            let threshold = resolved.threshold!
+            if value < threshold {
+                return AlertLevel.Ok
+            } else {
+                if value < threshold * 1.5 {
+                    return AlertLevel.Warn
+                } else {
+                    return AlertLevel.Crit
+                }
+            }
+        }
+    }
+}
+
+type Summary = struct {
+    okCount: uint,
+    warnCount: uint,
+    critCount: uint,
+    mutedCount: uint,
+    noDataCount: uint,
+    priorityWeightedAlerts: int
+}
+
+// Aggregates a fleet of sensors. Non-OK, non-muted alerts are weighted by
+// their raw (un-resolved) effective priority, so a bank of low-priority
+// WARNs doesn't drown out one high-priority CRIT.
+fn summarize(sensors: Sensor[]) -> Summary {
+    let okCount = 0u
+    let warnCount = 0u
+    let critCount = 0u
+    let mutedCount = 0u
+    let noDataCount = 0u
+    let weighted = 0
+
+    foreach s in sensors {
+        match classify(s) {
+            AlertLevel.Ok { okCount = okCount + 1u }
+            AlertLevel.Warn {
+                warnCount = warnCount + 1u
+                weighted = weighted + effectivePriority(s)
+            }
+            AlertLevel.Crit {
+                critCount = critCount + 1u
+                weighted = weighted + effectivePriority(s) * 2
+            }
+            AlertLevel.Muted { mutedCount = mutedCount + 1u }
+            AlertLevel.NoData { noDataCount = noDataCount + 1u }
+        }
+    }
+
+    return {
+        okCount: okCount,
+        warnCount: warnCount,
+        critCount: critCount,
+        mutedCount: mutedCount,
+        noDataCount: noDataCount,
+        priorityWeightedAlerts: weighted
+    }
+}

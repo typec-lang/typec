@@ -1,0 +1,195 @@
+// mylib.tc -- a directed chain of route hops. Each hop's link to the next
+// hop, its per-hop cost, distance, and toll status are all OPTIONAL:
+// an unknown segment is an ordinary null, never a sentinel value. A
+// RouteNetwork stores hops as parallel nullable-primitive arrays; an
+// AltRoute chains several starting points as a fallback stack, walked
+// through `?.` whenever the primary route's cost can't be pinned down.
+
+type RouteNetwork = class {
+    let size: uint
+    let nextHop: uint?[]
+    let cost: int?[]
+    let dist: f64?[]
+    // Toll-free status is a real `bool?[]`. All three states have to survive
+    // at rest in a class field: null (unknown), false, and true — and false
+    // must not read back as null.
+    let toll: bool?[]
+
+    mut fn init(size: uint) {
+        this.size = size
+        this.nextHop = new uint?[](size, null)
+        this.cost = new int?[](size, null)
+        this.dist = new f64?[](size, null)
+        this.toll = new bool?[](size, null)
+        // `new T?[](n)` does not default nullable-primitive slots to null --
+        // that is the language, so fill explicitly and every un-configured hop
+        // reads back as a real, checkable null.
+        foreach i: uint in 0u, size {
+            this.nextHop[i] = null
+            this.cost[i] = null
+            this.dist[i] = null
+            this.toll[i] = null
+        }
+    }
+
+    // One setter per field, each taking a concrete (non-nullable) value.
+    // A hop whose field is meant to stay unknown simply never has the
+    // matching setter called, leaving init()'s explicit null in place --
+    // see the note in main.tc about why a single nullable-parameter
+    // "configureHop" isn't used here.
+    mut fn linkNext(id: uint, next: uint) -> bool {
+        if id >= this.size { return false }
+        this.nextHop[id] = next
+        return true
+    }
+
+    mut fn setCost(id: uint, c: int) -> bool {
+        if id >= this.size { return false }
+        this.cost[id] = c
+        return true
+    }
+
+    mut fn setDist(id: uint, d: f64) -> bool {
+        if id >= this.size { return false }
+        this.dist[id] = d
+        return true
+    }
+
+    mut fn setToll(id: uint, t: bool) -> bool {
+        if id >= this.size { return false }
+        this.toll[id] = t
+        return true
+    }
+}
+
+// A hop's toll status, straight out of the bool?[] field.
+fn tollAt(net: RouteNetwork, id: uint) -> bool? = net.toll[id]
+
+// Strict total cost walking the chain from startId: a hop with an unknown
+// cost, a link that runs off the end of the network, or a cycle that
+// outlives maxHops all make the whole route's cost unknown.
+fn totalCost(net: RouteNetwork, startId: uint, maxHops: uint) -> int? {
+    let total: int = 0
+    let cur: uint = startId
+    let steps: uint = 0u
+    while true {
+        if steps >= maxHops { return null }
+        if cur >= net.size { return null }
+        let c = net.cost[cur]
+        if c == null {
+            return null
+        } else {
+            total = total + c!
+        }
+        steps = steps + 1u
+        let nxt = net.nextHop[cur]
+        if nxt == null {
+            return total
+        } else {
+            cur = nxt!
+        }
+    }
+    return null // unreachable
+}
+
+// Best-effort distance: unknown segments contribute 0 via `??` instead of
+// poisoning the whole sum -- deliberately more forgiving than totalCost.
+fn lenientDistance(net: RouteNetwork, startId: uint, maxHops: uint) -> f64 {
+    let total: f64 = 0.0
+    let cur: uint = startId
+    let steps: uint = 0u
+    while true {
+        if steps >= maxHops { return total }
+        if cur >= net.size { return total }
+        total = total + (net.dist[cur] ?? 0.0)
+        steps = steps + 1u
+        let nxt = net.nextHop[cur]
+        if nxt == null {
+            return total
+        } else {
+            cur = nxt!
+        }
+    }
+    return total // unreachable
+}
+
+// Whole-route toll-free status: unknown at any hop makes the answer
+// unknown (null); otherwise it's the AND of every hop's flag.
+fn allTollFree(net: RouteNetwork, startId: uint, maxHops: uint) -> bool? {
+    let result: bool = true
+    let cur: uint = startId
+    let steps: uint = 0u
+    while true {
+        if steps >= maxHops { return null }
+        if cur >= net.size { return null }
+        let t = tollAt(net, cur)
+        if t == null {
+            return null
+        } else {
+            result = result && t!
+        }
+        steps = steps + 1u
+        let nxt = net.nextHop[cur]
+        if nxt == null {
+            return result
+        } else {
+            cur = nxt!
+        }
+    }
+    return null // unreachable
+}
+
+// Number of hops walked to reach a terminal (null nextHop). null if the
+// chain runs off the network or loops past maxHops (cycle guard).
+fn hopsToEnd(net: RouteNetwork, startId: uint, maxHops: uint) -> uint? {
+    let cur: uint = startId
+    let steps: uint = 0u
+    while true {
+        if steps >= maxHops { return null }
+        if cur >= net.size { return null }
+        steps = steps + 1u
+        let nxt = net.nextHop[cur]
+        if nxt == null {
+            return steps
+        } else {
+            cur = nxt!
+        }
+    }
+    return null // unreachable
+}
+
+fn describeCost(c: int?) -> string {
+    if c == null {
+        return "cost:unknown"
+    } else {
+        return "cost:" + c!
+    }
+}
+
+// A fallback stack of alternate starting hops: if the primary start's
+// cost can't be determined, hop over to the next alternative via `?.`
+// instead of failing the whole lookup.
+type AltRoute = class {
+    let net: RouteNetwork
+    let startId: uint
+    let fallback: AltRoute?
+
+    mut fn init(*net: RouteNetwork, startId: uint, *fallback: AltRoute?) {
+        this.net = net
+        this.startId = startId
+        this.fallback = fallback
+    }
+
+    mut fn bestCost(maxHops: uint) -> int? {
+        let mine = totalCost(this.net, this.startId, maxHops)
+        if mine != null {
+            return mine
+        } else {
+            return this.fallback?.bestCost(maxHops)
+        }
+    }
+}
+
+// Reach two fallback hops deep directly, bypassing bestCost's own
+// resolution logic -- a plain multi-hop `?.` chain.
+fn thirdFallbackCost(a: AltRoute, maxHops: uint) -> int? = a.fallback?.fallback?.bestCost(maxHops)

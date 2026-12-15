@@ -1,0 +1,201 @@
+// mediaplayer.tc — a media-player finite state machine.
+//
+//   Stopped()                 --Load(id)-----------> Loading(id)          (id must exist in library)
+//   Loading(id)                --LoadDone()----------> Playing(id,0,DEFAULT_VOLUME)
+//   Loading(id)                --Stop()---------------> Stopped()
+//   Playing(id,pos,vol)         --Pause()---------------> Paused(id,pos,vol)
+//   Playing(id,pos,vol)         --Stop()---------------->  Stopped()
+//   Playing(id,pos,vol)         --Underrun()------------> Buffering(id,pos,vol)
+//   Playing(id,pos,vol)         --Tick(dt), pos+dt<dur--> Playing(id,pos+dt,vol)
+//   Playing(id,pos,vol)         --Tick(dt), pos+dt>=dur-> Ended(id)
+//   Playing(id,pos,vol)         --SetVolume(v)----------> Playing(id,pos,clamp(v))
+//   Playing(id,pos,vol)         --Seek(t)---------------> Playing(id,min(t,dur),vol)
+//   Paused(id,pos,vol)          --Resume()--------------> Playing(id,pos,vol)
+//   Paused(id,pos,vol)          --Stop()---------------->  Stopped()
+//   Paused(id,pos,vol)          --SetVolume(v)----------> Paused(id,pos,clamp(v))
+//   Buffering(id,pos,vol)       --BufferReady()---------> Playing(id,pos,vol)
+//   Buffering(id,pos,vol)       --Stop()---------------->  Stopped()
+//   Ended(id)                   --Stop()---------------->  Stopped()
+//   Ended(id)                   --Load(newId)-----------> Loading(newId)
+//
+// Any event not listed for the current state is dropped: the player stays
+// put, it never crashes on an out-of-order event.
+
+type PlayerState = variant {
+    Stopped(),
+    Loading(trackId: uint),
+    Playing(trackId: uint, position: uint, volume: uint),
+    Paused(trackId: uint, position: uint, volume: uint),
+    Buffering(trackId: uint, position: uint, volume: uint),
+    Ended(trackId: uint)
+}
+
+type PlayerEvent = variant {
+    Load(trackId: uint),
+    LoadDone(),
+    Pause(),
+    Resume(),
+    Stop(),
+    Tick(deltaMs: uint),
+    Underrun(),
+    BufferReady(),
+    SetVolume(level: uint),
+    Seek(target: uint)
+}
+
+let const DEFAULT_VOLUME: uint = 50u
+let const MAX_VOLUME: uint = 100u
+
+fn clampVolume(level: uint) -> uint {
+    if level > MAX_VOLUME {
+        return MAX_VOLUME
+    }
+    return level
+}
+
+// One legal transition per (state, event) pair; `durations` is the track
+// library — durations[trackId] is how long that track runs.
+fn transition(*state: PlayerState, event: PlayerEvent, durations: uint[]) -> PlayerState {
+    match state {
+        PlayerState.Stopped() {
+            match event {
+                PlayerEvent.Load(trackId) {
+                    if trackId >= durations.length {
+                        return state
+                    }
+                    return PlayerState.Loading(trackId)
+                }
+                _ { return state }
+            }
+        }
+        PlayerState.Loading(trackId) {
+            match event {
+                PlayerEvent.LoadDone() { return PlayerState.Playing(trackId, 0u, DEFAULT_VOLUME) }
+                PlayerEvent.Stop() { return PlayerState.Stopped() }
+                _ { return state }
+            }
+        }
+        PlayerState.Playing(trackId, position, volume) {
+            match event {
+                PlayerEvent.Pause() { return PlayerState.Paused(trackId, position, volume) }
+                PlayerEvent.Stop() { return PlayerState.Stopped() }
+                PlayerEvent.Underrun() { return PlayerState.Buffering(trackId, position, volume) }
+                PlayerEvent.Tick(deltaMs) {
+                    let duration: uint = durations[trackId]
+                    let next: uint = position + deltaMs
+                    if next >= duration {
+                        return PlayerState.Ended(trackId)
+                    }
+                    return PlayerState.Playing(trackId, next, volume)
+                }
+                PlayerEvent.SetVolume(level) { return PlayerState.Playing(trackId, position, clampVolume(level)) }
+                PlayerEvent.Seek(target) {
+                    let duration: uint = durations[trackId]
+                    let clamped: uint = if target > duration => duration else target
+                    return PlayerState.Playing(trackId, clamped, volume)
+                }
+                _ { return state }
+            }
+        }
+        PlayerState.Paused(trackId, position, volume) {
+            match event {
+                PlayerEvent.Resume() { return PlayerState.Playing(trackId, position, volume) }
+                PlayerEvent.Stop() { return PlayerState.Stopped() }
+                PlayerEvent.SetVolume(level) { return PlayerState.Paused(trackId, position, clampVolume(level)) }
+                _ { return state }
+            }
+        }
+        PlayerState.Buffering(trackId, position, volume) {
+            match event {
+                PlayerEvent.BufferReady() { return PlayerState.Playing(trackId, position, volume) }
+                PlayerEvent.Stop() { return PlayerState.Stopped() }
+                _ { return state }
+            }
+        }
+        PlayerState.Ended(trackId) {
+            match event {
+                PlayerEvent.Stop() { return PlayerState.Stopped() }
+                PlayerEvent.Load(newTrackId) {
+                    if newTrackId >= durations.length {
+                        return state
+                    }
+                    return PlayerState.Loading(newTrackId)
+                }
+                _ { return state }
+            }
+        }
+    }
+}
+
+// Human-readable label — exercises the match EXPRESSION form.
+fn stateName(state: PlayerState) -> string {
+    return match state {
+        PlayerState.Stopped() => "STOPPED",
+        PlayerState.Loading(_) => "LOADING",
+        PlayerState.Playing(_, _, _) => "PLAYING",
+        PlayerState.Paused(_, _, _) => "PAUSED",
+        PlayerState.Buffering(_, _, _) => "BUFFERING",
+        PlayerState.Ended(_) => "ENDED"
+    }
+}
+
+// UI activity bucket — exercises the match STATEMENT form (no `=>`).
+fn phase(state: PlayerState) -> string {
+    let bucket: string = "IDLE"
+    match state {
+        PlayerState.Stopped() { bucket = "IDLE" }
+        PlayerState.Loading(_) { bucket = "WAIT" }
+        PlayerState.Playing(_, _, _) { bucket = "ACTIVE" }
+        PlayerState.Paused(_, _, _) { bucket = "ACTIVE" }
+        PlayerState.Buffering(_, _, _) { bucket = "WAIT" }
+        PlayerState.Ended(_) { bucket = "IDLE" }
+    }
+    return bucket
+}
+
+fn isStopped(state: const PlayerState) -> bool = state is PlayerState.Stopped
+fn isLoading(state: const PlayerState) -> bool = state is PlayerState.Loading
+fn isPlaying(state: const PlayerState) -> bool = state is PlayerState.Playing
+fn isPaused(state: const PlayerState) -> bool = state is PlayerState.Paused
+fn isBuffering(state: const PlayerState) -> bool = state is PlayerState.Buffering
+fn isEnded(state: const PlayerState) -> bool = state is PlayerState.Ended
+
+// Sums the `position` field of every history entry that was Playing —
+// combines an `is` narrowing check with an `as!` payload extraction.
+fn sumPlayingPositions(history: PlayerState[]) -> uint {
+    let total: uint = 0u
+    foreach s in history {
+        if s is PlayerState.Playing {
+            let p = (s as? PlayerState.Playing)!
+            total = total + p.position
+        }
+    }
+    return total
+}
+
+fn countMatching(history: PlayerState[], pred: fn(const PlayerState) -> bool) -> uint {
+    let count: uint = 0u
+    foreach s in history {
+        if pred(s) {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+type MediaPlayer = class {
+    let state: PlayerState
+    let durations: uint[]
+    let history: PlayerState[]
+
+    mut fn init(*durations: uint[]) {
+        this.state = PlayerState.Stopped()
+        this.durations = durations
+        this.history = [this.state]
+    }
+
+    mut fn apply(event: PlayerEvent) -> void {
+        this.state = transition(this.state, event, this.durations)
+        this.history.push(this.state)
+    }
+}

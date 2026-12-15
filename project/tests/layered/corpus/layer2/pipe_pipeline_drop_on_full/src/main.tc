@@ -1,0 +1,97 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// A single producer streams N items into a channel; a consumer process pushes them
+// into a fixed-capacity, drop-on-full buffer (generic Bounded<T>). Once the buffer
+// is full, further pushes are dropped (counted). At end-of-stream the consumer
+// returns a flat summary struct: retained count, dropped count, and the sum of the
+// retained values. Because there is a single ordered producer, the buffer keeps
+// exactly the FIRST `capacity` items, so retained==capacity and the retained sum is
+// deterministic. Mix: processes/channels + generics (Bounded<T>) + classes + struct
+// return via await.
+
+type Bounded<T> = class {
+    let items: T[]
+    let cap: uint
+    let dropped: uint
+    mut fn init(capacity: uint) {
+        this.items = []
+        this.cap = capacity
+        this.dropped = 0u
+    }
+    mut fn offer(*x: T) -> bool {
+        if this.items.length >= this.cap {
+            this.dropped = this.dropped + 1u
+            return false
+        }
+        this.items.push(x)
+        return true
+    }
+    mut fn count() -> uint {
+        return this.items.length
+    }
+    mut fn dropCount() -> uint {
+        return this.dropped
+    }
+    fn *at(i: uint) -> T {
+        return this.items[i]
+    }
+}
+
+type Summary = {
+    retained: uint,
+    dropped: uint,
+    sum: uint,
+}
+
+fn producer(out: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        out.send(i)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn consumer(inp: channel<uint>, capacity: uint) -> Summary {
+    let buf = new Bounded<uint>(capacity)
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            buf.offer(v)
+        }
+    }
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < buf.count() {
+        s = s + buf.at(i)
+        i = i + 1u
+    }
+    let res: Summary = {retained: buf.count(), dropped: buf.dropCount(), sum: s}
+    return res
+}
+
+fn t_pipeline_drop_on_full(mut rn: TestUnit) {
+    let ch = channel<uint>(16)
+    let capacity: uint = 5u
+    spawn producer(ch, 12u)
+    let p = spawn consumer(ch, capacity)
+
+    let (summary, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    // single ordered producer => first 5 retained: 1,2,3,4,5 sum=15 ; dropped 7
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(summary.retained, 5u)
+    rn.assertEq(summary.dropped, 7u)
+    rn.assertEq(summary.sum, 15u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-drop-on-full", "bounded buffer drops on full, retained==capacity", t_pipeline_drop_on_full)
+    let set = new UnitSet("layer2/pipe_pipeline_drop_on_full", "pipe pipeline drop on full", [t1])
+    return set.run()
+}

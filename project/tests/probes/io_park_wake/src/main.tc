@@ -1,0 +1,69 @@
+from std.concurrent.primitives import ProcessStatus
+from std.fs.fs import fs, writeText, readText
+from std.common import Status, Result
+from std.io import println
+
+// Holds a worker inside park's I/O branch while work is handed to it.
+//
+// `park` used to store TV_PARK_AWAKE before blocking in the backend drain, while
+// every wake site requires TV_PARK_PARKED — so a worker in that window could not
+// be signalled. Producing that window needs two things at once, and
+// no corpus program has both: pending I/O on a worker, and a cross-worker wake
+// aimed at it.
+//
+// Each leaf does repeated file writes and reads, which is what gives its worker
+// pending I/O. Each parent spawns TWO leaves before awaiting either — deliberately
+// not adjacent, so the runawait fusion leaves them as real scheduled processes.
+// A parent is a non-root process that blocks on a child running elsewhere, so when
+// that child finishes, hc_route_waiter hands the parent back through
+// tv_scheduler_submit_to_worker — the gated wake site.
+fn leaf(id: uint, rounds: uint) -> uint {
+    let path = "./probe_iopark_" + id + ".txt"
+    let n: uint = 0
+    foreach r: uint in 0, rounds, 1 {
+        match writeText(path, "payload-" + r) {
+            Status.Done() { }
+            Status.Failed(_) { }
+        }
+        match readText(path) {
+            Result.Ok(t) { n = n + t.length() }
+            Result.Err(_) { }
+        }
+    }
+    if fs.exists(path) {
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(_) { }
+        }
+    }
+    return n
+}
+
+fn parent(id: uint, rounds: uint) -> uint {
+    let a = spawn leaf(id, rounds)
+    let b = spawn leaf(id + 1000u, rounds)
+    let (va, sa) = a.await()
+    let (vb, sb) = b.await()
+    if sb != ProcessStatus.Ok { throw "status not Ok" }
+    if sa != ProcessStatus.Ok { throw "status not Ok" }
+    return va + vb
+}
+
+fn main() -> uint {
+    let n: uint = 12
+    let procs: process<uint>[] = []
+
+    foreach i: uint in 0, n, 1 {
+        procs.push(spawn parent(i, 120u))
+    }
+
+    let total: uint = 0
+    foreach i: uint in 0, n, 1 {
+        let (val, status) = procs[i].await()
+        if status != ProcessStatus.Ok { throw "status not Ok" }
+        total = total + val
+    }
+
+    println("done " + total)
+    return 0
+}

@@ -1,0 +1,62 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Priority levels encoded as byte, ordered so draining by descending value
+// is draining by descending priority. PRIO_NONE is an initial sentinel one
+// above the highest real level.
+let const PRIO_LOW: byte = 0
+let const PRIO_MEDIUM: byte = 1
+let const PRIO_HIGH: byte = 2
+let const PRIO_NONE: byte = 3
+
+type Task = struct {
+    id: uint,
+    priority: byte,
+    cost: uint
+}
+
+// What a producer hands back through await(): tasks sent, sum of their
+// costs, non-Ok send count, and whether the start gate was clean.
+type ProducerReport = struct {
+    sent: uint,
+    totalCost: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Deterministic per-index cost (Knuth multiplicative hash, xor-shift fold,
+// masked to a small strictly-positive range). No randomness, no clock.
+fn mixCost(x: uint) -> uint {
+    let h: uint = x * 2654435761u
+    let m: uint = h ^ (h >> 13u)
+    return (m & 0xFFu) + 1u
+}
+
+// Purely sequential ground truth: sum mixCost over [start, start+count).
+fn foldCost(start: uint, count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + mixCost(start + i)
+    }
+    return acc
+}
+
+// One priority-level producer. Blocks on `ctrl` for a start signal, then
+// sends `count` tasks tagged with `level`, ids from idBase, through `out`
+// -- each send's status checked explicitly.
+fn producer(level: byte, idBase: uint, count: uint, out: sender<Task>, ctrl: receiver<bool>) -> ProducerReport {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let totalCost: uint = 0u
+    let sendFailures: uint = 0u
+    foreach i: uint in 0u, count {
+        let cost: uint = mixCost(idBase + i)
+        totalCost = totalCost + cost
+        let st: ChannelStatus = out.send({id: idBase + i, priority: level, cost: cost})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {sent: count, totalCost: totalCost, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

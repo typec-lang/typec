@@ -1,0 +1,126 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_compiler_frontend — lex -> parse (variant AST) -> typecheck (Result) ->
+// const-fold. A tiny typed expression language: integers and booleans, with +
+// (int) and & (bool-and). The typechecker rejects mixed-type operations,
+// returning a Result. Const-folding evaluates a fully-constant AST. Asserts a
+// folded numeric result and a detected type error.
+
+type Ty = enum {
+    TInt,
+    TBool
+}
+
+type Ast = variant {
+    Num(v: int),
+    Boolean(b: bool),
+    Add(lhs: Ast, rhs: Ast),
+    And(lhs: Ast, rhs: Ast)
+}
+
+type CheckResult = variant {
+    Ok(ty: Ty),
+    Err(msg: string)
+}
+
+type FoldResult = variant {
+    FInt(v: int),
+    FBool(b: bool)
+}
+
+// typecheck (recursion + Result)
+fn typecheck(a: Ast) -> CheckResult {
+    if a is Ast.Num {
+        return CheckResult.Ok(Ty.TInt)
+    }
+    if a is Ast.Boolean {
+        return CheckResult.Ok(Ty.TBool)
+    }
+    if a is Ast.Add {
+        let add = (a as? Ast.Add)!
+        let lc = typecheck(add.lhs)
+        if lc is CheckResult.Err { return lc }
+        let rc = typecheck(add.rhs)
+        if rc is CheckResult.Err { return rc }
+        let lt = (lc as? CheckResult.Ok)!.ty
+        let rt = (rc as? CheckResult.Ok)!.ty
+        if lt == Ty.TInt && rt == Ty.TInt {
+            return CheckResult.Ok(Ty.TInt)
+        }
+        return CheckResult.Err("Add requires int operands")
+    }
+    // And
+    let an = (a as? Ast.And)!
+    let lc = typecheck(an.lhs)
+    if lc is CheckResult.Err { return lc }
+    let rc = typecheck(an.rhs)
+    if rc is CheckResult.Err { return rc }
+    let lt = (lc as? CheckResult.Ok)!.ty
+    let rt = (rc as? CheckResult.Ok)!.ty
+    if lt == Ty.TBool && rt == Ty.TBool {
+        return CheckResult.Ok(Ty.TBool)
+    }
+    return CheckResult.Err("And requires bool operands")
+}
+
+// const-fold (assumes well-typed)
+fn fold(a: Ast) -> FoldResult {
+    if a is Ast.Num {
+        return FoldResult.FInt((a as? Ast.Num)!.v)
+    }
+    if a is Ast.Boolean {
+        return FoldResult.FBool((a as? Ast.Boolean)!.b)
+    }
+    if a is Ast.Add {
+        let add = (a as? Ast.Add)!
+        let l = fold(add.lhs)
+        let r = fold(add.rhs)
+        return FoldResult.FInt((l as? FoldResult.FInt)!.v + (r as? FoldResult.FInt)!.v)
+    }
+    let an = (a as? Ast.And)!
+    let l = fold(an.lhs)
+    let r = fold(an.rhs)
+    return FoldResult.FBool((l as? FoldResult.FBool)!.b && (r as? FoldResult.FBool)!.b)
+}
+
+fn t_frontend(mut rn: TestUnit) {
+    // well-typed: (1 + 2) + (3 + 4) = 10
+    let goodInt: Ast = Ast.Add(
+        Ast.Add(Ast.Num(1), Ast.Num(2)),
+        Ast.Add(Ast.Num(3), Ast.Num(4))
+    )
+    let c1 = typecheck(goodInt)
+    rn.assertEq(c1 is CheckResult.Ok, true)
+    rn.assertEq((c1 as? CheckResult.Ok)!.ty == Ty.TInt, true)
+    let f1 = fold(goodInt)
+    rn.assertEq(f1 is FoldResult.FInt, true)
+    rn.assertEq((f1 as? FoldResult.FInt)!.v, 10)
+
+    // well-typed bool: (true & false) & true = false
+    let goodBool: Ast = Ast.And(
+        Ast.And(Ast.Boolean(true), Ast.Boolean(false)),
+        Ast.Boolean(true)
+    )
+    let c2 = typecheck(goodBool)
+    rn.assertEq((c2 as? CheckResult.Ok)!.ty == Ty.TBool, true)
+    let f2 = fold(goodBool)
+    rn.assertEq((f2 as? FoldResult.FBool)!.b, false)
+
+    // ill-typed: 1 + true  -> type error
+    let bad: Ast = Ast.Add(Ast.Num(1), Ast.Boolean(true))
+    let c3 = typecheck(bad)
+    rn.assertEq(c3 is CheckResult.Err, true)
+    rn.assertEq((c3 as? CheckResult.Err)!.msg, "Add requires int operands")
+
+    // ill-typed nested: (1+2) & true -> And requires bool operands
+    let bad2: Ast = Ast.And(Ast.Add(Ast.Num(1), Ast.Num(2)), Ast.Boolean(true))
+    let c4 = typecheck(bad2)
+    rn.assertEq(c4 is CheckResult.Err, true)
+    rn.assertEq((c4 as? CheckResult.Err)!.msg, "And requires bool operands")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-compiler-frontend", "lex+variant ast+typecheck result+const fold", t_frontend)
+    let set = new UnitSet("layer2/mix_compiler_frontend", "compiler frontend kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,173 @@
+//@exit 42
+// Features: coroutine (cfn/yield/return, alive), spawn/await,
+// channel send/recv with status, select-statement fan-in over a worker pool
+// computing sliding-window sums/averages, deterministic static partitioning
+// of coroutine-generated samples across processes.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from windowlib import WindowResult, WorkerSummary, SAMPLE_COUNT, WINDOW, NUM_WORKERS, NUM_WINDOWS, sampleFormula, signalGen, windowSumAt, windowAvgAt, expectedCountForWorker, windowWorker
+
+fn main() -> int {
+    // --- Part 1: drive the coroutine by hand, collecting the real signal --
+    let co = coro signalGen
+    if !co.alive {
+        return 1
+    }
+
+    let samples: int[] = []
+    let i: uint = 0u
+    while i < SAMPLE_COUNT {
+        let v: int = co()
+        samples.push(v)
+        i = i + 1u
+    }
+
+    if samples.length != SAMPLE_COUNT {
+        return 2
+    }
+
+    // Independent, non-coroutine ground truth: the exact same formula,
+    // computed directly, must match what the coroutine actually produced.
+    foreach idx: uint in 0u, SAMPLE_COUNT {
+        if samples[idx] != sampleFormula(idx) {
+            return 3
+        }
+    }
+
+    // After exactly SAMPLE_COUNT resumes the coroutine must be Suspended --
+    // one resume away from its terminating sentinel, never Completed yet.
+    if !co.alive {
+        return 4
+    }
+
+    // Consume the terminating sentinel: value -1000, coroutine now Completed.
+    let sentinel: int = co()
+    if sentinel != -1000 || co.alive {
+        return 5
+    }
+
+    // --- Part 2: serial ground truth over the whole window domain ---------
+    // Structural invariant of a sliding window, independent of any worker:
+    // sliding by one must change the sum by exactly (entering - leaving).
+    // Verified for every consecutive pair before trusting windowSumAt as
+    // ground truth for the concurrent stage below.
+    foreach idx: uint in 0u, NUM_WINDOWS - 1u {
+        let sumHere: int = windowSumAt(samples, idx, WINDOW)
+        let sumNext: int = windowSumAt(samples, idx + 1u, WINDOW)
+        if sumNext - sumHere != samples[idx + WINDOW] - samples[idx] {
+            return 6
+        }
+    }
+
+    let expectedSumOfSums: int = 0
+    let expectedSumOfAvgs: int = 0
+    foreach idx: uint in 0u, NUM_WINDOWS {
+        expectedSumOfSums = expectedSumOfSums + windowSumAt(samples, idx, WINDOW)
+        expectedSumOfAvgs = expectedSumOfAvgs + windowAvgAt(samples, idx, WINDOW)
+    }
+
+    // --- Part 3: fan out window computation to a static worker pool -------
+    let ch0: channel<WindowResult> = channel<WindowResult>(NUM_WINDOWS)
+    let ch1: channel<WindowResult> = channel<WindowResult>(NUM_WINDOWS)
+    let ch2: channel<WindowResult> = channel<WindowResult>(NUM_WINDOWS)
+    let ctrl0: channel<bool> = channel<bool>(1u)
+    let ctrl1: channel<bool> = channel<bool>(1u)
+    let ctrl2: channel<bool> = channel<bool>(1u)
+
+    let p0 = spawn windowWorker(samples, 0u, NUM_WORKERS, NUM_WINDOWS, WINDOW, ch0.getSender(), ctrl0.getReceiver())
+    let p1 = spawn windowWorker(samples, 1u, NUM_WORKERS, NUM_WINDOWS, WINDOW, ch1.getSender(), ctrl1.getReceiver())
+    let p2 = spawn windowWorker(samples, 2u, NUM_WORKERS, NUM_WINDOWS, WINDOW, ch2.getSender(), ctrl2.getReceiver())
+
+    // Explicit send-with-status: release every worker's start gate.
+    let g0: ChannelStatus = ctrl0.send(true)
+    let g1: ChannelStatus = ctrl1.send(true)
+    let g2: ChannelStatus = ctrl2.send(true)
+    if g0 != ChannelStatus.Ok || g1 != ChannelStatus.Ok || g2 != ChannelStatus.Ok {
+        return 7
+    }
+
+    // Select-based fan-in: whichever worker channel is ready fires next.
+    // Addition over int sums/averages is commutative/associative, so the
+    // merged totals are identical no matter which arrival order select
+    // happens to pick.
+    let received: uint = 0u
+    let mergedSumOfSums: int = 0
+    let mergedSumOfAvgs: int = 0
+    let countByWorker: uint[] = [0u, 0u, 0u]
+    while received < NUM_WINDOWS {
+        select {
+            r0 << ch0 {
+                mergedSumOfSums = mergedSumOfSums + r0.sum
+                mergedSumOfAvgs = mergedSumOfAvgs + r0.avg
+                countByWorker[0u] = countByWorker[0u] + 1u
+                received = received + 1u
+            }
+            r1 << ch1 {
+                mergedSumOfSums = mergedSumOfSums + r1.sum
+                mergedSumOfAvgs = mergedSumOfAvgs + r1.avg
+                countByWorker[1u] = countByWorker[1u] + 1u
+                received = received + 1u
+            }
+            r2 << ch2 {
+                mergedSumOfSums = mergedSumOfSums + r2.sum
+                mergedSumOfAvgs = mergedSumOfAvgs + r2.avg
+                countByWorker[2u] = countByWorker[2u] + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if mergedSumOfSums != expectedSumOfSums {
+        return 8
+    }
+    if mergedSumOfAvgs != expectedSumOfAvgs {
+        return 9
+    }
+
+    foreach w: uint in 0u, NUM_WORKERS {
+        if countByWorker[w] != expectedCountForWorker(NUM_WINDOWS, NUM_WORKERS, w) {
+            return 10
+        }
+    }
+
+    // --- Part 4: cross-check via await -------------------------------------
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok {
+        return 11
+    }
+
+    let awaitedCount: uint = r0.ownedCount + r1.ownedCount + r2.ownedCount
+    if awaitedCount != NUM_WINDOWS {
+        return 12
+    }
+
+    let awaitedSumOfSums: int = r0.sumOfSums + r1.sumOfSums + r2.sumOfSums
+    if awaitedSumOfSums != expectedSumOfSums {
+        return 13
+    }
+
+    let awaitedSumOfAvgs: int = r0.sumOfAvgs + r1.sumOfAvgs + r2.sumOfAvgs
+    if awaitedSumOfAvgs != expectedSumOfAvgs {
+        return 14
+    }
+
+    let totalFailures: uint = r0.sendFailures + r1.sendFailures + r2.sendFailures
+    if totalFailures != 0u {
+        return 15
+    }
+
+    if !r0.gotGo || !r1.gotGo || !r2.gotGo {
+        return 16
+    }
+
+    // After close, a receive on a drained closed channel must report
+    // Closed rather than Ok/Empty.
+    ch0.close()
+    let (drainVal, drainStatus) = ch0.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 17
+    }
+
+    return 42
+}

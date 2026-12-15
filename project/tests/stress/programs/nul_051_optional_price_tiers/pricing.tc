@@ -1,0 +1,142 @@
+// pricing.tc — tiered unit-price catalog with optional overrides, coupons,
+// and a loyalty-badge bonus. Nullable BASIC types (int?/f64?/bool?) model
+// the "maybe the caller told us, maybe not" inputs; `??` supplies catalog
+// defaults, `!` denulls after an explicit check, and `?.` chains walk
+// through nullable customer/coupon/badge lookups without erroring on a
+// miss.
+
+type Tier = struct {
+    minQty: uint,
+    unitPrice: f64
+}
+
+type Coupon = struct {
+    code: string,
+    percent: f64
+}
+
+type Badge = struct {
+    label: string,
+    weight: f64
+}
+
+type Customer = class {
+    let id: uint
+    let isPremium: bool
+    let badge: Badge?
+
+    mut fn init(id: uint, isPremium: bool, mut *badge: Badge?) {
+        this.id = id
+        this.isPremium = isPremium
+        this.badge = badge
+    }
+}
+
+fn buildTiers() -> Tier[] {
+    return [
+        {minQty: 0u, unitPrice: 12.0},
+        {minQty: 10u, unitPrice: 9.5},
+        {minQty: 50u, unitPrice: 7.0},
+        {minQty: 200u, unitPrice: 4.5}
+    ]
+}
+
+fn buildCoupons() -> Coupon[] {
+    return [
+        {code: "SAVE5", percent: 0.05},
+        {code: "SAVE10", percent: 0.10},
+        {code: "VIP20", percent: 0.20}
+    ]
+}
+
+fn buildCustomers() -> Customer[] {
+    return [
+        new Customer(1u, true, {label: "gold", weight: 0.01}),
+        new Customer(2u, false, null),
+        new Customer(3u, false, {label: "silver", weight: 0.005})
+    ]
+}
+
+// Highest matching tier's unit price for a given quantity.
+fn tierUnitPrice(tiers: Tier[], qty: uint) -> f64 {
+    let best: f64 = tiers[0u].unitPrice
+    foreach t in tiers {
+        if qty >= t.minQty {
+            best = t.unitPrice
+        }
+    }
+    return best
+}
+
+fn findCoupon(*coupons: Coupon[], code: string) -> Coupon? {
+    foreach c in coupons {
+        if c.code == code {
+            return c
+        }
+    }
+    return null
+}
+
+fn findCustomer(*customers: Customer[], id: uint) -> Customer? {
+    foreach c in customers {
+        if c.id == id {
+            return c
+        }
+    }
+    return null
+}
+
+// A caller-supplied quantity override, if present AND positive, wins;
+// otherwise fall back to the order's base quantity. Real logic on both the
+// null and non-null side, plus a denull (`!`) once positivity is confirmed.
+fn resolvedQty(qtyOverride: int?, baseQty: uint) -> uint = if qtyOverride != null && qtyOverride! > 0i => qtyOverride! as uint else baseQty
+
+// An explicit price-discount override beats the catalog/membership-derived
+// discount.
+fn resolvedDiscount(discountOverride: f64?, catalogDiscount: f64) -> f64 = discountOverride ?? catalogDiscount
+
+// Membership bonus: an explicit bool? override wins outright (true OR
+// false, real logic on both); absent an override, fall back to the
+// customer's own status via a `?.` chain (a null customer -> no bonus).
+fn membershipBonus(isMemberOverride: bool?, customer: Customer?) -> f64 {
+    if isMemberOverride is null {
+        let premium: bool = customer?.isPremium ?? false
+        return if premium => 0.03 else 0.0
+    } else {
+        return if isMemberOverride! => 0.03 else 0.0
+    }
+}
+
+// Loyalty badge weight, reached through a two-hop `?.` chain
+// (Customer? -> Badge? -> f64) that must short-circuit cleanly whichever
+// hop is null.
+fn badgeBonus(customer: Customer?) -> f64 = customer?.badge?.weight ?? 0.0
+
+// Coupon percent: a lookup that may miss (Coupon? null), chained through
+// `?.` into its (definite) percent field.
+fn couponPercent(coupons: Coupon[], code: string?) -> f64? {
+    if code is null {
+        return null
+    }
+    let found: Coupon? = findCoupon(coupons, code!)
+    return found?.percent
+}
+
+// The full quote: tiered base price, scaled by the resolved quantity,
+// discounted by a clamped stack of (override-or-catalog discount) +
+// coupon + badge.
+fn quotePrice(tiers: Tier[], coupons: Coupon[], customers: Customer[], customerId: uint,
+    baseQty: uint, qtyOverride: int?, discountOverride: f64?, isMemberOverride: bool?,
+    couponCode: string?) -> f64 {
+    let qty: uint = resolvedQty(qtyOverride, baseQty)
+    let tierPrice: f64 = tierUnitPrice(tiers, qty)
+    let customer: Customer? = findCustomer(customers, customerId)
+    let catalogDiscount: f64 = membershipBonus(isMemberOverride, customer)
+    let discount: f64 = resolvedDiscount(discountOverride, catalogDiscount)
+    let cPct: f64 = couponPercent(coupons, couponCode) ?? 0.0
+    let badge: f64 = badgeBonus(customer)
+    let totalPct: f64 = discount + cPct + badge
+    let clamped: f64 = if totalPct > 0.9 => 0.9 else if totalPct < 0.0 => 0.0 else totalPct
+    let unitPrice: f64 = tierPrice * (1.0 - clamped)
+    return unitPrice * (qty as f64)
+}

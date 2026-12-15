@@ -1,0 +1,99 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A turnstile actor is a finite state machine with states {Locked, Unlocked} (enum).
+// It receives a stream of command messages (variant: Coin / Push) from a SINGLE
+// producer over one channel and transitions deterministically:
+//   Locked   + Coin -> Unlocked   (accept)
+//   Locked   + Push -> Locked      (rejected, count a violation)
+//   Unlocked + Push -> Locked      (pass through, count an entry)
+//   Unlocked + Coin -> Unlocked    (extra coin wasted)
+// On Stop it ships the final state + counters on a reply channel. One producer +
+// sequential processing => fully deterministic.
+// Mix: processes/channels + enums (State) + variants (Cmd) + match + struct reply.
+
+type State = enum {
+    Locked,
+    Unlocked
+}
+
+type Cmd = variant {
+    Coin(),
+    Push(),
+    Stop()
+}
+
+type Final = {
+    state: uint,    // 0 = Locked, 1 = Unlocked
+    entries: uint,
+    violations: uint,
+}
+
+fn stateCode(s: State) -> uint {
+    if s == State.Locked {
+        return 0u
+    }
+    return 1u
+}
+
+fn turnstile(mailbox: channel<Cmd>, reply: channel<Final>) -> void {
+    let state: State = State.Locked
+    let entries: uint = 0u
+    let violations: uint = 0u
+    let running: bool = true
+    while running {
+        let (m, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            running = false
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            match m {
+                Cmd.Coin() {
+                    state = State.Unlocked
+                }
+                Cmd.Push() {
+                    if state == State.Unlocked {
+                        entries = entries + 1u
+                        state = State.Locked
+                    } else {
+                        violations = violations + 1u
+                    }
+                }
+                Cmd.Stop() {
+                    running = false
+                }
+            }
+        }
+    }
+    let f: Final = {state: stateCode(state), entries, violations}
+    reply.send(f)
+}
+
+fn t_actor_state_machine(mut rn: TestUnit) {
+    let mailbox = channel<Cmd>(16)
+    let reply = channel<Final>(2)
+    spawn turnstile(mailbox, reply)
+
+    // sequence: Push(viol) Coin Push(entry) Push(viol) Coin Coin Push(entry) Stop
+    mailbox.send(Cmd.Push())   // Locked, violation 1
+    mailbox.send(Cmd.Coin())   // Unlocked
+    mailbox.send(Cmd.Push())   // entry 1, Locked
+    mailbox.send(Cmd.Push())   // violation 2, Locked
+    mailbox.send(Cmd.Coin())   // Unlocked
+    mailbox.send(Cmd.Coin())   // still Unlocked
+    mailbox.send(Cmd.Push())   // entry 2, Locked
+    mailbox.send(Cmd.Stop())
+
+    let (f, st) = reply.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(f.state, 0u)        // ends Locked
+    rn.assertEq(f.entries, 2u)
+    rn.assertEq(f.violations, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("actor-state-machine", "turnstile FSM over command stream", t_actor_state_machine)
+    let set = new UnitSet("layer2/pipe_actor_state_machine", "pipe actor state machine", [t1])
+    return set.run()
+}

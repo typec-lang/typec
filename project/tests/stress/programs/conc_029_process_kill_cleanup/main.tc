@@ -1,0 +1,122 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select-based fan-in
+// of worker progress reports, and process-cleanup-after-kill -- a pool
+// manager spawns well-behaved workers alongside runaway ones stuck on a
+// gate that never fires, reclaims the runaway ones with process.kill(),
+// and then verifies every resource (channels, pids, statuses) was left in
+// a consistent, fully-accounted-for state.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from poollib import ChunkReport, GoodResult, foldRange, goodWorker, stuckWorker, hasDuplicate
+
+fn main() -> int {
+    let const numGoodWorkers: uint = 3u
+    let const shardSize: uint = 8u
+    let const numChunks: uint = 2u
+    let const numStuckWorkers: uint = 2u
+    let const totalDomain: uint = numGoodWorkers * shardSize
+    let const totalMessages: uint = numGoodWorkers * numChunks
+    let const totalProcs: uint = numGoodWorkers + numStuckWorkers
+
+    // Ground truth: a purely sequential fold over the whole domain, no
+    // concurrency at all, to check the merged/awaited totals against.
+    let const expectedSum: uint = foldRange(0u, totalDomain)
+
+    let ch0: channel<ChunkReport> = channel<ChunkReport>(numChunks)
+    let ch1: channel<ChunkReport> = channel<ChunkReport>(numChunks)
+    let ch2: channel<ChunkReport> = channel<ChunkReport>(numChunks)
+
+    let p0 = spawn goodWorker(0u, 0u, shardSize, numChunks, ch0.getSender())
+    let p1 = spawn goodWorker(1u, shardSize, shardSize, numChunks, ch1.getSender())
+    let p2 = spawn goodWorker(2u, shardSize * 2u, shardSize, numChunks, ch2.getSender())
+
+    // All three good workers are alive right now, so their pids must be
+    // pairwise distinct.
+    let goodPids: uint[] = [p0.pid(), p1.pid(), p2.pid()]
+    if hasDuplicate(goodPids) { return 1 }
+
+    // Fan-in via select: addition over a multiset of chunk checksums is
+    // commutative and associative, so the merged total never depends on
+    // which worker's channel select happens to service first.
+    let received: uint = 0u
+    let mergedSum: uint = 0u
+    let countByWorker: uint[] = [0u, 0u, 0u]
+    while received < totalMessages {
+        select {
+            c0 << ch0 {
+                mergedSum = mergedSum + c0.checksum
+                countByWorker[0u] = countByWorker[0u] + 1u
+                received = received + 1u
+            }
+            c1 << ch1 {
+                mergedSum = mergedSum + c1.checksum
+                countByWorker[1u] = countByWorker[1u] + 1u
+                received = received + 1u
+            }
+            c2 << ch2 {
+                mergedSum = mergedSum + c2.checksum
+                countByWorker[2u] = countByWorker[2u] + 1u
+                received = received + 1u
+            }
+        }
+    }
+    if mergedSum != expectedSum { return 2 }
+    foreach w: uint in 0u, numGoodWorkers {
+        if countByWorker[w] != numChunks { return 3 }
+    }
+
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok { return 4 }
+    if r0.chunksSent != numChunks || r1.chunksSent != numChunks || r2.chunksSent != numChunks { return 5 }
+    // Independent cross-check that never touches the channels at all.
+    if r0.total + r1.total + r2.total != expectedSum { return 6 }
+
+    // ---- Runaway jobs, reclaimed by an operator kill. ----
+    let gate0: channel<uint> = channel<uint>()
+    let gate1: channel<uint> = channel<uint>()
+    let sp0 = spawn stuckWorker(gate0.getReceiver())
+    let sp1 = spawn stuckWorker(gate1.getReceiver())
+
+    // Both stuck workers are alive right now, so their pids must be
+    // distinct too -- even though, by now, p0/p1/p2's slots may already
+    // have been reclaimed and handed back out.
+    let stuckPids: uint[] = [sp0.pid(), sp1.pid()]
+    if hasDuplicate(stuckPids) { return 7 }
+
+    let const killCodes: uint[] = [101u, 102u]
+    sp0.kill(killCodes[0u])
+    sp1.kill(killCodes[1u])
+
+    let (_, sst0) = sp0.await()
+    let (_, sst1) = sp1.await()
+    if sst0 != ProcessStatus.Crashed || sst1 != ProcessStatus.Crashed { return 8 }
+    let (kerr0, _) = sp0.getError()
+    let (kerr1, _) = sp1.getError()
+    if kerr0 == 0u || kerr1 == 0u { return 9 }
+
+    // Cleanup: each stuck worker's gate channel outlives its receiver's
+    // death untouched; closing it now and re-checking recv() status is a
+    // direct check that killing the receiver end left the channel intact.
+    gate0.close()
+    gate1.close()
+    let (_, gst0) = gate0.recv()
+    let (_, gst1) = gate1.recv()
+    if gst0 != ChannelStatus.Closed || gst1 != ChannelStatus.Closed { return 10 }
+
+    // Final disposition sweep: every one of the totalProcs processes this
+    // manager spawned must land in exactly one bucket -- Ok for the
+    // well-behaved workers, Crashed for the killed ones -- with nothing
+    // left dangling in some other status.
+    let statuses: ProcessStatus[] = [st0, st1, st2, sst0, sst1]
+    let okCount: uint = 0u
+    let crashedCount: uint = 0u
+    foreach i: uint in 0u, totalProcs {
+        if statuses[i] == ProcessStatus.Ok { okCount = okCount + 1u }
+        if statuses[i] == ProcessStatus.Crashed { crashedCount = crashedCount + 1u }
+    }
+    if okCount != numGoodWorkers || crashedCount != numStuckWorkers { return 11 }
+    if okCount + crashedCount != totalProcs { return 12 }
+
+    return 42
+}

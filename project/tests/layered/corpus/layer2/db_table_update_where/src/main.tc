@@ -1,0 +1,91 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_table_update_where — UPDATE ... SET ... WHERE: scan rows, and for each row
+// matching a predicate closure, apply a mutator closure. Asserts the count of
+// mutated rows + a specific post-update value, and that non-matching rows are
+// untouched. Features: struct (Row), class (Table), closures (predicate + mutator),
+// recursion-free, deterministic post-state.
+
+type Row = struct {
+    id: uint,
+    salary: uint,
+    grade: uint
+}
+
+fn mkRow(id: uint, salary: uint, grade: uint) -> Row {
+    return {id: id, salary: salary, grade: grade}
+}
+
+type Table = class {
+    let rows: Row[]
+    mut fn init() {
+        this.rows = []
+    }
+    mut fn add(mut *r: Row) -> void {
+        this.rows.push(r)
+    }
+    // UPDATE WHERE: mutate matching rows in place; return count mutated.
+    mut fn updateWhere(pred: fn(Row) -> bool, setf: fn(Row) -> Row) -> uint {
+        let n: uint = 0u
+        for let i: uint = 0u; i < this.rows.length; i += 1 {
+            if pred(this.rows[i]) {
+                this.rows[i] = setf(this.rows[i])
+                n = n + 1u
+            }
+        }
+        return n
+    }
+    fn *byId(id: uint) -> Row {
+        foreach r in this.rows {
+            if r.id == id {
+                return r
+            }
+        }
+        return mkRow(0u, 0u, 0u)
+    }
+}
+
+fn t_update(mut rn: TestUnit) {
+    let t = new Table()
+    t.add(mkRow(1u, 100u, 1u))
+    t.add(mkRow(2u, 200u, 2u))
+    t.add(mkRow(3u, 150u, 1u))
+    t.add(mkRow(4u, 300u, 3u))
+    t.add(mkRow(5u, 120u, 1u))
+
+    // UPDATE SET salary += 50 WHERE grade == 1  -> ids 1,3,5 (3 rows)
+    let bump = fn(r: Row) -> Row { return {id: r.id, salary: r.salary + 50u, grade: r.grade} }
+    let isG1 = fn(r: Row) -> bool { return r.grade == 1u }
+    let n1 = t.updateWhere(isG1, bump)
+    rn.assertEq(n1, 3u)
+
+    // id1 salary 100 -> 150, id3 150 -> 200, id5 120 -> 170
+    rn.assertEq(t.byId(1u).salary, 150u)
+    rn.assertEq(t.byId(3u).salary, 200u)
+    rn.assertEq(t.byId(5u).salary, 170u)
+    // untouched rows: id2 stays 200, id4 stays 300
+    rn.assertEq(t.byId(2u).salary, 200u)
+    rn.assertEq(t.byId(4u).salary, 300u)
+
+    // UPDATE SET grade = 9 WHERE salary >= 200 -> after bump: id2(200), id4(300), id3(200) -> 3
+    let setG9 = fn(r: Row) -> Row { return {id: r.id, salary: r.salary, grade: 9u} }
+    let rich = fn(r: Row) -> bool { return r.salary >= 200u }
+    let n2 = t.updateWhere(rich, setG9)
+    rn.assertEq(n2, 3u)
+    rn.assertEq(t.byId(2u).grade, 9u)
+    rn.assertEq(t.byId(3u).grade, 9u)
+    rn.assertEq(t.byId(4u).grade, 9u)
+    // id1 (150) and id5 (170) unchanged grade (still 1)
+    rn.assertEq(t.byId(1u).grade, 1u)
+    rn.assertEq(t.byId(5u).grade, 1u)
+
+    // UPDATE WHERE none matches -> 0
+    let n3 = t.updateWhere(fn(r: Row) -> bool { return r.salary > 9999u }, setG9)
+    rn.assertEq(n3, 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-table-update-where", "UPDATE SET ... WHERE via closures", t_update)
+    let set = new UnitSet("layer2/db_table_update_where", "Table update where", [t1])
+    return set.run()
+}

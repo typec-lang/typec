@@ -1,0 +1,115 @@
+//@exit 42
+// Features: generic functions (applyOp<T>/applyAll<T>/patchWeight<T>) and a
+// generic class (PatchSet<T>), each instantiated both explicitly
+// (applyAll<int>(...), patchWeight<int>(...), new PatchSet<int>(...)) and
+// with the type argument inferred from call-site arguments (applyAll(...)
+// on a uint[], patchWeight(...) on a PatchOp<uint>[], new PatchSet(0u));
+// and a union-constrained generic function (patchWeight<T: int | uint>)
+// dispatching through an overloaded helper. Checks replay a patch batch by
+// hand to derive the expected array, and separately verify that a
+// PatchSet<T>'s recorded undo log restores the exact original array --
+// an algebraic round-trip invariant (apply-then-undo is the identity)
+// rather than a re-check of the same arithmetic.
+from patch import PatchOp, applyOp, applyAll, patchWeight, PatchSet
+
+fn arraysEqualInt(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn arraysEqualUint(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn main() -> int {
+    // ---- applyAll<int>, explicit instantiation ----
+    let baseA: int[] = [10, 20, 30, 40, 50]
+    let ops1: PatchOp<int>[] = [
+        PatchOp.Set(1u, 99),
+        PatchOp.Swap(0u, 4u),
+        PatchOp.Copy(2u, 3u),
+        PatchOp.Set(10u, 1)   // out of range -- rejected
+    ]
+    let applied1 = applyAll<int>(baseA, ops1)
+    if applied1 != 3u { return 1 }
+    // hand-traced: [10,20,30,40,50] -Set(1,99)-> [10,99,30,40,50]
+    //   -Swap(0,4)-> [50,99,30,40,10] -Copy(2,3)-> [50,99,30,30,10]
+    let expectedA: int[] = [50, 99, 30, 30, 10]
+    if !arraysEqualInt(baseA, expectedA) { return 2 }
+
+    // ---- applyAll<uint>, inferred from the uint[]/PatchOp<uint>[] args ----
+    let arrD: uint[] = [1u, 2u, 3u]
+    let opsU: PatchOp<uint>[] = [
+        PatchOp.Set(0u, 5u),
+        PatchOp.Set(1u, 7u),
+        PatchOp.Swap(0u, 1u)
+    ]
+    let appliedU = applyAll(arrD, opsU)
+    if appliedU != 3u { return 3 }
+    // [1,2,3] -Set(0,5)-> [5,2,3] -Set(1,7)-> [5,7,3] -Swap(0,1)-> [7,5,3]
+    let expectedD: uint[] = [7u, 5u, 3u]
+    if !arraysEqualUint(arrD, expectedD) { return 4 }
+
+    // ---- patchWeight<int>, explicit instantiation ----
+    // magnitude(99)=99, Swap=1, Copy=1, magnitude(1)=1 -> 99+1+1+1 = 102
+    if patchWeight<int>(ops1) != 102 { return 5 }
+
+    // ---- patchWeight<uint>, inferred from PatchOp<uint>[] ----
+    // magnitude(5u)=5, magnitude(7u)=7, Swap=1 -> 5+7+1 = 13
+    if patchWeight(opsU) != 13 { return 6 }
+
+    // ---- PatchSet<int>, explicit instantiation ----
+    let logA = new PatchSet<int>(0)
+    let arrB: int[] = [1, 2, 3, 4, 5]
+    let original: int[] = [1, 2, 3, 4, 5]
+
+    if !logA.record(arrB, PatchOp.Set(0u, 100)) { return 7 }
+    if !logA.record(arrB, PatchOp.Swap(1u, 3u)) { return 8 }
+    if !logA.record(arrB, PatchOp.Copy(4u, 0u)) { return 9 }
+    if logA.record(arrB, PatchOp.Set(50u, 1)) { return 10 }  // out of range
+
+    if logA.appliedCount != 3u || logA.rejectedCount != 1u { return 11 }
+    if logA.lastTouched != 100 { return 12 }
+
+    // [1,2,3,4,5] -Set(0,100)-> [100,2,3,4,5] -Swap(1,3)-> [100,4,3,2,5]
+    //   -Copy(4,0)-> [5,4,3,2,5]
+    let expectedB: int[] = [5, 4, 3, 2, 5]
+    if !arraysEqualInt(arrB, expectedB) { return 13 }
+
+    let undone = logA.undoAll(arrB)
+    if undone != 3u { return 14 }
+    // apply-then-undo is the identity: arrB must match the pristine array
+    if !arraysEqualInt(arrB, original) { return 15 }
+
+    // ---- PatchSet<uint>, T inferred from the `seed: T` constructor arg ----
+    let logC = new PatchSet(0u)
+    let arrC: uint[] = [100u, 200u, 300u]
+    let originalC: uint[] = [100u, 200u, 300u]
+
+    if !logC.record(arrC, PatchOp.Set(0u, 999u)) { return 16 }
+    if !logC.record(arrC, PatchOp.Swap(0u, 2u)) { return 17 }
+    if logC.appliedCount != 2u || logC.rejectedCount != 0u { return 18 }
+
+    // [100,200,300] -Set(0,999)-> [999,200,300] -Swap(0,2)-> [300,200,999]
+    let expectedC: uint[] = [300u, 200u, 999u]
+    if !arraysEqualUint(arrC, expectedC) { return 19 }
+
+    let undoneC = logC.undoAll(arrC)
+    if undoneC != 2u { return 20 }
+    if !arraysEqualUint(arrC, originalC) { return 21 }
+
+    // ---- applyOp<T> directly, single-op instantiation sanity check ----
+    let single: int[] = [7, 8, 9]
+    if !applyOp(single, PatchOp.Set(2u, 42)) { return 22 }
+    if single[2u] != 42 { return 23 }
+    if applyOp(single, PatchOp.Swap(0u, 9u)) { return 24 }  // out of range
+
+    return 42
+}

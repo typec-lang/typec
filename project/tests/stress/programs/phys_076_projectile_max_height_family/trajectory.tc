@@ -1,0 +1,108 @@
+// trajectory.tc — projectile max-height family library
+// Features: structural structs of floats, struct-returning fns, simulation loops.
+// Semi-implicit Euler integration of a projectile under gravity + quadratic drag;
+// the apex (max height) is found by linearly interpolating the vy == 0 crossing.
+
+from std.math import PI, sin, cos, sqrt
+
+type Vec2 = struct { x: f64, y: f64 }
+type Env = struct { gravity: f64, dragK: f64, mass: f64 }
+type Projectile = struct { pos: Vec2, vel: Vec2 }
+type HeightEntry = struct { angleDeg: f64, speed: f64, maxHeight: f64, timeToApex: f64 }
+
+fn vAdd(a: Vec2, b: Vec2) -> Vec2 = {x: a.x + b.x, y: a.y + b.y}
+fn vScale(a: Vec2, s: f64) -> Vec2 = {x: a.x * s, y: a.y * s}
+
+// acceleration = -(dragK/mass) * |v| * v  +  (0, -gravity)
+fn computeAccel(vel: Vec2, env: Env) -> Vec2 {
+    let spd = sqrt(vel.x * vel.x + vel.y * vel.y)
+    let c = 0.0 - env.dragK * spd / env.mass
+    return {x: c * vel.x, y: c * vel.y - env.gravity}
+}
+
+// one semi-implicit Euler step: v' = v + a*dt, then x' = x + v'*dt
+fn stepEuler(p: Projectile, env: Env, dt: f64) -> Projectile {
+    let a = computeAccel(p.vel, env)
+    let nv = vAdd(p.vel, vScale(a, dt))
+    return {pos: vAdd(p.pos, vScale(nv, dt)), vel: nv}
+}
+
+fn launchVel(speed: f64, angleDeg: f64) -> Vec2 {
+    let rad = angleDeg * PI / 180.0
+    return {x: speed * cos(rad), y: speed * sin(rad)}
+}
+
+// integrate one launch (from the origin) until vertical velocity crosses zero,
+// linearly interpolating the exact apex point for an accurate height/time.
+fn simulateApex(speed: f64, angleDeg: f64, env: Env, dt: f64) -> HeightEntry {
+    let v0 = launchVel(speed, angleDeg)
+    let p: Projectile = {pos: {x: 0.0, y: 0.0}, vel: v0}
+    let t = 0.0
+    let guard = 0
+    while guard < 400000 {
+        let prevVy = p.vel.y
+        let prevY = p.pos.y
+        p = stepEuler(p, env, dt)
+        t = t + dt
+        guard = guard + 1
+        if p.vel.y <= 0.0 {
+            let denom = prevVy - p.vel.y
+            let frac = if denom > 1e-12 => prevVy / denom else 0.0
+            let apexY = prevY + frac * (p.pos.y - prevY)
+            let apexT = t - dt + frac * dt
+            return {angleDeg: angleDeg, speed: speed, maxHeight: apexY, timeToApex: apexT}
+        }
+    }
+    return {angleDeg: angleDeg, speed: speed, maxHeight: p.pos.y, timeToApex: t}
+}
+
+// sweep launch angle from startDeg to endDeg (inclusive) in stepDeg increments
+fn buildAngleFamily(speed: f64, env: Env, dt: f64, startDeg: f64, endDeg: f64, stepDeg: f64) -> HeightEntry[] {
+    let table: HeightEntry[] = []
+    let angle = startDeg
+    while angle <= endDeg + 1e-9 {
+        table.push(simulateApex(speed, angle, env, dt))
+        angle = angle + stepDeg
+    }
+    return table
+}
+
+// sweep launch speed at a fixed angle
+fn buildSpeedFamily(speeds: f64[], angleDeg: f64, env: Env, dt: f64) -> HeightEntry[] {
+    let table: HeightEntry[] = []
+    foreach s in speeds {
+        table.push(simulateApex(s, angleDeg, env, dt))
+    }
+    return table
+}
+
+// sweep drag coefficient at a fixed speed/angle
+fn buildDragFamily(speed: f64, angleDeg: f64, gravity: f64, mass: f64, dt: f64, dragKs: f64[]) -> HeightEntry[] {
+    let table: HeightEntry[] = []
+    foreach k in dragKs {
+        let env: Env = {gravity: gravity, dragK: k, mass: mass}
+        table.push(simulateApex(speed, angleDeg, env, dt))
+    }
+    return table
+}
+
+fn peakHeightEntry(*table: HeightEntry[]) -> HeightEntry {
+    let best = table[0u]
+    foreach idx, e in table {
+        if e.maxHeight > best.maxHeight { best = e }
+    }
+    return best
+}
+
+// closed-form vacuum apex height: h = (v*sin(theta))^2 / (2*g)
+fn analyticApexHeight(speed: f64, angleDeg: f64, gravity: f64) -> f64 {
+    let rad = angleDeg * PI / 180.0
+    let vy = speed * sin(rad)
+    return vy * vy / (2.0 * gravity)
+}
+
+// closed-form vacuum time-to-apex: t = v*sin(theta) / g
+fn analyticApexTime(speed: f64, angleDeg: f64, gravity: f64) -> f64 {
+    let rad = angleDeg * PI / 180.0
+    return speed * sin(rad) / gravity
+}

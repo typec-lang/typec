@@ -1,0 +1,94 @@
+from std.concurrent.primitives import ProcessStatus
+from std.testing.test import TestUnit, UnitSet
+
+// Conway Life on a fixed 5x5 grid (flattened 1D r*n+c). The current grid is built
+// from a fixed seed (horizontal blinker on row 2). Two worker processes each compute
+// the next-gen population for a disjoint band of rows (rows 0..2 and rows 3..4) and
+// return a flat scalar partial population. Main awaits both and sums => total
+// next-gen population. The split is order-independent (sum). Mix: processes (spawn+
+// await), classes-free flat helpers, recursion-free loops, BNT anchor, closures.
+
+let const N: uint = 5u
+
+// fixed seed grid: horizontal blinker at row 2, cols 1,2,3 alive
+fn seedAt(r: uint, c: uint) -> bool {
+    if r == 2u {
+        if c == 1u || c == 2u || c == 3u { return true }
+    }
+    return false
+}
+
+fn neighbors(r: uint, c: uint) -> uint {
+    let count: uint = 0
+    let ri: int = r as int
+    let ci: int = c as int
+    let ni: int = N as int
+    for let dr: int = -1; dr <= 1; dr += 1 {
+        for let dc: int = -1; dc <= 1; dc += 1 {
+            if dr == 0 && dc == 0 { continue }
+            let nr: int = ri + dr
+            let nc: int = ci + dc
+            if nr >= 0 && nr < ni && nc >= 0 && nc < ni {
+                if seedAt(nr as uint, nc as uint) { count += 1 }
+            }
+        }
+    }
+    return count
+}
+
+fn nextAlive(r: uint, c: uint) -> bool {
+    let nb = neighbors(r, c)
+    if seedAt(r, c) { return nb == 2u || nb == 3u }
+    return nb == 3u
+}
+
+// partial next-gen population for rows [lo, hi)
+fn bandPop(lo: uint, hi: uint) -> uint {
+    let p: uint = 0
+    let r: uint = lo
+    while r < hi {
+        let c: uint = 0
+        while c < N {
+            if nextAlive(r, c) { p += 1 }
+            c += 1u
+        }
+        r += 1u
+    }
+    return p
+}
+
+fn t_parallel_rows(mut rn: TestUnit) {
+    let anchor: uint? = 9
+    rn.assertEq(anchor ?? 0, 9u)
+
+    let p0 = spawn bandPop(0u, 3u)
+    let p1 = spawn bandPop(3u, 5u)
+    let (r0, s0) = p0.await()
+    let (r1, s1) = p1.await()
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    let total = r0 + r1
+
+    // hand-derived: blinker (3 in a row) -> vertical blinker, 3 cells alive at
+    // (1,2),(2,2),(3,2). Population stays 3.
+    let ref: uint = 0
+    for let rr: uint = 0; rr < N; rr += 1 {
+        for let cc: uint = 0; cc < N; cc += 1 {
+            if nextAlive(rr, cc) { ref += 1 }
+        }
+    }
+    rn.assertEq(total, ref)
+    rn.assertEq(total, 3u)
+
+    // verify the vertical cells specifically
+    rn.assertEq(nextAlive(1u, 2u), true)
+    rn.assertEq(nextAlive(2u, 2u), true)
+    rn.assertEq(nextAlive(3u, 2u), true)
+    rn.assertEq(nextAlive(2u, 1u), false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-grid-parallel-rows", "Life rows split over 2 processes", t_parallel_rows)
+    let set = new UnitSet("layer2/sim_grid_parallel_rows_processes", "Parallel Life rows", [t1])
+    return set.run()
+}

@@ -1,0 +1,192 @@
+// suffixtrie.tc — a suffix trie over ONE fixed text, built by inserting every
+// suffix text[i:] (0 <= i < textLen) into a 26-way ('a'..'z') trie. It is
+// deliberately the "small text" flavor of the structure (no suffix-link
+// compaction, no Ukkonen linear-time build) — a plain O(n^2)-node trie,
+// which is exactly the shape the theme wants: small inputs, simple algebra.
+//
+// Every node reached by following a string `p` from the root represents
+// the substring `p`; the KEY invariant threaded through every insert is:
+//
+//   node(p).passCount == number of occurrences of `p` as a substring of
+//                         text, counting overlaps
+//
+// ...because a suffix passes through node(p) exactly when its starting
+// index is an occurrence of `p`. That turns substring counting into a
+// single O(|p|) walk instead of an O(n*|p|) scan. Each node also tracks
+// minStart, the smallest suffix-start that passes through it, which is
+// exactly the leftmost occurrence index of the substring it represents.
+
+type SubstringIndex = interface {
+    mut fn contains(pattern: string) -> bool
+    mut fn countOccurrences(pattern: string) -> uint
+}
+
+// Leftmost-occurrence result. A struct (not a nullable uint) so "not
+// found" is carried structurally rather than through a nullable primitive.
+type OccurrenceLookup = struct {
+    found: bool,
+    index: uint
+}
+
+let local const ALPHABET: string = "abcdefghijklmnopqrstuvwxyz"
+let local const ALPHABET_SIZE: uint = 26u
+
+// 'a'..'z' -> 0..25; any other character (including "not found") maps to
+// something >= ALPHABET_SIZE, which every caller below treats as "not a
+// trie letter" and bails out on.
+local fn letterIndex(c: string) -> uint = ALPHABET.indexOf(c)
+
+type SuffixNode = class {
+    let children: SuffixNode?[]
+    let passCount: uint
+    let minStart: uint
+
+    mut fn init() {
+        this.children = new SuffixNode?[](ALPHABET_SIZE, null)
+        this.passCount = 0u
+        this.minStart = 0u
+    }
+}
+
+type SuffixTrie = class SubstringIndex {
+    let root: SuffixNode
+    let text: string
+    let textLen: uint
+
+    mut fn init(text: string) {
+        this.root = new SuffixNode()
+        this.text = text
+        this.textLen = text.length()
+        this.buildSuffixes()
+    }
+
+    // Inserts every suffix text[s:] for s in 0..textLen-1. `starts` is
+    // preallocated up front (new uint[](n)) purely to demonstrate/exercise
+    // fixed-capacity preallocation before the fill loop.
+    mut fn buildSuffixes() -> void {
+        let starts = new uint[](this.textLen, 0u)
+        let i = 0u
+        while i < this.textLen {
+            starts[i] = i
+            i = i + 1u
+        }
+        let s = 0u
+        while s < this.textLen {
+            this.insertSuffix(starts[s])
+            s = s + 1u
+        }
+    }
+
+    mut fn insertSuffix(start: uint) -> void {
+        let cur = this.root
+        let i = start
+        while i < this.textLen {
+            let idx = letterIndex(this.text.charAt(i))
+            if idx >= ALPHABET_SIZE { return }
+            let childSlot = cur.children[idx]
+            let firstVisit = childSlot == null
+            let next = if firstVisit => new SuffixNode() else childSlot!
+            if firstVisit { cur.children[idx] = next }
+            if next.passCount == 0u {
+                next.minStart = start
+            } else if start < next.minStart {
+                next.minStart = start
+            }
+            next.passCount = next.passCount + 1u
+            cur = next
+            i = i + 1u
+        }
+    }
+
+    // Node reached after following `pattern` from the root, or null if
+    // that path isn't present (including patterns containing characters
+    // outside the trie's alphabet).
+    fn *findNode(pattern: string) -> SuffixNode? {
+        let cur = this.root
+        let n = pattern.length()
+        let i = 0u
+        while i < n {
+            let idx = letterIndex(pattern.charAt(i))
+            if idx >= ALPHABET_SIZE { return null }
+            let childSlot = cur.children[idx]
+            if childSlot == null { return null }
+            cur = childSlot!
+            i = i + 1u
+        }
+        return cur
+    }
+
+    mut fn contains(pattern: string) -> bool {
+        if pattern.length() == 0u { return true }
+        return this.findNode(pattern) != null
+    }
+
+    // Overlap-counting occurrence count, read straight off passCount.
+    mut fn countOccurrences(pattern: string) -> uint {
+        if pattern.length() == 0u { return 0u }
+        let found = this.findNode(pattern)
+        if found == null { return 0u }
+        return found!.passCount
+    }
+
+    // Leftmost starting index of `pattern` in text; `found` is false if
+    // it never occurs (or the pattern is empty), in which case `index`
+    // carries no meaning.
+    fn firstOccurrence(pattern: string) -> OccurrenceLookup {
+        if pattern.length() == 0u { return {found: false, index: 0u} }
+        let found = this.findNode(pattern)
+        if found == null { return {found: false, index: 0u} }
+        return {found: true, index: found!.minStart}
+    }
+
+    // Sum of passCount across the root's direct children — every one of
+    // the textLen inserted suffixes contributes exactly 1u to the branch
+    // for its own first character, so this must equal textLen whenever
+    // every character of text lies in the trie's alphabet.
+    mut fn rootBranchSum() -> uint {
+        let total = 0u
+        let idx = 0u
+        while idx < ALPHABET_SIZE {
+            let childSlot = this.root.children[idx]
+            if childSlot != null {
+                total = total + childSlot!.passCount
+            }
+            idx = idx + 1u
+        }
+        return total
+    }
+
+    // Deepest substring (by character count) that occurs more than once,
+    // ties broken lexicographically smallest. null if text has no
+    // repeated substring at all.
+    mut fn longestRepeatedSubstring() -> string? {
+        return this.longestRepeatedFrom(this.root, "")
+    }
+
+    mut fn longestRepeatedFrom(node: SuffixNode, prefix: string) -> string? {
+        let best: string? = if node.passCount >= 2u => prefix else null
+        let idx = 0u
+        while idx < ALPHABET_SIZE {
+            let childSlot = node.children[idx]
+            if childSlot != null {
+                let child = childSlot!
+                let candidate = this.longestRepeatedFrom(child, prefix + ALPHABET.charAt(idx))
+                if candidate != null {
+                    let cv = candidate!
+                    if best == null {
+                        best = cv
+                    } else {
+                        let bv = best!
+                        if cv.length() > bv.length() {
+                            best = cv
+                        } else if cv.length() == bv.length() && cv.compareTo(bv) < 0 {
+                            best = cv
+                        }
+                    }
+                }
+            }
+            idx = idx + 1u
+        }
+        return best
+    }
+}

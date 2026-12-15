@@ -1,0 +1,207 @@
+// splitter.tc — group expense-splitting library for oop_057_expense_splitter.
+//
+// `Participant` is the structural contract (interface) both concrete classes
+// below satisfy. `Ledger` is a reusable impl bundle shared by two otherwise
+// -unrelated nominal classes (Member, CorporateSponsor) that both need
+// paid/owed bookkeeping — a direct mixin-composition stress point.
+// `computeSettlements` is a real greedy debt-settlement algorithm (largest
+// creditor <-> largest debtor, repeat) exercised entirely through the
+// Participant interface, never touching the concrete classes directly.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type Participant = interface {
+    fn name() -> string
+    fn totalPaid() -> f64
+    fn totalOwed() -> f64
+    fn netBalance() -> f64
+    mut fn recordPayment(amount: f64) -> void
+    mut fn recordShare(amount: f64) -> void
+}
+
+// Paid/owed bookkeeping, reused verbatim by both classes below.
+type Ledger = impl (paid: f64, owed: f64) {
+    mut fn recordPayment(amount: f64) -> void {
+        this.paid = this.paid + amount
+    }
+
+    mut fn recordShare(amount: f64) -> void {
+        this.owed = this.owed + amount
+    }
+
+    fn totalPaid() -> f64 = this.paid
+    fn totalOwed() -> f64 = this.owed
+    fn netBalance() -> f64 = this.paid - this.owed
+}
+
+// The running numbers kept for Member as a whole: main creates one and hands it to every Member.
+type MemberStats = class {
+    let count: uint = 0u
+}
+
+type Member = class Participant {
+    let memberName: string
+    let paid: f64
+    let owed: f64
+
+    impl Ledger(paid, owed)
+
+    mut fn init(mut memberStats: MemberStats, memberName: string) {
+        this.memberName = memberName
+        this.paid = 0.0
+        this.owed = 0.0
+        memberStats.count = memberStats.count + 1u
+    }
+
+    fn name() -> string = this.memberName
+}
+
+// The running numbers kept for CorporateSponsor as a whole: main creates one and hands it to every CorporateSponsor.
+type CorporateSponsorStats = class {
+    let count: uint = 0u
+}
+
+// A corporate sponsor is a distinct nominal class that ALSO satisfies
+// Participant via the same Ledger mixin, plus its own discountRate used to
+// partially cover a member's share of a specific expense.
+type CorporateSponsor = class Participant {
+    let sponsorName: string
+    let paid: f64
+    let owed: f64
+    let discountRate: f64
+
+    impl Ledger(paid, owed)
+
+    mut fn init(mut corporateSponsorStats: CorporateSponsorStats, sponsorName: string, discountRate: f64) {
+        this.sponsorName = sponsorName
+        this.paid = 0.0
+        this.owed = 0.0
+        this.discountRate = discountRate
+        corporateSponsorStats.count = corporateSponsorStats.count + 1u
+    }
+
+    fn name() -> string = this.sponsorName
+}
+
+type Settlement = struct {
+    fromName: string,
+    toName: string,
+    amount: f64
+}
+
+// Splits `amount` equally across `sharers`, records the full amount as paid
+// by `payer`, and records each sharer's equal slice as owed.
+fn recordExpense(mut payer: Participant, mut sharers: Participant[], amount: f64) -> void {
+    payer.recordPayment(amount)
+    let shareCount = sharers.length
+    let perShare = amount / (shareCount as f64)
+    foreach s in sharers {
+        s.recordShare(perShare)
+    }
+}
+
+// Sponsor absorbs part of a specific expense on beneficiary's behalf:
+// transfers `expenseAmount * sponsor.discountRate` of owed responsibility
+// from the beneficiary to the sponsor. Paid totals are untouched — this only
+// redistributes who owes what, so group-wide paid == owed still holds.
+fn sponsorCoverShare(mut sponsor: CorporateSponsor, mut beneficiary: Participant, expenseAmount: f64) -> void {
+    let coveredAmount = expenseAmount * sponsor.discountRate
+    sponsor.recordShare(coveredAmount)
+    beneficiary.recordShare(-coveredAmount)
+}
+
+fn totalPaidAll(participants: Participant[]) -> f64 {
+    let total = 0.0
+    foreach p in participants {
+        total = total + p.totalPaid()
+    }
+    return total
+}
+
+fn totalOwedAll(participants: Participant[]) -> f64 {
+    let total = 0.0
+    foreach p in participants {
+        total = total + p.totalOwed()
+    }
+    return total
+}
+
+fn netBalanceSum(participants: Participant[]) -> f64 {
+    let total = 0.0
+    foreach p in participants {
+        total = total + p.netBalance()
+    }
+    return total
+}
+
+fn findParticipant(*participants: Participant[], targetName: string) -> Participant? {
+    foreach p in participants {
+        if p.name() == targetName {
+            return p
+        }
+    }
+    return null
+}
+
+// Greedy debt settlement: repeatedly pair the largest creditor with the
+// largest debtor until every balance is within EPS of zero.
+fn computeSettlements(participants: Participant[]) -> Settlement[] {
+    let n: uint = participants.length
+    let balances: f64[] = new f64[](n, 0.0)
+    foreach i in 0u, n {
+        balances[i] = participants[i].netBalance()
+    }
+
+    let result: Settlement[] = []
+    let const EPS: f64 = 0.000001
+
+    let rounds = 0u
+    while rounds < n {
+        rounds = rounds + 1u
+
+        let creditor: int = -1
+        let debtor: int = -1
+        let creditorAmt: f64 = EPS
+        let debtorAmt: f64 = -EPS
+
+        foreach i in 0u, n {
+            if balances[i] > creditorAmt {
+                creditorAmt = balances[i]
+                creditor = i as int
+            }
+            if balances[i] < debtorAmt {
+                debtorAmt = balances[i]
+                debtor = i as int
+            }
+        }
+
+        if creditor < 0 || debtor < 0 {
+            break
+        }
+
+        let amount = if creditorAmt < -debtorAmt => creditorAmt else -debtorAmt
+        result.push({fromName: participants[debtor as uint].name(), toName: participants[creditor as uint].name(), amount: amount})
+
+        balances[creditor as uint] = balances[creditor as uint] - amount
+        balances[debtor as uint] = balances[debtor as uint] + amount
+    }
+
+    return result
+}
+
+// Net cash movement a settlement plan implies for `targetName`: positive
+// means they end up paying out more than they receive.
+fn settlementDelta(settlements: Settlement[], targetName: string) -> f64 {
+    let delta = 0.0
+    foreach s in settlements {
+        if s.fromName == targetName {
+            delta = delta + s.amount
+        }
+        if s.toName == targetName {
+            delta = delta - s.amount
+        }
+    }
+    return delta
+}

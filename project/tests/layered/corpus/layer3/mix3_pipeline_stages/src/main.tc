@@ -1,0 +1,58 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+from stages import Stage, runStage
+from transforms import Square, AddBias, ToStr, sumSlice
+
+// mix3_pipeline_stages — a generic staged pipeline split across 3 files:
+//   stages.tc     (generic Stage<TIn,TOut> interface + generic runStage)
+//   transforms.tc (Square/AddBias/ToStr impls + a worker process fn)
+//   main.tc       (chain stages, then parallel-reduce the result; assert)
+// Features: generics (interface + fn + impls across files), interfaces + impls,
+// classes, processes/channels, cross-file monomorphization (runStage<uint,uint>,
+// runStage<uint,string>). Concurrency asserts an order-independent sum. 3x.
+
+fn t_chain(mut rn: TestUnit) {
+    let input: uint[] = [1u, 2u, 3u, 4u]
+    let sq = runStage<uint, uint>(new Square(), input)        // [1,4,9,16]
+    rn.assertEq<uint>(sq[0u], 1u)
+    rn.assertEq<uint>(sq[3u], 16u)
+
+    let biased = runStage<uint, uint>(new AddBias(10u), sq)   // [11,14,19,26]
+    rn.assertEq<uint>(biased[0u], 11u)
+    rn.assertEq<uint>(biased[3u], 26u)
+
+    let strs = runStage<uint, string>(new ToStr(), biased)    // ["11",...]
+    rn.assertEq<string>(strs[0u], "11")
+    rn.assertEq<string>(strs[2u], "19")
+}
+
+fn t_parallel_reduce(mut rn: TestUnit) {
+    // pipeline output [11,14,19,26]; reduce its sum across two workers.
+    let input: uint[] = [1u, 2u, 3u, 4u]
+    let sq = runStage<uint, uint>(new Square(), input)
+    let biased = runStage<uint, uint>(new AddBias(10u), sq)   // [11,14,19,26]
+
+    let ch = channel<uint>(4)
+    spawn reportSlice(ch, biased, 0u, 2u)   // 11+14 = 25
+    spawn reportSlice(ch, biased, 2u, 4u)   // 19+26 = 45
+
+    let (a, sa) = ch.recv()
+    let (b, sb) = ch.recv()
+    rn.assertEq(sa == ChannelStatus.Ok, true)
+    rn.assertEq(sb == ChannelStatus.Ok, true)
+    if sb != ChannelStatus.Ok { throw "status not Ok" }
+    if sa != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(a + b, 70u)          // order-independent total
+}
+
+// process body: report the sum of a slice on the channel
+fn reportSlice(ch: channel<uint>, xs: uint[], lo: uint, hi: uint) -> void {
+    ch.send(sumSlice(xs, lo, hi))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("chain", "generic staged transform chain", t_chain)
+    let t2 = new TestUnit("parallel-reduce", "two-worker order-independent sum", t_parallel_reduce)
+    let set = new UnitSet("layer3/mix3_pipeline_stages", "cross-file generic pipeline", [t1, t2])
+    return set.run()
+}

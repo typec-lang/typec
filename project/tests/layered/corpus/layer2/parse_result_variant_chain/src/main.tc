@@ -1,0 +1,173 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Chain parse steps that each return a Result variant, short-circuiting on the first
+// error. We parse an assignment line "name = 123" through ordered steps:
+//   parseIdent -> expectEquals -> parseInt -> expectEnd
+// Each step returns Step (Ok(pos) | Err(reason, pos)); the driver threads the position
+// and stops at the first Err. A successful chain yields a Parsed struct.
+// WORKAROUND: a method-call result fed to a variant ctor is bound to a LOCAL first
+// (never `Step.Ok(this.scan())` directly).
+// Mix: variant (Step, Outcome), struct (Parsed), class (LineParser), is/as!,
+// closures (isDigit/isAlpha), deterministic Ok/Err.
+
+type Step = variant {
+    Ok(pos: uint),
+    Err(reason: string, pos: uint)
+}
+
+type Parsed = struct {
+    name: string,
+    value: int
+}
+
+type Outcome = variant {
+    Done(p: Parsed),
+    Fail(reason: string, at: uint)
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+fn isAlpha(c: uint) -> bool = (c >= 97u && c <= 122u) || (c >= 65u && c <= 90u)
+
+type LineParser = class {
+    let src: string
+    let name: string
+    let value: int
+    mut fn init(src: string) {
+        this.src = src
+        this.name = ""
+        this.value = 0
+    }
+    mut fn skip(p: uint) -> uint {
+        let n = this.src.length()
+        let i = p
+        while i < n && this.src.charCodeAt(i) == 32u {
+            i = i + 1u
+        }
+        return i
+    }
+    // step 1: identifier
+    mut fn parseIdent(p: uint) -> Step {
+        let i = this.skip(p)
+        let n = this.src.length()
+        if i >= n || !isAlpha(this.src.charCodeAt(i)) {
+            return Step.Err("expected identifier", i)
+        }
+        let start = i
+        while i < n && isAlpha(this.src.charCodeAt(i)) {
+            i = i + 1u
+        }
+        let nm = this.src.substring(start, i)  // bind before any ctor below
+        this.name = nm
+        return Step.Ok(i)
+    }
+    // step 2: '='
+    fn expectEquals(p: uint) -> Step {
+        let i = this.skip(p)
+        if i >= this.src.length() || this.src.charCodeAt(i) != 61u {
+            return Step.Err("expected '='", i)
+        }
+        return Step.Ok(i + 1u)
+    }
+    // step 3: integer
+    mut fn parseInt(p: uint) -> Step {
+        let i = this.skip(p)
+        let n = this.src.length()
+        if i >= n || !isDigit(this.src.charCodeAt(i)) {
+            return Step.Err("expected integer", i)
+        }
+        let v = 0
+        while i < n && isDigit(this.src.charCodeAt(i)) {
+            v = v * 10 + ((this.src.charCodeAt(i) - 48u) as int)
+            i = i + 1u
+        }
+        this.value = v
+        return Step.Ok(i)
+    }
+    // step 4: end of input (only spaces remain)
+    fn expectEnd(p: uint) -> Step {
+        let i = this.skip(p)
+        if i < this.src.length() {
+            return Step.Err("trailing input", i)
+        }
+        return Step.Ok(i)
+    }
+    mut fn run() -> Outcome {
+        let s1 = this.parseIdent(0u)
+        if s1 is Step.Err {
+            let e = (s1 as? Step.Err)!
+            return Outcome.Fail(e.reason, e.pos)
+        }
+        let p1 = (s1 as? Step.Ok)!.pos
+
+        let s2 = this.expectEquals(p1)
+        if s2 is Step.Err {
+            let e = (s2 as? Step.Err)!
+            return Outcome.Fail(e.reason, e.pos)
+        }
+        let p2 = (s2 as? Step.Ok)!.pos
+
+        let s3 = this.parseInt(p2)
+        if s3 is Step.Err {
+            let e = (s3 as? Step.Err)!
+            return Outcome.Fail(e.reason, e.pos)
+        }
+        let p3 = (s3 as? Step.Ok)!.pos
+
+        let s4 = this.expectEnd(p3)
+        if s4 is Step.Err {
+            let e = (s4 as? Step.Err)!
+            return Outcome.Fail(e.reason, e.pos)
+        }
+        // bind the struct to a local before the variant ctor (workaround)
+        let parsed: Parsed = { name: this.name, value: this.value }
+        return Outcome.Done(parsed)
+    }
+}
+
+fn t_result_chain(mut rn: TestUnit) {
+    // happy path: "speed = 120"
+    let lp = new LineParser("speed = 120")
+    let r = lp.run()
+    rn.assertEq<bool>(r is Outcome.Done, true)
+    let done = (r as? Outcome.Done)!
+    rn.assertEq<string>(done.p.name, "speed")
+    rn.assertEq<int>(done.p.value, 120)
+
+    // missing '=' -> Fail with the right reason
+    let lp2 = new LineParser("speed 120")
+    let r2 = lp2.run()
+    rn.assertEq<bool>(r2 is Outcome.Fail, true)
+    let f2 = (r2 as? Outcome.Fail)!
+    rn.assertEq<string>(f2.reason, "expected '='")
+
+    // non-integer value -> Fail at parseInt
+    let lp3 = new LineParser("speed = fast")
+    let r3 = lp3.run()
+    rn.assertEq<bool>(r3 is Outcome.Fail, true)
+    let f3 = (r3 as? Outcome.Fail)!
+    rn.assertEq<string>(f3.reason, "expected integer")
+
+    // trailing input -> Fail at expectEnd
+    let lp4 = new LineParser("speed = 12 extra")
+    let r4 = lp4.run()
+    rn.assertEq<bool>(r4 is Outcome.Fail, true)
+    let f4 = (r4 as? Outcome.Fail)!
+    rn.assertEq<string>(f4.reason, "trailing input")
+
+    // leading garbage -> Fail at parseIdent
+    let lp5 = new LineParser("9 = 1")
+    rn.assertEq<bool>(lp5.run() is Outcome.Fail, true)
+
+    // another happy path with single-letter name
+    let lp6 = new LineParser("x = 7")
+    let r6 = lp6.run()
+    let d6 = (r6 as? Outcome.Done)!
+    rn.assertEq<string>(d6.p.name, "x")
+    rn.assertEq<int>(d6.p.value, 7)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_result_variant_chain", "chained Result parse steps", t_result_chain)
+    let set = new UnitSet("layer2/parse_result_variant_chain", "result variant chain", [t1])
+    return set.run()
+}

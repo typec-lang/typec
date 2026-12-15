@@ -1,0 +1,156 @@
+// gcsim.tc — tiny tri-color mark-and-sweep GC simulator.
+// The heap is a fixed directed graph (adjacency list); GcState tracks each
+// object's collector state as it moves White -> Gray -> Black, then White
+// survivors (unreached) become Freed during sweep.
+
+type GcState = variant {
+    White(),
+    Gray(order: uint),
+    Black(refCount: uint),
+    Freed(reason: string)
+}
+
+type GcHeap = class {
+    let edges: uint[][]
+    let roots: uint[]
+    let states: GcState[]
+
+    mut fn init(*edges: uint[][], *roots: uint[]) {
+        this.edges = edges
+        this.roots = roots
+        let initial: GcState[] = []
+        foreach e in edges {
+            initial.push(GcState.White())
+        }
+        this.states = initial
+    }
+
+    // Breadth-first tri-color mark. Every object is grayed exactly once
+    // (guarded by the White check) and blackened exactly once (when the
+    // BFS dequeues it), after all of its children have been visited.
+    mut fn mark() -> void {
+        let queue: uint[] = []
+        let order: uint = 0u
+        foreach r in this.roots {
+            if this.states[r] is GcState.White {
+                this.states[r] = GcState.Gray(order)
+                order = order + 1u
+                queue.push(r)
+            }
+        }
+        while queue.length > 0u {
+            let id = queue.remove(0u)
+            let children = this.edges[id]
+            foreach c in children {
+                if this.states[c] is GcState.White {
+                    this.states[c] = GcState.Gray(order)
+                    order = order + 1u
+                    queue.push(c)
+                }
+            }
+            this.states[id] = GcState.Black(children.length)
+        }
+    }
+
+    // Anything still White after mark() is unreachable garbage.
+    mut fn sweep() -> uint {
+        let freedCount: uint = 0u
+        let n = this.states.length
+        let i: uint = 0u
+        while i < n {
+            match this.states[i] {
+                GcState.White() {
+                    this.states[i] = GcState.Freed("unreachable")
+                    freedCount = freedCount + 1u
+                }
+                _ {
+                    // Black / Freed / Gray (should not occur) untouched
+                }
+            }
+            i = i + 1u
+        }
+        return freedCount
+    }
+
+    fn *stateOf(i: uint) -> GcState = this.states[i]
+
+    mut fn blackCount() -> uint {
+        let count: uint = 0u
+        foreach s in this.states {
+            if s is GcState.Black {
+                count = count + 1u
+            }
+        }
+        return count
+    }
+
+    // Bind the as! narrow to a local before reading its field.
+    mut fn refCountOf(i: uint) -> uint {
+        let s = this.states[i]
+        let b = (s as? GcState.Black)!
+        return b.refCount
+    }
+
+    // Classic tri-color invariant: a Black object must never point at a
+    // White one. Checked after mark() completes, before sweep() runs.
+    mut fn checkNoBlackToWhite() -> bool {
+        let n = this.states.length
+        let i: uint = 0u
+        while i < n {
+            if this.states[i] is GcState.Black {
+                let children = this.edges[i]
+                foreach c in children {
+                    if this.states[c] is GcState.White {
+                        return false
+                    }
+                }
+            }
+            i = i + 1u
+        }
+        return true
+    }
+
+    // Encodes each state as a small code via a match EXPRESSION.
+    mut fn stateCode(i: uint) -> uint {
+        let s = this.states[i]
+        return match s {
+            GcState.White() => 0u,
+            GcState.Gray(_) => 1u,
+            GcState.Black(_) => 2u,
+            GcState.Freed(_) => 3u
+        }
+    }
+}
+
+// Independent reachability check (plain visited-array BFS, no GcState
+// involved at all) used to cross-validate the mark phase's result.
+fn reachableCountBFS(edges: uint[][], roots: uint[]) -> uint {
+    let n = edges.length
+    let visited: bool[] = []
+    foreach i: uint in 0u, n {
+        visited.push(false)
+    }
+    let queue: uint[] = []
+    foreach r in roots {
+        if !visited[r] {
+            visited[r] = true
+            queue.push(r)
+        }
+    }
+    while queue.length > 0u {
+        let id = queue.remove(0u)
+        foreach c in edges[id] {
+            if !visited[c] {
+                visited[c] = true
+                queue.push(c)
+            }
+        }
+    }
+    let count: uint = 0u
+    foreach v in visited {
+        if v {
+            count = count + 1u
+        }
+    }
+    return count
+}

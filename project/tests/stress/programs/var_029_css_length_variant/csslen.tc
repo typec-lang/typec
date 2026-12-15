@@ -1,0 +1,120 @@
+// csslen.tc — a small CSS length engine: a payload-carrying variant for the
+// length units a layout engine actually resolves (px / em / percent /
+// auto), a context-driven resolver, a unit-preserving scale operation, a
+// flex-style row layout that distributes leftover space among `auto`
+// boxes, and a match-statement-driven per-unit tally.
+
+type CssLength = variant {
+    Px(value: f64),
+    Em(value: f64),
+    Percent(value: f64),
+    Auto()
+}
+
+type ResolveCtx = struct {
+    fontSize: f64,      // current element's font size, in px — scales Em
+    percentBasis: f64   // containing-block size, in px — scales Percent
+}
+
+type BoxSpec = struct {
+    width: CssLength
+}
+
+// -- shape query (match expression) --------------------------------------
+
+fn typeName(len: CssLength) -> string {
+    return match len {
+        CssLength.Px(_) => "px",
+        CssLength.Em(_) => "em",
+        CssLength.Percent(_) => "percent",
+        CssLength.Auto() => "auto"
+    }
+}
+
+fn isAuto(len: CssLength) -> bool = len is CssLength.Auto
+
+// -- resolve to an absolute px value; Auto is undetermined until layout --
+
+fn resolve(len: CssLength, ctx: ResolveCtx) -> f64? {
+    return match len {
+        CssLength.Px(v) => v,
+        CssLength.Em(v) => v * ctx.fontSize,
+        CssLength.Percent(v) => v / 100.0 * ctx.percentBasis,
+        CssLength.Auto() => null
+    }
+}
+
+// -- scale a length, preserving its unit (match expression, rebuilds the
+// variant from its own payload) ------------------------------------------
+
+fn scale(len: CssLength, factor: f64) -> CssLength {
+    return match len {
+        CssLength.Px(v) => CssLength.Px(v * factor),
+        CssLength.Em(v) => CssLength.Em(v * factor),
+        CssLength.Percent(v) => CssLength.Percent(v * factor),
+        CssLength.Auto() => CssLength.Auto()
+    }
+}
+
+// -- flex-style row layout: fixed-unit boxes resolve directly, `auto`
+// boxes split whatever width is left over (clamped at zero — overflowing
+// content is left to overflow, never negative) ----------------------------
+
+fn layoutRow(boxes: BoxSpec[], ctx: ResolveCtx, containerWidth: f64) -> f64[] {
+    let rowCtx: ResolveCtx = {fontSize: ctx.fontSize, percentBasis: containerWidth}
+
+    let fixedSum = 0.0
+    let autoCount = 0u
+    let resolved: f64[] = []
+    foreach box in boxes {
+        let r = resolve(box.width, rowCtx)
+        if r == null {
+            resolved.push(0.0)
+            autoCount = autoCount + 1u
+        } else {
+            resolved.push(r!)
+            fixedSum = fixedSum + r!
+        }
+    }
+
+    let leftover = containerWidth - fixedSum
+    if leftover < 0.0 { leftover = 0.0 }
+    let share = if autoCount > 0u => leftover / (autoCount as f64) else 0.0
+
+    let out: f64[] = []
+    foreach i, box in boxes {
+        if isAuto(box.width) {
+            out.push(share)
+        } else {
+            out.push(resolved[i])
+        }
+    }
+    return out
+}
+
+// -- per-unit node tally, driven by a match STATEMENT (side-effecting) ----
+
+type LengthStats = class {
+    let pxCount: uint
+    let emCount: uint
+    let percentCount: uint
+    let autoCount: uint
+
+    mut fn init() {
+        this.pxCount = 0u
+        this.emCount = 0u
+        this.percentCount = 0u
+        this.autoCount = 0u
+    }
+
+    mut fn visit(len: CssLength) -> void {
+        match len {
+            CssLength.Px(_) { this.pxCount = this.pxCount + 1u }
+            CssLength.Em(_) { this.emCount = this.emCount + 1u }
+            CssLength.Percent(_) { this.percentCount = this.percentCount + 1u }
+            CssLength.Auto() { this.autoCount = this.autoCount + 1u }
+        }
+    }
+
+    fn total() -> uint = this.pxCount + this.emCount + this.percentCount + this.autoCount
+}

@@ -1,0 +1,119 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_hashmap_load_factor_resize — a uint->int hash map (separate chaining via
+// parallel arrays per bucket flattened) that DOUBLES its bucket count when the load
+// factor (size/buckets) crosses 0.75, rehashing all entries. Asserts the resize
+// fired (bucket count grew) and that every key survives with the right value.
+// Features: class (HashMap), parallel arrays, recursion-free rehash, closure for a
+// derived check, deterministic integrity assert.
+
+type HashMap = class {
+    // buckets stored as a flat structure: for bucket b, keysByBucket[b] / valsByBucket[b]
+    let nbuckets: uint
+    let size: uint
+    let resizes: uint
+    // bucket b's keys live in bk[b], values in bv[b]
+    let bk: uint[][]
+    let bv: int[][]
+    mut fn init() {
+        this.nbuckets = 4u
+        this.size = 0u
+        this.resizes = 0u
+        this.bk = []
+        this.bv = []
+        for let i: uint = 0u; i < this.nbuckets; i += 1 {
+            let ek: uint[] = []
+            let ev: int[] = []
+            this.bk.push(ek)
+            this.bv.push(ev)
+        }
+    }
+    mut fn bucketOf(k: uint) -> uint {
+        return k % this.nbuckets
+    }
+    mut fn putRaw(k: uint, v: int) -> void {
+        let b = this.bucketOf(k)
+        let ks = this.bk[b]
+        for let i: uint = 0u; i < ks.length; i += 1 {
+            if ks[i] == k {
+                this.bv[b][i] = v
+                return
+            }
+        }
+        this.bk[b].push(k)
+        this.bv[b].push(v)
+        this.size = this.size + 1u
+    }
+    mut fn rehash() -> void {
+        let oldk = this.bk
+        let oldv = this.bv
+        this.nbuckets = this.nbuckets * 2u
+        this.size = 0u
+        this.bk = []
+        this.bv = []
+        for let i: uint = 0u; i < this.nbuckets; i += 1 {
+            let ek: uint[] = []
+            let ev: int[] = []
+            this.bk.push(ek)
+            this.bv.push(ev)
+        }
+        for let b: uint = 0u; b < oldk.length; b += 1 {
+            let ks = oldk[b]
+            for let i: uint = 0u; i < ks.length; i += 1 {
+                this.putRaw(ks[i], oldv[b][i])
+            }
+        }
+        this.resizes = this.resizes + 1u
+    }
+    mut fn put(k: uint, v: int) -> void {
+        this.putRaw(k, v)
+        // load factor > 0.75 -> resize. Compare size*4 > buckets*3.
+        if this.size * 4u > this.nbuckets * 3u {
+            this.rehash()
+        }
+    }
+    mut fn get(k: uint) -> int {
+        let b = this.bucketOf(k)
+        let ks = this.bk[b]
+        for let i: uint = 0u; i < ks.length; i += 1 {
+            if ks[i] == k {
+                return this.bv[b][i]
+            }
+        }
+        return -1
+    }
+}
+
+fn t_resize(mut rn: TestUnit) {
+    let m = new HashMap()
+    rn.assertEq(m.nbuckets, 4u)
+
+    // insert keys 0..9 with value k*10. With 4 buckets, after 4 entries
+    // (size*4=16 > buckets*3=12) it resizes to 8; after more it resizes to 16.
+    for let k: uint = 0u; k < 10u; k += 1 {
+        m.put(k, (k * 10u) as int)
+    }
+    rn.assertEq(m.size, 10u)
+    // at least one resize fired; buckets grew beyond 4
+    rn.assertEq(m.resizes >= 1u, true)
+    rn.assertEq(m.nbuckets > 4u, true)
+
+    // integrity: every key survives with the right value
+    let allOk = fn(mp: HashMap) -> bool {
+        for let k: uint = 0u; k < 10u; k += 1 {
+            if mp.get(k) != (k * 10u) as int {
+                return false
+            }
+        }
+        return true
+    }
+    rn.assertEq(allOk(m), true)
+    rn.assertEq(m.get(7u), 70)
+    rn.assertEq(m.get(99u), -1)   // miss
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-hashmap-load-factor-resize", "resize at load factor, integrity preserved", t_resize)
+    let set = new UnitSet("layer2/db_hashmap_load_factor_resize", "HashMap load factor resize", [t1])
+    return set.run()
+}

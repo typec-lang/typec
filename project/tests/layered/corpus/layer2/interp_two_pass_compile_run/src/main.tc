@@ -1,0 +1,124 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Two-pass: pass 1 COMPILES an arithmetic AST (variant) into a flat bytecode
+// program (array of Instr structs, opcode enum); pass 2 RUNS the bytecode on
+// a generic stack VM. Asserts the run result equals direct AST eval.
+// Mixes: variants (Expr), enums (Op), structs (Instr), classes (Stack<T>), recursion (compile + eval).
+
+type Expr = variant {
+    Num(v: int),
+    Add(lhs: Expr, rhs: Expr),
+    Sub(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr)
+}
+
+type Op = enum {
+    Push,
+    Add,
+    Sub,
+    Mul
+}
+
+type Instr = struct {
+    op: Op,
+    arg: int
+}
+
+fn emit(op: Op, arg: int) -> Instr {
+    let r: Instr = {op: op, arg: arg}
+    return r
+}
+
+// Pass 1: postorder compile to a flat instruction list.
+fn compile(e: Expr, mut out: Instr[]) -> void {
+    if e is Expr.Num {
+        out.push(emit(Op.Push, (e as? Expr.Num)!.v))
+    } else if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        compile(a.lhs, out)
+        compile(a.rhs, out)
+        out.push(emit(Op.Add, 0))
+    } else if e is Expr.Sub {
+        let s = (e as? Expr.Sub)!
+        compile(s.lhs, out)
+        compile(s.rhs, out)
+        out.push(emit(Op.Sub, 0))
+    } else {
+        // only Expr.Mul remains here (flow narrowing after Num/Add/Sub)
+        let m = (e as? Expr.Mul)!
+        compile(m.lhs, out)
+        compile(m.rhs, out)
+        out.push(emit(Op.Mul, 0))
+    }
+}
+
+type Stack<T> = class {
+    let data: T[]
+    mut fn init() { this.data = [] }
+    mut fn push(*v: T) -> void { this.data.push(v) }
+    mut fn *pop() -> T { return this.data.pop() }
+    fn *top() -> T { return this.data[-1] }
+}
+
+// Pass 2: run the bytecode.
+fn run(prog: Instr[]) -> int {
+    let st = new Stack<int>()
+    foreach ins in prog {
+        if ins.op == Op.Push {
+            st.push(ins.arg)
+        } else if ins.op == Op.Add {
+            let b = st.pop()
+            let a = st.pop()
+            st.push(a + b)
+        } else if ins.op == Op.Sub {
+            let b = st.pop()
+            let a = st.pop()
+            st.push(a - b)
+        } else if ins.op == Op.Mul {
+            let b = st.pop()
+            let a = st.pop()
+            st.push(a * b)
+        }
+    }
+    return st.top()
+}
+
+// Reference: direct recursive eval.
+fn evalDirect(e: Expr) -> int {
+    return match e {
+        Expr.Num(v) => v,
+        Expr.Add(a, b) => evalDirect(a) + evalDirect(b),
+        Expr.Sub(a, b) => evalDirect(a) - evalDirect(b),
+        Expr.Mul(a, b) => evalDirect(a) * evalDirect(b)
+    }
+}
+
+fn t_compile_run(mut rn: TestUnit) {
+    // (2 + 3) * 4 - 1 == 19
+    let e: Expr = Expr.Sub(
+        Expr.Mul(Expr.Add(Expr.Num(2), Expr.Num(3)), Expr.Num(4)),
+        Expr.Num(1)
+    )
+    let prog: Instr[] = []
+    compile(e, prog)
+    // postorder of the above: Push2 Push3 Add Push4 Mul Push1 Sub = 7 instrs
+    rn.assertEq(prog.length, 7u)
+    rn.assertEq(run(prog), 19)
+    rn.assertEq(run(prog), evalDirect(e))
+
+    // (10 - 2) * (3 + 1) == 32
+    let e2: Expr = Expr.Mul(
+        Expr.Sub(Expr.Num(10), Expr.Num(2)),
+        Expr.Add(Expr.Num(3), Expr.Num(1))
+    )
+    let prog2: Instr[] = []
+    compile(e2, prog2)
+    rn.assertEq(run(prog2), 32)
+    rn.assertEq(run(prog2), evalDirect(e2))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-two-pass", "compile AST then run bytecode", t_compile_run)
+    let set = new UnitSet("layer2/interp_two_pass_compile_run", "Two-pass compile+run", [t1])
+    return set.run()
+}

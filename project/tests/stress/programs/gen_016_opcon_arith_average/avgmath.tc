@@ -1,0 +1,112 @@
+// avgmath.tc -- a small statistics/averaging toolkit. Stresses OPERATOR-
+// constrained generics (raw `+`, `-`, `<` on a T proven to support them
+// via the `||` constraint) side by side with UNION-constrained generics
+// (`T: int | uint | f64`) that cannot use a raw operator on T at all and
+// instead dispatch every numeric conversion through the overloaded
+// `toF64` helper, plus a union-constrained generic class
+// (RunningAverage<T>) that layers mean/variance on top of the free
+// functions below without ever touching a raw operator on T itself.
+
+// ---- Overloaded scalar helper (union-constraint dispatch target) ----
+fn toF64(x: int) -> f64 = x as f64
+fn toF64(x: uint) -> f64 = x as f64
+fn toF64(x: f64) -> f64 = x
+
+// ---- Operator-constrained generics: raw operators on a proven T ----
+
+// Left-to-right fold with `+`, seeded by `zero` so callers can supply
+// 0 / 0u / 0.0 without the function needing to know which.
+fn sumWith<T || (T + T) -> T>(*arr: T[], mut *zero: T) -> T {
+    let acc: T = zero
+    foreach v in arr {
+        acc = acc + v
+    }
+    return acc
+}
+
+// Raw `-` on two already-selected values (e.g. hi - lo for a range).
+fn diffWith<T || (T - T) -> T>(*a: T, *b: T) -> T = a - b
+
+// Smallest element, using only `<` (proven by the operator constraint).
+fn minWith<T || (T < T) -> bool>(*arr: T[]) -> T {
+    let m = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        if arr[i] < m {
+            m = arr[i]
+        }
+        i = i + 1u
+    }
+    return m
+}
+
+// Largest element -- same technique mirrored (`m < arr[i]` means arr[i]
+// is bigger, so it becomes the new candidate).
+fn maxWith<T || (T < T) -> bool>(*arr: T[]) -> T {
+    let m = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        if m < arr[i] {
+            m = arr[i]
+        }
+        i = i + 1u
+    }
+    return m
+}
+
+// ---- Union-constrained generics: a raw operator on T is illegal here,
+// so every numeric step routes through the toF64 overload set instead ----
+
+// Arithmetic mean as f64, regardless of the sample's stored numeric type.
+fn average<T: int | uint | f64>(arr: T[]) -> f64 {
+    let total: f64 = 0.0
+    foreach v in arr {
+        total = total + toF64(v)
+    }
+    return total / (arr.length as f64)
+}
+
+// Population variance of `arr` around a caller-supplied mean.
+fn varianceAround<T: int | uint | f64>(arr: T[], mean: f64) -> f64 {
+    let total: f64 = 0.0
+    foreach v in arr {
+        let d = toF64(v) - mean
+        total = total + d * d
+    }
+    return total / (arr.length as f64)
+}
+
+// ---- Union-constrained generic class: an incremental sample of T that
+// reports mean/variance on demand by delegating to the free functions
+// above (never a raw operator on T directly) ----
+type RunningAverage<T: int | uint | f64> = class {
+    let data: T[]
+
+    mut fn init(*seed: T[]) {
+        this.data = seed
+    }
+
+    mut fn push(*v: T) -> void {
+        this.data.push(v)
+    }
+
+    fn count() -> uint = this.data.length
+
+    fn *values() -> T[] = this.data
+
+    mut fn mean() -> f64 = average(this.data)
+
+    // NOTE: routes the intra-method call to mean() through an explicit
+    // local alias of the class's own generic type instead of calling
+    // `this.mean()` directly. A direct same-class self-call
+    // (`this.method()` from inside another method of the SAME generic
+    // class) hits a known typec codegen bug — see
+    // tests/stress/repros/generic-class-self-call-unresolved
+    // ("TCE900: call to unresolved function '<Class>.<method>' — no
+    // lowering target"). Calling through a local alias of the class's own
+    // type reaches the correctly-monomorphized method and is unaffected.
+    mut fn variance() -> f64 {
+        let self2: RunningAverage<T> = this
+        return varianceAround(this.data, self2.mean())
+    }
+}

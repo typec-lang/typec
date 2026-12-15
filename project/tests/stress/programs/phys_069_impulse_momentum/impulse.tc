@@ -1,0 +1,135 @@
+// impulse.tc — the impulse-momentum theorem (J = integral F dt = dp): force
+// integration under constant and linearly time-varying forces, restitution-
+// based collision resolution via equal-and-opposite impulses, friction
+// braking, and a bounded multi-body chain sweep.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+type Body = struct {
+    m: f64,
+    x: f64,
+    v: f64
+}
+
+type Pair = struct {
+    a: Body,
+    b: Body
+}
+
+type Stop = struct {
+    body: Body,
+    steps: uint
+}
+
+fn makeBody(m: f64, x: f64, v: f64) -> Body = {m, x, v}
+
+fn momentum(b: Body) -> f64 = b.m * b.v
+
+fn kinetic(b: Body) -> f64 = 0.5 * b.m * b.v * b.v
+
+fn sumMomentum(bodies: Body[]) -> f64 {
+    let total = 0.0
+    foreach b in bodies {
+        total = total + momentum(b)
+    }
+    return total
+}
+
+fn sumKinetic(bodies: Body[]) -> f64 {
+    let total = 0.0
+    foreach b in bodies {
+        total = total + kinetic(b)
+    }
+    return total
+}
+
+// One symplectic-Euler impulse step under a constant force: dv = (F/m)*dt,
+// i.e. an impulse J = F*dt is delivered to the body every step.
+fn stepConstantForce(b: Body, f: f64, dt: f64) -> Body {
+    let v2 = b.v + (f / b.m) * dt
+    return {m: b.m, x: b.x + v2 * dt, v: v2}
+}
+
+fn simulateConstantForce(mut *b: Body, f: f64, dt: f64, steps: uint) -> Body {
+    foreach i: uint in 0u, steps {
+        b = stepConstantForce(b, f, dt)
+    }
+    return b
+}
+
+// One impulse step under a linearly time-varying force F(t) = f0 + k*t,
+// sampled at the step's midpoint. The midpoint rule integrates a linear
+// integrand exactly, so the accumulated impulse matches the closed-form
+// integral f0*T + 0.5*k*T^2 to floating-point precision.
+fn stepRampForce(b: Body, f0: f64, k: f64, t: f64, dt: f64) -> Body {
+    let fMid = f0 + k * (t + dt * 0.5)
+    let v2 = b.v + (fMid / b.m) * dt
+    return {m: b.m, x: b.x + v2 * dt, v: v2}
+}
+
+fn simulateRampForce(mut *b: Body, f0: f64, k: f64, dt: f64, steps: uint) -> Body {
+    let t = 0.0
+    foreach i: uint in 0u, steps {
+        b = stepRampForce(b, f0, k, t, dt)
+        t = t + dt
+    }
+    return b
+}
+
+// 1D collision resolved directly from the impulse-momentum theorem: a single
+// impulse J acts on body a and -J acts on body b (Newton's third law), sized
+// so the post-impact relative velocity is -e times the pre-impact one (the
+// definition of the coefficient of restitution).
+fn collideImpulse(a: Body, b: Body, e: f64) -> Pair {
+    let vrel = a.v - b.v
+    let j = 0.0 - (1.0 + e) * vrel / (1.0 / a.m + 1.0 / b.m)
+    let va2 = a.v + j / a.m
+    let vb2 = b.v - j / b.m
+    return {a: {m: a.m, x: a.x, v: va2}, b: {m: b.m, x: b.x, v: vb2}}
+}
+
+// Apply a constant retarding impulse (kinetic friction) each step, clamping
+// velocity at zero so the body cannot coast through and reverse. Returns the
+// body at rest together with the step count at which it stopped.
+fn frictionStop(b: Body, force: f64, dt: f64, maxSteps: uint) -> Stop {
+    let cur = { ...b }                // explicit shallow copy: an immutable param cannot bind to a mutable local (TCE195)
+    let n = 0u
+    while n < maxSteps {
+        if cur.v <= 0.0 {
+            return {body: cur, steps: n}
+        }
+        let dv = (force / cur.m) * dt
+        let v2 = if cur.v - dv > 0.0 => cur.v - dv else 0.0
+        cur = {m: cur.m, x: cur.x + cur.v * dt, v: v2}
+        n = n + 1u
+    }
+    return {body: cur, steps: n}
+}
+
+// One sweep of a bounded chain: advance every body by its velocity, bounce
+// elastically off the walls [0, size], then resolve any adjacent overlapping
+// pair with restitution e via collideImpulse (bodies stay index-ordered by x
+// as long as e <= 1, which the caller guarantees).
+fn chainStep(bodies: Body[], size: f64, dt: f64, e: f64) -> Body[] {
+    let next: Body[] = []
+    foreach b in bodies {
+        next.push({m: b.m, x: b.x + b.v * dt, v: b.v})
+    }
+    foreach i: uint in 0u, next.length {
+        let b = next[i]
+        if b.x < 0.0 && b.v < 0.0 {
+            next[i] = {m: b.m, x: 0.0 - b.x, v: 0.0 - b.v}
+        } else if b.x > size && b.v > 0.0 {
+            next[i] = {m: b.m, x: 2.0 * size - b.x, v: 0.0 - b.v}
+        }
+    }
+    foreach i: uint in 0u, next.length - 1u {
+        if next[i].x >= next[i + 1u].x && next[i].v > next[i + 1u].v {
+            let hit = collideImpulse(next[i], next[i + 1u], e)
+            next[i] = hit.a
+            next[i + 1u] = hit.b
+        }
+    }
+    return next
+}
+
+fn absf(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x

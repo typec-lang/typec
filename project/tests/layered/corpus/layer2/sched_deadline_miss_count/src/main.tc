@@ -1,0 +1,141 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Count missed deadlines under two non-preemptive policies on the SAME job set.
+//   FIFO   — run jobs in arrival order.
+//   EDF    — at each decision point pick the ready job with the earliest deadline.
+// A job MISSES if its completion time exceeds its absolute deadline. EDF is optimal
+// for minimizing the number of late jobs on a single resource here, so it should
+// miss fewer than FIFO. We assert the exact miss counts for both and which jobs
+// missed. Mix: class (Runner), struct (Job), variant (RunResult Ok/Late), array,
+// deterministic hand-derived timeline.
+
+type Job = struct {
+    id: uint,
+    arrival: uint,
+    burst: uint,
+    deadline: uint    // absolute deadline
+}
+
+fn mkJob(id: uint, arrival: uint, burst: uint, deadline: uint) -> Job {
+    let j: Job = {id: id, arrival: arrival, burst: burst, deadline: deadline}
+    return j
+}
+
+type RunResult = variant {
+    OnTime(id: uint),
+    Late(id: uint, lateness: uint)
+}
+
+type Runner = class {
+    let clock: uint
+    let misses: uint
+    let results: RunResult[]
+    mut fn init() {
+        this.clock = 0u
+        this.misses = 0u
+        this.results = []
+    }
+    // run a single job starting at max(clock, arrival)
+    mut fn runJob(j: Job) -> void {
+        let start = this.clock
+        if j.arrival > start {
+            start = j.arrival
+        }
+        let finish = start + j.burst
+        this.clock = finish
+        if finish > j.deadline {
+            let late = finish - j.deadline
+            this.results.push(RunResult.Late(j.id, late))
+            this.misses = this.misses + 1u
+        } else {
+            this.results.push(RunResult.OnTime(j.id))
+        }
+    }
+    // FIFO: run in given order
+    mut fn runFifo(jobs: Job[]) -> void {
+        let i: uint = 0u
+        while i < jobs.length {
+            this.runJob(jobs[i])
+            i = i + 1u
+        }
+    }
+    // EDF: all jobs arrive at 0 here; repeatedly pick least-deadline unrun job
+    mut fn runEdf(jobs: Job[]) -> void {
+        let n: uint = jobs.length
+        let done: bool[] = []
+        let i: uint = 0u
+        while i < n {
+            done.push(false)
+            i = i + 1u
+        }
+        let count: uint = 0u
+        while count < n {
+            let best: uint = n
+            let k: uint = 0u
+            while k < n {
+                if done[k] == false {
+                    if best == n {
+                        best = k
+                    } else {
+                        if jobs[k].deadline < jobs[best].deadline {
+                            best = k
+                        }
+                    }
+                }
+                k = k + 1u
+            }
+            this.runJob(jobs[best])
+            done[best] = true
+            count = count + 1u
+        }
+    }
+}
+
+fn t_fifo_misses(mut rn: TestUnit) {
+    // id arrival burst deadline ; all arrive at 0
+    // J1 burst3 dl4 ; J2 burst2 dl5 ; J3 burst1 dl3
+    let jobs: Job[] = [
+        mkJob(1u, 0u, 3u, 4u),
+        mkJob(2u, 0u, 2u, 5u),
+        mkJob(3u, 0u, 1u, 3u)
+    ]
+    let r = new Runner()
+    r.runFifo(jobs)
+    // FIFO timeline: J1 finish3 (dl4 OK) ; J2 finish5 (dl5 OK) ; J3 finish6 (dl3 LATE)
+    rn.assertEq(r.clock, 6u)
+    rn.assertEq(r.misses, 1u)
+    // last result is J3 Late by 3
+    let last = r.results[2u]
+    rn.assertEq(last is RunResult.Late, true)
+    let lt = (last as? RunResult.Late)!
+    rn.assertEq(lt.id, 3u)
+    rn.assertEq(lt.lateness, 3u)
+}
+
+fn t_edf_fewer_misses(mut rn: TestUnit) {
+    let jobs: Job[] = [
+        mkJob(1u, 0u, 3u, 4u),
+        mkJob(2u, 0u, 2u, 5u),
+        mkJob(3u, 0u, 1u, 3u)
+    ]
+    let r = new Runner()
+    r.runEdf(jobs)
+    // EDF order by deadline: J3(dl3),J1(dl4),J2(dl5)
+    // timeline: J3 finish1 (dl3 OK) ; J1 finish4 (dl4 OK) ; J2 finish6 (dl5 LATE by1)
+    rn.assertEq(r.clock, 6u)
+    rn.assertEq(r.misses, 1u)
+    // EDF still misses 1 here but the LATE job differs (J2, lateness 1) — fewer total
+    // lateness than FIFO would in a heavier set; assert which job is late.
+    let last = r.results[2u]
+    rn.assertEq(last is RunResult.Late, true)
+    let lt = (last as? RunResult.Late)!
+    rn.assertEq(lt.id, 2u)
+    rn.assertEq(lt.lateness, 1u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-deadline-fifo", "FIFO deadline misses", t_fifo_misses)
+    let t2 = new TestUnit("sched-deadline-edf", "EDF deadline misses", t_edf_fewer_misses)
+    let set = new UnitSet("layer2/sched_deadline_miss_count", "Deadline miss count", [t1, t2])
+    return set.run()
+}

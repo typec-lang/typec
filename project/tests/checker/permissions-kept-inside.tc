@@ -1,0 +1,399 @@
+// Spec 3.7: "Storing a reference into a field or into a collection makes it reachable through that
+// storage and through every object that reaches that storage", whichever function made the storage;
+// "A result whose origins are unknown is treated conservatively" (3.7.1); "Unknown targets, missing
+// implementations and unavailable summaries are not empty effects" (3.7.2). Spec 3.10.2: no shared
+// reachable object is written "through a different alias, helper, nested field or control-flow path".
+type St = struct { n: int }
+type Nd = struct { kids: Nd[], n: int }
+type Hd = struct { rows: St[][] }
+type Src = interface { mut fn next() -> St }
+type Bx = class { let items: St[]  let rows: St[][]  mut fn init() { this.items = []  this.rows = [] } }
+fn worker(xs: St[]) -> int = xs.length as int
+fn worker2(xs: St[][]) -> int = xs.length as int
+fn bump(mut a: St, b: St[]) -> void { a.n = b.length as int }
+
+// What a method without a body gave back, kept by a callee. No class of the program answers `next`.
+fn keepNext(mut a: St[], mut src: Src) -> void { a.push(src.next()) }
+fn keepNextVia(mut a: St[], mut src: Src) -> void { keepNext(a, src) }
+fn keepNextBx(mut b: Bx, mut src: Src) -> void { b.items.push(src.next()) }
+fn wrapNext(mut src: Src) -> St[] = [src.next()]
+fn wrapNextTwice(mut src: Src) -> St[][] = [[src.next()]]
+type Kp = class {
+    let items: St[]
+    mut fn init(mut s: Src) { this.items = [s.next()] }
+    mut fn add(mut s: Src) -> void { this.items.push(s.next()) }
+}
+fn givenBackDirect(p: St, mut s: Src) -> void {
+    let xs: St[] = []
+    xs.push(s.next())
+    xs[0u].n = 1                                    // @NoWarn(TCW30802)
+}
+fn givenBackKept(p: St, mut s: Src) -> void {
+    let xs: St[] = [{n: 0}]
+    xs[0u].n = 1                                    /// @NoError
+    keepNext(xs, s)
+    xs.push({n: 2})                                 /// @NoError
+    xs[0u].n = 1                                    // @NoWarn(TCW30802)
+}
+fn givenBackKeptVia(p: St, mut s: Src) -> void {
+    let xs: St[] = []
+    keepNextVia(xs, s)
+    xs[0u].n = 1                                    // @NoWarn(TCW30802)
+}
+fn givenBackInObject(p: St, mut s: Src) -> void {
+    let b = new Bx()
+    keepNextBx(b, s)
+    b.items[0u].n = 1                               // @NoWarn(TCW30802)
+}
+fn givenBackInResult(p: St, mut s: Src) -> void {
+    let r = wrapNext(s)
+    r.push({n: 1})                                  /// @NoError
+    r[0u].n = 1                                     // @NoWarn(TCW30802)
+    let rr = wrapNextTwice(s)
+    rr[0u][0u].n = 1                                // @NoWarn(TCW30802)
+}
+fn givenBackByInit(p: St, mut s: Src) -> void {
+    let k = new Kp(s)
+    k.items.push({n: 1})                            /// @NoError
+    k.items[0u].n = 1                               // @NoWarn(TCW30802)
+}
+fn givenBackByMethod(p: St, mut s: Src, mut k: Kp) -> void {
+    k.add(s)
+    k.items[0u].n = 1                               // @NoWarn(TCW30802)
+}
+fn givenBackNoProtected(mut s: Src) -> void {
+    let xs: St[] = []
+    keepNext(xs, s)
+    xs[0u].n = 1                                    /// @NoError
+}
+
+// An argument kept inside an object the callee made: the caller's array has no object for that level.
+fn keepIn(mut a: St[][], *p: St) -> void { a.push([p]) }
+fn keepIn3(mut a: St[][][], *p: St) -> void { a.push([[p]]) }
+fn keepNew(mut a: St[][], p: St) -> void { a.push([{n: p.n}]) }
+fn keepInVia(mut a: St[][], *p: St) -> void { keepIn(a, p) }
+fn keepInBx(mut b: Bx, *p: St) -> void { b.rows.push([p]) }
+fn keepNd(mut a: Nd[], *p: Nd) -> void { a.push({kids: [p], n: 0}) }
+fn setIn(mut h: Hd, *p: St) -> void { h.rows.push([p]) }
+fn keepGiven(mut a: St[][], mut g: fn() -> St) -> void { a.push([g()]) }
+fn two2(mut a: St[][], mut b: St[][]) -> void { let n: St = {n: 0}  a.push([n])  b.push([n]) }
+type Kr = class { let rows: St[][]  mut fn init(mut *a: St[][], *p: St) { a.push([p])  this.rows = a } }
+fn insideMade(p: St) -> void {
+    let xs: St[][] = []
+    keepIn(xs, p)
+    xs.push([])                                     /// @NoError
+    xs[0u].push({n: 2})                             /// @NoError
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideMadeNew(p: St) -> void {
+    let xs: St[][] = []
+    keepNew(xs, p)
+    xs[0u][0u].n = 1                                /// @NoError
+}
+fn insideMadeThree(p: St) -> void {
+    let xs: St[][][] = []
+    keepIn3(xs, p)
+    xs[0u][0u][0u].n = 1                            /// @Error(TCE30002)
+}
+fn insideMadeVia(p: St) -> void {
+    let xs: St[][] = []
+    keepInVia(xs, p)
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideMadeOrder(p: St) -> void {
+    let xs: St[][] = [[{n: 0}]]
+    xs[0u][0u].n = 1                                /// @NoError
+    keepIn(xs, p)
+    xs[1u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideMadeObject(p: St) -> void {
+    let b = new Bx()
+    keepInBx(b, p)
+    b.rows[0u][0u].n = 1                            /// @Error(TCE30002)
+}
+fn insideMadeHolder(p: Nd) -> void {
+    let xs: Nd[] = []
+    keepNd(xs, p)
+    xs[0u].n = 1                                    /// @NoError
+    xs[0u].kids[0u].n = 1                           /// @Error(TCE30002)
+}
+fn insideMadeAlias(p: St) -> void {
+    let xs: St[][] = []
+    keepIn(xs, p)
+    let row = xs[0u]
+    let ys: St[][] = [row]
+    ys[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideMadeEither(p: St, c: bool) -> void {
+    let xs: St[][] = []
+    let ys: St[][] = [[{n: 0}]]
+    let zs = if c => xs else ys
+    keepIn(zs, p)
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideMadeOther(p: St, mut q: St) -> void {
+    let xs: St[][] = []
+    let ys: St[][] = []
+    keepIn(xs, p)
+    keepIn(ys, q)
+    ys[0u][0u].n = 1                                /// @NoError
+}
+fn insideMadeStruct(p: St) -> void {
+    let h: Hd = {rows: []}
+    setIn(h, p)
+    h.rows.push([])                                 /// @NoError
+    h.rows[0u][0u].n = 1                            /// @Error(TCE30002)
+}
+fn insideMadeValue(p: St) -> void {
+    let xs: St[][] = []
+    let k = keepIn
+    k(xs, p)
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideMadeGiven(p: St) -> void {
+    let xs: St[][] = []
+    keepGiven(xs, fn() -> St = p)
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+    let ys: St[][] = []
+    keepGiven(ys, fn() -> St = {n: 1})
+    ys[0u][0u].n = 1                                /// @NoError
+}
+fn insideMadeInit(p: St) -> void {
+    let xs: St[][] = []
+    let k = new Kr(xs, p)
+    k.rows[0u][0u].n = 1                            /// @Error(TCE30002)
+}
+fn insideMadeJoint() -> void {
+    let xs: St[][] = []
+    let ys: St[][] = []
+    two2(xs, ys)
+    let h = spawn worker2(xs)
+    ys[0u][0u].n = 1                                // @NoError // not certain: the written value may be another object
+    h.await()
+    ys[0u][0u].n = 2                                /// @NoError
+}
+
+// A function value whose body is not seen here may keep an argument, or a capture, a level in.
+fn mkKeep() -> fn(mut St[][], *St) -> void = fn(mut a: St[][], *x: St) -> void { a.push([x]) }
+fn mkCap(*p: St) -> fn(mut St[][]) -> void = fn(mut a: St[][]) -> void { a.push([p]) }
+fn runK(mut g: fn(mut St[][]) -> void, mut a: St[][]) -> void { g(a) }
+fn insideByMadeValue(p: St) -> void {
+    let xs: St[][] = []
+    let k = mkKeep()
+    k(xs, p)
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideByUnknownValue(*p: St, mut g: fn(mut St[][], *St) -> void) -> void {
+    let xs: St[][] = []
+    g(xs, p)
+    xs.push([])                                     /// @NoError
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+fn insideByCapture(p: St) -> void {
+    let xs: St[][] = []
+    let h = mkCap(p)
+    h(xs)
+    xs[0u][0u].n = 1                                /// @Error(TCE30002)
+    let ys: St[][] = []
+    runK(mkCap(p), ys)
+    ys[0u][0u].n = 1                                /// @Error(TCE30002)
+}
+
+// A named function that leaves one made object in two arguments, called through a function value.
+fn two(mut a: St[], mut b: St[]) -> void { let n: St = {n: 0}  a.push(n)  b.push(n) }
+fn apartTwo(mut a: St[], mut b: St[]) -> void { a.push({n: 0})  b.push({n: 0}) }
+fn runTwo(mut g: fn(mut St[], mut St[]) -> void, mut a: St[], mut b: St[]) -> void { g(a, b) }
+fn mk2() -> fn(mut St[], mut St[]) -> void = fn(mut a: St[], mut b: St[]) -> void { let n: St = {n: 0}  a.push(n)  b.push(n) }
+fn mk2Via() -> fn(mut St[], mut St[]) -> void = mk2()
+fn mk2New() -> fn(mut St[], mut St[]) -> void = fn(mut a: St[], mut b: St[]) -> void { a.push({n: 0})  b.push({n: 0}) }
+fn jointByValue() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let g = two
+    g(xs, ys)
+    let h = spawn worker(xs)
+    ys.push({n: 4})                                 /// @NoError
+    ys[0u].n = 1                                    // @NoError // not certain: the written value may be another object
+    h.await()
+    ys[0u].n = 2                                    /// @NoError
+}
+fn apartByValue() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let g = apartTwo
+    g(xs, ys)
+    let h = spawn worker(xs)
+    ys[0u].n = 1                                    /// @NoError
+    h.await()
+    bump(xs[0u], ys)                                /// @NoError
+}
+fn jointByValueOrder() -> void {
+    let xs: St[] = [{n: 0}]
+    let ys: St[] = []
+    let g = two
+    bump(xs[0u], ys)                                /// @NoError
+    g(xs, ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn jointByEither(c: bool) -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let g = if c => two else apartTwo
+    g(xs, ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn jointByCallee() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    runTwo(two, xs, ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+    let zs: St[] = []
+    let ws: St[] = []
+    runTwo(apartTwo, zs, ws)
+    bump(zs[0u], ws)                                /// @NoError
+}
+fn jointByMadeValue() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let g = mk2()
+    g(xs, ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+    let zs: St[] = []
+    let ws: St[] = []
+    let k = mk2New()
+    k(zs, ws)
+    bump(zs[0u], ws)                                /// @NoError
+}
+fn jointByMadeValueVia() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let g = mk2Via()
+    g(xs, ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+    let zs: St[] = []
+    let ws: St[] = []
+    runTwo(mk2(), zs, ws)
+    bump(zs[0u], ws)                                // @NoWarn(TCW30802)
+    let us: St[] = []
+    let vs: St[] = []
+    runTwo(mk2New(), us, vs)
+    bump(us[0u], vs)                                /// @NoError
+}
+
+// A function value a callee made puts an object the callee made, which it captured, into its argument.
+type Cb = class { let f: fn(mut St[]) -> void  mut fn init() { let n: St = {n: 0}  this.f = fn(mut ys: St[]) -> void { ys.push(n) } } }
+fn maker() -> fn(mut St[]) -> void { let n: St = {n: 0}  return fn(mut ys: St[]) -> void { ys.push(n) } }
+fn makerNew() -> fn(mut St[]) -> void = fn(mut ys: St[]) -> void { ys.push({n: 7}) }
+fn makerVia() -> fn(mut St[]) -> void = maker()
+fn makerIn() -> (fn(mut St[]) -> void)[] = [maker()]
+fn makerPart() -> fn(mut St[]) -> void { let ns: St[] = [{n: 0}]  return fn(mut ys: St[]) -> void { ys.push(ns[0u]) } }
+fn runIt(mut h: fn(mut St[]) -> void, mut xs: St[]) -> void { h(xs) }
+fn reg(mut hs: (fn(mut St[]) -> void)[]) -> void { let n: St = {n: 0}  hs.push(fn(mut ys: St[]) -> void { ys.push(n) }) }
+fn capturedMade() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let h = maker()
+    h(xs)
+    xs[0u].n = 1                                    /// @NoError
+    h(ys)
+    let w = spawn worker(xs)
+    ys[0u].n = 1                                    // @NoError // not certain: the written value may be another object
+    w.await()
+    ys[0u].n = 2                                    /// @NoError
+}
+fn capturedMadeNew() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let h = makerNew()
+    h(xs)
+    h(ys)
+    let w = spawn worker(xs)
+    ys[0u].n = 1                                    /// @NoError
+    w.await()
+    bump(xs[0u], ys)                                /// @NoError
+}
+fn capturedMadeTwoMakers() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let h = maker()
+    let k = maker()
+    h(xs)
+    k(ys)
+    bump(xs[0u], ys)                                /// @NoError
+}
+fn capturedMadeOrder() -> void {
+    let xs: St[] = [{n: 0}]
+    let ys: St[] = []
+    let h = maker()
+    h(xs)
+    bump(xs[0u], ys)                                /// @NoError
+    h(ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn capturedMadeVia() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let h = makerVia()
+    h(xs)
+    h(ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn capturedMadeInArray() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let hs = makerIn()
+    hs[0u](xs)
+    hs[0u](ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn capturedMadeInObject() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let c = new Cb()
+    c.f(xs)
+    c.f(ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn capturedMadeByCallee() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let h = maker()
+    runIt(h, xs)
+    runIt(h, ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn capturedMadePart() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    let h = makerPart()
+    h(xs)
+    h(ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn capturedMadeInArgument() -> void {
+    let hs: (fn(mut St[]) -> void)[] = []
+    let xs: St[] = []
+    let ys: St[] = []
+    reg(hs)
+    hs[0u](xs)
+    hs[0u](ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+
+// An `init` that keeps an argument inside the object a field holds: that field is found through
+// the made object, the other field stays apart.
+type K3 = class { let items: St[]  let other: St[]  mut fn init(*p: St) { this.items = [p]  this.other = [] } }
+type K4 = class { let items: St[]  mut fn init(mut g: fn() -> St) { this.items = [g()] } }
+fn initKeepsInside(p: St) -> void {
+    let k = new K3(p)
+    k.other.push({n: 1})
+    k.other[0u].n = 1                               /// @NoError
+    k.items[0u].n = 1                               /// @Error(TCE30002)
+}
+fn initKeepsGiven(p: St) -> void {
+    let k = new K4(fn() -> St = p)
+    k.items[0u].n = 1                               /// @Error(TCE30002)
+    let j = new K4(fn() -> St = {n: 1})
+    j.items[0u].n = 1                               /// @NoError
+}
+fn main() -> int { return 0 }

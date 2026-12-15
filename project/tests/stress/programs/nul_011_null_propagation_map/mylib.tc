@@ -1,0 +1,171 @@
+// mylib.tc — a tiny formula evaluator over a sparse "environment map" of
+// named cells. Every cell carries a nullable f64 reading plus optional
+// metadata (a verified flag, a sample count). Evaluating a formula MAPS it
+// through the environment: a missing cell, a cell whose reading is null, or
+// an operation with an undefined result (division by zero) all PROPAGATE
+// null up through the whole expression tree, mirroring spreadsheet #N/A
+// propagation rather than crashing or silently defaulting to zero.
+
+type Meta = struct { verified: bool?, samples: int? }
+type Cell = struct { name: string, value: f64?, meta: Meta? }
+
+type Expr = variant {
+    Const(v: f64),
+    Var(name: string),
+    Add(l: Expr, r: Expr),
+    Sub(l: Expr, r: Expr),
+    Mul(l: Expr, r: Expr),
+    Div(l: Expr, r: Expr),
+    Neg(e: Expr)
+}
+
+fn lookupCell(*env: Cell[], key: string) -> Cell? {
+    foreach c in env {
+        if c.name == key { return c }
+    }
+    return null
+}
+
+// Two ?.-hop accessors: Cell? -> field, and Cell? -> meta? -> field.
+fn getValue(env: Cell[], key: string) -> f64? = lookupCell(env, key)?.value
+fn getVerified(env: Cell[], key: string) -> bool? = lookupCell(env, key)?.meta?.verified
+fn getSamples(env: Cell[], key: string) -> int? = lookupCell(env, key)?.meta?.samples
+
+// Lifted arithmetic: each combinator propagates null from either operand,
+// and only touches the payload (via `!`) once both sides are known-live.
+fn addOpt(a: f64?, b: f64?) -> f64? {
+    if a is null || b is null { return null }
+    return a! + b!
+}
+
+fn subOpt(a: f64?, b: f64?) -> f64? {
+    if a is null || b is null { return null }
+    return a! - b!
+}
+
+fn mulOpt(a: f64?, b: f64?) -> f64? {
+    if a is null || b is null { return null }
+    return a! * b!
+}
+
+fn divOpt(a: f64?, b: f64?) -> f64? {
+    if a is null || b is null || b! == 0.0 { return null }
+    return a! / b!
+}
+
+fn negOpt(a: f64?) -> f64? {
+    if a is null { return null }
+    return -(a!)
+}
+
+// Recursive null-propagating evaluator: each node lifts its own operator
+// over the (possibly-already-null) results of its children.
+fn evalExpr(env: Cell[], e: Expr) -> f64? {
+    return match e {
+        Expr.Const(v) => v,
+        Expr.Var(name) => getValue(env, name),
+        Expr.Add(l, r) => addOpt(evalExpr(env, l), evalExpr(env, r)),
+        Expr.Sub(l, r) => subOpt(evalExpr(env, l), evalExpr(env, r)),
+        Expr.Mul(l, r) => mulOpt(evalExpr(env, l), evalExpr(env, r)),
+        Expr.Div(l, r) => divOpt(evalExpr(env, l), evalExpr(env, r)),
+        Expr.Neg(inner) => negOpt(evalExpr(env, inner))
+    }
+}
+
+// The "map": evaluate a whole batch of formulas against the same env, each
+// one independently propagating (or not) its own null.
+fn mapEval(env: Cell[], exprs: Expr[]) -> f64?[] {
+    let out: f64?[] = []
+    foreach e in exprs {
+        out.push(evalExpr(env, e))
+    }
+    return out
+}
+
+fn countLive(results: f64?[]) -> int {
+    let n = 0
+    foreach r in results {
+        if r != null { n = n + 1 }
+    }
+    return n
+}
+
+// Null-as-zero fold: real work on both branches (a live value adds itself,
+// a dead one adds nothing).
+fn sumSkipNull(results: f64?[]) -> f64 {
+    let total = 0.0
+    foreach r in results {
+        if r == null {
+            total = total + 0.0
+        } else {
+            total = total + r!
+        }
+    }
+    return total
+}
+
+// Strict fold: any null anywhere collapses the WHOLE batch to null, echoing
+// evalExpr's own per-node propagation one level up.
+fn sumStrict(results: f64?[]) -> f64? {
+    let total = 0.0
+    foreach r in results {
+        if r is null { return null }
+        total = total + r!
+    }
+    return total
+}
+
+// Collect only the live values, dropping nulls — the "unwrap the Justs"
+// half of the map/filter idiom this whole file is built around.
+fn liveOnly(results: f64?[]) -> f64[] {
+    let out: f64[] = []
+    foreach r in results {
+        if r != null {
+            out.push(r!)
+        }
+    }
+    return out
+}
+
+// Three-valued (SQL-style) AND across a batch of verification flags: an
+// explicit false anywhere wins outright (even next to a null); otherwise
+// any null (missing cell or unmeasured flag) makes the answer null
+// ("unknown"); all-true is the only case that returns true.
+fn allVerified(env: Cell[], keys: string[]) -> bool? {
+    let sawNull = false
+    foreach k in keys {
+        let v = getVerified(env, k)
+        if v == false {
+            return false
+        }
+        if v is null {
+            sawNull = true
+        }
+    }
+    if sawNull { return null }
+    return true
+}
+
+// int? aggregate with strict propagation: missing metadata anywhere makes
+// the batch total unknown rather than silently undercounting.
+fn totalSamples(env: Cell[], keys: string[]) -> int? {
+    let total = 0
+    foreach k in keys {
+        let s = getSamples(env, k)
+        if s is null { return null }
+        total = total + s!
+    }
+    return total
+}
+
+fn describeResult(r: f64?) -> string {
+    if r is null {
+        return "n/a"
+    } else if r! < 0.0 {
+        return "negative"
+    } else if r! == 0.0 {
+        return "zero"
+    } else {
+        return "positive"
+    }
+}

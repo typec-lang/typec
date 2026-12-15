@@ -1,0 +1,133 @@
+// quota.tc — resource-quota enforcement core for oop_087_quota_enforcement.
+//
+// One structural `Quotable` interface, one impl bundle (`QuotaCore`) shared
+// verbatim by two nominally-distinct tenant classes with different admission
+// policies:
+//   RateTenant  — all-or-nothing: a request that would overflow the cap is
+//                 denied in full, state untouched.
+//   BulkTenant  — best-effort: a request that would overflow the cap is
+//                 filled up to whatever room remains (a partial grant),
+//                 denied only when there is no room at all.
+// Each class keeps its own independent tallies (granted/denied
+// counts, total amount granted); QuotaCore only ever reads/writes the two
+// fields it is bound to (`used`, `cap`) and never touches the stats objects.
+
+type Quotable = interface {
+    fn usedAmount() -> uint
+    fn capAmount() -> uint
+    fn remaining() -> uint
+    fn isExhausted() -> bool
+    mut fn tryConsume(amount: uint) -> bool
+}
+
+type QuotaCore = impl (used: uint, cap: uint) {
+    fn usedAmount() -> uint = this.used
+    fn capAmount() -> uint = this.cap
+    fn remaining() -> uint = if this.used >= this.cap => 0u else this.cap - this.used
+    fn isExhausted() -> bool = this.used >= this.cap
+}
+
+// The running numbers kept for RateTenant as a whole: main creates one and hands it to every RateTenant.
+type RateTenantStats = class {
+    let grantedCount: uint = 0u
+    let deniedCount: uint = 0u
+    let totalGranted: uint = 0u
+}
+
+type RateTenant = class Quotable {
+    let used: uint
+    let cap: uint
+    let rateTenantStats: RateTenantStats
+    impl QuotaCore(used, cap)
+
+    mut fn init(mut *rateTenantStats: RateTenantStats, cap: uint) {
+        this.rateTenantStats = rateTenantStats
+        this.used = 0u
+        this.cap = cap
+    }
+
+    mut fn tryConsume(amount: uint) -> bool {
+        if this.used + amount > this.cap {
+            this.rateTenantStats.deniedCount = this.rateTenantStats.deniedCount + 1u
+            return false
+        }
+        this.used = this.used + amount
+        this.rateTenantStats.grantedCount = this.rateTenantStats.grantedCount + 1u
+        this.rateTenantStats.totalGranted = this.rateTenantStats.totalGranted + amount
+        return true
+    }
+}
+
+// The running numbers kept for BulkTenant as a whole: main creates one and hands it to every BulkTenant.
+type BulkTenantStats = class {
+    let grantedCount: uint = 0u
+    let deniedCount: uint = 0u
+    let totalGranted: uint = 0u
+    let partialCount: uint = 0u
+}
+
+type BulkTenant = class Quotable {
+    let used: uint
+    let cap: uint
+    let bulkTenantStats: BulkTenantStats
+    impl QuotaCore(used, cap)
+
+    mut fn init(mut *bulkTenantStats: BulkTenantStats, cap: uint) {
+        this.bulkTenantStats = bulkTenantStats
+        this.used = 0u
+        this.cap = cap
+    }
+
+    mut fn tryConsume(amount: uint) -> bool {
+        let room = if this.used >= this.cap => 0u else this.cap - this.used
+        if room == 0u {
+            this.bulkTenantStats.deniedCount = this.bulkTenantStats.deniedCount + 1u
+            return false
+        }
+        let grant = if amount <= room => amount else room
+        this.used = this.used + grant
+        this.bulkTenantStats.grantedCount = this.bulkTenantStats.grantedCount + 1u
+        this.bulkTenantStats.totalGranted = this.bulkTenantStats.totalGranted + grant
+        if grant < amount {
+            this.bulkTenantStats.partialCount = this.bulkTenantStats.partialCount + 1u
+        }
+        return true
+    }
+}
+
+// -- helpers operating purely through the Quotable interface --
+
+fn enforceAll(mut items: Quotable[], amount: uint) -> uint {
+    let n = 0u
+    foreach it in items {
+        if it.tryConsume(amount) {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn totalUsed(items: Quotable[]) -> uint {
+    let total = 0u
+    foreach it in items {
+        total = total + it.usedAmount()
+    }
+    return total
+}
+
+fn totalRemaining(items: Quotable[]) -> uint {
+    let total = 0u
+    foreach it in items {
+        total = total + it.remaining()
+    }
+    return total
+}
+
+fn allWithinCap(items: Quotable[]) -> bool {
+    foreach it in items {
+        if it.usedAmount() > it.capAmount() {
+            return false
+        }
+    }
+    return true
+}

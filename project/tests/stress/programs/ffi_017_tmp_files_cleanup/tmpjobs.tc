@@ -1,0 +1,114 @@
+// tmpjobs.tc — deterministic temp-file batch logic for ffi_017.
+// std.fs (mkdir/exists/stat/remove/readText/writeText), std.os (env,cwd),
+// std.time (Instant/Duration/diffDays/ISO-8601) — fixed seeds/instants only.
+
+from std.common import Result, Status
+from std.fs.fs import fs, readText, writeText
+from std.os import env
+from std.time import Instant, NANOS_PER_SEC, SECS_PER_DAY, diffDays,
+    formatISO8601, parseISO8601, fromSecs, millis, secs
+
+type TmpFile = struct {
+    path: string,
+    content: string
+}
+
+// Deterministic mixing function — no randomness, no clock.
+fn genContent(idx: uint, seed: uint) -> string {
+    let mixed = (idx * 2654435761u + seed) % 1000000007u
+    return "job-" + idx + "-payload-" + mixed
+}
+
+fn checksumOfString(s: string) -> uint {
+    let acc: uint = 0u
+    foreach b in s.bytes() {
+        acc = (acc * 31u) + (b as uint)
+    }
+    return acc
+}
+
+// Pure re-derivation of the batch's checksum, computed without disk I/O.
+fn expectedChecksum(count: uint, seed: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + checksumOfString(genContent(i, seed))
+    }
+    return acc
+}
+
+fn tmpDirName() -> string {
+    return env.getOr("TCCC_STRESS_FFI017_PREFIX", "tccc_tmp_ffi017")
+}
+
+// Write `count` deterministic job files under `dir`.
+fn createBatch(dir: string, count: uint, seed: uint) -> (TmpFile[], bool) {
+    let files: TmpFile[] = []
+    let allOk = true
+    foreach i: uint in 0u, count {
+        let content = genContent(i, seed)
+        let path = dir + "/tmp_" + i + ".dat"
+        match writeText(path, content) {
+            Status.Done() { files.push({path, content}) }
+            Status.Failed(_) { allOk = false }
+        }
+    }
+    return (files, allOk)
+}
+
+// Re-read every file, checking content + stat().size, while accumulating a
+// checksum the caller cross-checks against expectedChecksum (no disk I/O).
+fn verifyBatch(files: TmpFile[]) -> (bool, uint) {
+    let acc: uint = 0u
+    foreach f in files {
+        match readText(f.path) {
+            Result.Ok(onDisk) {
+                if onDisk != f.content { return (false, acc) }
+                acc = acc + checksumOfString(onDisk)
+                match fs.stat(f.path) {
+                    Result.Ok(info) {
+                        if info.isDir || info.size != f.content.bytesLength() {
+                            return (false, acc)
+                        }
+                    }
+                    Result.Err(_) { return (false, acc) }
+                }
+            }
+            Result.Err(_) { return (false, acc) }
+        }
+    }
+    return (true, acc)
+}
+
+fn cleanupBatch(files: TmpFile[]) -> uint {
+    let removed: uint = 0u
+    foreach f in files {
+        match fs.remove(f.path) {
+            Status.Done() { removed = removed + 1u }
+            Status.Failed(_) { }
+        }
+    }
+    return removed
+}
+
+// Fixed-instant arithmetic: exactly-one-day diff, ISO-8601 round trip,
+// Duration unit conversions. Never time.now()/monotonic() — no clock reads.
+fn timeInvariantsHold() -> bool {
+    let const baseSecs: uint = 1700000000u
+    let t1: Instant = {nanos: baseSecs * NANOS_PER_SEC}
+    let t2: Instant = {nanos: (baseSecs + SECS_PER_DAY) * NANOS_PER_SEC}
+
+    if diffDays(t1, t2) != 1 { return false }
+
+    let formatted = formatISO8601(t1)
+    if formatted.length() != 20u { return false }
+
+    match parseISO8601(formatted) {
+        Result.Ok(roundTripped) { if roundTripped.nanos != t1.nanos { return false } }
+        Result.Err(_) { return false }
+    }
+
+    let dur = fromSecs(3600u)
+    if millis(dur) != 3600000u { return false }
+    if secs(dur) != 3600.0 { return false }
+    return true
+}

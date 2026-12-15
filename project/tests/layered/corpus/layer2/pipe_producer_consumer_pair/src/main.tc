@@ -1,0 +1,63 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// Classic single-producer / single-consumer over one channel. The producer sends a
+// fixed N triangular sequence then closes; the consumer (a spawned process) drains
+// until Closed, accumulating sum + count, and returns the count as a flat scalar.
+// The main thread also reduces a parallel echo channel to recompute the sum, so
+// both the awaited count and the channel-reduced sum are deterministic for fixed N.
+// Mix: processes/channels + class (Stats wrapper) + closed-form reduction.
+
+type Stats = class {
+    let count: uint
+    let sum: uint
+    mut fn init() {
+        this.count = 0u
+        this.sum = 0u
+    }
+    mut fn add(v: uint) -> void {
+        this.count = this.count + 1u
+        this.sum = this.sum + v
+    }
+}
+
+fn producer(ch: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        ch.send(i)
+        i = i + 1u
+    }
+    ch.close()
+}
+
+fn consumer(ch: channel<uint>) -> uint {
+    let s = new Stats()
+    let done: bool = false
+    while !done {
+        let (v, st) = ch.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            s.add(v)
+        }
+    }
+    return s.sum
+}
+
+fn t_producer_consumer_pair(mut rn: TestUnit) {
+    let ch = channel<uint>(4)
+    spawn producer(ch, 100u)
+    let pc = spawn consumer(ch)
+    let (sum, st) = pc.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    // sum 1..100 = 5050
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sum, 5050u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("producer-consumer-pair", "single producer + single consumer", t_producer_consumer_pair)
+    let set = new UnitSet("layer2/pipe_producer_consumer_pair", "pipe producer consumer pair", [t1])
+    return set.run()
+}

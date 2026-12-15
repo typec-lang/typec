@@ -1,0 +1,162 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: empty CircularDeque nullable-return invariants.
+// Phase 2: hand-traced pushFront/pushBack/popFront/popBack sequence on a
+// fixed capacity-4 deque, including a backward head wrap, checked against
+// exact expected front-to-back snapshots (no growth — capacity is a hard
+// ceiling, unlike a growing ArrayDeque).
+// Phase 3: fill-to-capacity then explicit overflow rejection from BOTH
+// ends — pushFront/pushBack on a full deque must return false and leave
+// size/contents untouched.
+// Phase 4: the deque driven purely through the structural Deque interface
+// (dispatch check).
+// Phase 5: slidingWindowMax — the deque used as the engine of the classic
+// monotonic-deque sliding-window-maximum scan, cross-checked against an
+// independent brute-force O(n*w) reference over several arrays and window
+// sizes, including edge cases w==1, w==arr.length, w==0 and w>arr.length.
+from circdeque import Deque, CircularDeque, slidingWindowMax
+
+local fn arraysEqual(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Independent O(n*w) reference implementation — never touches
+// CircularDeque or slidingWindowMax, so agreement is a real structural
+// cross-check, not a mirrored constant. Only ever called with 1 <= w <= n.
+local fn bruteSlidingMax(arr: int[], w: uint) -> int[] {
+    let n = arr.length
+    let result: int[] = new int[](n - w + 1u, 0)
+    let start = 0u
+    while start + w <= n {
+        let m = arr[start]
+        let j = start + 1u
+        while j < start + w {
+            if arr[j] > m { m = arr[j] }
+            j = j + 1u
+        }
+        result[start] = m
+        start = start + 1u
+    }
+    return result
+}
+
+// Routes both push directions through the structural interface, forcing
+// dispatch via Deque rather than the concrete CircularDeque type.
+local fn pushBothVia(mut d: Deque, front: int, back: int) -> bool {
+    let a = d.pushFront(front)
+    let b = d.pushBack(back)
+    return a && b
+}
+
+fn main() -> int {
+    // ---- Phase 1: empty-deque invariants ----
+    let cap = 4u
+    let dq = new CircularDeque(cap)
+    if !dq.isEmpty() { return 1 }
+    if dq.isFull() { return 2 }
+    if dq.size() != 0u { return 3 }
+    if dq.capacity() != cap { return 4 }
+    if dq.peekFront() != null { return 5 }
+    if dq.peekBack() != null { return 6 }
+    if dq.popFront() != null { return 7 }
+    if dq.popBack() != null { return 8 }
+
+    // ---- Phase 2: hand-traced sequence, no growth, backward head wrap ----
+    if !dq.pushBack(10) { return 9 }
+    if !dq.pushBack(20) { return 10 }
+    if !dq.pushFront(5) { return 11 }    // head wraps backward: 0 -> cap-1
+    if !dq.pushBack(30) { return 12 }
+    if dq.size() != 4u { return 13 }
+    if !dq.isFull() { return 14 }
+    let expA: int[] = [5, 10, 20, 30]
+    if !arraysEqual(dq.toArray(), expA) { return 15 }
+
+    let f1 = dq.popFront()
+    if f1 == null || f1! != 5 { return 16 }
+    let b1 = dq.popBack()
+    if b1 == null || b1! != 30 { return 17 }
+    let expB: int[] = [10, 20]
+    if !arraysEqual(dq.toArray(), expB) { return 18 }
+
+    if !dq.pushFront(1) { return 19 }
+    if !dq.pushFront(2) { return 20 }    // head wraps backward again
+    let expC: int[] = [2, 1, 10, 20]
+    if !arraysEqual(dq.toArray(), expC) { return 21 }
+    if !dq.isFull() { return 22 }
+
+    // ---- Phase 3: overflow rejection from both ends, no silent growth ----
+    if dq.pushBack(999) { return 23 }
+    if dq.pushFront(999) { return 24 }
+    if dq.size() != 4u { return 25 }
+    if !arraysEqual(dq.toArray(), expC) { return 26 }
+
+    let pb1 = dq.popBack()
+    if pb1 == null || pb1! != 20 { return 27 }
+    let pb2 = dq.popBack()
+    if pb2 == null || pb2! != 10 { return 28 }
+    let expD: int[] = [2, 1]
+    if !arraysEqual(dq.toArray(), expD) { return 29 }
+
+    // Drain fully; peek must always agree with the pop that follows.
+    while !dq.isEmpty() {
+        let pk = dq.peekFront()
+        let pp = dq.popFront()
+        if pk == null || pp == null { return 30 }
+        if pk! != pp! { return 31 }
+    }
+    if dq.size() != 0u { return 32 }
+    if dq.popFront() != null { return 33 }
+    if dq.popBack() != null { return 34 }
+
+    // ---- Phase 4: structural interface dispatch ----
+    let dq2 = new CircularDeque(3u)
+    if !pushBothVia(dq2, 1, 2) { return 35 }   // front:[1] then back:[1,2]
+    if !dq2.pushBack(3) { return 36 }          // [1, 2, 3] -- now full
+    let expE: int[] = [1, 2, 3]
+    if !arraysEqual(dq2.toArray(), expE) { return 37 }
+    if pushBothVia(dq2, 9, 9) { return 38 }    // both directions refused (full)
+    if dq2.size() != 3u { return 39 }
+
+    // ---- Phase 5: slidingWindowMax, cross-checked against brute force ----
+    let arr1: int[] = [1, 3, -1, -3, 5, 3, 6, 7]
+    let got1 = slidingWindowMax(arr1, 3u)
+    let expect1: int[] = [3, 3, 5, 5, 6, 7]
+    if !arraysEqual(got1, expect1) { return 40 }
+    if !arraysEqual(got1, bruteSlidingMax(arr1, 3u)) { return 41 }
+
+    // w == 1: every element is its own window maximum.
+    let got2 = slidingWindowMax(arr1, 1u)
+    if !arraysEqual(got2, arr1) { return 43 }
+    if !arraysEqual(got2, bruteSlidingMax(arr1, 1u)) { return 44 }
+
+    // w == arr.length: a single window covering the whole array.
+    let got3 = slidingWindowMax(arr1, arr1.length)
+    if got3.length != 1u { return 45 }
+    if got3[0] != bruteSlidingMax(arr1, arr1.length)[0] { return 46 }
+
+    // A larger deterministic (formula-generated, non-random) array,
+    // several window sizes, full cross-check against brute force.
+    let arr2: int[] = new int[](20u, 0)
+    let k = 0u
+    while k < 20u {
+        arr2[k] = (((k * 37u + 5u) % 41u) as int) - 20
+        k = k + 1u
+    }
+    if !arraysEqual(slidingWindowMax(arr2, 4u), bruteSlidingMax(arr2, 4u)) { return 47 }
+    if !arraysEqual(slidingWindowMax(arr2, 7u), bruteSlidingMax(arr2, 7u)) { return 48 }
+    if !arraysEqual(slidingWindowMax(arr2, 1u), arr2) { return 49 }
+
+    // Algebraic invariant: output length is always n - w + 1.
+    if slidingWindowMax(arr2, 4u).length != arr2.length - 4u + 1u { return 50 }
+
+    // Degenerate windows produce an empty result, not a trap.
+    if slidingWindowMax(arr1, 0u).length != 0u { return 51 }
+    if slidingWindowMax(arr1, arr1.length + 1u).length != 0u { return 52 }
+
+    return 42
+}

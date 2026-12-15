@@ -1,0 +1,146 @@
+//@exit 42
+// Features: generic class LookaheadIter<T> (unconstrained), explicit
+// (`new LookaheadIter<int>(...)`) and inferred (`new LookaheadIter(...)`)
+// instantiation; plain generic collectAll<T>; operator-constrained generic
+// eqT<T || (T==T)->bool> (used by takeWhileEq/runLengthEncode) at two
+// monomorphizations (int, string); union-constrained generic
+// windowify<T: int | uint> chunking a stream via peek-then-commit lookahead.
+// Domain: run-length-encoding a token stream + windowing a numeric sample,
+// checked via independent reference loops and round-trip / algebraic
+// invariants rather than magic constants.
+from mylib import LookaheadIter, Run, eqT, collectAll, takeWhileEq, runLengthEncode, windowify
+
+local fn arraysEqual<T || (T == T) -> bool>(a: T[], b: T[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a {
+        if !eqT(v, b[i]) { return false }
+    }
+    return true
+}
+
+local fn runsEqualInt(a: Run<int>[], b: Run<int>[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, r in a {
+        if r.value != b[i].value || r.count != b[i].count { return false }
+    }
+    return true
+}
+
+// Independent oracle: own loop, plain int `==`, no mylib call.
+local fn refRunLengthInt(arr: int[]) -> Run<int>[] {
+    let runs: Run<int>[] = []
+    let i: uint = 0u
+    while i < arr.length {
+        let value = arr[i]
+        let count: uint = 1u
+        i = i + 1u
+        while i < arr.length && arr[i] == value {
+            count = count + 1u
+            i = i + 1u
+        }
+        runs.push({value, count})
+    }
+    return runs
+}
+
+local fn flattenUint(windows: uint[][]) -> uint[] {
+    let out: uint[] = []
+    foreach w in windows {
+        foreach v in w { out.push(v) }
+    }
+    return out
+}
+
+fn main() -> int {
+    let sample: int[] = [4, 4, 4, 7, 7, 2, 2, 2, 2, 9, 4, 4]
+
+    // 1. Explicit instantiation, boundary mechanics, and a full manual
+    //    walk: position+remaining invariant holds and next() reproduces
+    //    `sample` in order.
+    let it1 = new LookaheadIter<int>(sample)
+    if it1.peek(0u) != sample[0u] || it1.peek(3u) != sample[3u] { return 1 }
+    if !it1.hasPeek(sample.length - 1u) || it1.hasPeek(sample.length) { return 1 }
+    let i: uint = 0u
+    while it1.hasNext() {
+        if it1.position() + it1.remaining() != sample.length { return 1 }
+        if it1.next() != sample[i] { return 1 }
+        i = i + 1u
+    }
+
+    // 2. collectAll<T>: explicit vs. inferred fn instantiation, fed by
+    //    inferred-vs-explicit CLASS instantiation, both round-trip.
+    let it2 = new LookaheadIter(sample)          // inferred T = int
+    let it3 = new LookaheadIter<int>(sample)
+    if !arraysEqual(collectAll<int>(it2), sample) { return 2 }
+    if !arraysEqual(collectAll(it3), sample) { return 2 }
+
+    // 3. takeWhileEq: 1-slot lookahead leading run matches the reference
+    //    encoder's first run, and leaves the iterator advanced correctly.
+    let it4 = new LookaheadIter<int>(sample)
+    let leadRun = takeWhileEq(it4)
+    let refRuns = refRunLengthInt(sample)
+    if leadRun.length != refRuns[0u].count { return 3 }
+    foreach v in leadRun {
+        if v != refRuns[0u].value { return 3 }
+    }
+    if it4.remaining() != sample.length - leadRun.length { return 3 }
+
+    // 4. runLengthEncode: explicit vs. inferred agree with each other and
+    //    the reference; counts sum to length; expansion round-trips.
+    let rleExplicit = runLengthEncode<int>(sample)
+    if !runsEqualInt(rleExplicit, runLengthEncode(sample)) { return 4 }
+    if !runsEqualInt(rleExplicit, refRuns) { return 4 }
+    let total: uint = 0u
+    let expanded: int[] = []
+    foreach r in rleExplicit {
+        total = total + r.count
+        let k: uint = 0u
+        while k < r.count {
+            expanded.push(r.value)
+            k = k + 1u
+        }
+    }
+    if total != sample.length { return 5 }
+    if !arraysEqual(expanded, sample) { return 5 }
+
+    // 5. eqT + runLengthEncode at a SECOND monomorphization (string),
+    //    explicit + inferred calls, cross-checked with an inline oracle.
+    if !eqT<string>("a", "a") || eqT("a", "b") { return 6 }
+    let tags: string[] = ["a", "a", "b", "b", "b", "c", "a", "a"]
+    let tagRuns = runLengthEncode(tags)
+    let refTagCount: uint = 0u
+    let ti: uint = 0u
+    while ti < tags.length {
+        let tv = tags[ti]
+        ti = ti + 1u
+        while ti < tags.length && tags[ti] == tv { ti = ti + 1u }
+        refTagCount = refTagCount + 1u
+    }
+    if tagRuns.length != refTagCount { return 7 }
+
+    // 6. windowify (union-constrained): explicit vs. inferred agree,
+    //    round-trip via flatten, and every window is full-size except the
+    //    (possibly shorter) last one.
+    let uintArr: uint[] = [10u, 20u, 30u, 40u, 50u, 60u, 70u]
+    let ws: uint = 3u
+    let itA = new LookaheadIter<uint>(uintArr)
+    let winExplicit = windowify<uint>(itA, ws)
+    let itB = new LookaheadIter<uint>(uintArr)
+    let winInferred = windowify(itB, ws)
+    if !arraysEqual(flattenUint(winExplicit), flattenUint(winInferred)) { return 8 }
+    if !arraysEqual(flattenUint(winExplicit), uintArr) { return 8 }
+    let expectedWindows = (uintArr.length + ws - 1u) / ws
+    if winExplicit.length != expectedWindows { return 9 }
+    let wi: uint = 0u
+    while wi < winExplicit.length {
+        if wi + 1u < winExplicit.length {
+            if winExplicit[wi].length != ws { return 10 }
+        } else {
+            let last = uintArr.length - ws * (winExplicit.length - 1u)
+            if winExplicit[wi].length != last { return 10 }
+        }
+        wi = wi + 1u
+    }
+
+    return 42
+}

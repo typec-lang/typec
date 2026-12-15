@@ -1,0 +1,732 @@
+// Spec 3.7: "Separation is established by evidence and is never assumed." An object is not taken
+// to be apart from the objects reachable through its fields, and a type that can refer to itself
+// shows neither that a back reference exists nor that none does. Evidence: what this body made and
+// stored, the types when every path is covered, and an obligation discharged at a call. Each
+// refusal stands beside the form that has the evidence.
+type Node = class {
+    let n: int
+    let kids: Node?[]
+    mut fn init() { this.n = 0  this.kids = [] }
+}
+fn setN(mut a: Node, b: Node) { a.n = b.n }
+fn pushKid(mut a: Node, b: Node) { a.kids.push(null) }
+
+// A tree built in the body by stores that never point back, then written.
+fn builtTree() {
+    let n = new Node()
+    let c = new Node()
+    n.kids.push(c)
+    c.kids.push(new Node())
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+    pushKid(n, c)                                                                          /// @NoError
+}
+// The same tree with one back reference stored.
+fn builtTreeBack() {
+    let n = new Node()
+    let c = new Node()
+    n.kids.push(c)
+    c.kids.push(n)
+    /// @Warn(TCW30802) // established by analysed code the old analysis did not follow
+    setN(n, n.kids[0u]!)
+}
+// The back reference stored by a callee.
+fn hang(mut child: Node, *parent: Node) { child.kids.push(parent) }
+fn builtTreeBackByCall() {
+    let n = new Node()
+    let c = new Node()
+    hang(c, n)                                                                             /// @NoError
+    n.kids.push(c)
+    /// @Warn(TCW30802)
+    setN(n, c)
+}
+fn builtTreeNoBackByCall() {
+    let n = new Node()
+    let c = new Node()
+    hang(c, new Node())                                                                    /// @NoError
+    n.kids.push(c)
+    setN(n, c)                                                                             /// @NoError
+}
+// Once the parent holds the child, writing the child while the parent is protected is refused.
+fn hangHeld() {
+    let n = new Node()
+    let c = new Node()
+    n.kids.push(c)
+    /// @Warn(TCW30802)
+    hang(c, n)
+}
+// An object a callee stores into itself.
+fn loop(mut a: Node) { a.kids.push(a) }
+fn keptInItself() {
+    let n = new Node()
+    loop(n)
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+// A result whose child points back to it, and one whose child does not.
+fn mkBack() -> Node { let r = new Node()  let c = new Node()  r.kids.push(c)  c.kids.push(r)  return r }
+fn mkTree() -> Node { let r = new Node()  let c = new Node()  r.kids.push(c)  return r }
+fn resultBack() {
+    let r = mkBack()
+    /// @NoWarn(TCW30802)
+    setN(r, r.kids[0u]!)
+}
+fn resultTree() {
+    let r = mkTree()
+    setN(r, r.kids[0u]!)                                                                   /// @NoError
+}
+
+// A tree received as a parameter: nothing here shows that its children do not hold it, so the need
+// goes to the callers, inside that one argument. A caller that built the tree discharges it, one
+// whose tree points back cannot, and neither can one that passes a child of its own parameter (a
+// child has no levels of its own here).
+fn receivedTree(mut n: Node) {
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn receivedTreeBuilt() {
+    let n = new Node()
+    n.kids.push(new Node())
+    receivedTree(n)                                                                        /// @NoError
+}
+fn receivedTreeBack() {
+    let n = new Node()
+    let c = new Node()
+    n.kids.push(c)
+    c.kids.push(n)
+    /// @NoWarn(TCW30802)
+    receivedTree(n)
+}
+fn receivedTreePassed(mut n: Node) {
+    receivedTree(n)                                                                        /// @NoError
+}
+fn receivedTreeChild(mut n: Node) {
+    /// @NoWarn(TCW30802)
+    receivedTree(n.kids[0u]!)
+}
+fn receivedTreeRead(mut n: Node) {
+    let k = n.kids[0u]!.n
+    n.n = k                                                                                /// @NoError
+}
+
+// A node and its child passed as two arguments: the parent written, the child protected. The
+// other way round the parent reaches the child, whatever the evidence.
+fn nodeAndChild(mut n: Node) {
+    let c = n.kids[0u]!
+    setN(n, c)                                                                             /// @NoError
+}
+fn nodeAndChildBack() {
+    let n = new Node()
+    n.kids.push(n)
+    /// @NoWarn(TCW30802)
+    nodeAndChild(n)
+}
+fn nodeAndChildMade() {
+    let n = new Node()
+    let c = new Node()
+    n.kids.push(c)
+    setN(n, c)                                                                             /// @NoError
+    /// @Warn(TCW30802)
+    setN(c, n)
+}
+
+// A list with a tail pointer: the head reaches the tail.
+type Cell = class {
+    let v: int
+    let next: Cell?
+    mut fn init(v: int) { this.v = v  this.next = null }
+}
+type List = class {
+    let head: Cell?
+    let tail: Cell?
+    mut fn init() { this.head = null  this.tail = null }
+}
+fn bumpCell(mut c: Cell, from: Cell) { c.v = from.v + 1 }
+fn listTail() {
+    let l = new List()
+    let a = new Cell(1)
+    let b = new Cell(2)
+    a.next = b
+    l.head = a
+    l.tail = b
+    /// @Warn(TCW30802)
+    bumpCell(l.tail!, l.head!)
+}
+fn twoLists() {
+    let l = new List()
+    let m = new List()
+    l.head = new Cell(1)
+    m.tail = new Cell(2)
+    bumpCell(m.tail!, l.head!)                                                             /// @NoError
+}
+fn listParameter(mut l: List) {
+    /// @NoWarn(TCW30802)
+    bumpCell(l.tail!, l.head!)
+}
+
+// An object holding a function value that captures it.
+type Box = class {
+    let n: int
+    let f: fn() -> int
+    mut fn init(*f: fn() -> int) { this.n = 0  this.f = f }
+}
+fn setBox(mut a: Box, h: Box) { a.n = h.n }
+fn capturesItself() {
+    let a = new Box(fn() -> int = 0)
+    let h = new Box(fn() -> int = a.n)
+    /// @NoWarn(TCW30802) // not established: `setBox` does not run the function value that captured `a`
+    setBox(a, h)
+}
+fn capturesAnother() {
+    let a = new Box(fn() -> int = 0)
+    let other = new Box(fn() -> int = 1)
+    let h = new Box(fn() -> int = other.n)
+    setBox(a, h)                                                                           /// @NoError
+}
+
+// Separation by type, when every path is covered. A protected value whose type cannot reach a
+// point is apart from the point written; one path through an interface value, a captured function
+// value or a type argument leaves it open.
+type Pt = struct { x: int }
+type Ints = class { let xs: int[]  mut fn init() { this.xs = [] } }
+type Shows = interface { mut fn show() -> int }
+type WithIface = class { let xs: int[]  let s: Shows?  mut fn init() { this.xs = []  this.s = null } }
+type WithFn = class { let xs: int[]  let f: fn() -> int  mut fn init(*f: fn() -> int) { this.xs = []  this.f = f } }
+type Holder<T> = class { let v: T  mut fn init(*v: T) { this.v = v } }
+fn bumpPt(mut p: Pt, q: Ints) { p.x = q.xs.length as int }
+fn bumpPtI(mut p: Pt, q: WithIface) { p.x = q.xs.length as int }
+fn bumpPtF(mut p: Pt, q: WithFn) { p.x = q.xs.length as int }
+fn bumpPtH(mut p: Pt, q: Holder<Pt>) { p.x = q.v.x }
+fn bumpPtHI(mut p: Pt, q: Holder<int>) { p.x = q.v }
+type Shape = class {
+    let pt: Pt
+    let ints: Ints
+    let wi: WithIface
+    let wf: WithFn
+    let hp: Holder<Pt>
+    let hi: Holder<int>
+    mut fn init() {
+        this.pt = {x: 0}
+        this.ints = new Ints()
+        this.wi = new WithIface()
+        this.wf = new WithFn(fn() -> int = 0)
+        this.hp = new Holder<Pt>({x: 1})
+        this.hi = new Holder<int>(1)
+    }
+}
+fn byType(mut s: Shape) {
+    bumpPt(s.pt, s.ints)                                                                   /// @NoError
+    bumpPtHI(s.pt, s.hi)                                                                   /// @NoError
+}
+fn byTypeInterface(mut s: Shape) {
+    /// @NoWarn(TCW30802)
+    bumpPtI(s.pt, s.wi)
+}
+fn byTypeCapture(mut s: Shape) {
+    /// @NoWarn(TCW30802)
+    bumpPtF(s.pt, s.wf)
+}
+fn byTypeArgument(mut s: Shape) {
+    /// @NoWarn(TCW30802)
+    bumpPtH(s.pt, s.hp)
+}
+
+// A new object given protected data at construction: its identity is new, what it holds is not.
+type Wrap = class { let k: Node  mut fn init(*k: Node) { this.k = k } }
+fn touch(mut a: Node, w: Wrap) { a.n = w.k.n }
+fn wrapsChild(mut n: Node) {
+    let w = new Wrap(n.kids[0u]!)
+    touch(n, w)                                                                            /// @NoError
+}
+fn wrapsChildBack() {
+    let n = new Node()
+    let c = new Node()
+    c.kids.push(n)
+    n.kids.push(c)
+    /// @NoWarn(TCW30802)
+    wrapsChild(n)
+}
+fn wrapsChildBuilt() {
+    let n = new Node()
+    n.kids.push(new Node())
+    wrapsChild(n)                                                                          /// @NoError
+}
+fn wrapsNew(mut n: Node) {
+    let w = new Wrap(new Node())
+    touch(n, w)                                                                            /// @NoError
+}
+
+// An obligation discharged by a caller, and one that cannot be.
+fn pass(mut a: Node, b: Node) { setN(a, b) }                                               /// @NoError
+fn passDischarged() {
+    let x = new Node()
+    let y = new Node()
+    pass(x, y)                                                                             /// @NoError
+}
+fn passUndischarged() {
+    let x = new Node()
+    let y = new Node()
+    y.kids.push(x)
+    /// @Warn(TCW30802)
+    pass(x, y)
+}
+fn passFromChild(mut n: Node) {
+    pass(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn passFromChildOfChild(mut n: Node) {
+    /// @NoWarn(TCW30802)
+    passFromChild(n.kids[0u]!)
+}
+
+// A type parameter: the body is judged for what its type argument may be. A value of a type
+// parameter may reach the object that holds it; the need goes to the call that gives the type
+// argument, and a type that cannot reach what is written discharges it (spec 3.7: "type arguments").
+type Slot<T> = class {
+    let item: T?
+    let n: int
+    mut fn init() { this.item = null  this.n = 0 }
+    mut fn bumpSelf() -> void { bumpC<T>(this, this.item!) }
+}
+fn bumpC<T>(mut a: Slot<T>, b: T) -> void { a.n = 1 }
+fn bumpGen<T>(mut c: Slot<T>) -> void { bumpC<T>(c, c.item!) }                               /// @NoError
+fn bumpGenParam<T>(mut c: Slot<T>, x: T) -> void { bumpC<T>(c, x) }                          /// @NoError
+type RecS = class { let k: Slot<RecS>?  mut fn init() { this.k = null } }
+fn genBack() {
+    let c = new Slot<RecS>()
+    let r = new RecS()
+    r.k = c
+    c.item = r
+    /// @Warn(TCW30802) // established by analysed code the old analysis did not follow
+    bumpGen<RecS>(c)
+    /// @Warn(TCW30802) // established by analysed code the old analysis did not follow
+    c.bumpSelf()
+    /// @Warn(TCW30802)
+    bumpGenParam<RecS>(c, r)
+}
+fn genNoBack() {
+    let c = new Slot<RecS>()
+    c.item = new RecS()
+    bumpGen<RecS>(c)                                                                       /// @NoError
+    c.bumpSelf()                                                                           /// @NoError
+    bumpGenParam<RecS>(c, new RecS())                                                      /// @NoError
+}
+fn genFlat() {
+    let c = new Slot<Pt>()
+    c.item = {x: 1}
+    bumpGen<Pt>(c)                                                                         /// @NoError
+    c.bumpSelf()                                                                           /// @NoError
+    let d = new Slot<int>()
+    d.item = 3
+    bumpGen<int>(d)                                                                        /// @NoError
+}
+fn genReceivedFlat(mut c: Slot<Pt>) {
+    bumpGen<Pt>(c)                                                                         /// @NoError
+}
+// A type parameter given through another: the need goes on to the outer call.
+fn bumpOuter<U>(mut c: Slot<U>, x: U) -> void { bumpGenParam<U>(c, x) }                       /// @NoError
+fn outerBack() {
+    let c = new Slot<RecS>()
+    let r = new RecS()
+    r.k = c
+    /// @Warn(TCW30802)
+    bumpOuter<RecS>(c, r)
+}
+fn outerFlat() {
+    let c = new Slot<int>()
+    bumpOuter<int>(c, 1)                                                                   /// @NoError
+}
+// An array element and a nullable of a type parameter.
+type Many<T> = class { let xs: T[]  let n: int  mut fn init() { this.xs = []  this.n = 0 } }
+fn bumpM<T>(mut a: Many<T>, b: T) -> void { a.n = 1 }
+fn manyGen<T>(mut m: Many<T>) { bumpM<T>(m, m.xs[0u]) }                                     /// @NoError
+type RecM = class { let k: Many<RecM>?  mut fn init() { this.k = null } }
+fn manyBack() {
+    let m = new Many<RecM>()
+    let r = new RecM()
+    r.k = m
+    m.xs.push(r)
+    /// @NoWarn(TCW30802)
+    manyGen<RecM>(m)
+}
+fn manyFlat() {
+    let m = new Many<int>()
+    m.xs.push(1)
+    manyGen<int>(m)                                                                        /// @NoError
+}
+// A bound that is an interface.
+type Shown = interface { mut fn show() -> int }
+type ShownCell = class Shown { let k: Slot<ShownCell>?  mut fn init() { this.k = null }  fn show() -> int = 1 }
+fn bounded<T: Shown>(mut c: Slot<T>) { bumpC<T>(c, c.item!) }                               /// @NoError
+fn boundBack() {
+    let c = new Slot<ShownCell>()
+    let s = new ShownCell()
+    s.k = c
+    c.item = s
+    /// @Warn(TCW30802) // established by analysed code the old analysis did not follow
+    bounded<ShownCell>(c)
+}
+// Two type parameters, one the other's container.
+fn bump0<A>(mut x: Slot<A>) { x.n = 2 }
+fn two<A, B>(mut x: Slot<A>, y: B) { bump0<A>(x) }                                           /// @NoError
+fn twoSame() {
+    let c = new Slot<int>()
+    /// @Warn(TCW30802)
+    two<int, Slot<int>>(c, c)
+}
+fn twoApart() {
+    let c = new Slot<int>()
+    two<int, Slot<int>>(c, new Slot<int>())                                                /// @NoError
+}
+// A generic struct.
+type PairG<T> = struct { a: T?, n: int }
+fn bumpP<T>(mut p: PairG<T>, b: T) -> void { p.n = 1 }
+fn pairGen<T>(mut p: PairG<T>) { bumpP<T>(p, p.a!) }                                         /// @NoError
+type RecP = class { let k: PairG<RecP>?  mut fn init() { this.k = null } }
+fn pairBack() {
+    let p: PairG<RecP> = {a: null, n: 0}
+    let r = new RecP()
+    r.k = p
+    p.a = r
+    /// @Warn(TCW30802) // established by analysed code the old analysis did not follow
+    pairGen<RecP>(p)
+}
+fn pairNoBack() {
+    let p: PairG<RecP> = {a: null, n: 0}
+    p.a = new RecP()
+    pairGen<RecP>(p)                                                                       /// @NoError
+}
+// A function-typed field whose captures are not known may capture the object that holds it.
+type Cb = class { let f: fn() -> int  let n: int  mut fn init(*f: fn() -> int) { this.f = f  this.n = 0 } }
+fn setCb(mut a: Cb, g: fn() -> int) { a.n = 1 }
+fn cbParam(mut c: Cb) { setCb(c, c.f) }                                                      /// @NoError
+fn cbItself() {
+    let c = new Cb(fn() -> int = 0)
+    c.f = fn() -> int = c.n
+    /// @NoWarn(TCW30802)
+    cbParam(c)
+}
+fn cbOther() {
+    let other = new Cb(fn() -> int = 0)
+    let c = new Cb(fn() -> int = other.n)
+    cbParam(c)                                                                             /// @NoError
+}
+
+// What a made object holds, read out and kept elsewhere, is still what the object reaches.
+fn mkKid() -> Node { let r = new Node()  r.kids.push(new Node())  return r }
+fn bumpAll(mut xs: Node?[][], p: Node) { xs[0u][0u]!.n = 1 }
+fn heldByReference() {
+    let k = mkKid()
+    let h: Node?[][] = [k.kids]
+    /// @NoWarn(TCW30802)
+    bumpAll(h, k)
+}
+fn heldApart() {
+    let k = mkKid()
+    let h: Node?[][] = [mkKid().kids]
+    bumpAll(h, k)                                                                          /// @NoError
+}
+
+fn main() -> int = 0
+
+// A spawn shares what a root holds; where a function value it holds may capture the root, a write
+// of the root after the spawn needs the callers to show that it does not.
+type Job = struct { start: fn() -> int }
+type Runner = class {
+    let jobs: Job[]
+    let n: int
+    mut fn init() { this.jobs = []  this.n = 0 }
+    mut fn add(*j: Job) -> void { this.jobs.push(j) }
+    mut fn *start() -> void {
+        let p = spawn runJobs(this.jobs)
+        this.n = 1                                                                         /// @NoError
+        p.await()
+    }
+}
+fn runJobs(jobs: Job[]) -> void { foreach j in jobs { let k = j.start() } }               // @Warn(TCW04800)
+fn zeroJob() -> int = 0
+fn runnerNamed() {
+    let r = new Runner()
+    r.add({start: zeroJob})
+    r.start()                                                                              /// @NoError
+}
+fn runnerCaptures() {
+    let r = new Runner()
+    let other = new Runner()
+    other.add({start: fn() -> int = r.n})
+    r.jobs.push({start: fn() -> int = r.n})
+    other.start()                                                                          /// @NoError
+    /// @Error(TCE34009)
+    r.start()
+}
+
+// A generic write that may reach a value of a type parameter: the type argument answers.
+type Sub<T> = class { let box: T[]  mut fn init() { this.box = [] }  mut fn recv(*v: T) -> void { this.box.push(v) } }
+type Bus<T> = class {
+    let subs: Sub<T>[]
+    mut fn init() { this.subs = [] }
+    mut fn pub(mut *v: T) -> void { foreach s in this.subs { s.recv(v) } }
+}
+fn pubAll<T>(mut b: Bus<T>, *xs: T[]) { foreach v in xs { b.pub(v) } }                        /// @NoError
+type RecB = class { let k: RecB[]  mut fn init() { this.k = [] } }
+fn pubInts() {
+    let b = new Bus<int>()
+    b.subs.push(new Sub<int>())
+    pubAll<int>(b, [1, 2])                                                                 /// @NoError
+}
+fn pubRecs() {
+    let b = new Bus<RecB>()
+    let s = new Sub<RecB>()
+    b.subs.push(s)
+    let xs: RecB[] = [new RecB()]
+    s.box = xs
+    /// @NoWarn(TCW30802)
+    pubAll<RecB>(b, xs)
+}
+
+// Code that is not seen and may run: what the body stored is evidence only until such code can reach
+// the object (spec 3.7: "Unknown callback effects cannot be assumed harmless", "A callback's
+// captured references are part of its reachable graph"). Each refusal beside the forms that keep it.
+type Keeper = class { let node: Node?  let other: Node?  mut fn init() { this.node = null  this.other = null } }
+fn madeTree() -> Node { let r = new Node()  r.kids.push(new Node())  return r }
+// Kept in a 'mut' parameter, then a function value runs: it may have captured the parameter.
+fn heldThenCalled(mut p: Keeper, mut g: fn() -> void) {
+    let n = madeTree()
+    p.node = n
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+    g()
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+fn heldNoCall(mut p: Keeper, mut g: fn() -> void) {
+    let n = madeTree()
+    p.node = n
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn calledThenHeld(mut p: Keeper, mut g: fn() -> void) {
+    let n = madeTree()
+    g()
+    p.node = n
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn notHeldCalled(mut p: Keeper, mut g: fn() -> void) {
+    let n = madeTree()
+    p.node = madeTree()
+    let k = p.node!.n
+    g()
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn unmarkedCallback(mut p: Keeper, g: fn() -> void) {
+    let n = madeTree()
+    p.node = n
+    g()
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn bumpNode(mut h: Keeper) { h.node!.n = 1 }
+fn knownCallee(mut p: Keeper) {
+    let n = madeTree()
+    p.node = n
+    bumpNode(p)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn hangBack(mut h: Keeper) { h.node!.kids[0u]!.kids.push(h.node) }
+fn knownCalleeHangs(mut p: Keeper) {
+    let n = madeTree()
+    p.node = n
+    hangBack(p)
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+// Given to a function value, then another one runs.
+fn givenThenCalled(mut g: fn(x: Node) -> void, mut h: fn() -> void) {
+    let n = madeTree()
+    g(n)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+    h()
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+// The function value may have put it into what the parameter holds.
+fn givenThenOther(mut p: Keeper, mut g: fn(x: Node) -> void) {
+    let n = madeTree()
+    g(n)
+    /// @NoWarn(TCW30802)
+    setN(n, p.other!)
+}
+fn notGivenOther(mut p: Keeper, mut g: fn(x: Node) -> void) {
+    let n = madeTree()
+    g(madeTree())
+    setN(n, p.other!)                                                                      /// @NoError
+}
+// A lambda given away that gives the object back, or only reads it.
+fn lambdaGivesItBack(mut sink: fn(f: fn() -> Node) -> void) {
+    let n = madeTree()
+    sink(fn() -> Node = n)
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+fn lambdaReads(mut sink: fn(f: fn() -> int) -> void) {
+    let n = madeTree()
+    sink(fn() -> int = n.n)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+// Kept in the receiver, then a function value the receiver holds runs.
+type Svc = class {
+    let node: Node?
+    let cb: fn() -> void
+    mut fn init(mut *cb: fn() -> void) { this.node = null  this.cb = cb }
+    mut fn heldThenOwnCallback() -> void {
+        let n = madeTree()
+        this.node = n
+        this.cb()
+        /// @NoWarn(TCW30802)
+        setN(n, n.kids[0u]!)
+    }
+    mut fn ownCallbackThenHeld() -> void {
+        let n = madeTree()
+        this.cb()
+        this.node = n
+        setN(n, n.kids[0u]!)                                                               /// @NoError
+    }
+}
+// An interface method that no class answers runs code that is not seen; one a class answers runs that
+// class's code.
+type Ticks = interface { mut fn tick() -> void }
+fn uncoveredCall(mut p: Keeper, mut t: Ticks) {
+    let n = madeTree()
+    p.node = n
+    t.tick()
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+type Steps = interface { mut fn step() -> void }
+type Counter = class Steps { let k: int  mut fn init() { this.k = 0 }  mut fn step() -> void { this.k = this.k + 1 } }
+fn coveredCall(mut p: Keeper, mut s: Steps) {
+    let n = madeTree()
+    p.node = n
+    s.step()
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+type Hooks = interface { mut fn fire() -> void }
+type Hook = class Hooks { let f: fn() -> void  mut fn init(mut *f: fn() -> void) { this.f = f }  fn fire() -> void { this.f() } }
+fn coveredCallRunsAFunction(mut p: Keeper, mut h: Hooks) {
+    let n = madeTree()
+    p.node = n
+    h.fire()
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+// Made by a callee that kept it in a parameter, then a function value runs.
+fn keepMade(mut p: Keeper) -> Node { let n = madeTree()  p.node = n  return n }
+fn madeAndKeptThenCalled(mut p: Keeper, mut g: fn() -> void) {
+    let n = keepMade(p)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+    g()
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+// A callee gave its result to code that is not seen.
+fn giveMade(mut g: fn(x: Node) -> void) -> Node { let n = madeTree()  g(n)  return n }
+fn madeAndGivenThenCalled(mut g: fn(x: Node) -> void, mut h: fn() -> void) {
+    let n = giveMade(g)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+    h()
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u]!)
+}
+// The object made in this loop round, given to a function value the receiver holds: what the receiver
+// may keep of it is from an earlier round. The same object every round may be kept already.
+type RoundRunner = class {
+    let f: fn(xs: int[]) -> int
+    let kept: int[][]
+    let total: int
+    mut fn init(mut *f: fn(xs: int[]) -> int) { this.f = f  this.kept = []  this.total = 0 }
+    mut fn eachRound(k: int) -> void {
+        let i = 0
+        while i < k {
+            let xs: int[] = [i]
+            this.total = this.total + this.f(xs)                                           /// @NoError
+            i = i + 1
+        }
+    }
+    mut fn sameEachRound(k: int) -> void {
+        let xs: int[] = [k]
+        let i = 0
+        while i < k {
+            /// @NoWarn(TCW30802)
+            this.total = this.total + this.f(xs)
+            i = i + 1
+        }
+    }
+}
+
+// Two roots may share objects (spec 3.7: "Distinct argument variables or distinct root objects alone
+// do not establish disjointness"): a write through one may land on a made object the other holds. The
+// body is accepted where the callers keep the two apart; a caller that passes one inside the other is
+// refused, one that passes two objects it made apart is accepted.
+type TwoHold = class { let h: Keeper  mut fn init(mut *h: Keeper) { this.h = h } }
+type Unrelated = class { let k: int  let xs: int[]  mut fn init() { this.k = 0  this.xs = [] } }
+fn twistTwo(mut t: TwoHold) { t.h.node!.kids[0u]!.kids.push(t.h.node) }
+fn twistOne(mut h: Keeper) { h.node!.kids[0u]!.kids.push(h.node) }
+fn bumpUnrelated(mut u: Unrelated) { u.k = 1  u.xs.push(1) }
+fn throughOther(mut p: Keeper, mut t: TwoHold) {
+    let n = madeTree()
+    p.node = n
+    twistTwo(t)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn throughOtherOwnStore(mut p: Keeper, mut t: TwoHold) {
+    let n = madeTree()
+    p.node = n
+    let m = t.h.node
+    m!.kids[0u]!.kids.push(m)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn throughHeld(mut t: TwoHold, mut h: Keeper) {
+    let n = madeTree()
+    t.h.node = n
+    twistOne(h)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn throughUnrelated(mut p: Keeper, mut u: Unrelated) {
+    let n = madeTree()
+    p.node = n
+    bumpUnrelated(u)
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn throughOtherInLambda(mut p: Keeper, mut t: TwoHold) {
+    let n = madeTree()
+    p.node = n
+    let k = fn(mut q: TwoHold) { twistTwo(q)  setN(n, n.kids[0u]!) }   /// @Error(TCE30002) // closure capture write
+    k(t)
+}
+type Owner = class {
+    let h: Keeper
+    mut fn init(mut *h: Keeper) { this.h = h }
+    mut fn twistOwn() -> void { this.h.node!.kids[0u]!.kids.push(this.h.node) }
+    mut fn throughThis(mut p: Keeper) -> void {
+        let n = madeTree()
+        p.node = n
+        this.twistOwn()
+        setN(n, n.kids[0u]!)                                                               /// @NoError
+    }
+}
+fn twoRootsCallers() {
+    let h = new Keeper()
+    /// @NoWarn(TCW30802)
+    throughOther(h, new TwoHold(h))
+    throughOther(new Keeper(), new TwoHold(new Keeper()))                                  /// @NoError
+    let h2 = new Keeper()
+    /// @NoWarn(TCW30802)
+    throughOtherOwnStore(h2, new TwoHold(h2))
+    let h3 = new Keeper()
+    /// @NoWarn(TCW30802)
+    throughHeld(new TwoHold(h3), h3)
+    throughHeld(new TwoHold(new Keeper()), new Keeper())                                   /// @NoError
+    throughUnrelated(new Keeper(), new Unrelated())                                        /// @NoError
+    let h4 = new Keeper()
+    /// @NoWarn(TCW30802)
+    throughOtherInLambda(h4, new TwoHold(h4))
+    let h5 = new Keeper()
+    let o = new Owner(h5)
+    /// @NoWarn(TCW30802)
+    o.throughThis(h5)
+    new Owner(new Keeper()).throughThis(new Keeper())                                      /// @NoError
+}

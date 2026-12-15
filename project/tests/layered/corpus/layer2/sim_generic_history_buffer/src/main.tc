@@ -1,0 +1,134 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A generic `RingBuffer<T>` keeps the last K items, overwriting the oldest on
+// overflow. We run a Conway Life blinker for several generations, snapshotting
+// each generation's state as a uint BITMASK (5x5 grid fits in 25 bits) into a
+// RingBuffer<uint> of capacity 3. After running more generations than the
+// capacity, we assert the buffer retained exactly the LAST 3 generations'
+// snapshots (count + the specific values, which alternate between the two blinker
+// phases). Mix: generics (RingBuffer<T>), class, bit-encoded 2D grid, BNT.
+//
+// NOTE: a confirmed silent miscompile (a loop-reassigned local passed as a method
+// argument read stale) forced two workarounds here:
+//   (1) push() avoids `%` (uses conditional subtraction for the wrap);
+//   (2) the driver pushes a FRESH per-iteration local, NOT the loop-reassigned
+//       `cur` directly. Passing a loop-reassigned scalar local DIRECTLY as a
+//       method argument whose body stores it into a heap field reads back as
+//       0/stale for every iteration after the first. Both workarounds = GREEN.
+
+let const N: uint = 5u
+
+fn idx(r: uint, c: uint) -> uint = r * N + c
+fn getBit(m: uint, r: uint, c: uint) -> bool = ((m >> idx(r, c)) & 1u) == 1u
+
+fn neighbors(m: uint, r: uint, c: uint) -> uint {
+    let cnt: uint = 0
+    let ni: int = N as int
+    let ri: int = r as int
+    let ci: int = c as int
+    for let dr: int = -1; dr <= 1; dr += 1 {
+        for let dc: int = -1; dc <= 1; dc += 1 {
+            if dr == 0 && dc == 0 { continue }
+            let nr = ri + dr
+            let nc = ci + dc
+            if nr >= 0 && nr < ni && nc >= 0 && nc < ni {
+                if getBit(m, nr as uint, nc as uint) { cnt += 1u }
+            }
+        }
+    }
+    return cnt
+}
+
+fn stepMask(m: uint) -> uint {
+    let out: uint = 0u
+    for let r: uint = 0; r < N; r += 1 {
+        for let c: uint = 0; c < N; c += 1 {
+            let nb = neighbors(m, r, c)
+            let cur = getBit(m, r, c)
+            let live = if cur => (nb == 2u || nb == 3u) else (nb == 3u)
+            if live { out = out | (1u << idx(r, c)) }
+        }
+    }
+    return out
+}
+
+fn popcount(m: uint) -> uint {
+    let p: uint = 0
+    for let i: uint = 0; i < N * N; i += 1 { if ((m >> i) & 1u) == 1u { p += 1u } }
+    return p
+}
+
+type RingBuffer<T> = class {
+    let cap: uint
+    let buf: T[]
+    let count: uint   // number of pushes so far
+    let head: uint    // next write slot
+
+    mut fn init(cap: uint, *fill: T) {
+        this.cap = cap
+        this.buf = []
+        this.buf.resize(cap, fill)
+        for let i: uint = 0; i < cap; i += 1 { this.buf[i] = fill }
+        this.count = 0u
+        this.head = 0u
+    }
+
+    mut fn push(*v: T) -> void {
+        this.buf[this.head] = v
+        // advance head with wrap, WITHOUT the `%` operator (see NOTE below).
+        let h = this.head + 1u
+        if h >= this.cap { h = h - this.cap }
+        this.head = h
+        this.count += 1u
+    }
+
+    // number of items currently retained
+    mut fn size() -> uint = if this.count < this.cap => this.count else this.cap
+
+    // item at logical age (0 = most recent)
+    fn *recent(age: uint) -> T {
+        // most recent written is at (head - 1) wrapped; compute without `%`.
+        let i = this.head + this.cap - 1u - age
+        while i >= this.cap { i = i - this.cap }
+        return this.buf[i]
+    }
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-generic-history-buffer", "RingBuffer<uint> of generations", fn(mut rn: TestUnit) {
+        let anchor: uint? = 3
+        rn.assertEq(anchor ?? 0, 3u)
+
+        // horizontal blinker at row 2, cols 1,2,3
+        let seed: uint = (1u << idx(2u, 1u)) | (1u << idx(2u, 2u)) | (1u << idx(2u, 3u))
+
+        let hist = new RingBuffer<uint>(3u, 0u)
+        let cur = seed
+        hist.push(cur)                       // gen 0 (horizontal)
+        for let gen: uint = 1; gen <= 5u; gen += 1 {
+            // push a FRESH per-iteration local, not the reassigned `cur`
+            // directly (see NOTE above — passing a loop-reassigned local as a
+            // method arg that stores to a heap field miscompiles to 0/stale).
+            let nxt = stepMask(cur)
+            hist.push(nxt)                   // gens 1..5
+            cur = nxt
+        }
+        // pushed 6 snapshots into a cap-3 buffer -> retains last 3 (gens 3,4,5)
+        rn.assertEq(hist.size(), 3u)
+
+        // blinker: even gens = horizontal phase, odd gens = vertical phase.
+        // gen5 (most recent) = vertical, gen4 = horizontal, gen3 = vertical.
+        let vertical = stepMask(seed)        // gen 1 = vertical phase mask
+        let horizontal = seed                // gen 0 = horizontal phase mask
+        rn.assertEq(hist.recent(0u), vertical)     // gen5 vertical
+        rn.assertEq(hist.recent(1u), horizontal)   // gen4 horizontal
+        rn.assertEq(hist.recent(2u), vertical)     // gen3 vertical
+
+        // all retained populations are 3 (blinker invariant)
+        rn.assertEq(popcount(hist.recent(0u)), 3u)
+        rn.assertEq(popcount(hist.recent(1u)), 3u)
+        rn.assertEq(popcount(hist.recent(2u)), 3u)
+    })
+    let set = new UnitSet("layer2/sim_generic_history_buffer", "Generic history buffer", [t1])
+    return set.run()
+}

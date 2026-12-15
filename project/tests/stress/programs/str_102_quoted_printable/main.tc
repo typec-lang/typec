@@ -1,0 +1,88 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Quoted-Printable (RFC 2045-style) codec self-check: round-trips a corpus of
+// strings through encodeQP/decodeQP and through the Content-Length-headered
+// encodeMessage/decodeMessage wrapper, checking algebraic invariants
+// (identity on already-safe input, escapes never grow output beyond bounds,
+// header/body integrity, tamper detection) rather than fixed golden outputs.
+from qp import encodeQP, decodeQP, encodeMessage, decodeMessage, uintToString
+
+// A string with no literal '=' encodes to itself under this QP dialect.
+fn allSafe(s: string) -> bool = s.indexOf("=") == (0u - 1u)
+
+fn main() -> int {
+    let const samples: string[] = [
+        "",
+        "hello world",
+        "a=b",
+        "100% Sure? Yes!=Maybe",
+        "back\\slash and \"quotes\"",
+        "a\tb\tc",
+        "Path=/usr/local; Value=100%; OK?",
+        "===="
+    ]
+
+    // --- per-sample round trip + identity-on-safe-input invariants --------
+    foreach s in samples {
+        let encoded = encodeQP(s)
+        if encoded.length() < s.length() { return 1 }
+        let decoded = decodeQP(encoded)
+        if decoded != s { return 2 }
+        if allSafe(s) {
+            if encoded != s { return 3 }
+        }
+    }
+
+    // --- every "=" run in the encoded output starts a well-formed 3-char
+    //     "=XX" escape (never a bare trailing '=' or a lone escape char) ---
+    foreach s in samples {
+        let encoded = encodeQP(s)
+        let n = encoded.length()
+        let i: uint = 0u
+        while i < n {
+            if encoded.charAt(i) == "=" {
+                if i + 2u >= n { return 4 }
+                let hex = encoded.substring(i + 1u, i + 3u)
+                if hex.length() != 2u { return 5 }
+                i = i + 3u
+            } else {
+                i = i + 1u
+            }
+        }
+    }
+
+    // --- message wrapper: header + body round trip -------------------------
+    foreach s in samples {
+        let msg = encodeMessage(s)
+        let (body, ok) = decodeMessage(msg)
+        if !ok { return 6 }
+        if body != s { return 7 }
+    }
+
+    // --- tamper detection: corrupt the Content-Length digits (append "9",
+    //     which strictly increases any nonnegative decimal value) and check
+    //     the wrapper reports ok == false while still recovering the body ---
+    let victim = "100% Sure? Yes!=Maybe"
+    let goodMsg = encodeMessage(victim)
+    let lines: string[] = goodMsg.split("\n")
+    if lines.length != 4u { return 8 }
+    let tamperedFirst = lines[0u].cat("9")
+    let rebuilt0 = tamperedFirst.cat("\n").cat(lines[1u])
+    let rebuilt1 = rebuilt0.cat("\n").cat(lines[2u])
+    let rebuilt = rebuilt1.cat("\n").cat(lines[3u])
+    let (tamperedBody, tamperedOk) = decodeMessage(rebuilt)
+    if tamperedOk { return 9 }
+    if tamperedBody != victim { return 10 }
+
+    // --- uintToString / toInt round trip on a deterministic nonlinear
+    //     sequence (no magic table of expected strings) -------------------
+    let n0: uint = 0u
+    while n0 < 20u {
+        let v: uint = n0 * n0 * n0 + 1u
+        let s2 = uintToString(v)
+        if s2.toInt() as uint != v { return 11 }
+        n0 = n0 + 1u
+    }
+
+    return 42
+}

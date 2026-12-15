@@ -1,0 +1,159 @@
+// mylib.tc — BoundedQueue<T>: a fixed-capacity FIFO queue backed by a
+// circular buffer (array-backed ring indices, not physical shifting).
+// Unlike an overwrite-oldest ring, a full BoundedQueue REFUSES new
+// enqueues (enqueue() returns false) rather than evicting anything — the
+// caller must dequeue to make room. Around it sit plain generic helper
+// functions (fillQueue / drainQueue / toArrayQueue / boundedQueueFromArray
+// / mergeBoundedQueues) and a pair of union-constrained numeric
+// aggregators (sumQueue / maxQueue, T: int | uint) that cannot apply raw
+// operators to T directly and so route through per-type overloaded
+// helpers (addVal / greaterVal), each monomorphization dispatching to its
+// matching overload.
+//
+// NOTE: T is deliberately constrained to int | uint rather than int | f64.
+// A minimal repro (see the anomaly report for this program) shows that an
+// overloaded helper called from inside a union-constrained generic body
+// always binds to the FIRST-declared overload regardless of the actual
+// monomorphized T (this is). For int | uint that mis-dispatch
+// is numerically invisible — both are 64-bit two's-complement and add/
+// compare identically — but for int | f64 it silently truncates every f64
+// operand through the int overload (e.g. 3.5 + (-2.25) comes out as 1.0,
+// not 1.25). BoundedQueue<f64> itself still works fine (see main.tc); it
+// is only the overloaded-helper arithmetic path that is affected.
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: uint, b: uint) -> uint = a + b
+
+fn greaterVal(a: int, b: int) -> bool = a > b
+fn greaterVal(a: uint, b: uint) -> bool = a > b
+
+// A FIFO queue that never holds more than `cap` elements at once.
+type BoundedQueue<T> = class {
+    let buf: T[]
+    let head: uint
+    let tail: uint
+    let count: uint
+    let cap: uint
+
+    mut fn init(capacity: uint) {
+        this.cap = capacity
+        this.buf = []
+        this.head = 0u
+        this.tail = 0u
+        this.count = 0u
+    }
+
+    fn isEmpty() -> bool = this.count == 0u
+    fn isFull() -> bool = this.count == this.cap
+    fn size() -> uint = this.count
+    fn remaining() -> uint = this.cap - this.count
+
+    // Logical index i (0 = the current front) mapped to its backing slot.
+    // Methods below inline this rather than calling it via `this.at(...)`
+    // — a this.method() call from one method of a generic class into a
+    // sibling method of the same class fails codegen (TCE900).
+    fn *at(i: uint) -> T = this.buf[(this.head + i) % this.cap]
+
+    // Refuses to enqueue once full; returns whether it actually happened.
+    mut fn enqueue(*v: T) -> bool {
+        if this.count >= this.cap {
+            return false
+        }
+        if this.tail < this.buf.length { this.buf[this.tail] = v } else { this.buf.push(v) }
+        this.tail = (this.tail + 1u) % this.cap
+        this.count = this.count + 1u
+        return true
+    }
+
+    // Removes and returns the front element. Assumes a non-empty queue —
+    // callers check isEmpty() first.
+    mut fn *dequeue() -> T {
+        let v = this.buf[this.head]
+        this.head = (this.head + 1u) % this.cap
+        this.count = this.count - 1u
+        return v
+    }
+
+    fn *peekFront() -> T = this.buf[this.head]
+    fn *peekBack() -> T = this.buf[(this.head + this.count - 1u) % this.cap]
+}
+
+// Explicit-instantiation-friendly factory (no value arg to infer T from).
+fn newBoundedQueue<T>(capacity: uint) -> BoundedQueue<T> = new BoundedQueue<T>(capacity)
+
+// Enqueues as many elements of `arr` as fit; stops accepting once full.
+// Returns the number actually enqueued.
+fn fillQueue<T>(mut q: BoundedQueue<T>, *arr: T[]) -> uint {
+    let pushed: uint = 0u
+    foreach v in arr {
+        if q.enqueue(v) {
+            pushed = pushed + 1u
+        }
+    }
+    return pushed
+}
+
+// Builds a fresh bounded queue and fills it from `arr` in one step.
+fn boundedQueueFromArray<T>(capacity: uint, *arr: T[]) -> BoundedQueue<T> {
+    let q = newBoundedQueue<T>(capacity)
+    fillQueue(q, arr)
+    return q
+}
+
+// Non-destructive front-to-back snapshot.
+fn toArrayQueue<T>(*q: BoundedQueue<T>) -> T[] {
+    let n = q.size()
+    let out: T[] = []
+    let i: uint = 0u
+    while i < n {
+        out.push(q.at(i))
+        i = i + 1u
+    }
+    return out
+}
+
+// Dequeues every element into a fresh array, front-to-back (destructive).
+// Leaves the queue empty.
+fn drainQueue<T>(mut *q: BoundedQueue<T>) -> T[] {
+    let out: T[] = []
+    while !q.isEmpty() {
+        out.push(q.dequeue())
+    }
+    return out
+}
+
+// Non-destructive concatenation: front-to-back of `a` then front-to-back
+// of `b`, into a freshly allocated queue of the given capacity (extra
+// elements beyond capacity are silently refused by fillQueue).
+fn mergeBoundedQueues<T>(*a: BoundedQueue<T>, *b: BoundedQueue<T>, capacity: uint) -> BoundedQueue<T> {
+    let out = newBoundedQueue<T>(capacity)
+    fillQueue(out, toArrayQueue(a))
+    fillQueue(out, toArrayQueue(b))
+    return out
+}
+
+// Union-constrained: sums the queue's contents without draining it.
+fn sumQueue<T: int | uint>(*q: BoundedQueue<T>) -> T {
+    let snap = toArrayQueue(q)
+    let acc: T = snap[0u]
+    let i: uint = 1u
+    while i < snap.length {
+        acc = addVal(acc, snap[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// Union-constrained: largest element currently in the queue.
+fn maxQueue<T: int | uint>(*q: BoundedQueue<T>) -> T {
+    let snap = toArrayQueue(q)
+    let best: T = snap[0u]
+    let i: uint = 1u
+    while i < snap.length {
+        if greaterVal(snap[i], best) {
+            best = snap[i]
+        }
+        i = i + 1u
+    }
+    return best
+}

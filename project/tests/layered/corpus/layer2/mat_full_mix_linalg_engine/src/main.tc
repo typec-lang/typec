@@ -1,0 +1,233 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Capstone linear-algebra engine mixing:
+//  - a GENERIC Grid<T> storage class with a `[]` get operator (generic storage; T is
+//    only stored/returned, never arithmetically combined, dodging the bare-T-arith gap)
+//  - a concrete Matrix class (f64) with `fn +` and `fn *` operator overloads
+//  - a CLOSURE element-wise op (scale every cell by an injected fn)
+//  - a RECURSIVE cofactor determinant
+//  - a Result VARIANT for solve (Ok solution / Singular)
+//  - a spawned PROCESS computing a row-block matrix*vector partial sum (flat scalar)
+// Solves a 3x3 system via Cramer's rule and asserts the exact solution [2,3,-1], plus a
+// singular matrix -> Err. The system:
+//   2x +  y -  z =   8
+//  -3x -  y + 2z = -11
+//  -2x +  y + 2z =  -3   => x=2, y=3, z=-1 ; det(A) = -1.
+
+// ---- generic storage with [] get ----
+type Grid<T> = class {
+    let cells: T[]
+    let rows: uint
+    let cols: uint
+    mut fn init(*cells: T[], rows: uint, cols: uint) {
+        this.cells = cells
+        this.rows = rows
+        this.cols = cols
+    }
+    // flat index get operator
+    fn *[](i: uint) -> T {
+        return this.cells[i]
+    }
+    fn *at(r: uint, c: uint) -> T {
+        return this.cells[r * this.cols + c]
+    }
+}
+
+// ---- concrete f64 Matrix with operators ----
+type Matrix = class {
+    let d: f64[]
+    let n: uint
+    mut fn init(*d: f64[], n: uint) {
+        this.d = d
+        this.n = n
+    }
+    mut fn get(r: uint, c: uint) -> f64 {
+        return this.d[r * this.n + c]
+    }
+    fn +(o: Matrix) -> Matrix {
+        let out = new f64[](this.n * this.n, 0.0)
+        foreach i in 0u, this.n * this.n {
+            out[i] = this.d[i] + o.d[i]
+        }
+        return new Matrix(out, this.n)
+    }
+    fn *(o: Matrix) -> Matrix {
+        let out = new f64[](this.n * this.n, 0.0)
+        foreach r in 0u, this.n {
+            foreach c in 0u, this.n {
+                let acc = 0.0
+                foreach k in 0u, this.n {
+                    acc = acc + this.get(r, k) * o.get(k, c)
+                }
+                out[r * this.n + c] = acc
+            }
+        }
+        return new Matrix(out, this.n)
+    }
+    // closure element-wise scale
+    fn mapEach(f: fn(f64) -> f64) -> Matrix {
+        let out = new f64[](this.n * this.n, 0.0)
+        foreach i in 0u, this.n * this.n {
+            out[i] = f(this.d[i])
+        }
+        return new Matrix(out, this.n)
+    }
+}
+
+type Solve = variant {
+    Ok(x: f64, y: f64, z: f64),
+    Singular()
+}
+
+// recursive cofactor determinant of an n x n flat f64 matrix
+fn det(m: f64[], n: uint) -> f64 {
+    if n == 1u {
+        return m[0u]
+    }
+    if n == 2u {
+        return m[0u] * m[3u] - m[1u] * m[2u]
+    }
+    let acc = 0.0
+    let sign = 1.0
+    foreach col in 0u, n {
+        let minor = new f64[]((n - 1u) * (n - 1u), 0.0)
+        let mi: uint = 0u
+        foreach r in 1u, n {
+            foreach c in 0u, n {
+                if c != col {
+                    minor[mi] = m[r * n + c]
+                    mi = mi + 1u
+                }
+            }
+        }
+        acc = acc + sign * m[col] * det(minor, n - 1u)
+        sign = -sign
+    }
+    return acc
+}
+
+// replace column `col` of a 3x3 flat matrix with vector b
+fn replaceCol(a: f64[], b: f64[], col: uint) -> f64[] {
+    let out = new f64[](9u, 0.0)
+    foreach i in 0u, 9u {
+        out[i] = a[i]
+    }
+    foreach r in 0u, 3u {
+        out[r * 3u + col] = b[r]
+    }
+    return out
+}
+
+// Cramer's rule solve of a 3x3 system Ax=b
+fn solve3(a: f64[], b: f64[]) -> Solve {
+    let d = det(a, 3u)
+    if d == 0.0 {
+        return Solve.Singular()
+    }
+    let dx = det(replaceCol(a, b, 0u), 3u)
+    let dy = det(replaceCol(a, b, 1u), 3u)
+    let dz = det(replaceCol(a, b, 2u), 3u)
+    return Solve.Ok(dx / d, dy / d, dz / d)
+}
+
+// worker: integer row-block matrix*vector partial sum (flat scalar)
+fn blockSum(loRow: uint, hiRow: uint) -> int {
+    // fixed integer matrix B[r][c] = (r*3 + c + 1), vector [1,1,1]
+    let acc: int = 0
+    let r = loRow
+    while r < hiRow {
+        let dot: int = 0
+        foreach c in 0u, 3u {
+            dot = dot + ((r * 3u + c + 1u) as int) * 1
+        }
+        acc = acc + dot
+        r = r + 1u
+    }
+    return acc
+}
+
+fn t_generic_grid(mut rn: TestUnit) {
+    let g = new Grid<int>([10, 20, 30, 40], 2u, 2u)
+    rn.assertEq(g[0u], 10)
+    rn.assertEq(g[3u], 40)
+    rn.assertEq(g.at(1u, 1u), 40)
+    rn.assertEq(g.at(0u, 1u), 20)
+}
+
+fn t_operators(mut rn: TestUnit) {
+    // A = I2, A+A = 2*I2 ; A*A = I2
+    let id = new Matrix([1.0, 0.0, 0.0, 1.0], 2u)
+    let sum = id + id
+    rn.assertF64EqPre(sum.get(0u, 0u), 2.0, 0.000001)
+    rn.assertF64EqPre(sum.get(0u, 1u), 0.0, 0.000001)
+    let prod = id * id
+    rn.assertF64EqPre(prod.get(0u, 0u), 1.0, 0.000001)
+    rn.assertF64EqPre(prod.get(1u, 1u), 1.0, 0.000001)
+
+    // [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]]
+    let a = new Matrix([1.0, 2.0, 3.0, 4.0], 2u)
+    let b = new Matrix([5.0, 6.0, 7.0, 8.0], 2u)
+    let c = a * b
+    rn.assertF64EqPre(c.get(0u, 0u), 19.0, 0.000001)
+    rn.assertF64EqPre(c.get(1u, 1u), 50.0, 0.000001)
+
+    // closure element-wise: triple every cell of A
+    let tripled = a.mapEach(fn(x: f64) -> f64 { return x * 3.0 })
+    rn.assertF64EqPre(tripled.get(0u, 0u), 3.0, 0.000001)
+    rn.assertF64EqPre(tripled.get(1u, 1u), 12.0, 0.000001)
+}
+
+fn t_solve(mut rn: TestUnit) {
+    let a = [2.0, 1.0, -1.0, -3.0, -1.0, 2.0, -2.0, 1.0, 2.0]
+    let b = [8.0, -11.0, -3.0]
+    // det(A) = -1
+    rn.assertF64EqPre(det(a, 3u), -1.0, 0.000001)
+    let s = solve3(a, b)
+    rn.assertEq(s is Solve.Ok, true)
+    match s {
+        Solve.Ok(x, y, z) {
+            rn.assertF64EqPre(x, 2.0, 0.000001)
+            rn.assertF64EqPre(y, 3.0, 0.000001)
+            rn.assertF64EqPre(z, -1.0, 0.000001)
+        }
+        Solve.Singular() {
+            rn.assertUnreachable()
+        }
+    }
+}
+
+fn t_singular(mut rn: TestUnit) {
+    // [[1,2,3],[4,5,6],[7,8,9]] has det 0
+    let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    rn.assertF64EqPre(det(a, 3u), 0.0, 0.000001)
+    let s = solve3(a, [1.0, 2.0, 3.0])
+    rn.assertEq(s is Solve.Singular, true)
+}
+
+fn t_process_block(mut rn: TestUnit) {
+    // integer matrix B[r][c]=(r*3+c+1) is 1..9 row-major; vector [1,1,1]
+    // row sums: r0=1+2+3=6, r1=4+5+6=15, r2=7+8+9=24
+    let pA = spawn blockSum(0u, 2u)   // rows 0,1 -> 6+15 = 21
+    let pB = spawn blockSum(2u, 3u)   // row 2    -> 24
+    let (sa, sta) = pA.await()
+    rn.assertEq(sta == ProcessStatus.Ok, true)
+    let (sb, stb) = pB.await()
+    rn.assertEq(stb == ProcessStatus.Ok, true)
+    if sta != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sa, 21)
+    if stb != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sb, 24)
+    // grand total order-independent: 6+15+24 = 45
+    rn.assertEq(sa + sb, 45)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mat-engine-grid", "generic Grid<T> []", t_generic_grid)
+    let t2 = new TestUnit("mat-engine-ops", "Matrix + * and closure map", t_operators)
+    let t3 = new TestUnit("mat-engine-solve", "Cramer 3x3 solve", t_solve)
+    let t4 = new TestUnit("mat-engine-singular", "singular -> Err", t_singular)
+    let t5 = new TestUnit("mat-engine-process", "row-block process product", t_process_block)
+    let set = new UnitSet("layer2/mat_full_mix_linalg_engine", "Full-mix linalg engine", [t1, t2, t3, t4, t5])
+    return set.run()
+}

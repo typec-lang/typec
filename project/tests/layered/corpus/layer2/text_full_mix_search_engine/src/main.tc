@@ -1,0 +1,295 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// A mini text search engine (densest text_ program). It combines:
+//   - an inverted index (term -> sorted doc-id list) built with parallel arrays
+//     in a class (acts as a generic-ish posting store);
+//   - a query AST as a variant {Term, And, Or, Empty} evaluated by RECURSION,
+//     producing a deterministic SORTED, deduplicated doc-id list;
+//   - a CLOSURE tokenizer (lowercasing + space-splitting) injected into indexing;
+//   - a Result variant {Hits(list)/EmptyQuery} so an empty query is an explicit
+//     error path;
+//   - 2 spawned PROCESSES that index the document halves in parallel, each
+//     returning the FLAT scalar total token count for its half (an
+//     order-independent sum), cross-checked against the sequential total.
+// All result-set SIZES and the empty-query error are hand-derived & exact.
+
+// ---------- documents ----------
+fn docs() -> string[] {
+    let d: string[] = []
+    d.push("the quick brown fox")          // 0
+    d.push("the lazy brown dog")           // 1
+    d.push("quick brown foxes jump")       // 2
+    d.push("the dog and the fox")          // 3
+    d.push("lazy lazy summer days")        // 4
+    return d
+}
+
+// ---------- tokenizer (closure-driven) ----------
+fn lowerWord(w: string) -> string {
+    let out = ""
+    let n = w.length()
+    let i: uint = 0u
+    while i < n {
+        let c = w.charCodeAt(i)
+        if c >= 65u && c <= 90u {
+            out = out + "abcdefghijklmnopqrstuvwxyz".at(c - 65u)
+        } else {
+            out = out + w.at(i)
+        }
+        i += 1u
+    }
+    return out
+}
+
+fn tokenize(doc: string, norm: fn(string) -> string) -> string[] {
+    let raw = doc.split(" ")
+    let toks: string[] = []
+    let i: uint = 0u
+    while i < raw.length {
+        let w = raw[i]
+        if !w.isEmpty() { toks.push(norm(w)) }
+        i += 1u
+    }
+    return toks
+}
+
+// ---------- inverted index ----------
+type Posting = class {
+    let term: string
+    let ids: uint[]   // sorted, unique doc ids
+    mut fn init(t: string) -> void {
+        this.term = t
+        this.ids = []
+    }
+    mut fn addId(id: uint) -> void {
+        // keep sorted + unique
+        let i: uint = 0u
+        while i < this.ids.length {
+            if this.ids[i] == id { return }
+            if this.ids[i] > id { break }
+            i += 1u
+        }
+        // insert at i
+        this.ids.push(0u)
+        let j: uint = this.ids.length - 1u
+        while j > i {
+            this.ids[j] = this.ids[j - 1u]
+            j -= 1u
+        }
+        this.ids[i] = id
+    }
+}
+
+type Index = class {
+    let postings: Posting[]
+    mut fn init() -> void { this.postings = [] }
+    mut fn *postingFor(term: string) -> Posting {
+        let i: uint = 0u
+        while i < this.postings.length {
+            if this.postings[i].term == term { return this.postings[i] }
+            i += 1u
+        }
+        let p = new Posting(term)
+        this.postings.push(p)
+        return p
+    }
+    mut fn indexDoc(id: uint, toks: string[]) -> void {
+        let i: uint = 0u
+        while i < toks.length {
+            this.postingFor(toks[i]).addId(id)
+            i += 1u
+        }
+    }
+    fn *lookup(term: string) -> uint[] {
+        let i: uint = 0u
+        while i < this.postings.length {
+            if this.postings[i].term == term { return this.postings[i].ids }
+            i += 1u
+        }
+        let empty: uint[] = []
+        return empty
+    }
+    fn termCount() -> uint = this.postings.length
+}
+
+// ---------- sorted-list set ops (deterministic) ----------
+fn unionSorted(a: uint[], b: uint[]) -> uint[] {
+    let out: uint[] = []
+    let i: uint = 0u
+    let j: uint = 0u
+    while i < a.length && j < b.length {
+        if a[i] < b[j] {
+            out.push(a[i])
+            i += 1u
+        } else if a[i] > b[j] {
+            out.push(b[j])
+            j += 1u
+        } else {
+            out.push(a[i])
+            i += 1u
+            j += 1u
+        }
+    }
+    while i < a.length {
+        out.push(a[i])
+        i += 1u
+    }
+    while j < b.length {
+        out.push(b[j])
+        j += 1u
+    }
+    return out
+}
+
+fn intersectSorted(a: uint[], b: uint[]) -> uint[] {
+    let out: uint[] = []
+    let i: uint = 0u
+    let j: uint = 0u
+    while i < a.length && j < b.length {
+        if a[i] < b[j] {
+            i += 1u
+        } else if a[i] > b[j] {
+            j += 1u
+        } else {
+            out.push(a[i])
+            i += 1u
+            j += 1u
+        }
+    }
+    return out
+}
+
+// ---------- query AST ----------
+type Query = variant {
+    Term(word: string),
+    And(left: Query, right: Query),
+    Or(left: Query, right: Query),
+    Empty()
+}
+
+type SearchResult = variant {
+    Hits(ids: uint[]),
+    EmptyQuery()
+}
+
+// recursive eval -> sorted unique doc-id list
+fn evalQuery(*idx: Index, q: Query) -> uint[] {
+    if q is Query.Term {
+        let t = (q as? Query.Term)!
+        return idx.lookup(t.word)
+    }
+    if q is Query.And {
+        let a = (q as? Query.And)!
+        return intersectSorted(evalQuery(idx, a.left), evalQuery(idx, a.right))
+    }
+    if q is Query.Or {
+        let o = (q as? Query.Or)!
+        return unionSorted(evalQuery(idx, o.left), evalQuery(idx, o.right))
+    }
+    let empty: uint[] = []
+    return empty
+}
+
+fn runSearch(*idx: Index, q: Query) -> SearchResult {
+    if q is Query.Empty { return SearchResult.EmptyQuery() }
+    return SearchResult.Hits(evalQuery(idx, q))
+}
+
+fn resultSize(r: SearchResult) -> int {
+    if r is SearchResult.Hits {
+        let h = (r as? SearchResult.Hits)!
+        return h.ids.length as int
+    }
+    return -1
+}
+
+// ---------- build index over all docs ----------
+fn buildIndex(documents: string[]) -> Index {
+    let idx = new Index()
+    let norm = fn(w: string) -> string { return lowerWord(w) }
+    let d: uint = 0u
+    while d < documents.length {
+        idx.indexDoc(d, tokenize(documents[d], norm))
+        d += 1u
+    }
+    return idx
+}
+
+// ---------- parallel token-count work (2 processes) ----------
+fn countTokens(documents: string[], start: uint, end: uint) -> uint {
+    let norm = fn(w: string) -> string { return lowerWord(w) }
+    let total: uint = 0u
+    let d: uint = start
+    while d < end {
+        total += tokenize(documents[d], norm).length
+        d += 1u
+    }
+    return total
+}
+
+fn t_queries(mut rn: TestUnit) {
+    let documents = docs()
+    let idx = buildIndex(documents)
+
+    // hand-derived posting lists (lowercased tokens):
+    //  "the":   docs 0,1,3
+    //  "brown": docs 0,1,2
+    //  "fox":   docs 0,3
+    //  "lazy":  docs 1,4
+    //  "quick": docs 0,2
+
+    // Q1: Term("brown") -> {0,1,2} size 3
+    let q1 = Query.Term("brown")
+    rn.assertEq(resultSize(runSearch(idx, q1)), 3)
+
+    // Q2: And(Term("the"), Term("fox")) -> {0,1,3} ∩ {0,3} = {0,3} size 2
+    let q2 = Query.And(Query.Term("the"), Query.Term("fox"))
+    rn.assertEq(resultSize(runSearch(idx, q2)), 2)
+
+    // Q3: Or(Term("quick"), Term("lazy")) -> {0,2} ∪ {1,4} = {0,1,2,4} size 4
+    let q3 = Query.Or(Query.Term("quick"), Query.Term("lazy"))
+    rn.assertEq(resultSize(runSearch(idx, q3)), 4)
+
+    // a token absent from all docs -> 0 hits
+    rn.assertEq(resultSize(runSearch(idx, Query.Term("zebra"))), 0)
+}
+
+fn t_empty_query(mut rn: TestUnit) {
+    let documents = docs()
+    let idx = buildIndex(documents)
+    // empty query -> error path (size -1)
+    let r = runSearch(idx, Query.Empty())
+    rn.assertEq(resultSize(r), -1)
+    let isErr = r is SearchResult.EmptyQuery
+    rn.assertEq(isErr, true)
+}
+
+fn t_parallel_index(mut rn: TestUnit) {
+    let documents = docs()
+    let n = documents.length
+    let mid = n / 2u
+
+    // 2 processes index the halves, returning flat token counts
+    let p0 = spawn countTokens(documents, 0u, mid)
+    let p1 = spawn countTokens(documents, mid, n)
+    let (c0, st0) = p0.await()
+    let (c1, st1) = p1.await()
+    rn.assertEq(st0 == ProcessStatus.Ok, true)
+    rn.assertEq(st1 == ProcessStatus.Ok, true)
+
+    // token counts: 4 + 4 + 4 + 5 + 4 = 21 total
+    if st1 != ProcessStatus.Ok { throw "status not Ok" }
+    if st0 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(c0 + c1, 21u)
+    // sequential cross-check
+    rn.assertEq(c0 + c1, countTokens(documents, 0u, n))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("queries", "term/and/or query results", t_queries)
+    let t2 = new TestUnit("empty", "empty-query error path", t_empty_query)
+    let t3 = new TestUnit("parallel", "2-process parallel indexing", t_parallel_index)
+    let set = new UnitSet("layer2/text_full_mix_search_engine", "full mix search engine", [t1, t2, t3])
+    return set.run()
+}

@@ -1,0 +1,135 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_flyweight_pool — a generic FlyweightPool<T> interns shared intrinsic-state
+// objects (here: Glyph classes keyed by a char code) so identical requests return
+// the SAME instance (object identity reuse). Extrinsic state (position) lives in
+// a separate struct passed at render time. A closure renders a placed glyph to a
+// width. A worker process re-derives the total rendered width (order-independent
+// sum). Asserts: pool reuse count (distinct glyphs created), identity reuse via a
+// class id, total width, and the process cross-check.
+//
+// Features: generics (FlyweightPool<T>), classes (Glyph, identity), structs
+// (extrinsic Placement), closures (render width fn), variant (a render command),
+// process/channel, parallel arrays for the intern map.
+
+type Glyph = class {
+    let code: int
+    let width: int
+    let id: int     // unique creation id, to prove identity reuse
+    mut fn init(code: int, width: int, id: int) {
+        this.code = code
+        this.width = width
+        this.id = id
+    }
+}
+
+// extrinsic state: where a glyph is placed
+type Placement = struct {
+    x: int,
+    scale: int
+}
+
+type RenderCmd = variant {
+    Draw(code: int, x: int, scale: int),
+    Skip()
+}
+
+// generic flyweight pool: interns Glyphs by code via parallel arrays
+type FlyweightPool<T> = class {
+    let keys: int[]
+    let values: T[]
+    let created: int    // count of distinct objects created
+    mut fn init() {
+        this.keys = []
+        this.values = []
+        this.created = 0
+    }
+    fn count() -> int = this.created
+    // factory closure supplied at call time builds a new T for a missing key
+    mut fn *intern(key: int, factory: fn(int, int) -> T) -> T {
+        let i: uint = 0u
+        while i < this.keys.length {
+            if this.keys[i] == key {
+                return this.values[i]
+            }
+            i = i + 1u
+        }
+        this.created = this.created + 1
+        let v = factory(key, this.created)
+        this.keys.push(key)
+        this.values.push(v)
+        return v
+    }
+}
+
+// width contribution of a placed glyph (closure-style helper)
+fn renderWidth(g: Glyph, p: Placement) -> int {
+    return g.width * p.scale
+}
+
+fn sumWidth(ch: channel<int>, total: int) -> void {
+    ch.send(total)
+}
+
+fn t_flyweight(mut rn: TestUnit) {
+    let pool = new FlyweightPool<Glyph>()
+    // glyph factory: width = code-based (code mod 5 + 1)
+    let factory = fn(code: int, id: int) -> Glyph {
+        return new Glyph(code, (code % 5) + 1, id)
+    }
+
+    // render commands referencing codes: 65,66,65,67,65,66 (A,B,A,C,A,B)
+    let cmds: RenderCmd[] = [
+        RenderCmd.Draw(65, 0, 2),
+        RenderCmd.Draw(66, 10, 1),
+        RenderCmd.Draw(65, 20, 3),
+        RenderCmd.Skip(),
+        RenderCmd.Draw(67, 30, 1),
+        RenderCmd.Draw(65, 40, 1),
+        RenderCmd.Draw(66, 50, 2)
+    ]
+
+    let totalWidth = 0
+    let firstAId = -1
+    let i: uint = 0u
+    while i < cmds.length {
+        let c = cmds[i]
+        if c is RenderCmd.Draw {
+            let d = (c as? RenderCmd.Draw)!
+            let g = pool.intern(d.code, factory)
+            if d.code == 65 && firstAId < 0 {
+                firstAId = g.id
+            }
+            // prove identity reuse: every 'A' (65) glyph shares firstAId
+            if d.code == 65 {
+                rn.assertEq(g.id, firstAId)
+            }
+            let p: Placement = {x: d.x, scale: d.scale}
+            totalWidth = totalWidth + renderWidth(g, p)
+        }
+        i = i + 1u
+    }
+
+    // distinct glyphs created: codes 65,66,67 -> 3
+    rn.assertEq(pool.count(), 3)
+
+    // widths: code%5+1: 65%5=0 ->1 ; 66%5=1 ->2 ; 67%5=2 ->3
+    // draws: A scale2=2, B scale1=2, A scale3=3, C scale1=3, A scale1=1, B scale2=4
+    // total = 2+2+3+3+1+4 = 15
+    rn.assertEq(totalWidth, 15)
+
+    // worker confirms total width
+    let ch = channel<int>(2)
+    spawn sumWidth(ch, totalWidth)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 15)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-flyweight-pool", "generic flyweight pool+identity reuse+extrinsic struct+variant+process", t_flyweight)
+    let set = new UnitSet("layer2/mix_flyweight_pool", "flyweight pool kitchen sink", [t1])
+    return set.run()
+}

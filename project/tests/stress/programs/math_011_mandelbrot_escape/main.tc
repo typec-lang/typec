@@ -1,0 +1,147 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays (incl. 2D uint[][]),
+// foreach ranges (with/without index), structural invariants over magic
+// constants (cardioid/bulb membership formulas, conjugate symmetry, escape
+// budget monotonicity, |c|>2 immediate-escape rule), sibling import.
+from mandel import Cplx, Cplx32, escapeTime, escapeTime32, inMainCardioid, inPeriod2Bulb, renderGrid, gridPoint, cnorm2
+from std.math import sin, cos
+
+fn main() -> int {
+    let maxIter: uint = 60u
+
+    // 1. Main-cardioid interior parametrization: c = (r*e^it)/2 - (r*e^it)^2/4
+    //    with r = 0.9 < 1 is always interior (boundary is exactly r == 1).
+    //    Interior points must be flagged as cardioid members and never escape.
+    let angles: f64[] = [0.0, 0.4, 0.9, 1.5707963267948966, 2.3, 3.14159265358979, 4.1, 5.0, 5.9]
+    let r: f64 = 0.9
+    let r2: f64 = r * r
+    foreach t in angles {
+        let ct = cos(t)
+        let st = sin(t)
+        let c2t = cos(2.0 * t)
+        let s2t = sin(2.0 * t)
+        let bx = (r * ct) / 2.0 - (r2 * c2t) / 4.0
+        let by = (r * st) / 2.0 - (r2 * s2t) / 4.0
+        let c: Cplx = {re: bx, im: by}
+        if !inMainCardioid(c) { return 1 }
+        if escapeTime(c, maxIter) != 0u { return 1 }
+    }
+
+    // 2. Period-2 bulb: exact disk of radius 1/4 about -1, so scaling the
+    //    boundary parametrization toward its center by 0.9 stays interior.
+    foreach t in angles {
+        let bx = -1.0 + 0.9 * 0.25 * cos(t)
+        let by = 0.9 * 0.25 * sin(t)
+        let c: Cplx = {re: bx, im: by}
+        if !inPeriod2Bulb(c) { return 2 }
+        if escapeTime(c, maxIter) != 0u { return 2 }
+    }
+
+    // 3. |c| > 2 forces escape at exactly iteration 1: z_1 = c already has
+    //    |z_1|^2 = |c|^2 > 4. Sample a circle of radius 3.
+    foreach t in angles {
+        let c: Cplx = {re: 3.0 * cos(t), im: 3.0 * sin(t)}
+        if cnorm2(c) <= 4.0 { return 3 }
+        if escapeTime(c, maxIter) != 1u { return 3 }
+    }
+
+    // Scattered probe points used by the symmetry and monotonicity checks
+    // below — a mix of points that stay bounded and points that escape.
+    let probes: Cplx[] = [
+        {re: -0.75, im: 0.1},
+        {re: 0.3, im: 0.3},
+        {re: -1.25, im: 0.2},
+        {re: 0.4, im: -0.2},
+        {re: -0.1, im: 0.75},
+        {re: 1.2, im: 0.0},
+        {re: -2.1, im: 0.05},
+        {re: -0.5, im: 0.55}
+    ]
+
+    // 4. Conjugate symmetry: the Mandelbrot recurrence commutes with complex
+    //    conjugation (z^2 + c conjugated == conj(z)^2 + conj(c)), so escape
+    //    time at c and at conj(c) must agree exactly.
+    foreach c in probes {
+        let cc: Cplx = {re: c.re, im: 0.0 - c.im}
+        if escapeTime(c, maxIter) != escapeTime(cc, maxIter) { return 4 }
+    }
+
+    // 5. Escape-budget monotonicity: once a point is found to escape with a
+    //    small iteration budget, giving it a larger budget cannot change
+    //    *which* iteration it escaped at (the trajectory up to escape is
+    //    identical either way).
+    foreach c in probes {
+        let e1 = escapeTime(c, 20u)
+        let e2 = escapeTime(c, 90u)
+        if e1 != 0u && e1 != e2 { return 5 }
+    }
+
+    // 6/7. Render a grid and check two structural properties hold for EVERY
+    // cell: cardioid/bulb membership implies bounded, and |c| > 2 implies
+    // immediate escape. Then cross-check the bounded/escaped tally.
+    let gw: uint = 17u
+    let gh: uint = 11u
+    let gMaxIter: uint = 40u
+    let reMin: f64 = -2.2
+    let reMax: f64 = 1.0
+    let imMin: f64 = -1.3
+    let imMax: f64 = 1.3
+    let grid = renderGrid(reMin, reMax, imMin, imMax, gw, gh, gMaxIter)
+
+    let boundedCount = 0
+    let escapedCount = 0
+    let escapedIterSum: uint = 0u
+    foreach j: uint in 0u, gh {
+        foreach i: uint in 0u, gw {
+            let v = grid[j][i]
+            let c = gridPoint(reMin, reMax, imMin, imMax, gw, gh, i, j)
+            if cnorm2(c) > 4.0 && v != 1u { return 6 }
+            if (inMainCardioid(c) || inPeriod2Bulb(c)) && v != 0u { return 6 }
+            if v == 0u {
+                boundedCount = boundedCount + 1
+            } else {
+                escapedCount = escapedCount + 1
+                escapedIterSum = escapedIterSum + v
+            }
+        }
+    }
+    let total: int = (gw * gh) as int
+    if boundedCount + escapedCount != total { return 7 }
+    if boundedCount <= 0 || escapedCount <= 0 { return 7 }
+    let avgEscape: uint = escapedIterSum / (escapedCount as uint)
+    if avgEscape < 1u || avgEscape > gMaxIter { return 7 }
+
+    // 8. f32 cross-precision check: points with |c| > 2 and exactly
+    //    f32-representable coordinates must escape at iteration 1 in both
+    //    f32 and f64 precision — no rounding drift possible on small ints.
+    let immEscape32: Cplx32[] = [
+        {re: 3.0f, im: 0.0f},
+        {re: 0.0f, im: 3.0f},
+        {re: -3.0f, im: 0.0f},
+        {re: 2.0f, im: 2.0f},
+        {re: 2.0f, im: -2.0f}
+    ]
+    let immEscape64: Cplx[] = [
+        {re: 3.0, im: 0.0},
+        {re: 0.0, im: 3.0},
+        {re: -3.0, im: 0.0},
+        {re: 2.0, im: 2.0},
+        {re: 2.0, im: -2.0}
+    ]
+    let n32: uint = immEscape32.length
+    foreach idx: uint in 0u, n32 {
+        let e32 = escapeTime32(immEscape32[idx], maxIter)
+        let e64 = escapeTime(immEscape64[idx], maxIter)
+        if e32 != 1u || e64 != 1u { return 8 }
+    }
+
+    // 9. f32/f64 agreement on an exact period-2 orbit: c = -1 makes the
+    //    orbit 0, -1, 0, -1, ... forever (exact integers, no rounding),
+    //    so both precisions must report "never escapes".
+    let period2_32: Cplx32 = {re: -1.0f, im: 0.0f}
+    let period2_64: Cplx = {re: -1.0, im: 0.0}
+    if escapeTime32(period2_32, maxIter) != 0u { return 9 }
+    if escapeTime(period2_64, maxIter) != 0u { return 9 }
+
+    return 42
+}

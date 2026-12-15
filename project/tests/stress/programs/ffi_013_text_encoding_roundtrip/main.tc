@@ -1,0 +1,171 @@
+//@exit 42
+// ffi_013_text_encoding_roundtrip — round-trips real UTF-8 text through a
+// hand-rolled Base64 codec (b64codec.tc) and the filesystem: encode a
+// multi-width UTF-8 sample (1/2/3/4-byte codepoints) with our own bit-level
+// codec, cross-check the result against the native string.toBase64() as
+// independent ground truth, write the armored text to disk, read it back,
+// decode it (both with our own codec and with the native fromBase64()) and
+// verify every path reconstructs the exact original string. Also exercises
+// the codec in isolation over deterministic binary vectors spanning all
+// three padding classes (n%3 == 0/1/2) before ever touching a file.
+// Brackets everything with std.time.monotonic() and sanity-checks
+// std.os.cwd(). Cleans up unconditionally.
+//
+// Features: std.fs.fs (writeText/readText, exists/stat/remove), std.os
+// (os.cwd), std.time (time.monotonic), hand-rolled Base64 encode/decode
+// (bit-shift + string indexing), native toBase64()/fromBase64() as a
+// differential ground truth, UTF-8 multi-byte codepoint round-trip via
+// string(byte[]), Result/Status pattern matching, deterministic generation
+// (no wall clock, no unseeded randomness), sibling library import.
+
+from b64codec import encodeBase64, decodeBase64, expectedEncodedLength, genBytes, bytesEqual
+from std.common import Result, Status
+from std.fs.fs import fs, writeText, readText
+from std.os import os
+from std.time import time
+
+// 1-byte 'H', 2-byte 'é' (U+00E9), 3-byte '世'/'界' (U+4E16/U+754C) and
+// '€' (U+20AC), 4-byte '😀' (U+1F600) — every UTF-8 width class present.
+let const SAMPLE_TEXT: string = "Hello, Type-C! \u{4e16}\u{754c} caf\u{e9} \u{1f600} \u{20ac}42"
+
+fn main() -> int {
+    let path = "./ffi013_armored.b64.txt"
+    let failCode = 0
+
+    // 1. Clean slate.
+    if fs.exists(path) {
+        failCode = 1
+    }
+
+    // 2. std.os sanity: cwd must be stable across two consecutive calls.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 2
+        }
+    }
+
+    // 3. Codec self-check over deterministic binary vectors, one per
+    // padding class (lengths 0,1,2,3,4,5,6,7,15,16,17,31,32,33) — every
+    // length's residue mod 3 is exercised, plus the full byte range.
+    if failCode == 0 {
+        let lengths: uint[] = [0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 15u, 16u, 17u, 31u, 32u, 33u]
+        foreach idx, n in lengths {
+            if failCode == 0 {
+                let vec = genBytes(idx + 1u, n)
+                let armored = encodeBase64(vec)
+                if armored.length() != expectedEncodedLength(n) {
+                    failCode = 3
+                }
+                if failCode == 0 {
+                    match decodeBase64(armored) {
+                        Result.Ok(back) {
+                            if !bytesEqual(back, vec) {
+                                failCode = 3
+                            }
+                        }
+                        Result.Err(_) { failCode = 3 }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. The UTF-8 sample's raw byte length must agree with the native
+    // bytesLength() accessor before we ever encode it.
+    let sampleBytes = SAMPLE_TEXT.bytes()
+    if failCode == 0 && sampleBytes.length != SAMPLE_TEXT.bytesLength() {
+        failCode = 4
+    }
+
+    // 5. Our codec's encoding of the sample's bytes must exactly match the
+    // native toBase64() — two independent implementations, same input.
+    let armoredText = encodeBase64(sampleBytes)
+    if failCode == 0 && armoredText != SAMPLE_TEXT.toBase64() {
+        failCode = 5
+    }
+
+    let tBefore = time.monotonic()
+
+    // 6. Write the armored text to disk; its on-disk size must equal its
+    // (all-ASCII, so bytesLength == length) codepoint count.
+    if failCode == 0 {
+        match writeText(path, armoredText) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 6 }
+        }
+        if failCode == 0 {
+            match fs.stat(path) {
+                Result.Ok(info) {
+                    if info.size != armoredText.bytesLength() || info.isDir {
+                        failCode = 6
+                    }
+                }
+                Result.Err(_) { failCode = 6 }
+            }
+        }
+    }
+
+    // 7. Read it back — must be byte-for-byte the same armored text.
+    let readBack = ""
+    if failCode == 0 {
+        match readText(path) {
+            Result.Ok(text) { readBack = text }
+            Result.Err(_) { failCode = 7 }
+        }
+        if failCode == 0 && readBack != armoredText {
+            failCode = 7
+        }
+    }
+
+    // 8. Decode the round-tripped text with our own codec; bytes must match
+    // the original sample bytes exactly.
+    if failCode == 0 {
+        match decodeBase64(readBack) {
+            Result.Ok(decoded) {
+                if !bytesEqual(decoded, sampleBytes) {
+                    failCode = 8
+                }
+                // 9. Rebuilding a string from the decoded bytes must recover
+                // the exact original UTF-8 text (multi-byte codepoints intact).
+                if failCode == 0 && string(decoded) != SAMPLE_TEXT {
+                    failCode = 9
+                }
+            }
+            Result.Err(_) { failCode = 8 }
+        }
+    }
+
+    // 10. Independent decode path: the native fromBase64() on the very same
+    // on-disk text must also recover the original string.
+    if failCode == 0 && readBack.fromBase64() != SAMPLE_TEXT {
+        failCode = 10
+    }
+
+    // 11. Monotonic clock must never run backwards across the I/O section.
+    let tAfter = time.monotonic()
+    if failCode == 0 && tAfter.nanos < tBefore.nanos {
+        failCode = 11
+    }
+
+    // ---- Cleanup: always runs. ----
+    let cleanupOk = true
+    if fs.exists(path) {
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 12
+    }
+    if failCode == 0 && fs.exists(path) {
+        failCode = 13
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

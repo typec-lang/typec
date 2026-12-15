@@ -1,0 +1,284 @@
+// elevator.tc — a small elevator scheduling core for
+// oop_023_elevator_scheduler_lite.
+//
+// Cars are reached only through the `Car` interface once they join a
+// Scheduler, so hall-call assignment, ticking, and load queries never
+// know which concrete tier (StandardCar/ExpressCar) backs any entry.
+// Two impl bundles are shared by both car classes: MoveOps (floor
+// tracking + single-tick stepping toward a target) and StopQueueOps (a
+// capacity-bounded, duplicate-free, ascending stop queue). Each class
+// composes its own costToServe()/assignStop()/step() from both bundles
+// plus its own speed/capacity tuning. Per-class counters track
+// how many cars of each tier were built; Scheduler keeps its own
+// counter of how many hall calls it has successfully dispatched.
+
+type Car = interface {
+    fn carId() -> string
+    fn currentFloor() -> uint
+    fn pendingCount() -> uint
+    fn isFull() -> bool
+    fn costToServe(floor: uint) -> uint
+    mut fn assignStop(floor: uint) -> bool
+    mut fn step() -> bool
+}
+
+// Ascending, duplicate-free, capacity-bounded stop queue. Re-requesting
+// an already-queued floor is a no-op success (idempotent hall calls).
+type StopQueueOps = impl (stops: uint[], maxStops: uint) {
+    mut fn tryEnqueue(floor: uint) -> bool {
+        foreach s in this.stops {
+            if s == floor {
+                return true
+            }
+        }
+        if this.stops.length >= this.maxStops {
+            return false
+        }
+        let merged: uint[] = []
+        let inserted = false
+        foreach s in this.stops {
+            if !inserted && floor < s {
+                merged.push(floor)
+                inserted = true
+            }
+            merged.push(s)
+        }
+        if !inserted {
+            merged.push(floor)
+        }
+        this.stops = merged
+        return true
+    }
+
+    mut fn popFront() -> uint = this.stops.remove(0u)
+
+    fn queueLoad() -> uint = this.stops.length
+}
+
+// Floor tracking + single-tick movement toward a target, clamped by the
+// car's own per-tick speed so it never overshoots.
+type MoveOps = impl (floor: uint, speed: uint) {
+    mut fn distanceTo(target: uint) -> uint = if this.floor >= target => this.floor - target else target - this.floor
+
+    mut fn stepToward(target: uint) -> bool {
+        if this.floor == target {
+            return true
+        }
+        let remaining = this.distanceTo(target)
+        let move = if remaining < this.speed => remaining else this.speed
+        if this.floor < target {
+            this.floor = this.floor + move
+        } else {
+            this.floor = this.floor - move
+        }
+        return this.floor == target
+    }
+}
+
+// The running numbers kept for StandardCar as a whole: main creates one and hands it to every StandardCar.
+type StandardCarStats = class {
+    let count: uint = 0u
+}
+
+// Standard tier: speed 1 floor/tick, holds up to 4 queued stops.
+type StandardCar = class Car {
+    let label: string
+    let floor: uint
+    let speed: uint
+    let stops: uint[]
+    let maxStops: uint
+
+    impl MoveOps(floor, speed)
+    impl StopQueueOps(stops, maxStops)
+
+    mut fn init(mut standardCarStats: StandardCarStats, label: string) {
+        this.label = label
+        this.floor = 0u
+        this.speed = 1u
+        this.stops = []
+        this.maxStops = 4u
+        standardCarStats.count = standardCarStats.count + 1u
+    }
+
+    fn carId() -> string = this.label
+    fn currentFloor() -> uint = this.floor
+    fn pendingCount() -> uint = this.queueLoad()
+    fn isFull() -> bool = this.queueLoad() >= this.maxStops
+    fn costToServe(floor: uint) -> uint = this.distanceTo(floor) / this.speed + this.queueLoad() * 2u
+    fn getSpeed() -> uint = this.speed
+
+    mut fn assignStop(floor: uint) -> bool = this.tryEnqueue(floor)
+
+    mut fn step() -> bool {
+        if this.stops.length == 0u {
+            return false
+        }
+        let arrived = this.stepToward(this.stops[0u])
+        if arrived {
+            this.popFront()
+            return true
+        }
+        return false
+    }
+
+    static fn getCount(standardCarStats: StandardCarStats) -> uint = standardCarStats.count
+}
+
+// The running numbers kept for ExpressCar as a whole: main creates one and hands it to every ExpressCar.
+type ExpressCarStats = class {
+    let count: uint = 0u
+}
+
+// Express tier: speed 3 floors/tick, smaller queue (3 stops) — reserved
+// for calls where its speed advantage beats the standard cars' cost.
+type ExpressCar = class Car {
+    let label: string
+    let floor: uint
+    let speed: uint
+    let stops: uint[]
+    let maxStops: uint
+
+    impl MoveOps(floor, speed)
+    impl StopQueueOps(stops, maxStops)
+
+    mut fn init(mut expressCarStats: ExpressCarStats, label: string) {
+        this.label = label
+        this.floor = 0u
+        this.speed = 3u
+        this.stops = []
+        this.maxStops = 3u
+        expressCarStats.count = expressCarStats.count + 1u
+    }
+
+    fn carId() -> string = this.label
+    fn currentFloor() -> uint = this.floor
+    fn pendingCount() -> uint = this.queueLoad()
+    fn isFull() -> bool = this.queueLoad() >= this.maxStops
+    fn costToServe(floor: uint) -> uint = this.distanceTo(floor) / this.speed + this.queueLoad() * 2u
+    fn getSpeed() -> uint = this.speed
+
+    mut fn assignStop(floor: uint) -> bool = this.tryEnqueue(floor)
+
+    mut fn step() -> bool {
+        if this.stops.length == 0u {
+            return false
+        }
+        let arrived = this.stepToward(this.stops[0u])
+        if arrived {
+            this.popFront()
+            return true
+        }
+        return false
+    }
+
+    static fn getCount(expressCarStats: ExpressCarStats) -> uint = expressCarStats.count
+}
+
+// The running numbers kept for Scheduler as a whole: main creates one and hands it to every Scheduler.
+type SchedulerStats = class {
+    let dispatchCount: uint = 0u
+}
+
+// The bank of cars. Everything routes through the Car interface, so
+// hall-call assignment/tick/load-query logic is written once and works
+// identically regardless of which concrete tiers are registered.
+type Scheduler = class {
+    let cars: Car[]
+    let schedulerStats: SchedulerStats
+
+    mut fn init(mut *schedulerStats: SchedulerStats) {
+        this.schedulerStats = schedulerStats
+        this.cars = []
+    }
+
+    mut fn addCar(*car: Car) -> void {
+        this.cars.push(car)
+    }
+
+    fn carCount() -> uint = this.cars.length
+
+    fn *carAt(index: uint) -> Car? {
+        if index >= this.cars.length {
+            return null
+        }
+        return this.cars[index]
+    }
+
+    // Lowest cost among non-full cars for this floor, WITHOUT assigning.
+    mut fn cheapestCost(floor: uint) -> uint {
+        let best = 0u
+        let found = false
+        foreach car in this.cars {
+            if !car.isFull() {
+                let cost = car.costToServe(floor)
+                if !found || cost < best {
+                    best = cost
+                    found = true
+                }
+            }
+        }
+        return best
+    }
+
+    // Assigns a hall call to the cheapest non-full car (first-found wins
+    // ties), returning it through the Car interface, or null if every
+    // car is full.
+    mut fn *assign(floor: uint) -> Car? {
+        let chosenIdx = this.cars.length
+        let bestCost = 0u
+        foreach i, car in this.cars {
+            if !car.isFull() {
+                let cost = car.costToServe(floor)
+                if chosenIdx == this.cars.length || cost < bestCost {
+                    chosenIdx = i
+                    bestCost = cost
+                }
+            }
+        }
+        if chosenIdx == this.cars.length {
+            return null
+        }
+        let chosen = this.cars[chosenIdx]
+        if chosen.assignStop(floor) {
+            this.schedulerStats.dispatchCount = this.schedulerStats.dispatchCount + 1u
+            return chosen
+        }
+        return null
+    }
+
+    // Steps every car once; returns how many stops were completed.
+    mut fn tickAll() -> uint {
+        let served = 0u
+        foreach car in this.cars {
+            if car.step() {
+                served = served + 1u
+            }
+        }
+        return served
+    }
+
+    mut fn totalPending() -> uint {
+        let sum = 0u
+        foreach car in this.cars {
+            sum = sum + car.pendingCount()
+        }
+        return sum
+    }
+
+    static fn getDispatchCount(schedulerStats: SchedulerStats) -> uint = schedulerStats.dispatchCount
+}
+
+// Builds a fixed 3-car bank: two standard cars (S1, S2) plus one express
+// car (E1), all starting at floor 0. Returns the scheduler plus direct
+// concrete-class handles so callers can inspect tier-specific state
+// (getSpeed) without narrowing back down from the interface.
+fn buildScheduler(mut standardCarStats: StandardCarStats, mut expressCarStats: ExpressCarStats, mut *schedulerStats: SchedulerStats) -> (Scheduler, StandardCar, StandardCar, ExpressCar) {
+    let scheduler = new Scheduler(schedulerStats)
+    let s1 = new StandardCar(standardCarStats, "S1")
+    let s2 = new StandardCar(standardCarStats, "S2")
+    let e1 = new ExpressCar(expressCarStats, "E1")
+    scheduler.addCar(s1)
+    scheduler.addCar(s2)
+    scheduler.addCar(e1)
+    return (scheduler, s1, s2, e1)
+}

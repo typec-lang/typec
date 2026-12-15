@@ -1,0 +1,188 @@
+/**
+ * std.timer — timers & scheduling.
+ *
+ * Pure Type-C over `process` + `time.sleep` + channels — no new FFI. Distinct
+ * from std.time (which *measures* time and provides the sleep primitive); this
+ * module *schedules* work: one-shot, repeating, deadlines, and tick channels
+ * that compose with `select`.
+ *
+ *     from std.timer import Timer, after, every, afterChan, tickChan, timeout
+ *
+ * NOTE: built on top of `time.sleep`, which is currently a stub (no host sleep
+ * syscall FFI in stdsys/stdtime yet). Structurally complete — becomes live once
+ * `time.sleep` lands.
+ */
+from std.time import Duration, time
+from std.common import Option
+from std.concurrent.primitives import ChannelStatus
+
+// A tick value is carried on the timer channels. The payload is just a counter
+// (the tick ordinal, starting at 1) — enough to disambiguate repeated ticks.
+let const TICK: uint = 1u
+
+// --- Cancellation channel ---
+//
+// A Timer holds a `channel<bool>`. The spawned worker checks it (non-blocking)
+// each time it wakes; sending/closing it signals cancellation. Using a channel
+// (rather than a bare bool flag) keeps the worker and the handle on opposite
+// sides of the runtime's synchronization, and lets a future cut upgrade the
+// `time.sleep` to a `select` on (sleep-tick OR cancel) without changing this
+// surface. For cut 1 the worker re-checks the flag after each wake, which is
+// the simple, correct behavior the design calls for.
+
+// Returns true if a cancellation signal is pending on `cancel`.
+local fn isCancelled(cancel: receiver<bool>) -> bool {
+    let (_, status) = cancel.tryRecv()
+    // A value (Ok) or a closed channel both mean "cancel requested".
+    return status == ChannelStatus.Ok || status == ChannelStatus.Closed
+}
+
+// --- Worker entry points (top-level, so `spawn` can call them) ---
+//
+// `spawn` requires a function-call expression; these named workers are what we
+// spawn. They capture the user callback `f` as a plain fn-value parameter.
+
+// One-shot: sleep `d`, then run `f` unless cancelled meanwhile.
+local fn runAfter(d: Duration, f: fn() -> void, cancel: receiver<bool>) -> void {
+    time.sleep(d)
+    if isCancelled(cancel) {
+        return
+    }
+    f()
+}
+
+// Repeating: sleep `d`, run `f`, repeat until cancelled.
+local fn runEvery(d: Duration, f: fn() -> void, cancel: receiver<bool>) -> void {
+    while true {
+        time.sleep(d)
+        if isCancelled(cancel) {
+            return
+        }
+        f()
+    }
+}
+
+// One-shot tick: sleep `d`, then emit one tick on `out`.
+local fn runAfterChan(d: Duration, out: sender<uint>) -> void {
+    time.sleep(d)
+    out.send(TICK)
+}
+
+// Repeating tick: emit a tick every `d` forever (caller drops the receiver to
+// stop consuming; the channel send will eventually block/close).
+local fn runTickChan(d: Duration, out: sender<uint>) -> void {
+    let n = 0u
+    while true {
+        time.sleep(d)
+        n = n + 1u
+        let status = out.send(n)
+        // If the consumer closed the receiver, stop ticking.
+        if status == ChannelStatus.Closed {
+            return
+        }
+    }
+}
+
+// --- Timer handle ---
+
+type Timer = class {
+    // The cancellation channel handed to the worker. Sending on it (or closing
+    // it) tells the worker to stop.
+    let cancelCh: channel<bool>
+    // Liveness flag, flipped by `cancel()`. `fn isActive()` reads it.
+    let active: bool
+
+    mut fn init(*cancelCh: channel<bool>) {
+        this.cancelCh = cancelCh
+        this.active = true
+    }
+
+    // Stops a pending one-shot or a repeating timer. Idempotent.
+    mut fn cancel() -> void {
+        if this.active {
+            this.cancelCh.close()
+            this.active = false
+        }
+    }
+
+    fn isActive() -> bool = this.active
+}
+
+// --- Public API ---
+
+// One-shot: run `f` after the duration, on its own process. Returns a
+// cancellable handle.
+fn after(*d: Duration, *f: fn() -> void) -> Timer {
+    let cancelCh = channel<bool>(1u)
+    spawn runAfter(d, f, cancelCh.getReceiver())
+    return new Timer(cancelCh)
+}
+
+// Repeating: run `f` every interval until cancelled.
+fn every(*d: Duration, *f: fn() -> void) -> Timer {
+    let cancelCh = channel<bool>(1u)
+    spawn runEvery(d, f, cancelCh.getReceiver())
+    return new Timer(cancelCh)
+}
+
+// A channel that fires (receives a single tick) after a duration. Composes with
+// `select` for one-shot timeout patterns.
+fn afterChan(*d: Duration) -> receiver<uint> {
+    let ch = channel<uint>(1u)
+    spawn runAfterChan(d, ch.getSender())
+    return ch.getReceiver()
+}
+
+// A channel that receives a tick every `d` (repeating). The idiomatic
+// "do work OR time out" building block when used in a `select`.
+fn tickChan(*d: Duration) -> receiver<uint> {
+    let ch = channel<uint>(1u)
+    spawn runTickChan(d, ch.getSender())
+    return ch.getReceiver()
+}
+
+// --- Deadline-bounded execution ---
+
+// Worker for `timeout`: run `f` and deliver its result on `out`.
+local fn runTimeoutBody<R>(f: fn() -> R, out: sender<R>) -> void {
+    let r = f()
+    out.send(r)
+}
+
+// Run `f` with a deadline; returns None if it didn't finish in time.
+//
+// Spawns `f` on its own process delivering to `resultCh`, and a one-shot timer
+// firing on `timeoutCh` after `d`. We then `select` on whichever lands first:
+// a result wins (Some), the timeout wins (None). A task that throws delivers
+// nothing, so it ends as None too. The result crosses a channel as an
+// ordinary message, so R must be a lightweight value: a number, bool, enum
+// or string, or a flat struct or variant of those (TCE34022 otherwise, per
+// instantiation).
+fn timeout<R>(*d: Duration, *f: fn() -> R) -> Option<R> {
+    let resultCh = channel<R>(1u)
+    let timeoutCh = afterChan(d)
+
+    spawn runTimeoutBody<R>(f, resultCh.getSender())
+
+    let rx: receiver<R> = resultCh.getReceiver()
+
+    // Block until exactly one side is ready. The default arm must not steal the
+    // race, so we loop until a real branch fires.
+    while true {
+        select {
+            v << rx {
+                return Option.Some(v)
+            }
+            t << timeoutCh {
+                return Option.None()
+            }
+            _ {
+                // Neither ready yet — yield and retry rather than busy-spin hard.
+                process.yield()
+            }
+        }
+    }
+
+    // Unreachable: the loop only exits via a `return` inside a select arm.
+    return Option.None()
+}

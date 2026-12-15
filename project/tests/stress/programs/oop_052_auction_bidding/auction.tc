@@ -1,0 +1,168 @@
+// auction.tc — an auction house running two auction formats (English-style
+// open outcry and sealed-bid), both structurally implementing `Biddable`
+// so a house can track lots of either kind through one interface. Bid
+// history bookkeeping (running max + label) is shared via a reused impl
+// bundle bound to identically-named fields on each host class.
+
+type Biddable = interface {
+    fn lotId() -> uint
+    fn currentPrice() -> uint
+    fn bidCount() -> uint
+    fn isSold() -> bool
+    mut fn bid(bidder: string, amount: uint) -> bool
+}
+
+// Reused verbatim by both auction formats below — it only touches the
+// host's own (bidHistory, highBidder) fields.
+type AuditTrail = impl (bidHistory: uint[], highBidder: string) {
+    mut fn highestRecorded() -> uint {
+        let m = 0u
+        foreach a in this.bidHistory { if a > m { m = a } }
+        return m
+    }
+    mut fn bidderLabel() -> string = if this.highBidder == "" => "no bids yet" else this.highBidder
+}
+
+// The running numbers kept for OpenLot as a whole: main creates one and hands it to every OpenLot.
+type OpenLotStats = class {
+    let nextId: uint = 1u
+    let totalLots: uint = 0u
+    let totalBids: uint = 0u
+}
+
+// English (ascending) auction: the first accepted bid must clear the
+// reserve; every bid after that must clear price + increment.
+type OpenLot = class Biddable {
+    let id: uint
+    let reserve: uint
+    let increment: uint
+    let price: uint
+    let bidHistory: uint[]
+    let highBidder: string
+    let sold: bool
+    let openLotStats: OpenLotStats
+    impl AuditTrail(bidHistory, highBidder)
+
+    mut fn init(mut *openLotStats: OpenLotStats, reserve: uint, increment: uint) {
+        this.openLotStats = openLotStats
+        this.id = openLotStats.nextId
+        openLotStats.nextId = openLotStats.nextId + 1u
+        this.reserve = reserve
+        this.increment = increment
+        this.price = 0u
+        this.bidHistory = []
+        this.highBidder = ""
+        this.sold = false
+        openLotStats.totalLots = openLotStats.totalLots + 1u
+    }
+
+    fn lotId() -> uint = this.id
+    fn currentPrice() -> uint = this.price
+    fn bidCount() -> uint = this.bidHistory.length
+    fn isSold() -> bool = this.sold
+
+    mut fn bid(bidder: string, amount: uint) -> bool {
+        if this.sold { return false }
+        let floor = if this.price == 0u => this.reserve else this.price + this.increment
+        if amount < floor { return false }
+        this.price = amount
+        this.highBidder = bidder
+        this.bidHistory.push(amount)
+        this.openLotStats.totalBids = this.openLotStats.totalBids + 1u
+        return true
+    }
+
+    mut fn close() -> bool {
+        if this.price >= this.reserve && this.bidHistory.length > 0u {
+            this.sold = true
+        }
+        return this.sold
+    }
+
+    fn winner() -> string = this.highBidder
+}
+
+// The running numbers kept for SealedLot as a whole: main creates one and hands it to every SealedLot.
+type SealedLotStats = class {
+    let nextId: uint = 500u
+    let totalLots: uint = 0u
+    let totalBids: uint = 0u
+}
+
+// Sealed-bid auction: bids accumulate privately (currentPrice reads 0
+// until close()); the winner is the highest bid, ties broken by whoever
+// bid first. A lot only counts as sold if the winning bid clears reserve
+// (the winning price is still revealed either way).
+type SealedLot = class Biddable {
+    let id: uint
+    let reserve: uint
+    let bidHistory: uint[]
+    let bidderNames: string[]
+    let highBidder: string
+    let closed: bool
+    let winningPrice: uint
+    let sealedLotStats: SealedLotStats
+    impl AuditTrail(bidHistory, highBidder)
+
+    mut fn init(mut *sealedLotStats: SealedLotStats, reserve: uint) {
+        this.sealedLotStats = sealedLotStats
+        this.id = sealedLotStats.nextId
+        sealedLotStats.nextId = sealedLotStats.nextId + 1u
+        this.reserve = reserve
+        this.bidHistory = []
+        this.bidderNames = []
+        this.highBidder = ""
+        this.closed = false
+        this.winningPrice = 0u
+        sealedLotStats.totalLots = sealedLotStats.totalLots + 1u
+    }
+
+    fn lotId() -> uint = this.id
+    fn currentPrice() -> uint = if this.closed => this.winningPrice else 0u
+    fn bidCount() -> uint = this.bidHistory.length
+    fn isSold() -> bool = this.closed && this.winningPrice >= this.reserve
+
+    mut fn bid(bidder: string, amount: uint) -> bool {
+        if this.closed || amount == 0u { return false }
+        this.bidHistory.push(amount)
+        this.bidderNames.push(bidder)
+        this.sealedLotStats.totalBids = this.sealedLotStats.totalBids + 1u
+        return true
+    }
+
+    mut fn close() -> void {
+        this.closed = true
+        let best = this.highestRecorded()
+        this.winningPrice = best
+        foreach idx, amt in this.bidHistory {
+            if amt == best {
+                this.highBidder = this.bidderNames[idx]
+                break
+            }
+        }
+    }
+
+    fn winner() -> string = this.highBidder
+}
+
+// -- house-level helpers, all dispatching purely through Biddable --
+
+fn totalBidsAcrossLots(lots: Biddable[]) -> uint {
+    let sum = 0u
+    foreach lot in lots { sum = sum + lot.bidCount() }
+    return sum
+}
+
+fn highestPrice(lots: Biddable[]) -> uint {
+    let best = 0u
+    foreach lot in lots {
+        if lot.currentPrice() > best { best = lot.currentPrice() }
+    }
+    return best
+}
+
+fn countSold(lots: Biddable[]) -> uint {
+    let n = 0u
+    foreach lot in lots { if lot.isSold() { n = n + 1u } }
+    return n
+}

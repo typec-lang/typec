@@ -1,0 +1,100 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Throughput measurement: jobs run FIFO on a single CPU. Each job has an arrival
+// time and a burst. The CPU is non-preemptive; a job starts at max(clock, arrival)
+// and finishes at start+burst. We bucket completions into fixed time WINDOWS of
+// width W and count how many jobs complete in each window, then assert the
+// per-window throughput vector and the peak window. Mix: class (Cpu), struct (Job),
+// array bucketing, closure (completion-window mapper), deterministic.
+
+type Job = struct {
+    arrival: uint,
+    burst: uint
+}
+
+fn mkJob(arrival: uint, burst: uint) -> Job {
+    let j: Job = {arrival: arrival, burst: burst}
+    return j
+}
+
+type Cpu = class {
+    let clock: uint
+    let finishes: uint[]   // completion time of each job in run order
+    mut fn init() {
+        this.clock = 0u
+        this.finishes = []
+    }
+    mut fn runFifo(jobs: Job[]) -> void {
+        let i: uint = 0u
+        while i < jobs.length {
+            let start = this.clock
+            if jobs[i].arrival > start {
+                start = jobs[i].arrival
+            }
+            let finish = start + jobs[i].burst
+            this.clock = finish
+            this.finishes.push(finish)
+            i = i + 1u
+        }
+    }
+    // count completions per window via an injected window-mapper closure
+    fn throughput(width: uint, windows: uint, windowOf: fn(uint, uint) -> uint) -> uint[] {
+        let counts: uint[] = []
+        let w: uint = 0u
+        while w < windows {
+            counts.push(0u)
+            w = w + 1u
+        }
+        let i: uint = 0u
+        while i < this.finishes.length {
+            let win = windowOf(this.finishes[i], width)
+            if win < windows {
+                counts[win] = counts[win] + 1u
+            }
+            i = i + 1u
+        }
+        return counts
+    }
+}
+
+fn t_throughput(mut rn: TestUnit) {
+    // FIFO single CPU; arrivals all 0 so jobs run back-to-back.
+    // bursts: 2,3,1,4,2,3  => finishes: 2,5,6,10,12,15
+    let jobs: Job[] = [
+        mkJob(0u, 2u), mkJob(0u, 3u), mkJob(0u, 1u),
+        mkJob(0u, 4u), mkJob(0u, 2u), mkJob(0u, 3u)
+    ]
+    let cpu = new Cpu()
+    cpu.runFifo(jobs)
+    rn.assertEq(cpu.clock, 15u)
+    rn.assertEq(cpu.finishes[0u], 2u)
+    rn.assertEq(cpu.finishes[3u], 10u)
+    rn.assertEq(cpu.finishes[5u], 15u)
+
+    // window width 5, 4 windows: [0,5),[5,10),[10,15),[15,20)
+    // finish=2 -> w0 ; 5 -> w1 ; 6 -> w1 ; 10 -> w2 ; 12 -> w2 ; 15 -> w3
+    let mapper = fn(t: uint, width: uint) -> uint { return t / width }
+    let counts = cpu.throughput(5u, 4u, mapper)
+    rn.assertEq(counts.length, 4u)
+    rn.assertEq(counts[0u], 1u)  // {2}
+    rn.assertEq(counts[1u], 2u)  // {5,6}
+    rn.assertEq(counts[2u], 2u)  // {10,12}
+    rn.assertEq(counts[3u], 1u)  // {15}
+
+    // peak window throughput = 2
+    let peak: uint = 0u
+    let i: uint = 0u
+    while i < counts.length {
+        if counts[i] > peak {
+            peak = counts[i]
+        }
+        i = i + 1u
+    }
+    rn.assertEq(peak, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-throughput-count", "completions per time window", t_throughput)
+    let set = new UnitSet("layer2/sched_throughput_count", "Throughput windows", [t1])
+    return set.run()
+}

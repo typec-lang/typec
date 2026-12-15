@@ -1,0 +1,177 @@
+// svgcmd.tc — a lite SVG path-command model: a payload variant for the
+// subset of path commands (M/L/H/V/Z), plus pure functions that walk a
+// command list to derive geometry (current-point stepping, bounding box,
+// perimeter length) and a translation transform. main.tc checks lean on
+// algebraic invariants: translating a path shifts its bounding box by
+// exactly (dx, dy) and leaves its perimeter unchanged, cross-checked
+// against a couple of hand-verified concrete shapes (a unit square, a
+// 3-4-5 right triangle).
+
+from std.math import sqrt
+
+type Command = variant {
+    MoveTo(x: f64, y: f64),
+    LineTo(x: f64, y: f64),
+    HLineTo(x: f64),
+    VLineTo(y: f64),
+    ClosePath()
+}
+
+type Point = struct {
+    x: f64,
+    y: f64
+}
+
+type BBox = struct {
+    minX: f64,
+    minY: f64,
+    maxX: f64,
+    maxY: f64
+}
+
+type CommandStats = struct {
+    moves: uint,
+    lines: uint,
+    closes: uint
+}
+
+// match EXPRESSION — one-letter SVG command code for each constructor.
+fn commandName(cmd: Command) -> string {
+    return match cmd {
+        Command.MoveTo(x, y) => "M",
+        Command.LineTo(x, y) => "L",
+        Command.HLineTo(x) => "H",
+        Command.VLineTo(y) => "V",
+        Command.ClosePath() => "Z"
+    }
+}
+
+// is-checks — true for commands that draw a visible segment.
+fn isDrawCommand(cmd: Command) -> bool {
+    if cmd is Command.LineTo { return true }
+    if cmd is Command.HLineTo { return true }
+    if cmd is Command.VLineTo { return true }
+    if cmd is Command.ClosePath { return true }
+    return false
+}
+
+// match EXPRESSION — where does the pen end up after this command, given
+// the current point and the subpath's start point (needed by ClosePath)?
+fn nextPoint(cur: Point, start: Point, cmd: Command) -> Point {
+    return match cmd {
+        Command.MoveTo(x, y) => ({x: x, y: y}),
+        Command.LineTo(x, y) => ({x: x, y: y}),
+        Command.HLineTo(x) => ({x: x, y: cur.y}),
+        Command.VLineTo(y) => ({x: cur.x, y: y}),
+        Command.ClosePath() => ({x: start.x, y: start.y})
+    }
+}
+
+// match STATEMENT — tally command kinds with plain counters.
+fn classifyCommands(cmds: Command[]) -> CommandStats {
+    let moves: uint = 0u
+    let lines: uint = 0u
+    let closes: uint = 0u
+    foreach cmd in cmds {
+        match cmd {
+            Command.MoveTo(x, y) {
+                moves = moves + 1u
+            }
+            Command.LineTo(x, y) {
+                lines = lines + 1u
+            }
+            Command.HLineTo(x) {
+                lines = lines + 1u
+            }
+            Command.VLineTo(y) {
+                lines = lines + 1u
+            }
+            Command.ClosePath() {
+                closes = closes + 1u
+            }
+        }
+    }
+    return {moves: moves, lines: lines, closes: closes}
+}
+
+// is-check + as! narrowing — walk the path, tracking the subpath start
+// (only a MoveTo can change it) and folding min/max into a bounding box.
+// Each MoveTo resets `start` independently, so multiple subpaths are
+// tracked correctly.
+fn computeBBox(cmds: Command[]) -> BBox {
+    let cur: Point = {x: 0.0, y: 0.0}
+    let start: Point = {x: 0.0, y: 0.0}
+    let minX = 0.0
+    let minY = 0.0
+    let maxX = 0.0
+    let maxY = 0.0
+    let seen = false
+
+    foreach cmd in cmds {
+        let nxt = nextPoint(cur, start, cmd)
+        if cmd is Command.MoveTo {
+            let mv = (cmd as? Command.MoveTo)!
+            let mx = mv.x
+            let my = mv.y
+            start = {x: mx, y: my}
+        }
+        if seen {
+            if nxt.x < minX { minX = nxt.x }
+            if nxt.x > maxX { maxX = nxt.x }
+            if nxt.y < minY { minY = nxt.y }
+            if nxt.y > maxY { maxY = nxt.y }
+        } else {
+            minX = nxt.x
+            maxX = nxt.x
+            minY = nxt.y
+            maxY = nxt.y
+            seen = true
+        }
+        cur = nxt
+    }
+
+    return {minX: minX, minY: minY, maxX: maxX, maxY: maxY}
+}
+
+// Perimeter: sum of Euclidean distances between consecutive on-path
+// points, skipping the pen-up jump that a MoveTo represents.
+fn pathLength(cmds: Command[]) -> f64 {
+    let cur: Point = {x: 0.0, y: 0.0}
+    let start: Point = {x: 0.0, y: 0.0}
+    let total = 0.0
+    foreach cmd in cmds {
+        let nxt = nextPoint(cur, start, cmd)
+        if cmd is Command.MoveTo {
+            let mv = (cmd as? Command.MoveTo)!
+            let mx = mv.x
+            let my = mv.y
+            start = {x: mx, y: my}
+        } else {
+            let dx = nxt.x - cur.x
+            let dy = nxt.y - cur.y
+            total = total + sqrt(dx * dx + dy * dy)
+        }
+        cur = nxt
+    }
+    return total
+}
+
+// match EXPRESSION — shift a single command's payload by (dx, dy),
+// reconstructing through the same variant constructors.
+fn translateCommand(cmd: Command, dx: f64, dy: f64) -> Command {
+    return match cmd {
+        Command.MoveTo(x, y) => Command.MoveTo(x + dx, y + dy),
+        Command.LineTo(x, y) => Command.LineTo(x + dx, y + dy),
+        Command.HLineTo(x) => Command.HLineTo(x + dx),
+        Command.VLineTo(y) => Command.VLineTo(y + dy),
+        Command.ClosePath() => Command.ClosePath()
+    }
+}
+
+fn translatePath(cmds: Command[], dx: f64, dy: f64) -> Command[] {
+    let out: Command[] = []
+    foreach cmd in cmds {
+        out.push(translateCommand(cmd, dx, dy))
+    }
+    return out
+}

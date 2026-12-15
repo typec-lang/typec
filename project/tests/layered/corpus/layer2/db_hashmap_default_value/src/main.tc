@@ -1,0 +1,103 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_hashmap_default_value — a generic chaining HashMap<V> with a getOrDefault(k, d)
+// that returns the stored value on a hit and the supplied default on a miss, plus a
+// counter-style "increment with default 0" workload built on top of it. Features:
+// generics (HashMap<V> + Entry<V>), classes (chained buckets), BNT (get -> V?
+// internally), closures (none needed here — kept dense via the increment driver),
+// recursion-free, deterministic hand-derived asserts.
+
+type Entry<V> = class {
+    let key: uint
+    let value: V
+    let next: Entry<V>?
+    mut fn init(k: uint, *v: V, *n: Entry<V>?) {
+        this.key = k
+        this.value = v
+        this.next = n
+    }
+}
+
+type HashMap<V> = class {
+    let buckets: Entry<V>?[]
+    let nbuckets: uint
+    let count: uint
+    mut fn init(nb: uint) {
+        this.nbuckets = nb
+        this.count = 0u
+        this.buckets = []
+        this.buckets.resize(nb, null)
+        for let i: uint = 0u; i < nb; i += 1 {
+            this.buckets[i] = null
+        }
+    }
+    mut fn hashKey(k: uint) -> uint {
+        return (k * 2654435761u) % this.nbuckets
+    }
+    fn *find(k: uint) -> Entry<V>? {
+        let cur = this.buckets[this.hashKey(k)]
+        while cur != null {
+            if cur!.key == k { return cur }
+            cur = cur!.next
+        }
+        return null
+    }
+    mut fn put(k: uint, mut *v: V) -> void {
+        let e = this.find(k)
+        if e != null {
+            e!.value = v
+            return
+        }
+        let idx = this.hashKey(k)
+        this.buckets[idx] = new Entry<V>(k, v, this.buckets[idx])
+        this.count += 1
+    }
+    // getOrDefault: stored value on hit, supplied default on miss.
+    fn *getOrDefault(k: uint, *d: V) -> V {
+        let e = this.find(k)
+        if e != null { return e!.value }
+        return d
+    }
+    mut fn has(k: uint) -> bool {
+        return this.find(k) != null
+    }
+}
+
+fn t_default(mut rn: TestUnit) {
+    let m = new HashMap<int>(8)
+    m.put(1u, 100)
+    m.put(2u, 200)
+
+    // hit: returns the stored value, default ignored
+    rn.assertEq(m.getOrDefault(1u, -1), 100)
+    rn.assertEq(m.getOrDefault(2u, -1), 200)
+
+    // miss: returns the default
+    rn.assertEq(m.getOrDefault(999u, -1), -1)
+    rn.assertEq(m.getOrDefault(7u, 42), 42)
+    rn.assertEq(m.has(7u), false)   // getOrDefault did NOT insert
+    rn.assertEq(m.count, 2u)
+}
+
+fn t_increment_with_default(mut rn: TestUnit) {
+    // counter pattern: count occurrences of a fixed key stream using
+    // getOrDefault(k, 0) then put. Stream: 1,1,2,1,3,2,1 -> {1:4, 2:2, 3:1}.
+    let counts = new HashMap<int>(16)
+    let stream: uint[] = [1u, 1u, 2u, 1u, 3u, 2u, 1u]
+    foreach k in stream {
+        let cur = counts.getOrDefault(k, 0)
+        counts.put(k, cur + 1)
+    }
+    rn.assertEq(counts.getOrDefault(1u, 0), 4)
+    rn.assertEq(counts.getOrDefault(2u, 0), 2)
+    rn.assertEq(counts.getOrDefault(3u, 0), 1)
+    rn.assertEq(counts.getOrDefault(4u, 0), 0)   // never seen -> default
+    rn.assertEq(counts.count, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-hashmap-default-value", "getOrDefault hit/miss", t_default)
+    let t2 = new TestUnit("db-hashmap-increment", "count via getOrDefault(0)+put", t_increment_with_default)
+    let set = new UnitSet("layer2/db_hashmap_default_value", "HashMap default value", [t1, t2])
+    return set.run()
+}

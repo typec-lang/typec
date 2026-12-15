@@ -1,0 +1,75 @@
+// doppler.tc — classical Doppler shift via direct wavefront simulation:
+// each pulse is time-stepped through the medium at speed c, and its
+// crossing time at the (possibly moving) observer is recovered by exact
+// linear interpolation between the two bracketing samples.
+from std.math import absF
+
+type Medium = struct { c: f64 }
+type Source = struct { pos: f64, vel: f64, freq: f64 }
+type Observer = struct { pos: f64, vel: f64 }
+type Wavefront = struct { emitTime: f64, pos: f64 }
+type Reading = struct { emitTime: f64, arrivalTime: f64 }
+
+fn sourcePosAt(src: Source, t: f64) -> f64 = src.pos + src.vel * t
+fn observerPosAt(obs: Observer, t: f64) -> f64 = obs.pos + obs.vel * t
+fn stepWavefront(w: Wavefront, med: Medium, dt: f64) -> Wavefront = {emitTime: w.emitTime, pos: w.pos + med.c * dt}
+
+// March one wavefront emitted at `emitTime` until it overtakes the observer,
+// then interpolate the exact crossing time. -1.0 if never found by maxSteps.
+fn simulateArrival(src: Source, obs: Observer, med: Medium, emitTime: f64, dt: f64, maxSteps: uint) -> f64 {
+    let w: Wavefront = {emitTime: emitTime, pos: sourcePosAt(src, emitTime)}
+    let t = emitTime
+    let prevRel = w.pos - observerPosAt(obs, t)
+    foreach i: uint in 0u, maxSteps, 1u {
+        t = t + dt
+        w = stepWavefront(w, med, dt)
+        let rel = w.pos - observerPosAt(obs, t)
+        if prevRel < 0.0 && rel >= 0.0 {
+            let frac = (0.0 - prevRel) / (rel - prevRel)
+            return (t - dt) + frac * dt
+        }
+        prevRel = rel
+    }
+    return -1.0
+}
+
+// Emit n pulses at the source's proper frequency; simulate each arrival.
+fn observeSeries(src: Source, obs: Observer, med: Medium, dt: f64, maxSteps: uint, n: uint) -> Reading[] {
+    let readings: Reading[] = []
+    let period = 1.0 / src.freq
+    foreach k: uint in 0u, n, 1u {
+        let te = (k as f64) * period
+        let ta = simulateArrival(src, obs, med, te, dt, maxSteps)
+        readings.push({emitTime: te, arrivalTime: ta})
+    }
+    return readings
+}
+
+// Reciprocal of the mean inter-arrival spacing across the whole train.
+fn observedFreqFromSeries(readings: Reading[]) -> f64 {
+    let sumPeriod = 0.0
+    let i: uint = 1u
+    while i < readings.length {
+        sumPeriod = sumPeriod + (readings[i].arrivalTime - readings[i - 1u].arrivalTime)
+        i = i + 1u
+    }
+    let count = readings.length - 1u
+    return 1.0 / (sumPeriod / (count as f64))
+}
+
+// Largest deviation between any inter-arrival period and the first one —
+// constant relative velocity implies a constant period, so ~0 is expected.
+fn maxPeriodDeviation(readings: Reading[]) -> f64 {
+    let base = readings[1u].arrivalTime - readings[0u].arrivalTime
+    let maxDev = 0.0
+    let i: uint = 2u
+    while i < readings.length {
+        let dev = absF((readings[i].arrivalTime - readings[i - 1u].arrivalTime) - base)
+        if dev > maxDev { maxDev = dev }
+        i = i + 1u
+    }
+    return maxDev
+}
+
+// Closed-form observed frequency — a cross-check against the simulation.
+fn theoreticalFreq(src: Source, obs: Observer, med: Medium) -> f64 = src.freq * (med.c - obs.vel) / (med.c - src.vel)

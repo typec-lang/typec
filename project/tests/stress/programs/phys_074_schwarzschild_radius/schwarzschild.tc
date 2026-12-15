@@ -1,0 +1,106 @@
+// schwarzschild.tc -- Schwarzschild-radius table + Newtonian free-fall simulator
+//
+// The Schwarzschild radius r_s = 2*G*M/c^2 is the radius at which a body's
+// Newtonian escape velocity v_esc = sqrt(2*G*M/r) exactly equals the speed of
+// light -- the classical heuristic (Michell/Laplace) that motivated
+// Schwarzschild's exact general-relativistic solution. This library builds a
+// table of r_s, the photon-sphere radius (1.5*r_s) and the innermost-stable-
+// circular-orbit radius (3*r_s) for real astronomical bodies, then simulates
+// radial free-fall under 1/r^2 Newtonian gravity toward a compact object to
+// confirm the escape-velocity identity dynamically, not just algebraically.
+//
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import sqrt
+
+let const G: f64 = 6.674e-11
+let const C_LIGHT: f64 = 299792458.0
+
+type Body = struct { mass: f64, radius: f64 }
+
+type SchwarzschildRow = struct {
+    mass: f64,
+    bodyRadius: f64,
+    rs: f64,
+    photonSphere: f64,
+    isco: f64,
+    compactness: f64
+}
+
+type State = struct { r: f64, v: f64 }
+
+type FallResult = struct {
+    finalR: f64,
+    finalV: f64,
+    energyStart: f64,
+    energyEnd: f64,
+    reached: bool
+}
+
+fn schwarzschildRadius(mass: f64) -> f64 = 2.0 * G * mass / (C_LIGHT * C_LIGHT)
+
+fn escapeVelocity(mass: f64, r: f64) -> f64 = sqrt(2.0 * G * mass / r)
+
+fn specificEnergy(mass: f64, s: State) -> f64 = 0.5 * s.v * s.v - G * mass / s.r
+
+fn radialAccel(mass: f64, r: f64) -> f64 = 0.0 - G * mass / (r * r)
+
+fn buildRow(b: Body) -> SchwarzschildRow {
+    let rs = schwarzschildRadius(b.mass)
+    return {
+        mass: b.mass,
+        bodyRadius: b.radius,
+        rs: rs,
+        photonSphere: 1.5 * rs,
+        isco: 3.0 * rs,
+        compactness: rs / b.radius
+    }
+}
+
+fn buildTable(bodies: Body[]) -> SchwarzschildRow[] {
+    let table: SchwarzschildRow[] = []
+    foreach b in bodies {
+        table.push(buildRow(b))
+    }
+    return table
+}
+
+// One step of purely-radial 1/r^2 gravity, semi-implicit ("symplectic") Euler:
+// velocity updates first, then position uses the *new* velocity. The step
+// size is recomputed every iteration from the *current* radius as a fixed
+// fraction of the local Keplerian free-fall timescale sqrt(r^3/(G*M)) -- an
+// adaptive step that stays accurate as the particle accelerates deep in the
+// well, without needing a fixed dt tuned per starting radius.
+fn stepState(mass: f64, ratio: f64, s: State) -> State {
+    let dt = ratio * sqrt(s.r * s.r * s.r / (G * mass))
+    let a = radialAccel(mass, s.r)
+    let nv = s.v + a * dt
+    let nr = s.r + nv * dt
+    return {r: nr, v: nv}
+}
+
+// Drop a test particle from rest at r0 and integrate its purely-radial
+// infall until it crosses rStop (a radius safely above r_s, since Newtonian
+// dynamics is not meant to describe the interior of a compact object) or
+// the step budget runs out. Returns the terminal state plus the specific
+// mechanical energy at both ends, so the caller can check energy
+// conservation as an independent cross-check on the integrator.
+fn freeFall(mass: f64, r0: f64, rStop: f64, ratio: f64, maxSteps: uint) -> FallResult {
+    let s: State = {r: r0, v: 0.0}
+    let energyStart = specificEnergy(mass, s)
+    let reached = false
+    foreach i: uint in 0u, maxSteps {
+        if s.r <= rStop {
+            reached = true
+            break
+        }
+        s = stepState(mass, ratio, s)
+    }
+    let energyEnd = specificEnergy(mass, s)
+    return {
+        finalR: s.r,
+        finalV: s.v,
+        energyStart: energyStart,
+        energyEnd: energyEnd,
+        reached: reached
+    }
+}

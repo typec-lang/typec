@@ -1,0 +1,106 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Clock (second-chance) page replacement. Frames are a fixed-size circular array of
+// slots, each with a reference bit; a hand pointer sweeps. On a hit the ref bit is
+// set. On a fault: if an empty slot exists it is filled (hand unchanged); otherwise
+// the hand advances, giving a second chance (clear ref bit, advance) to referenced
+// pages until it finds a slot with ref=0, which it evicts and replaces, then steps
+// past it. The classic trace 1,2,3,4,1,2,5,1,2,3,4,5 / 3 frames yields 9 clock
+// faults (hand-derived, matches FIFO here). Mix: class (ClockCache), enum-free,
+// circular indexing, deterministic.
+
+type ClockCache = class {
+    let pages: int[]    // -1 = empty
+    let refbit: uint[]
+    let cap: uint
+    let hand: uint
+    let faults: uint
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.hand = 0u
+        this.faults = 0u
+        this.pages = []
+        this.refbit = []
+        let i: uint = 0u
+        while i < cap {
+            this.pages.push(-1)
+            this.refbit.push(0u)
+            i = i + 1u
+        }
+    }
+    fn faultCount() -> uint = this.faults
+    mut fn slotOf(page: int) -> int {
+        let i: uint = 0u
+        while i < this.cap {
+            if this.pages[i] == page {
+                return i as int
+            }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn firstEmpty() -> int {
+        let i: uint = 0u
+        while i < this.cap {
+            if this.pages[i] == -1 {
+                return i as int
+            }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn access(page: int) -> void {
+        let at = this.slotOf(page)
+        if at >= 0 {
+            this.refbit[at as uint] = 1u   // hit, second chance
+            return
+        }
+        this.faults = this.faults + 1u
+        let empty = this.firstEmpty()
+        if empty >= 0 {
+            let e = empty as uint
+            this.pages[e] = page
+            this.refbit[e] = 1u
+            return
+        }
+        // full: sweep the clock hand
+        let placed: bool = false
+        while placed == false {
+            if this.refbit[this.hand] == 0u {
+                this.pages[this.hand] = page
+                this.refbit[this.hand] = 1u
+                this.hand = (this.hand + 1u) % this.cap
+                placed = true
+            } else {
+                this.refbit[this.hand] = 0u
+                this.hand = (this.hand + 1u) % this.cap
+            }
+        }
+    }
+    mut fn run(trace: uint[]) -> void {
+        let i: uint = 0u
+        while i < trace.length {
+            this.access(trace[i] as int)
+            i = i + 1u
+        }
+    }
+}
+
+fn t_clock(mut rn: TestUnit) {
+    let trace: uint[] = [1u, 2u, 3u, 4u, 1u, 2u, 5u, 1u, 2u, 3u, 4u, 5u]
+    let c = new ClockCache(3u)
+    c.run(trace)
+    // hand-derived: 9 clock faults on this trace with 3 frames
+    rn.assertEq(c.faultCount(), 9u)
+
+    // capacity >= distinct pages -> only cold-start faults (5)
+    let c2 = new ClockCache(5u)
+    c2.run(trace)
+    rn.assertEq(c2.faultCount(), 5u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-page-replacement-clock", "clock/second-chance faults", t_clock)
+    let set = new UnitSet("layer2/sched_page_replacement_clock", "Clock paging", [t1])
+    return set.run()
+}

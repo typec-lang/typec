@@ -1,0 +1,125 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_versioned_records — a versioned key/value store (MVCC-ish): each write to a key
+// appends a new version; reads can fetch the latest or a specific past version.
+// Returns a variant for the lookup result. Features: variant (VersionResult), class
+// (Store), struct (Version), parallel/nested arrays (per-key version history),
+// recursion-free, deterministic latest/past asserts.
+
+type Version = struct {
+    ver: uint,
+    value: int
+}
+
+type VersionResult = variant {
+    Found(value: int, ver: uint),
+    Missing()
+}
+
+type Store = class {
+    let keys: uint[]
+    let history: Version[][]    // history[i] = versions for keys[i], in write order
+    mut fn init() {
+        this.keys = []
+        this.history = []
+    }
+    mut fn keyIndex(k: uint) -> int {
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if this.keys[i] == k { return i as int }
+        }
+        return -1
+    }
+    mut fn write(k: uint, value: int) -> uint {
+        let ki = this.keyIndex(k)
+        if ki < 0 {
+            this.keys.push(k)
+            let h: Version[] = []
+            let v0: Version = {ver: 0u, value: value}
+            h.push(v0)
+            this.history.push(h)
+            return 0u
+        }
+        let u = ki as uint
+        let nextVer = this.history[u].length   // 0-based: count == next version no.
+        let nv: Version = {ver: nextVer, value: value}
+        this.history[u].push(nv)
+        return nextVer
+    }
+    fn latest(k: uint) -> VersionResult {
+        let ki = this.keyIndex(k)
+        if ki < 0 {
+            return VersionResult.Missing()
+        }
+        let h = this.history[ki as uint]
+        let last = h[h.length - 1u]
+        return VersionResult.Found(last.value, last.ver)
+    }
+    fn at(k: uint, ver: uint) -> VersionResult {
+        let ki = this.keyIndex(k)
+        if ki < 0 {
+            return VersionResult.Missing()
+        }
+        let h = this.history[ki as uint]
+        if ver >= h.length {
+            return VersionResult.Missing()
+        }
+        let v = h[ver]
+        return VersionResult.Found(v.value, v.ver)
+    }
+    mut fn versionCount(k: uint) -> uint {
+        let ki = this.keyIndex(k)
+        if ki < 0 { return 0u }
+        return this.history[ki as uint].length
+    }
+}
+
+fn t_versioned(mut rn: TestUnit) {
+    let s = new Store()
+    // key 1: write 100, 110, 120 -> versions 0,1,2
+    rn.assertEq(s.write(1u, 100), 0u)
+    rn.assertEq(s.write(1u, 110), 1u)
+    rn.assertEq(s.write(1u, 120), 2u)
+    // key 2: write 50 -> version 0
+    rn.assertEq(s.write(2u, 50), 0u)
+
+    rn.assertEq(s.versionCount(1u), 3u)
+    rn.assertEq(s.versionCount(2u), 1u)
+
+    // latest of key 1 -> value 120 at ver 2
+    let l = s.latest(1u)
+    rn.assertEq(l is VersionResult.Found, true)
+    if l is VersionResult.Found {
+        let f = (l as? VersionResult.Found)!
+        rn.assertEq(f.value, 120)
+        rn.assertEq(f.ver, 2u)
+    }
+
+    // past version 0 of key 1 -> value 100
+    let p = s.at(1u, 0u)
+    rn.assertEq(p is VersionResult.Found, true)
+    if p is VersionResult.Found {
+        let f = (p as? VersionResult.Found)!
+        rn.assertEq(f.value, 100)
+        rn.assertEq(f.ver, 0u)
+    }
+
+    // version 1 of key 1 -> 110
+    let p1 = s.at(1u, 1u)
+    if p1 is VersionResult.Found {
+        rn.assertEq((p1 as? VersionResult.Found)!.value, 110)
+    }
+
+    // out-of-range version -> Missing
+    let oob = s.at(1u, 9u)
+    rn.assertEq(oob is VersionResult.Missing, true)
+
+    // missing key -> Missing
+    let m = s.latest(99u)
+    rn.assertEq(m is VersionResult.Missing, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-versioned-records", "version history per key (latest + past)", t_versioned)
+    let set = new UnitSet("layer2/db_versioned_records", "Versioned records", [t1])
+    return set.run()
+}

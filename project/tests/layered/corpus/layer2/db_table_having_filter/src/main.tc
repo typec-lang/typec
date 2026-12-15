@@ -1,0 +1,112 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_table_having_filter — GROUP BY a key column, aggregate (count + sum), then
+// apply a HAVING filter expressed as a closure over the aggregated group. Features:
+// struct (Row + Group), class (Table), closures (group aggregate predicate),
+// recursion-free grouping, deterministic counts on a hand-derived table.
+
+type Row = struct {
+    dept: uint,
+    salary: uint
+}
+
+fn mkRow(dept: uint, salary: uint) -> Row {
+    return {dept: dept, salary: salary}
+}
+
+type Group = struct {
+    key: uint,
+    count: uint,
+    sum: uint
+}
+
+type Table = class {
+    let rows: Row[]
+    mut fn init() {
+        this.rows = []
+    }
+    mut fn add(mut *r: Row) -> void {
+        this.rows.push(r)
+    }
+    // group by dept; returns aggregated groups (order = first-seen)
+    fn groupByDept() -> Group[] {
+        let keys: uint[] = []
+        let counts: uint[] = []
+        let sums: uint[] = []
+        foreach r in this.rows {
+            let found: int = -1
+            for let i: uint = 0u; i < keys.length; i += 1 {
+                if keys[i] == r.dept {
+                    found = i as int
+                }
+            }
+            if found < 0 {
+                keys.push(r.dept)
+                counts.push(1u)
+                sums.push(r.salary)
+            } else {
+                let u = found as uint
+                counts[u] = counts[u] + 1u
+                sums[u] = sums[u] + r.salary
+            }
+        }
+        let out: Group[] = []
+        for let i: uint = 0u; i < keys.length; i += 1 {
+            let g: Group = {key: keys[i], count: counts[i], sum: sums[i]}
+            out.push(g)
+        }
+        return out
+    }
+    // groups passing a HAVING predicate
+    fn having(having: fn(Group) -> bool) -> Group[] {
+        let groups = this.groupByDept()
+        let out: Group[] = []
+        foreach g in groups {
+            if having(g) {
+                out.push(g)
+            }
+        }
+        return out
+    }
+}
+
+fn t_having(mut rn: TestUnit) {
+    let t = new Table()
+    // dept 1: salaries 100,200 (count 2, sum 300)
+    // dept 2: salaries 50      (count 1, sum 50)
+    // dept 3: salaries 80,90,70(count 3, sum 240)
+    t.add(mkRow(1u, 100u))
+    t.add(mkRow(2u, 50u))
+    t.add(mkRow(1u, 200u))
+    t.add(mkRow(3u, 80u))
+    t.add(mkRow(3u, 90u))
+    t.add(mkRow(3u, 70u))
+
+    let all = t.groupByDept()
+    rn.assertEq(all.length, 3u)
+
+    // HAVING count >= 2 -> depts 1 and 3
+    let big = t.having(fn(g: Group) -> bool { return g.count >= 2u })
+    rn.assertEq(big.length, 2u)
+    rn.assertEq(big[0].key, 1u)
+    rn.assertEq(big[0].sum, 300u)
+    rn.assertEq(big[1].key, 3u)
+    rn.assertEq(big[1].sum, 240u)
+
+    // HAVING sum > 250 -> dept 1 (300) only
+    let rich = t.having(fn(g: Group) -> bool { return g.sum > 250u })
+    rn.assertEq(rich.length, 1u)
+    rn.assertEq(rich[0].key, 1u)
+
+    // HAVING count == 1 -> dept 2
+    let solo = t.having(fn(g: Group) -> bool { return g.count == 1u })
+    rn.assertEq(solo.length, 1u)
+    rn.assertEq(solo[0].key, 2u)
+    rn.assertEq(solo[0].sum, 50u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-table-having-filter", "group-by then HAVING via closure", t_having)
+    let set = new UnitSet("layer2/db_table_having_filter", "Table having filter", [t1])
+    return set.run()
+}

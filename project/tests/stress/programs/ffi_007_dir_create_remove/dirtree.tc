@@ -1,0 +1,160 @@
+// dirtree.tc — directory create/remove lifecycle helpers backing the
+// ffi_007_dir_create_remove stress program.
+//
+// A "generation" is a subdirectory gen_<i> holding (i + 1) one-byte files.
+// Total files across n generations is triangular(n); the count of
+// even-indexed generations is (n + 1) / 2 by construction (0-based, rounded
+// up) — both are algebraic invariants the caller cross-checks against real
+// filesystem state, never hard-coded totals.
+//
+// Exercises std.fs (mkdir/mkdirAll/writeText/readText/listDir/isDir/isFile/
+// exists/remove) and std.time (fixed-instant diffDays + ISO-8601 round trip
+// used to DERIVE the generation count, not just to decorate a check).
+
+from std.common import Result, Status
+from std.fs.fs import fs, writeText, readText
+from std.time import Instant, NANOS_PER_SEC, SECS_PER_DAY, diffDays,
+    formatISO8601, parseISO8601
+
+fn triangular(n: uint) -> uint = n * (n + 1u) / 2u
+
+// Count of even i in [0, n) — 0-based, rounded up.
+fn evenCountBelow(n: uint) -> uint = (n + 1u) / 2u
+
+local fn genDir(base: string, i: uint) -> string = base + "/gen_" + i
+local fn genFile(base: string, i: uint, j: uint) -> string = genDir(base, i) + "/a" + j + ".txt"
+
+// Create n generation directories, gen_i holding (i + 1) one-byte files.
+// Returns the total files written (== triangular(n)).
+fn buildGenerations(base: string, n: uint) -> Result<uint, int> {
+    let total: uint = 0u
+    foreach i: uint in 0u, n {
+        match fs.mkdir(genDir(base, i)) {
+            Status.Done() { }
+            Status.Failed(code) { return Result.Err(code) }
+        }
+        foreach j: uint in 0u, i + 1u {
+            match writeText(genFile(base, i, j), "z") {
+                Status.Done() { total = total + 1u }
+                Status.Failed(code) { return Result.Err(code) }
+            }
+        }
+    }
+    return Result.Ok(total)
+}
+
+// Remove every even-indexed generation (files then directory). Returns the
+// number of generation directories removed.
+fn pruneEven(base: string, n: uint) -> Result<uint, int> {
+    let removed: uint = 0u
+    foreach i: uint in 0u, n {
+        if i % 2u == 0u {
+            foreach j: uint in 0u, i + 1u {
+                match fs.remove(genFile(base, i, j)) {
+                    Status.Done() { }
+                    Status.Failed(code) { return Result.Err(code) }
+                }
+            }
+            match fs.remove(genDir(base, i)) {
+                Status.Done() { removed = removed + 1u }
+                Status.Failed(code) { return Result.Err(code) }
+            }
+        }
+    }
+    return Result.Ok(removed)
+}
+
+// Remove every odd-indexed generation (the survivors of pruneEven).
+fn finishOdd(base: string, n: uint) -> Status<int> {
+    foreach i: uint in 0u, n {
+        if i % 2u == 1u {
+            foreach j: uint in 0u, i + 1u {
+                match fs.remove(genFile(base, i, j)) {
+                    Status.Done() { }
+                    Status.Failed(code) { return Status.Failed(code) }
+                }
+            }
+            match fs.remove(genDir(base, i)) {
+                Status.Done() { }
+                Status.Failed(code) { return Status.Failed(code) }
+            }
+        }
+    }
+    return Status.Done()
+}
+
+// Number of entries directly inside dir.
+fn countEntries(dir: string) -> Result<uint, int> {
+    let outcome: Result<uint, int> = Result.Ok(0u)
+    match fs.listDir(dir) {
+        Result.Ok(entries) { outcome = Result.Ok(entries.length) }
+        Result.Err(code) { outcome = Result.Err(code) }
+    }
+    return outcome
+}
+
+// mkdirAll a 3-level cache tree and drop a marker file at the bottom, then
+// read it straight back to confirm the write actually landed.
+fn buildCacheTree(base: string) -> Status<int> {
+    match fs.mkdirAll(base + "/cache/objects/tmp") {
+        Status.Done() { }
+        Status.Failed(code) { return Status.Failed(code) }
+    }
+    match writeText(base + "/cache/objects/tmp/marker.txt", "ok") {
+        Status.Done() { }
+        Status.Failed(code) { return Status.Failed(code) }
+    }
+    let text: string = ""
+    match readText(base + "/cache/objects/tmp/marker.txt") {
+        Result.Ok(s) { text = s }
+        Result.Err(code) { return Status.Failed(code) }
+    }
+    if text != "ok" {
+        return Status.Failed(-1)
+    }
+    return Status.Done()
+}
+
+// Tear the cache tree back down, innermost first.
+fn teardownCacheTree(base: string) -> Status<int> {
+    match fs.remove(base + "/cache/objects/tmp/marker.txt") {
+        Status.Done() { }
+        Status.Failed(code) { return Status.Failed(code) }
+    }
+    match fs.remove(base + "/cache/objects/tmp") {
+        Status.Done() { }
+        Status.Failed(code) { return Status.Failed(code) }
+    }
+    match fs.remove(base + "/cache/objects") {
+        Status.Done() { }
+        Status.Failed(code) { return Status.Failed(code) }
+    }
+    return fs.remove(base + "/cache")
+}
+
+// Derive the generation count from a fixed calendar window (never
+// time.now()): the day-count between two fixed instants 6 days apart, with
+// an ISO-8601 round trip sanity check on the opening instant.
+fn computeGenerations() -> Result<uint, int> {
+    let const baseSecs: uint = 1700000000u
+    let const windowDays: uint = 6u
+    let opened: Instant = {nanos: baseSecs * NANOS_PER_SEC}
+    let closed: Instant = {nanos: (baseSecs + windowDays * SECS_PER_DAY) * NANOS_PER_SEC}
+
+    let gotDays = diffDays(opened, closed)
+    if gotDays != windowDays as int {
+        return Result.Err(-1)
+    }
+
+    let stamp = formatISO8601(opened)
+    let roundTripOk = false
+    match parseISO8601(stamp) {
+        Result.Ok(back) { roundTripOk = back.nanos == opened.nanos }
+        Result.Err(_) { roundTripOk = false }
+    }
+    if !roundTripOk {
+        return Result.Err(-2)
+    }
+
+    return Result.Ok(gotDays as uint)
+}

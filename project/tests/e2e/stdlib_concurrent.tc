@@ -1,0 +1,88 @@
+// The std.concurrent helpers under the lightweight message rule: pool and fanOut move
+// scalars and strings through channels in their envelopes; race takes the first result off
+// a channel; parallelMap and timeout go through process results and a select.
+//@exit 42
+from std.concurrent.primitives import ChannelStatus, ProcessStatus, NotifyStatus
+from std.concurrent.concurrent import parallelMap, pool, fanOut, race
+from std.timer import timeout
+from std.time import fromMillis
+from std.common import Option
+
+fn square(x: uint) -> uint = x * x
+fn shout(s: string) -> string = s + "!"
+fn width(s: string) -> uint = s.length()
+
+fn spin(n: int) -> int {
+    let s = 0
+    let i = 0
+    while i < n { s = s + (i % 3)  i = i + 1 }
+    return s
+}
+
+fn slow() -> int {
+    let w = spin(30000000)
+    return 1 + (w & 0)
+}
+
+fn fast() -> int = 2
+
+fn mapAndPool() -> int {
+    let squares = parallelMap<uint, uint>([1u, 2u, 3u, 4u], square)
+    if squares.length != 4u || squares[3u] != 16u || squares[0u] != 1u { return 1 }
+    let shouted = pool<string, string>(2u, ["a", "b", "c", "d", "e"], shout)
+    if shouted.length != 5u || shouted[0u] != "a!" || shouted[4u] != "e!" { return 2 }
+    let widths = pool<string, uint>(3u, ["", "ab", "abcd"], width)
+    if widths.length != 3u || widths[0u] != 0u || widths[1u] != 2u || widths[2u] != 4u { return 3 }
+    return 0
+}
+
+fn fanOutSum() -> int {
+    let acc = channel<uint>(16u)
+    let tx = acc.getSender()
+    fanOut<uint>([1u, 2u, 3u, 4u, 5u], 2u, fn(x: uint) -> void { let s = tx.send(x * 10u) })
+    let total = 0u
+    let i = 0
+    while i < 5 {
+        let (v, st) = acc.recv()
+        if st != ChannelStatus.Ok { return 1 }
+        total = total + v
+        i = i + 1
+    }
+    return if total == 150u => 0 else 2
+}
+
+fn firstWins() -> int {
+    let r = race<int>([slow, fast])
+    return if r == 2 => 0 else 1
+}
+
+fn deadlines() -> int {
+    let quick = timeout<int>(fromMillis(2000u), fast)
+    let a = match quick { Option.Some(v) => if v == 2 => 0 else 1, Option.None() => 2 }
+    let late = timeout<int>(fromMillis(5u), slow)
+    let b = match late { Option.Some(v) => 4, Option.None() => 0 }
+    return a + b
+}
+
+fn notifyStatuses() -> int {
+    let p = spawn fast()
+    let unbuffered = channel<uint>(0u)
+    let closed = channel<uint>(2u)
+    closed.close()
+    let good = channel<uint>(2u)
+    if p.notify(unbuffered) != NotifyStatus.Unbuffered as uint { return 1 }
+    if p.notify(closed) != NotifyStatus.Closed as uint { return 2 }
+    if p.notify(good) != NotifyStatus.Registered as uint { return 3 }
+    let (r, st) = p.await()
+    let (v, cs) = good.recv()
+    return if cs == ChannelStatus.Ok => 0 else 4
+}
+
+fn main() -> int {
+    if notifyStatuses() != 0 { return 5 }
+    if mapAndPool() != 0 { return 1 }
+    if fanOutSum() != 0 { return 2 }
+    if firstWins() != 0 { return 3 }
+    if deadlines() != 0 { return 4 }
+    return 42
+}

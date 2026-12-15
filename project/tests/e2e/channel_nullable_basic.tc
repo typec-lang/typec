@@ -1,0 +1,391 @@
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+// A nullable basic crosses a channel with its null flag: buffered, handed to a parked
+// receiver, taken from a parked sender, backfilled, tryRecv/trySend, select send and
+// receive arms, across processes, and through a channel made inside a generic.
+// Every send of a present value follows a null in the same register, and every
+// receive lands in a register that last held the opposite, so a dropped flag shows.
+//@exit 42
+
+fn spin(n: int) -> int {
+    let s = 0
+    let i = 0
+    while i < n { s = s + (i % 3)  i = i + 1 }
+    return s
+}
+
+fn mk<T>(cap: uint) -> channel<T> = channel<T>(cap)
+
+fn code(x: int?, want: int) -> int {
+    if want < 0 { return if x == null => 0 else 1 }
+    if x == null { return 1 }
+    return if x! == want => 0 else 1
+}
+
+fn buffered() -> int {
+    let ch = channel<int?>(8u)
+    let n: int? = null
+    let s1 = ch.send(n)
+    let s2 = ch.send(5)
+    let s3 = ch.send(n)
+    let s4 = ch.send(7)
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    let (c, t3) = ch.recv()
+    let (d, t4) = ch.recv()
+    if t4 != ChannelStatus.Ok { throw "status not Ok" }
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    return code(a, -1) + code(b, 5) + code(c, -1) + code(d, 7)
+}
+
+fn recvSide(inp: receiver<int?>, out: sender<int>) -> int {
+    let bad = 0
+    let i = 0
+    while i < 6 {
+        let (v, t) = inp.recv()
+        if t != ChannelStatus.Ok { throw "status not Ok" }
+        bad = bad + (if i % 2 == 0 => code(v, i) else code(v, -1))
+        i = i + 1
+    }
+    let s = out.send(bad)
+    return 0
+}
+
+fn parkedReceiver() -> int {
+    let ch = channel<int?>(0u)
+    let res = channel<int>(1u)
+    let p = spawn recvSide(ch.getReceiver(), res.getSender())
+    let n: int? = null
+    let i = 0
+    while i < 6 {
+        let w = spin(100000)
+        let s = if i % 2 == 0 => ch.send(i) else ch.send(n)
+        i = i + 1
+    }
+    let (r, st) = res.recv()
+    let (x, y) = p.await()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    return r
+}
+
+fn sendSide(out: sender<int?>) -> int {
+    let n: int? = null
+    let s1 = out.send(n)
+    let s2 = out.send(4)
+    let s3 = out.send(n)
+    let s4 = out.send(6)
+    return 0
+}
+
+fn parkedSender() -> int {
+    let ch = channel<int?>(0u)
+    let p = spawn sendSide(ch.getSender())
+    let w = spin(200000)
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    let w2 = spin(100000)
+    let (c, t3) = ch.recv()
+    let (d, t4) = ch.recv()
+    let (x, y) = p.await()
+    if t4 != ChannelStatus.Ok { throw "status not Ok" }
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    return code(a, -1) + code(b, 4) + code(c, -1) + code(d, 6)
+}
+
+fn backfill() -> int {
+    let ch = channel<int?>(1u)
+    let p = spawn sendSide(ch.getSender())
+    let w = spin(300000)
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    let (c, t3) = ch.recv()
+    let (d, t4) = ch.recv()
+    let (x, y) = p.await()
+    if t4 != ChannelStatus.Ok { throw "status not Ok" }
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    return code(a, -1) + code(b, 4) + code(c, -1) + code(d, 6)
+}
+
+fn tryPaths() -> int {
+    let ch = channel<int?>(4u)
+    let n: int? = null
+    let s1 = ch.trySend(n)
+    let s2 = ch.trySend(11)
+    let (a, t1) = ch.tryRecv()
+    let (b, t2) = ch.tryRecv()
+    let bad = if t1 == ChannelStatus.Ok && t2 == ChannelStatus.Ok => 0 else 1
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    return bad + code(a, -1) + code(b, 11)
+}
+
+fn copyAfterRecv() -> int {
+    let ch = channel<int?>(2u)
+    let n: int? = null
+    let s1 = ch.send(n)
+    let s2 = ch.send(8)
+    let (a, t1) = ch.recv()
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    let keep: int? = a
+    let (b, t2) = ch.recv()
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    let keep2: int? = b
+    return code(keep, -1) + code(keep2, 8)
+}
+
+fn selectRecv() -> int {
+    let ch = channel<int?>(2u)
+    let n: int? = null
+    let s1 = ch.send(n)
+    let s2 = ch.send(12)
+    let bad = 0
+    let i = 0
+    while i < 2 {
+        let other = channel<int>(1u)
+        select {
+            v << ch {
+                bad = bad + (if i == 0 => code(v, -1) else code(v, 12))
+            }
+            w << other {
+                bad = bad + 1
+            }
+        }
+        i = i + 1
+    }
+    return bad
+}
+
+fn selectSend() -> int {
+    let ch = channel<int?>(1u)
+    let full = channel<int>(0u)
+    let n: int? = null
+    let bad = 0
+    let i = 0
+    while i < 6 {
+        if i % 2 == 0 {
+            select {
+                ch >> i { }
+                full >> 1 { }
+            }
+        } else {
+            select {
+                ch >> n { }
+                full >> 1 { }
+            }
+        }
+        let (v, t) = ch.recv()
+        if t != ChannelStatus.Ok { throw "status not Ok" }
+        bad = bad + (if i % 2 == 0 => code(v, i) else code(v, -1))
+        i = i + 1
+    }
+    return bad
+}
+
+fn selectWaiter(inp: receiver<int?>, out: sender<int>) -> int {
+    let bad = 0
+    let i = 0
+    while i < 2 {
+        let other = channel<int>(0u)
+        select {
+            v << inp {
+                bad = bad + (if i == 0 => code(v, 21) else code(v, -1))
+            }
+            w << other {
+                bad = bad + 1
+            }
+        }
+        i = i + 1
+    }
+    let s = out.send(bad)
+    return 0
+}
+
+fn parkedSelect() -> int {
+    let ch = channel<int?>(0u)
+    let res = channel<int>(1u)
+    let p = spawn selectWaiter(ch.getReceiver(), res.getSender())
+    let w = spin(200000)
+    let n: int? = null
+    let s1 = ch.send(21)
+    let w2 = spin(200000)
+    let s2 = ch.send(n)
+    let (r, st) = res.recv()
+    let (x, y) = p.await()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    return r
+}
+
+fn generic() -> int {
+    let ch = mk<int?>(4u)
+    let n: int? = null
+    let s1 = ch.send(5)
+    let s2 = ch.send(n)
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    return code(a, 5) + code(b, -1)
+}
+
+fn otherBasics() -> int {
+    let cf = channel<f64?>(2u)
+    let nf: f64? = null
+    let s1 = cf.send(nf)
+    let s2 = cf.send(2.5)
+    let (fa, t1) = cf.recv()
+    let (fb, t2) = cf.recv()
+    let cb = channel<bool?>(2u)
+    let nb: bool? = null
+    let s3 = cb.send(nb)
+    let s4 = cb.send(false)
+    let (ba, t3) = cb.recv()
+    let (bb, t4) = cb.recv()
+    let bad = 0
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    if fa != null { bad = bad + 1 }
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if fb == null || fb! != 2.5 { bad = bad + 1 }
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if ba != null { bad = bad + 1 }
+    if t4 != ChannelStatus.Ok { throw "status not Ok" }
+    if bb == null || bb! { bad = bad + 1 }
+    return bad
+}
+
+fn fcode(x: f64?, want: f64) -> int {
+    if want < 0.0 { return if x == null => 0 else 1 }
+    if x == null { return 1 }
+    return if x == want => 0 else 1
+}
+
+fn bcode(x: bool?, want: int) -> int {
+    if want < 0 { return if x == null => 0 else 1 }
+    if x == null { return 1 }
+    return if (x && want == 1) || (!x && want == 0) => 0 else 1
+}
+
+fn floatSide(inp: receiver<f64?>, out: sender<int>) -> int {
+    let (a, t1) = inp.recv()
+    let (b, t2) = inp.recv()
+    let (c, t3) = inp.recv()
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    let s = out.send(fcode(a, 0.0) + fcode(b, -1.0) + fcode(c, 3.25))
+    return 0
+}
+
+fn boolInbox(rx: inbox<bool?>) -> int {
+    let (a, t1) = rx.recv()
+    let (b, t2) = rx.recv()
+    let (c, t3) = rx.recv()
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    return bcode(a, 0) + bcode(b, -1) + bcode(c, 1)
+}
+
+/* f64? and bool?: present zero and false, null, and a present value, through trySend/tryRecv,
+ * an unbuffered handoff to a parked receiver, select send and receive arms, and an inbox */
+fn otherPaths() -> int {
+    let bad = 0
+    let cf = channel<f64?>(4u)
+    let nf: f64? = null
+    let s1 = cf.trySend(0.0)
+    let s2 = cf.trySend(nf)
+    let s3 = cf.trySend(2.5)
+    let (fa, t1) = cf.tryRecv()
+    let (fb, t2) = cf.tryRecv()
+    let (fc, t3) = cf.tryRecv()
+    if t1 != ChannelStatus.Ok || t2 != ChannelStatus.Ok || t3 != ChannelStatus.Ok { bad = bad + 1 }
+    if t3 != ChannelStatus.Ok { throw "status not Ok" }
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    if t1 != ChannelStatus.Ok { throw "status not Ok" }
+    bad = bad + fcode(fa, 0.0) + fcode(fb, -1.0) + fcode(fc, 2.5)
+    let cb = channel<bool?>(4u)
+    let nb: bool? = null
+    let s4 = cb.trySend(false)
+    let s5 = cb.trySend(nb)
+    let s6 = cb.trySend(true)
+    let (ba, t4) = cb.tryRecv()
+    let (bb, t5) = cb.tryRecv()
+    let (bc, t6) = cb.tryRecv()
+    if t4 != ChannelStatus.Ok || t5 != ChannelStatus.Ok || t6 != ChannelStatus.Ok { bad = bad + 1 }
+    if t6 != ChannelStatus.Ok { throw "status not Ok" }
+    if t5 != ChannelStatus.Ok { throw "status not Ok" }
+    if t4 != ChannelStatus.Ok { throw "status not Ok" }
+    bad = bad + bcode(ba, 0) + bcode(bb, -1) + bcode(bc, 1)
+    let uf = channel<f64?>(0u)
+    let res = channel<int>(1u)
+    let p = spawn floatSide(uf.getReceiver(), res.getSender())
+    let w = spin(200000)
+    let s7 = uf.send(0.0)
+    let s8 = uf.send(nf)
+    let s9 = uf.send(3.25)
+    let (r, st) = res.recv()
+    let (x, y) = p.await()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    bad = bad + r
+    let sf = channel<f64?>(1u)
+    let full = channel<int>(0u)
+    select {
+        sf >> nf { }
+        full >> 1 { }
+    }
+    let (sa, t7) = sf.recv()
+    if t7 != ChannelStatus.Ok { throw "status not Ok" }
+    bad = bad + fcode(sa, -1.0)
+    select {
+        sf >> 0.0 { }
+        full >> 1 { }
+    }
+    let (sb, t8) = sf.recv()
+    if t8 != ChannelStatus.Ok { throw "status not Ok" }
+    bad = bad + fcode(sb, 0.0)
+    let sb2 = channel<bool?>(2u)
+    let s10 = sb2.send(false)
+    let s11 = sb2.send(nb)
+    let i = 0
+    while i < 2 {
+        let other = channel<int>(1u)
+        select {
+            v << sb2 {
+                bad = bad + (if i == 0 => bcode(v, 0) else bcode(v, -1))
+            }
+            z << other {
+                bad = bad + 1
+            }
+        }
+        i = i + 1
+    }
+    let (tx, rx) = inbox<bool?>(4u)
+    let s12 = tx.send(false)
+    let s13 = tx.send(nb)
+    let s14 = tx.send(true)
+    let q = spawn boolInbox(rx)
+    let (qr, qs) = q.await()
+    if qs != ProcessStatus.Ok { throw "status not Ok" }
+    bad = bad + qr
+    return bad
+}
+
+fn main() -> int {
+    if otherPaths() != 0 { return 12 }
+    if buffered() != 0 { return 1 }
+    if parkedReceiver() != 0 { return 2 }
+    if parkedSender() != 0 { return 3 }
+    if backfill() != 0 { return 4 }
+    if tryPaths() != 0 { return 5 }
+    if copyAfterRecv() != 0 { return 6 }
+    if selectRecv() != 0 { return 7 }
+    if selectSend() != 0 { return 8 }
+    if parkedSelect() != 0 { return 9 }
+    if generic() != 0 { return 10 }
+    if otherBasics() != 0 { return 11 }
+    return 42
+}

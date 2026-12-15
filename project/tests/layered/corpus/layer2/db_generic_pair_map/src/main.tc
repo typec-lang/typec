@@ -1,0 +1,104 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_generic_pair_map — a generic PairMap<V> keyed by a (lo, hi) struct pair. The
+// pair is folded into a single uint key by a closure (lo * BASE + hi), then stored in
+// parallel arrays. Distinct from db_index_compound_key (string-encoded keys): here the
+// key folding is numeric, exercises a different collision-avoidance argument, and the
+// value type is generic. Features: generics (PairMap<V>), struct (Pair), closure (the
+// numeric encoder), BNT (get -> V?), classes, deterministic asserts.
+
+type Pair = struct {
+    lo: uint,
+    hi: uint
+}
+
+fn mkPair(lo: uint, hi: uint) -> Pair {
+    return {lo: lo, hi: hi}
+}
+
+type PairMap<V> = class {
+    let encKeys: uint[]
+    let vals: V[]
+    let fold: fn(Pair) -> uint
+    mut fn init(*fold: fn(Pair) -> uint) {
+        this.encKeys = []
+        this.vals = []
+        this.fold = fold
+    }
+    mut fn idxOf(key: uint) -> int {
+        for let i: uint = 0u; i < this.encKeys.length; i += 1 {
+            if this.encKeys[i] == key { return i as int }
+        }
+        return -1
+    }
+    mut fn put(p: Pair, *v: V) -> void {
+        let key = this.fold(p)
+        let i = this.idxOf(key)
+        if i >= 0 {
+            this.vals[i as uint] = v
+        } else {
+            this.encKeys.push(key)
+            this.vals.push(v)
+        }
+    }
+    fn *get(p: Pair) -> V? {
+        let key = this.fold(p)
+        let i = this.idxOf(key)
+        if i < 0 { return null }
+        return this.vals[i as uint]
+    }
+    mut fn size() -> uint {
+        return this.encKeys.length
+    }
+}
+
+fn t_pair_map(mut rn: TestUnit) {
+    // BASE = 1000 so (lo,hi) with hi < 1000 never aliases: key = lo*1000 + hi.
+    let fold = fn(p: Pair) -> uint { return p.lo * 1000u + p.hi }
+
+    let pm = new PairMap<string>(fold)
+    pm.put(mkPair(1u, 2u), "a")
+    pm.put(mkPair(3u, 4u), "b")
+    pm.put(mkPair(1u, 23u), "c")     // distinct from (12,3): 1023 vs 12003
+    pm.put(mkPair(12u, 3u), "d")
+
+    rn.assertEq(pm.size(), 4u)
+
+    let g1 = pm.get(mkPair(1u, 2u))
+    rn.assertEq(g1 != null, true)
+    rn.assertEq(g1!, "a")
+    rn.assertEq(pm.get(mkPair(3u, 4u))!, "b")
+
+    // collision safety: (1,23)=1023, (12,3)=12003 -> distinct
+    rn.assertEq(pm.get(mkPair(1u, 23u))!, "c")
+    rn.assertEq(pm.get(mkPair(12u, 3u))!, "d")
+
+    // miss
+    rn.assertEq(pm.get(mkPair(9u, 9u)) == null, true)
+
+    // overwrite
+    pm.put(mkPair(1u, 2u), "z")
+    rn.assertEq(pm.get(mkPair(1u, 2u))!, "z")
+    rn.assertEq(pm.size(), 4u)
+}
+
+fn t_int_value(mut rn: TestUnit) {
+    // a numeric value type with a different fold (xor-mix), used as a grid-cell map.
+    let fold2 = fn(p: Pair) -> uint { return p.lo * 64u + p.hi }
+    let grid = new PairMap<int>(fold2)
+    grid.put(mkPair(0u, 0u), 5)
+    grid.put(mkPair(2u, 3u), 17)
+    grid.put(mkPair(2u, 3u), 18)   // overwrite same cell
+    rn.assertEq(grid.get(mkPair(2u, 3u))!, 18)
+    rn.assertEq(grid.get(mkPair(0u, 0u))!, 5)
+    rn.assertEq(grid.size(), 2u)
+    let miss = grid.get(mkPair(5u, 5u))
+    rn.assertEq(miss == null, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-generic-pair-map", "numeric-folded pair key map", t_pair_map)
+    let t2 = new TestUnit("db-pair-map-int", "int-valued pair map", t_int_value)
+    let set = new UnitSet("layer2/db_generic_pair_map", "Generic pair map", [t1, t2])
+    return set.run()
+}

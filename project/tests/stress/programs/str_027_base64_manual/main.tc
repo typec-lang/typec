@@ -1,0 +1,95 @@
+//@exit 42
+// Theme: base64_manual — hand-rolled RFC 4648 base64 encode/decode over raw
+// bytes, a length-prefixed framing format on top of it, and batch round
+// trips over a split-derived string array.
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+from b64lib import valueToChar, charToValue, isValidB64Char, encodeBytes,
+    encodeText, decodeToBytes, isValidEncoded, paddingCountOf, bytesEqual,
+    encodeMessages, packMessage, unpackMessage
+
+let const EXPECTED_ALPHABET: string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn main() -> int {
+    // 1. Alphabet is pinned to the RFC 4648 standard table exactly (not just
+    //    *some* bijection — value v must map to EXPECTED_ALPHABET's v-th
+    //    char, both ways), via charAt / indexOf against a second, independent
+    //    copy of the alphabet string.
+    foreach v: uint in 0u, 64u {
+        let expectedChar = EXPECTED_ALPHABET.charAt(v)
+        if valueToChar(v) != expectedChar { return 1 }
+        if charToValue(expectedChar) != v { return 1 }
+    }
+
+    // 2. RFC 4648 §10 canonical test vectors.
+    if encodeText("") != "" { return 2 }
+    if encodeText("f") != "Zg==" { return 2 }
+    if encodeText("fo") != "Zm8=" { return 2 }
+    if encodeText("foo") != "Zm9v" { return 2 }
+    if encodeText("foob") != "Zm9vYg==" { return 2 }
+    if encodeText("foobar") != "Zm9vYmFy" { return 2 }
+
+    // 3. Byte round-trip across every remainder class (byteLen % 3 = 0/1/2),
+    //    checked against the actual UTF-8 bytes, not a re-encoded string.
+    let samples: string[] = ["", "a", "ab", "abc", "abcd", "abcde", "abcdef", "Hello, Type-C!"]
+    foreach s in samples {
+        let original = s.bytes()
+        let encoded = encodeText(s)
+        let decoded = decodeToBytes(encoded)
+        if !bytesEqual(decoded, original) { return 3 }
+    }
+
+    // 4. Structural invariants: encoded length is always a multiple of 4,
+    //    and the padding-char count is exactly determined by byteLen % 3
+    //    (0 -> 0 pads, 1 -> 2 pads, 2 -> 1 pad).
+    foreach s in samples {
+        let encoded = encodeText(s)
+        if encoded.length() % 4u != 0u { return 4 }
+        let rem = s.bytes().length % 3u
+        let pads = paddingCountOf(encoded)
+        let expectedPads: uint = if rem == 0u => 0u else if rem == 1u => 2u else 1u
+        if pads != expectedPads { return 4 }
+        if !isValidEncoded(encoded) { return 4 }
+    }
+
+    // 5. Validation rejects malformed encodings but accepts the real alphabet.
+    if isValidEncoded("abc") { return 5 }   // length not a multiple of 4
+    if isValidEncoded("ab!=") { return 5 }  // illegal char before the padding
+    if isValidB64Char("=") { return 5 }
+    if isValidB64Char(" ") { return 5 }
+    if !isValidB64Char("A") || !isValidB64Char("z") || !isValidB64Char("9")
+        || !isValidB64Char("+") || !isValidB64Char("/") { return 5 }
+
+    // 6. Split a pipe-delimited corpus into a string array, batch-encode it,
+    //    and decode every result back via charAt/substring/indexOf.
+    let corpus = "Hello, Type-C!|The quick brown fox jumps over 13 lazy dogs.|edge:+/=?|A|AB|ABC|ABCD"
+    let messages = corpus.split("|")
+    if messages.length != 7u { return 6 }
+    let encodedAll = encodeMessages(messages)
+    if encodedAll.length != messages.length { return 6 }
+    foreach idx, m in messages {
+        let decoded = decodeToBytes(encodedAll[idx])
+        if !bytesEqual(decoded, m.bytes()) { return 6 }
+    }
+
+    // 7. Length-prefixed framing: pack = "<byteLen>:<base64>"; unpack
+    //    recovers the declared length via indexOf + substring + toInt, and
+    //    it must match the real decoded byte count for every message.
+    foreach m in messages {
+        let packed = packMessage(m)
+        let (declaredLen, encoded) = unpackMessage(packed)
+        let decoded = decodeToBytes(encoded)
+        if declaredLen != decoded.length { return 7 }
+        if !bytesEqual(decoded, m.bytes()) { return 7 }
+    }
+
+    // 8. encode(decode(x)) == x for every batch-encoded message: decoding
+    //    then re-encoding must reproduce the exact same canonical string.
+    foreach enc in encodedAll {
+        let bytesBack = decodeToBytes(enc)
+        let reEncoded = encodeBytes(bytesBack)
+        if reEncoded != enc { return 8 }
+    }
+
+    return 42
+}

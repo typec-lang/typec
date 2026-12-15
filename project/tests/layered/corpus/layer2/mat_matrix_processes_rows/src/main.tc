@@ -1,0 +1,84 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Matrix * vector parallelized by ROW BLOCKS across two spawned processes. The matrix
+// is 4x4 (flat int[16]); the vector is int[4]. Each worker computes the dot product of
+// a contiguous block of rows with the vector and returns that block's PARTIAL SUM as a
+// flat scalar (avoids the nested-tuple-await drop). The full result vector is also
+// computed sequentially as ground truth so we can assert it component-wise; the workers'
+// block sums must equal the sums of the corresponding ground-truth slices. The grand
+// total is order-independent. Mix: processes (spawn+await), match over ProcessStatus,
+// flat-int worker return, struct (the matrix bundle), array, sequential ground truth.
+
+// flat 4x4 matrix passed via individual scalar args is awkward; instead workers
+// re-derive the same matrix from a deterministic rule, identical to main's ground truth.
+// matrix[r][c] = (r*4 + c + 1)   (i.e. 1..16 row-major)
+fn cell(r: uint, c: uint) -> int {
+    return (r * 4u + c + 1u) as int
+}
+
+// vector is fixed: [1, 0, 1, 0]
+fn vec(c: uint) -> int {
+    if c == 0u { return 1 }
+    if c == 1u { return 0 }
+    if c == 2u { return 1 }
+    return 0
+}
+
+// worker: sum of (row . vector) for rows in [loRow, hiRow)
+fn blockSum(loRow: uint, hiRow: uint) -> int {
+    let acc: int = 0
+    let r = loRow
+    while r < hiRow {
+        let dot: int = 0
+        foreach c in 0u, 4u {
+            dot = dot + cell(r, c) * vec(c)
+        }
+        acc = acc + dot
+        r = r + 1u
+    }
+    return acc
+}
+
+fn t_rowblocks(mut rn: TestUnit) {
+    // ground-truth result vector (sequential):
+    // r0 = 1+3 = 4 ; r1 = 5+7 = 12 ; r2 = 9+11 = 20 ; r3 = 13+15 = 28
+    let truth = new int[](4u, 0)
+    foreach r in 0u, 4u {
+        let dot: int = 0
+        foreach c in 0u, 4u {
+            dot = dot + cell(r, c) * vec(c)
+        }
+        truth[r] = dot
+    }
+    rn.assertEq(truth[0u], 4)
+    rn.assertEq(truth[1u], 12)
+    rn.assertEq(truth[2u], 20)
+    rn.assertEq(truth[3u], 28)
+
+    // parallel: block A = rows 0..2, block B = rows 2..4
+    let pA = spawn blockSum(0u, 2u)
+    let pB = spawn blockSum(2u, 4u)
+
+    let (sumA, stA) = pA.await()
+    rn.assertEq(stA == ProcessStatus.Ok, true)
+    let (sumB, stB) = pB.await()
+    rn.assertEq(stB == ProcessStatus.Ok, true)
+
+    // block A should equal truth[0]+truth[1] = 16 ; block B = truth[2]+truth[3] = 48
+    if stA != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sumA, truth[0u] + truth[1u])
+    rn.assertEq(sumA, 16)
+    if stB != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sumB, truth[2u] + truth[3u])
+    rn.assertEq(sumB, 48)
+
+    // grand total order-independent: 4+12+20+28 = 64
+    rn.assertEq(sumA + sumB, 64)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mat-proc-rows", "matrix*vector row-block processes", t_rowblocks)
+    let set = new UnitSet("layer2/mat_matrix_processes_rows", "Matrix*vector row processes", [t1])
+    return set.run()
+}

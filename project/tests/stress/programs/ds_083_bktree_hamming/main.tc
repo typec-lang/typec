@@ -1,0 +1,178 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Builds a BK-tree (Burkhard-Keller tree) over a fixed-length binary
+// codeword set, keyed by Hamming distance, then cross-checks every query
+// against an independent brute-force linear scan plus structural
+// invariants: radius-0 == exact match, radius-widening never drops a
+// match (monotonicity), radius == wordLen always covers the whole stored
+// set (since Hamming distance between equal-length words is bounded by
+// their length), and the underlying metric is symmetric.
+from bktree import Metric, HammingMetric, BKNode, BKTree
+
+fn bruteWithinRadius(words: string[], metric: Metric, query: string, radius: uint) -> string[] {
+    let results: string[] = []
+    let i: uint = 0u
+    while i < words.length {
+        if metric.distance(words[i], query) <= radius {
+            results.push(words[i])
+        }
+        i = i + 1u
+    }
+    return results
+}
+
+fn containsWord(words: string[], w: string) -> bool {
+    let i: uint = 0u
+    while i < words.length {
+        if words[i] == w { return true }
+        i = i + 1u
+    }
+    return false
+}
+
+// Set equality over arrays with no duplicate elements: equal length plus
+// one-directional containment implies the same elements both ways.
+fn sameSet(a: string[], b: string[]) -> bool {
+    if a.length != b.length { return false }
+    let i: uint = 0u
+    while i < a.length {
+        if !containsWord(b, a[i]) { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+fn main() -> int {
+    let wordLen: uint = 6u
+    let words: string[] = [
+        "000000", "111111", "101010", "010101", "110000",
+        "001111", "100001", "011110", "111000", "000111"
+    ]
+    let metric: Metric = new HammingMetric()
+
+    // check 1: non-nullable preallocation — bucket words by Hamming weight
+    // (distance from the all-zero word), a structural fact fixed purely by
+    // wordLen, independent of which words end up in the tree.
+    let weightBuckets: uint[] = new uint[](wordLen + 1u, 0u)
+    let i: uint = 0u
+    while i < words.length {
+        let w: uint = metric.distance(words[i], "000000")
+        weightBuckets[w] = weightBuckets[w] + 1u
+        i = i + 1u
+    }
+    let totalBucketed: uint = 0u
+    i = 0u
+    while i <= wordLen {
+        totalBucketed = totalBucketed + weightBuckets[i]
+        i = i + 1u
+    }
+    if totalBucketed != words.length { return 1 }
+
+    // check 2: build the tree; every distinct word inserts once, a repeat
+    // insert of an already-stored word is rejected, and count tracks it.
+    let tree = new BKTree(wordLen)
+    i = 0u
+    while i < words.length {
+        if !tree.insert(words[i]) { return 2 }
+        i = i + 1u
+    }
+    if tree.insert(words[0u]) { return 2 }
+    if tree.count != words.length { return 2 }
+
+    // check 3: a word of the wrong length is rejected outright and never
+    // becomes findable.
+    if tree.insert("01") { return 3 }
+    if !(tree.find("01") is null) { return 3 }
+
+    // check 4: exact find() for every inserted word returns a node whose
+    // preallocated child-slot count is exactly wordLen + 1u; an
+    // unrelated word of the right length but never inserted is absent.
+    i = 0u
+    while i < words.length {
+        let found: BKNode? = tree.find(words[i])
+        if found is null { return 4 }
+        let node: BKNode = found!
+        if node.word != words[i] { return 4 }
+        if node.children.length != wordLen + 1u { return 4 }
+        i = i + 1u
+    }
+    if !(tree.find("999999") is null) { return 4 }
+
+    // check 5: radius-0 query is exactly the exact-match set: length 1
+    // containing the word itself when present, empty when absent.
+    i = 0u
+    while i < words.length {
+        let r0: string[] = tree.withinRadius(words[i], 0u)
+        if r0.length != 1u { return 5 }
+        if r0[0u] != words[i] { return 5 }
+        i = i + 1u
+    }
+    let none: string[] = tree.withinRadius("999999", 0u)
+    if none.length != 0u { return 5 }
+
+    // check 6: BK-tree's pruned query result matches an independent
+    // brute-force linear scan exactly, for every stored word as a query
+    // center and every possible radius 0..wordLen.
+    i = 0u
+    while i < words.length {
+        let r: uint = 0u
+        while r <= wordLen {
+            let fromTree: string[] = tree.withinRadius(words[i], r)
+            let fromScan: string[] = bruteWithinRadius(words, metric, words[i], r)
+            if !sameSet(fromTree, fromScan) { return 6 }
+            r = r + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 7: monotonicity — every match at radius r is still a match at
+    // radius r + 1u (widening the ball never drops a result).
+    i = 0u
+    while i < words.length {
+        let r: uint = 0u
+        while r < wordLen {
+            let inner: string[] = tree.withinRadius(words[i], r)
+            let outer: string[] = tree.withinRadius(words[i], r + 1u)
+            if outer.length < inner.length { return 7 }
+            let j: uint = 0u
+            while j < inner.length {
+                if !containsWord(outer, inner[j]) { return 7 }
+                j = j + 1u
+            }
+            r = r + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 8: radius == wordLen always covers the entire stored set,
+    // since Hamming distance between two length-wordLen words can never
+    // exceed wordLen.
+    i = 0u
+    while i < words.length {
+        let all: string[] = tree.withinRadius(words[i], wordLen)
+        if all.length != words.length { return 8 }
+        i = i + 1u
+    }
+
+    // check 9: metric symmetry over every ordered pair, read straight off
+    // the shared metric instance (independent of tree structure).
+    i = 0u
+    while i < words.length {
+        let j: uint = 0u
+        while j < words.length {
+            if metric.distance(words[i], words[j]) != metric.distance(words[j], words[i]) { return 9 }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 10: hand-verified distances sanity-check the metric itself,
+    // independent of anything the tree does with it.
+    if metric.distance("000000", "111111") != 6u { return 10 }
+    if metric.distance("101010", "010101") != 6u { return 10 }
+    if metric.distance("110000", "100001") != 2u { return 10 }
+    if metric.distance("000000", "000000") != 0u { return 10 }
+
+    return 42
+}

@@ -1,0 +1,170 @@
+// sensors.tc -- first-non-null failover scanning across redundant sensor
+// channels. Every tick can report up to three independent temperature
+// readings (primary/secondary/tertiary), two alarm-flag readings, and two
+// retry-counters -- any one of them can be a genuine gap (null), never a
+// bogus zero/false. Resolving a tick means scanning its channels in
+// priority order for the first present value; resolving a whole run
+// further tracks how many leading ticks reported nothing at all (the
+// startup gap) and folds the rest into totals/averages that skip missing
+// ticks cleanly.
+
+type TempChannel = struct {
+    primary: f64?,
+    secondary: f64?,
+    tertiary: f64?
+}
+
+type AlarmChannel = struct {
+    a: bool?,
+    b: bool?
+}
+
+type RetryChannel = struct {
+    fast: int?,
+    slow: int?
+}
+
+type Rig = struct {
+    temp: TempChannel,
+    alarm: AlarmChannel,
+    retry: RetryChannel
+}
+
+// A station's rig can be entirely absent (the station itself offline).
+type Station = struct {
+    label: string,
+    rig: Rig?
+}
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// ---- first-non-null scans over a single channel kind ---------------------
+
+fn firstNonNullF64(vals: f64?[]) -> f64? {
+    foreach v in vals {
+        if v != null {
+            return v
+        } else {
+            // a gap here -- keep scanning for the next candidate
+        }
+    }
+    return null
+}
+
+fn firstNonNullBool(vals: bool?[]) -> bool? {
+    foreach v in vals {
+        if v != null {
+            return v
+        } else {
+            // a gap here -- keep scanning
+        }
+    }
+    return null
+}
+
+fn firstNonNullInt(vals: int?[]) -> int? {
+    foreach v in vals {
+        if v != null {
+            return v
+        } else {
+            // a gap here -- keep scanning
+        }
+    }
+    return null
+}
+
+// how many leading entries are null before the first present one, or the
+// full length if the run never comes online at all
+fn leadingGapCount(vals: f64?[]) -> int {
+    let gaps = 0
+    foreach v in vals {
+        if v == null {
+            gaps = gaps + 1
+        } else {
+            return gaps
+        }
+    }
+    return gaps
+}
+
+fn totalGapTicks(vals: f64?[]) -> int {
+    let count = 0
+    foreach v in vals {
+        if v == null {
+            count = count + 1
+        } else {
+            // present -- nothing to record
+        }
+    }
+    return count
+}
+
+// ---- per-tick resolution ---------------------------------------------------
+
+fn resolveTemp(c: TempChannel) -> f64? = firstNonNullF64([c.primary, c.secondary, c.tertiary])
+
+fn resolveAlarm(c: AlarmChannel) -> bool? = firstNonNullBool([c.a, c.b])
+
+fn resolveRetry(c: RetryChannel) -> int? = firstNonNullInt([c.fast, c.slow])
+
+// a station reports this tick iff its rig is present AND at least one of
+// its three channel kinds resolved to something
+fn isReporting(s: Station) -> bool {
+    if s.rig == null {
+        return false
+    } else {
+        let const r = s.rig!
+        return resolveTemp(r.temp) != null || resolveAlarm(r.alarm) != null || resolveRetry(r.retry) != null
+    }
+}
+
+// ?.-chained equivalent of resolveTemp: walks rig? -> temp? -> field?,
+// two `?.` hops feeding a three-deep `??` failover ladder
+fn stationTemp(s: Station) -> f64? = s.rig?.temp?.primary ?? s.rig?.temp?.secondary ?? s.rig?.temp?.tertiary
+
+fn sumResolvedRetries(rigs: Rig[]) -> int {
+    let total = 0
+    foreach r in rigs {
+        let resolved = resolveRetry(r.retry)
+        if resolved == null {
+            // no counter reported this tick -- contributes nothing
+        } else {
+            total = total + resolved!
+        }
+    }
+    return total
+}
+
+fn anyAlarmActive(rigs: Rig[]) -> bool {
+    foreach r in rigs {
+        let a = resolveAlarm(r.alarm)
+        if a == null {
+            // unresolved this tick -- treat as not alarming, keep scanning
+        } else {
+            if a! {
+                return true
+            } else {
+                // explicit "false" resolved -- keep scanning later ticks
+            }
+        }
+    }
+    return false
+}
+
+fn averageResolved(vals: f64?[]) -> f64? {
+    let sum = 0.0
+    let count = 0
+    foreach v in vals {
+        if v == null {
+            // gap -- excluded from the average
+        } else {
+            sum = sum + v!
+            count = count + 1
+        }
+    }
+    if count == 0 {
+        return null
+    } else {
+        return sum / (count as f64)
+    }
+}

@@ -1,0 +1,93 @@
+from std.concurrent.primitives import ProcessStatus
+from std.testing.test import TestUnit, UnitSet
+
+// A 4x4 temperature grid (flattened r*N+c) split into four 2x2 regions. Each region is
+// diffused one Jacobi step using only in-region neighbors (each cell -> average of
+// itself and its present in-region 4-neighbors), then its post-step average is
+// returned as a flat f64 by a spawned worker process. Main awaits all four and
+// averages them -> global average. A closed-region diffusion conserves the region
+// mean, so the global average is order-independent. Mix: processes (spawn + flat-f64
+// await), recursion-free loops, arrays, f64 build via division, BNT anchor.
+
+let const N: uint = 4u
+
+// the grid is duplicated as a constant in each worker (workers can't share mutable
+// state); we encode it via a builder fn so every process sees identical data.
+fn cellValue(r: uint, c: uint) -> f64 {
+    // row-major fixed values:
+    // 10 20 30 40
+    // 50 60 70 80
+    // 15 25 35 45
+    // 55 65 75 85
+    let vals: f64[] = [
+        10.0, 20.0, 30.0, 40.0,
+        50.0, 60.0, 70.0, 80.0,
+        15.0, 25.0, 35.0, 45.0,
+        55.0, 65.0, 75.0, 85.0
+    ]
+    return vals[r * N + c]
+}
+
+// one region is a 2x2 block whose top-left is (r0,c0). Returns its post-diffusion avg.
+fn regionAverage(r0: uint, c0: uint) -> f64 {
+    // collect the four region cells
+    let cellsR: uint[] = [r0, r0, r0 + 1u, r0 + 1u]
+    let cellsC: uint[] = [c0, c0 + 1u, c0, c0 + 1u]
+
+    let drs: int[] = [-1, 1, 0, 0]
+    let dcs: int[] = [0, 0, -1, 1]
+
+    let sum: f64 = 0.0
+    for let k: uint = 0; k < 4u; k += 1 {
+        let r = cellsR[k]
+        let c = cellsC[k]
+        let acc: f64 = cellValue(r, c)
+        let cnt: f64 = 1.0
+        for let d: uint = 0; d < 4u; d += 1 {
+            let nr = (r as int) + drs[d]
+            let nc = (c as int) + dcs[d]
+            // neighbor must be inside the same 2x2 region
+            if nr >= (r0 as int) && nr <= (r0 as int) + 1 && nc >= (c0 as int) && nc <= (c0 as int) + 1 {
+                acc += cellValue(nr as uint, nc as uint)
+                cnt += 1.0
+            }
+        }
+        sum += acc / cnt
+    }
+    return sum / 4.0
+}
+
+fn t_temperature(mut rn: TestUnit) {
+    let anchor: uint? = 4
+    rn.assertEq(anchor ?? 0, 4u)
+
+    let p0 = spawn regionAverage(0u, 0u)
+    let p1 = spawn regionAverage(0u, 2u)
+    let p2 = spawn regionAverage(2u, 0u)
+    let p3 = spawn regionAverage(2u, 2u)
+
+    let (a0, s0) = p0.await()
+    let (a1, s1) = p1.await()
+    let (a2, s2) = p2.await()
+    let (a3, s3) = p3.await()
+
+    // hand-derived region averages: 35, 55, 40, 60
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertF64EqPre(a0, 35.0, 1e-9)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertF64EqPre(a1, 55.0, 1e-9)
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertF64EqPre(a2, 40.0, 1e-9)
+    if s3 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertF64EqPre(a3, 60.0, 1e-9)
+
+    let global: f64 = (a0 + a1 + a2 + a3) / 4.0
+    // (35 + 55 + 40 + 60)/4 = 47.5
+    rn.assertF64EqPre(global, 47.5, 1e-9)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-temperature-grid-processes", "4 regions diffused by 4 processes", t_temperature)
+    let set = new UnitSet("layer2/sim_temperature_grid_processes", "Temperature grid processes", [t1])
+    return set.run()
+}

@@ -1,0 +1,113 @@
+// pool.tc — Pool<T>: a fixed-capacity, slot-based generic object pool.
+// items/used are parallel arrays; acquire() always returns the
+// lowest-index free slot, release() frees it back up. acquireMany /
+// releaseAll are standalone generic functions built ON TOP of the class
+// (not methods) to exercise generic-FUNCTION instantiation independently
+// from the generic CLASS. totalWeight<T: int | uint> is a union-constrained
+// generic function dispatching to a per-type overload (costOf) — a raw
+// operator cannot apply to a union-constrained T, so the multiply-by-a-
+// per-type-factor has to go through overload resolution instead.
+
+fn costOf(x: int) -> int = x * 2
+fn costOf(x: uint) -> int = (x as int) * 3
+
+// Each monomorphization of T (int or uint) dispatches to the matching
+// costOf overload above.
+fn totalWeight<T: int | uint>(items: T[]) -> int {
+    let sum: int = 0
+    foreach it in items {
+        sum += costOf(it)
+    }
+    return sum
+}
+
+type Pool<T> = class {
+    let items: T[]
+    let used: bool[]
+    let capacity: uint
+    let acquireCount: uint
+    let releaseCount: uint
+
+    mut fn init(capacity: uint, factory: fn(uint) -> T) {
+        this.capacity = capacity
+        this.items = []
+        this.used = []
+        foreach i: uint in 0u, capacity {
+            this.items.push(factory(i))
+            this.used.push(false)
+        }
+        this.acquireCount = 0u
+        this.releaseCount = 0u
+    }
+
+    // Lowest-index free slot wins — makes acquisition order deterministic.
+    mut fn acquire() -> (uint, bool) {
+        foreach idx: uint in 0u, this.capacity {
+            if !this.used[idx] {
+                this.used[idx] = true
+                this.acquireCount += 1u
+                return (idx, true)
+            }
+        }
+        return (0u, false)
+    }
+
+    mut fn release(idx: uint) -> bool {
+        if idx >= this.capacity {
+            return false
+        }
+        if !this.used[idx] {
+            return false
+        }
+        this.used[idx] = false
+        this.releaseCount += 1u
+        return true
+    }
+
+    fn *get(idx: uint) -> T = this.items[idx]
+
+    mut fn usedCount() -> uint {
+        let count: uint = 0u
+        foreach idx: uint in 0u, this.capacity {
+            if this.used[idx] {
+                count += 1u
+            }
+        }
+        return count
+    }
+
+    fn freeCount() -> uint = this.capacity - this.usedCount()
+}
+
+// Acquires `n` slots atomically: either all n succeed, or none do (checked
+// up front via freeCount, so no partial state ever leaks out).
+fn acquireMany<T>(mut pool: Pool<T>, n: uint) -> uint[] {
+    if pool.freeCount() < n {
+        return []
+    }
+    let indices: uint[] = []
+    foreach i: uint in 0u, n {
+        let (idx, ok) = pool.acquire()
+        if !ok {
+            foreach j in indices {
+                pool.release(j)
+            }
+            return []
+        }
+        indices.push(idx)
+    }
+    return indices
+}
+
+// Releases every index in `indices`, returning how many releases actually
+// succeeded — an index that's already free (e.g. a duplicate in the list)
+// does not count twice.
+fn releaseAll<T>(mut pool: Pool<T>, indices: uint[]) -> uint {
+    let count: uint = 0u
+    foreach idx in indices {
+        if pool.release(idx) {
+            count += 1u
+        }
+    }
+    return count
+}

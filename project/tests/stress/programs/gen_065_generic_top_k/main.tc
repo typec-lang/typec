@@ -1,0 +1,191 @@
+//@exit 42
+// Features: union-constrained generic functions (topK, sumAll, sortedInsert
+// over T: int | uint | f64) with BOTH explicit and inferred type-argument
+// instantiation, a union-constrained generic class (TopKTracker<T>) built
+// both via `new TopKTracker<T>(...)` directly and via the generic factory
+// `trackerFromArray`, per-type overload dispatch (lessThan/addVal) reached
+// only through the union-constrained T, and a plain (unconstrained) generic
+// helper (countMatching) exercised over two unrelated element types (int
+// and string). Domain: a monitoring pipeline keeping the K worst
+// service-latency samples (f64), K largest error-burst deltas (int), and K
+// largest per-minute request counts (uint) — checks are
+// algebraic/structural invariants (an independent brute-force cross-check,
+// sortedness, streaming-vs-batch equivalence, sum identities) rather than
+// magic constants.
+from topk import TopKTracker, trackerFromArray, topK, sumAll, countMatching, lessThan, addVal
+
+// Independent brute-force reference: the k largest ints from arr, ascending,
+// via repeated max-selection over a used-flags array — algorithmically
+// unrelated to topk.tc's incremental sorted-insert approach. Used to
+// cross-check topK<int> without trusting the library's own algorithm.
+local fn bruteTopK(arr: int[], k: uint) -> int[] {
+    let n = arr.length
+    let cap = if k < n => k else n
+    let used: bool[] = new bool[](n, false)
+    let initI: uint = 0u
+    while initI < n {
+        used[initI] = false
+        initI = initI + 1u
+    }
+    let picked: int[] = []
+    let round: uint = 0u
+    while round < cap {
+        let bestIdx: uint = 0u
+        let found = false
+        let j: uint = 0u
+        while j < n {
+            if !used[j] {
+                if !found || arr[j] > arr[bestIdx] {
+                    bestIdx = j
+                    found = true
+                }
+            }
+            j = j + 1u
+        }
+        used[bestIdx] = true
+        picked.push(arr[bestIdx])
+        round = round + 1u
+    }
+    // picked is largest-first (descending) — reverse to ascending, matching
+    // topK's contract.
+    let out: int[] = []
+    let r: uint = picked.length
+    while r > 0u {
+        r = r - 1u
+        out.push(picked[r])
+    }
+    return out
+}
+
+fn main() -> int {
+    let latencies: f64[] = [12.5, 87.25, 3.75, 45.0, 99.125, 0.5, 60.75, 22.25, 5.0, 77.5]
+    let deltas: int[] = [-5, 12, 8, -20, 33, 7, -1, 40, 15, -8, 2, 19]
+    let counts: uint[] = [100u, 250u, 75u, 400u, 300u, 50u, 225u, 500u, 10u, 175u]
+
+    // ---- topK<T>: explicit vs inferred instantiation agree ----
+    let topLatE = topK<f64>(latencies, 3u)   // explicit
+    let topLatI = topK(latencies, 3u)         // inferred (T = f64)
+    if topLatE.length != 3u { return 1 }
+    if topLatI.length != topLatE.length { return 2 }
+    let i: uint = 0u
+    while i < topLatE.length {
+        if topLatE[i] != topLatI[i] { return 3 }
+        i = i + 1u
+    }
+
+    // Sortedness invariant (ascending), checked with the raw f64 `<`.
+    let a: uint = 1u
+    while a < topLatE.length {
+        if topLatE[a] < topLatE[a - 1u] { return 4 }
+        a = a + 1u
+    }
+
+    // Size invariants: length == min(k, n).
+    if topK(latencies, 100u).length != latencies.length { return 5 }
+    if topK(latencies, 0u).length != 0u { return 6 }
+
+    // ---- Cross-check topK<int> against an independent brute-force ref ----
+    let topDelta = topK<int>(deltas, 4u)
+    let bruteDelta = bruteTopK(deltas, 4u)
+    if topDelta.length != bruteDelta.length { return 7 }
+    let b: uint = 0u
+    while b < topDelta.length {
+        if topDelta[b] != bruteDelta[b] { return 8 }
+        b = b + 1u
+    }
+
+    // ---- sumAll: sum(topK(arr, n)) == sum(all) when k >= n (every element
+    // kept), regardless of sign — checked on the mixed-sign int domain.
+    let fullSum = sumAll(deltas)
+    let allKept = topK(deltas, deltas.length)
+    if sumAll(allKept) != fullSum { return 10 }
+
+    // ---- uint domain: explicit instantiation, threshold + subset-sum
+    // invariants (subset sum <= total holds here since uint has no
+    // negative values, unlike the mixed-sign int domain above) ----
+    let topCounts = topK<uint>(counts, 3u)
+    if topCounts.length != 3u { return 11 }
+    let fullCountsSum = sumAll(counts)
+    let topCountsSum = sumAll(topCounts)
+    if topCountsSum > fullCountsSum { return 9 }
+    let belowThreshold: uint = 0u
+    foreach v in counts {
+        if v < topCounts[0u] { belowThreshold = belowThreshold + 1u }
+    }
+    // Every element strictly below the kept minimum is excluded, and (since
+    // all counts are distinct) there are exactly n - 3 of them.
+    if belowThreshold != counts.length - 3u { return 12 }
+
+    // ---- TopKTracker<T>: streaming vs batch equivalence ----
+    let tracker = new TopKTracker<f64>(3u)
+    foreach v in latencies {
+        tracker.offer(v)
+    }
+    if tracker.size() != 3u { return 13 }
+    if tracker.seenCount() != latencies.length { return 14 }
+    if tracker.droppedCount() + tracker.acceptedCount() != tracker.seenCount() { return 15 }
+
+    let snap = tracker.snapshot()
+    if snap.length != topLatE.length { return 16 }
+    let c: uint = 0u
+    while c < snap.length {
+        if snap[c] != topLatE[c] { return 17 }
+        c = c + 1u
+    }
+    if tracker.minKept() != topLatE[0u] { return 18 }
+    if tracker.maxKept() != topLatE[topLatE.length - 1u] { return 19 }
+
+    // ---- trackerFromArray factory: explicit vs inferred instantiation ----
+    let trackE = trackerFromArray<int>(4u, deltas)   // explicit
+    let trackI = trackerFromArray(4u, deltas)         // inferred (T = int)
+    if trackE.size() != trackI.size() { return 20 }
+    let sE = trackE.snapshot()
+    let sI = trackI.snapshot()
+    let d: uint = 0u
+    while d < sE.length {
+        if sE[d] != sI[d] { return 21 }
+        d = d + 1u
+    }
+    if sE.length != topDelta.length { return 22 }
+    let e: uint = 0u
+    while e < sE.length {
+        if sE[e] != topDelta[e] { return 23 }
+        e = e + 1u
+    }
+
+    // ---- capacity larger than input: nothing dropped ----
+    let bigTracker = trackerFromArray<uint>(100u, counts)
+    if bigTracker.droppedCount() != 0u { return 24 }
+    if bigTracker.size() != counts.length { return 25 }
+
+    // ---- capacity zero: everything offered is dropped, nothing kept ----
+    let zeroTracker = new TopKTracker<int>(0u)
+    foreach v in deltas {
+        zeroTracker.offer(v)
+    }
+    if zeroTracker.size() != 0u { return 26 }
+    if zeroTracker.droppedCount() != deltas.length { return 27 }
+
+    // ---- countMatching: plain generic dispatch, cross-checked against an
+    // independently-written loop, over two unrelated element types ----
+    let negCountLoop: uint = 0u
+    foreach v in deltas {
+        if v < 0 { negCountLoop = negCountLoop + 1u }
+    }
+    if countMatching(deltas, fn(v: int) -> bool = v < 0) != negCountLoop { return 28 }
+
+    let labels: string[] = ["low", "mid", "high", "low", "mid"]
+    let lowCountLoop: uint = 0u
+    foreach s in labels {
+        if s == "low" { lowCountLoop = lowCountLoop + 1u }
+    }
+    if countMatching(labels, fn(s: string) -> bool = s == "low") != lowCountLoop { return 29 }
+
+    // ---- overload dispatch sanity: lessThan/addVal directly, per type ----
+    if lessThan(3i, 5i) != true { return 30 }
+    if lessThan(5u, 3u) != false { return 31 }
+    if addVal(2i, 3i) != 5 { return 32 }
+    if addVal(4u, 6u) != 10u { return 33 }
+
+    return 42
+}

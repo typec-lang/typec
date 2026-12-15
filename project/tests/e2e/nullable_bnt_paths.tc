@@ -1,0 +1,101 @@
+//@exit 42
+// Regression guard for the BNT null-bit loss family (-045, -046).
+// A nullable PRIMITIVE (int?/uint?/f64?/bool?) carries its null-ness in the VM's per-register
+// null bit; every path that copies, stores, passes, merges or returns such a value has to
+// carry that bit — and the non-null direction has to CLEAR it, or a real value reads as null.
+// Each check below is a path that silently dropped (or invented) null before the fix.
+type H = struct { a: int?, b: f64? }
+type O = struct { inner: H, tag: int }
+
+type Box = class {
+    let v: int?
+    let f: bool?
+    mut fn init(v: int?) { this.v = v  this.f = null }
+    mut fn set(x: int?) -> void { this.v = x }
+    mut fn get() -> int? { return this.v }
+    mut fn isNull(x: int?) -> bool { return x == null }
+}
+
+type Sink = interface { mut fn isNull(x: int?) -> bool }
+type SinkImpl = class Sink {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn isNull(x: int?) -> bool { return x == null }
+}
+
+fn mkH() -> H { return {a: null, b: null} }
+fn mkHv() -> H { return {a: 3, b: 1.5} }
+fn pickI(c: bool) -> int? { return if c => null else 7 }
+fn pickF(c: bool) -> f64? { return if c => 2.5 else null }
+fn pickB(c: bool) -> bool? { return if c => null else false }
+fn tupleNull(x: int?) -> (bool, int) { return (x == null, 1) }
+
+fn main() -> int {
+    // (a) constructor + method params, both directions
+    let b1 = new Box(null)
+    if b1.v != null { return 1 }
+    let b2 = new Box(9)
+    if b2.v == null { return 2 }
+    if b2.v! != 9 { return 3 }
+    b2.set(null)
+    if b2.v != null { return 4 }
+    b2.set(4)
+    if b2.v == null { return 5 }
+    if b2.v! != 4 { return 6 }
+    if !b2.isNull(null) { return 7 }
+    if b2.isNull(1) { return 8 }
+
+    // interface (virtual) dispatch carries the bit too
+    let s: Sink = new SinkImpl()
+    if !s.isNull(null) { return 9 }
+    if s.isNull(2) { return 10 }
+
+    // (b/c) struct literals: returned by value, and nested
+    let h = mkH()
+    if h.a != null { return 11 }
+    if h.b != null { return 12 }
+    let hv = mkHv()
+    if hv.a == null { return 13 }
+    if hv.a! != 3 { return 14 }
+    let o: O = {inner: {a: null, b: null}, tag: 5}
+    if o.inner.a != null { return 15 }
+    if o.tag != 5 { return 16 }
+
+    // (d) if-expression merge — BOTH arms, all three scalar shapes
+    if pickI(true) != null { return 17 }
+    let pi = pickI(false)
+    if pi == null { return 18 }
+    if pi! != 7 { return 19 }
+    if pickF(false) != null { return 20 }
+    let pf = pickF(true)
+    if pf == null { return 21 }
+    if pf! != 2.5 { return 22 }
+    if pickB(true) != null { return 23 }
+    let pb = pickB(false)
+    if pb == null { return 24 }
+    if pb! { return 25 }
+
+    // (h) bool? through arrays — literal and element store (bool_norm2 must not eat the bit)
+    let bl: bool?[] = [null, true]
+    if bl[0u] != null { return 26 }
+    if bl[1u] == null { return 27 }
+    let bs = new bool?[](2u, null)
+    bs[0u] = null
+    if bs[0u] != null { return 28 }
+    bs[1u] = true
+    if bs[1u] == null { return 29 }
+    if !bs[1u]! { return 30 }
+
+    // (i) nullable param into a TUPLE-returning fn, via destructuring
+    let (n1, _q) = tupleNull(null)
+    if !n1 { return 31 }
+    let (n2, _r) = tupleNull(5)
+    if n2 { return 32 }
+
+    // NOTE: the lambda / fn-value paths  are fixed too, but are
+    // NOT asserted here: any FUNC_REF + CALL_INDIRECT program segfaults typev's JIT (the
+    // known closures-blocked VM bug — same exclusion as tests/e2e/namespace_fns.tc), and
+    // this harness runs the JIT. They are covered by the stress corpus, which runs the
+    // interpreter: tests/stress/programs/nul_037_maybe_monad_laws and friends.
+    return 42
+}

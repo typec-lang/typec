@@ -1,0 +1,121 @@
+// Spec 3.7: "Creating a function value does not execute its body. A lambda is checked under its own
+// contract where it is written. Its effects and obligations count against an invocation's
+// protections where it can execute: where it is called, and where it is given to code that may call
+// it, such as an argument, a callback or a spawned process." "A function value that leaves the
+// invocation, returned or stored, keeps its captures and its effects. The protection of an unmarked
+// parameter belongs to that invocation [...] Const qualification [...] stay enforced on each later
+// call." Each lambda writes through the 'mut' parameter `p`; `q` is unmarked; `f(s, s)` gives both
+// one object, which is refused only where the lambda can run during the invocation.
+type St = struct { n: int }
+type Box = class {
+    let f: fn() -> void
+    mut fn init(mut *f: fn() -> void) { this.f = f }
+    mut fn set(mut *f: fn() -> void) -> void { this.f = f }
+    fn run() -> void { this.f() }
+}
+type Pair = struct { f: fn() -> void }
+type Cell = class {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn unused() -> void { let a = fn() -> void { this.n = 1 } }   /// @Error(TCE30002) // closure capture write
+}
+fn call(mut f: fn() -> void) -> void { f() }
+fn hold(mut f: fn() -> void) -> void { }
+fn keepIn(mut b: Box, mut *f: fn() -> void) -> void { b.set(f) }
+fn runIn(mut b: Box) -> void { b.run() }
+fn swap(mut a: St, b: St) -> void { a.n = b.n }
+fn look(x: St, mut f: fn() -> void) -> void { f() }
+
+fn made(mut p: St, q: St) -> void { let a = fn() -> void { p.n = 1 } }   /// @Error(TCE30002) // closure capture write
+fn called(mut p: St, q: St) -> void { let a = fn() -> void { p.n = 1 }  a() }   /// @Error(TCE30002) // closure capture write
+fn named(mut p: St, q: St) -> void { fn inner() -> void { p.n = 1 } }   /// @Error(TCE30002) // closure capture write
+fn namedCalled(mut p: St, q: St) -> void { fn inner() -> void { p.n = 1 }  inner() }   /// @Error(TCE30002) // closure capture write
+fn held(mut p: St, q: St) -> void { hold(fn() -> void { p.n = 1 }) }   /// @Error(TCE30002) // closure capture write
+fn passed(mut p: St, q: St) -> void { let a = fn() -> void { p.n = 1 }  call(a) }   /// @Error(TCE30002) // closure capture write
+fn kept(mut *p: St, q: St, mut b: Box) -> void { keepIn(b, fn() -> void { p.n = 1 }) }   /// @Error(TCE30002) // closure capture write
+fn keptRun(mut *p: St, q: St, mut b: Box) -> void { keepIn(b, fn() -> void { p.n = 1 })  runIn(b) }   /// @Error(TCE30002) // closure capture write
+fn boxed(mut p: St, q: St) -> void { let b = new Box(fn() -> void { p.n = 1 }) }   /// @Error(TCE30002) // closure capture write
+fn boxedRun(mut p: St, q: St) -> void { let b = new Box(fn() -> void { p.n = 1 })  b.run() }   /// @Error(TCE30002) // closure capture write
+fn inStruct(mut p: St, q: St) -> void { let x: Pair = {f: fn() -> void { p.n = 1 }} }   /// @Error(TCE30002) // closure capture write
+fn inStructRun(mut p: St, q: St) -> void { let x: Pair = {f: fn() -> void { p.n = 1 }}  x.f() }   /// @Error(TCE30002) // closure capture write
+fn inArray(mut p: St, q: St) -> void { let xs = [fn() -> void { p.n = 1 }] }   /// @Error(TCE30002) // closure capture write
+fn inArrayRun(mut p: St, q: St) -> void { let xs = [fn() -> void { p.n = 1 }]  xs[0u]() }   /// @Error(TCE30002) // closure capture write
+fn captured(mut p: St, q: St) -> void { let a = fn() -> void { p.n = 1 }  let b = fn() -> void { a() } }   /// @Error(TCE30002) // closure capture write
+fn capturedRun(mut p: St, q: St) -> void { let a = fn() -> void { p.n = 1 }  let b = fn() -> void { a() }  b() }   /// @Error(TCE30002) // closure capture write
+fn unseen(mut p: St, q: St, mut g: fn(mut fn() -> void) -> void) -> void { g(fn() -> void { p.n = 1 }) }   /// @Error(TCE30002) // closure capture write
+fn coroutineRun(mut p: St, q: St) -> void { let c = coro cfn() -> uint { p.n = 1  yield 1u  return 2u }  let r = c() }   /// @Error(TCE30002) // closure capture write
+fn spawned(mut *p: St, q: St) -> void { let a = fn() -> void { p.n = 1 }  let h = spawn a() }   // @Error(TCE34009)
+fn callsSwap(mut p: St, q: St) -> void { let a = fn() -> void { swap(p, q) } }   /// @Error(TCE30002) // closure capture write
+fn callsSwapRun(mut p: St, q: St) -> void { let a = fn() -> void { swap(p, q) }  a() }   /// @Error(TCE30002) // closure capture write
+
+// A function value that leaves keeps its captures and its effects.
+fn later(mut *p: St, q: St) -> fn() -> void { return fn() -> void { p.n = 1 } }   /// @Error(TCE30002) // closure capture write
+fn laterTwice(mut *p: St, q: St) -> fn() -> void { return later(p, q) }
+fn laterHere(mut p: St, q: St) -> void { let k = later(p, q)  k() }
+
+// The caller's own unmarked parameter is still protected when it calls what it was given back.
+fn mine(q: St) -> void {
+    let s: St = {n: 0}
+    let k = later(q, q)                                  /// @NoError
+    let k2 = later(s, s)                                 /// @NoError
+    k2()                                                 /// @NoError
+    k()                                                  /// @Error(TCE30002) // a helper that asks for 'mut' and writes is a direct write
+}
+fn mineTwice(q: St) -> void {
+    let k = laterTwice(q, q)                             /// @NoError
+    k()                                                  /// @Error(TCE30002) // a helper that asks for 'mut' and writes is a direct write
+}
+fn mineKept(*q: St, mut b: Box) -> void {
+    kept(q, q, b)                                        /// @NoError
+    b.run()                                              /// @Error(TCE30002) // a helper that asks for 'mut' and writes is a direct write
+}
+fn order() -> void {
+    let s: St = {n: 0}
+    let t: St = {n: 0}
+    let a = fn() -> void { s.n = 1 }   /// @Error(TCE30002) // closure capture write
+    look(t, a)                                           /// @NoError
+    look(s, a)                                           // @Warn(TCW30802)
+}
+
+// Written where it is written: const data, and the protected name itself.
+fn constant(*p: const St) -> fn() -> void { return fn() -> void { p.n = 1 } }   // @Error(TCE30002)
+fn unmarked(mut p: St, q: St) -> void { let a = fn() -> void { q.n = 1 } }     // @Error(TCE30002)
+fn throughConst(c: const Cell) -> void {
+    c.unused()                                           /// @NoError
+}
+
+fn spawnedCall() -> void {
+    let s: St = {n: 0}
+    spawned(s, s)                                        // @NoWarn(TCW30802) // not established: the write happens in a spawned process, which the sharing rules judge
+}
+
+fn main() -> int {
+    let s: St = {n: 0}
+    let b = new Box(fn() -> void { })
+    made(s, s)                                           /// @NoError
+    called(s, s)                                         // @Warn(TCW30802)
+    named(s, s)                                          /// @NoError
+    namedCalled(s, s)                                    // @Warn(TCW30802)
+    held(s, s)                                           /// @NoError
+    passed(s, s)                                         // @Warn(TCW30802)
+    kept(s, s, b)                                        /// @NoError
+    keptRun(s, s, b)                                     // @Warn(TCW30802)
+    boxed(s, s)                                          /// @NoError
+    boxedRun(s, s)                                       // @Warn(TCW30802)
+    inStruct(s, s)                                       /// @NoError
+    inStructRun(s, s)                                    // @Warn(TCW30802)
+    inArray(s, s)                                        /// @NoError
+    inArrayRun(s, s)                                     // @NoWarn(TCW30802)
+    captured(s, s)                                       /// @NoError
+    capturedRun(s, s)                                    // @Warn(TCW30802)
+    unseen(s, s, fn(mut f: fn() -> void) -> void { })   // @NoWarn(TCW30802)
+    coroutineRun(s, s)                                   // @Warn(TCW30802)
+    callsSwap(s, s)                                      /// @NoError
+    callsSwapRun(s, s)                                   // @Warn(TCW30802)
+    let k = later(s, s)                                  /// @NoError
+    k()                                                  /// @NoError
+    let k2 = laterTwice(s, s)                            /// @NoError
+    k2()                                                 /// @NoError
+    laterHere(s, s)                                      // @Warn(TCW30802)
+    return 0
+}

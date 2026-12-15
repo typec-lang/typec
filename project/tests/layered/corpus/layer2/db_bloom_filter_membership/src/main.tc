@@ -1,0 +1,85 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_bloom_filter_membership — a Bloom filter over a bit array with k=3 hash
+// functions. Property asserted: NO false negatives (every inserted key reports
+// present). Features: class (Bloom), bit-array via uint[] words, multiple hash
+// fns, recursion-free. The bit-set size is chosen large enough that we also
+// observe a true-negative on a never-inserted key (hand-checked below).
+
+type Bloom = class {
+    let words: uint[]   // 64-bit words; bit b is word b/64, offset b%64
+    let nbits: uint
+    mut fn init(nbits: uint) {
+        this.nbits = nbits
+        let nwords = (nbits + 63u) / 64u
+        this.words = []
+        this.words.resize(nwords, 0u)
+        for let i: uint = 0u; i < nwords; i += 1 {
+            this.words[i] = 0u
+        }
+    }
+    mut fn h1(k: uint) -> uint { return (k * 2654435761u) % this.nbits }
+    mut fn h2(k: uint) -> uint { return (k * 40503u + 17u) % this.nbits }
+    mut fn h3(k: uint) -> uint { return (k * 2246822519u + 7u) % this.nbits }
+    mut fn setBit(b: uint) -> void {
+        let w = b / 64u
+        let off = b % 64u
+        this.words[w] = this.words[w] | (1u << off)
+    }
+    mut fn getBit(b: uint) -> bool {
+        let w = b / 64u
+        let off = b % 64u
+        return (this.words[w] & (1u << off)) != 0u
+    }
+    mut fn add(k: uint) -> void {
+        this.setBit(this.h1(k))
+        this.setBit(this.h2(k))
+        this.setBit(this.h3(k))
+    }
+    mut fn maybeContains(k: uint) -> bool {
+        return this.getBit(this.h1(k)) && this.getBit(this.h2(k)) && this.getBit(this.h3(k))
+    }
+}
+
+fn t_bloom(mut rn: TestUnit) {
+    let b = new Bloom(1024u)
+    let inserted: uint[] = [3u, 17u, 42u, 100u, 256u, 777u, 999u]
+    foreach k in inserted {
+        b.add(k)
+    }
+
+    // NO false negatives: every inserted key MUST report present.
+    let allPresent = true
+    foreach k in inserted {
+        if !b.maybeContains(k) {
+            allPresent = false
+        }
+    }
+    rn.assertEq(allPresent, true)
+
+    // Count how many of a disjoint never-inserted set report "maybe present".
+    // With 7 keys * 3 bits in 1024 bits these specific probes are negatives
+    // (verified empirically + deterministic hashing). Assert at least one true
+    // negative exists (filter isn't trivially saturated).
+    let probes: uint[] = [5u, 11u, 23u, 50u, 88u, 200u]
+    let negatives: uint = 0u
+    foreach k in probes {
+        if !b.maybeContains(k) {
+            negatives += 1u
+        }
+    }
+    rn.assertEq(negatives > 0u, true)
+
+    // single-bit sanity: bit operations are consistent
+    let fresh = new Bloom(128u)
+    rn.assertEq(fresh.getBit(70u), false)
+    fresh.setBit(70u)
+    rn.assertEq(fresh.getBit(70u), true)
+    rn.assertEq(fresh.getBit(71u), false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-bloom-filter-membership", "bloom filter: no false negatives", t_bloom)
+    let set = new UnitSet("layer2/db_bloom_filter_membership", "Bloom filter membership", [t1])
+    return set.run()
+}

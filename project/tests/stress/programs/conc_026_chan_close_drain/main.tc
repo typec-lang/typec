@@ -1,0 +1,215 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select (live
+// two-stream fan-in merge), and a deep dive on close-while-buffered
+// semantics -- closing a channel that still holds unread items must NOT
+// discard them, the Ok -> Closed transition must land exactly on the item
+// boundary, and a fully-drained closed channel must keep reporting Closed
+// (not flip back to Empty, not resurrect old data) under recv, tryRecv,
+// send and trySend alike.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from drainlib import Item, StreamResult, foldChecksum, producer
+
+fn main() -> int {
+    // ---- Part 1: two LIVE streams merged via select -------------------
+    let const seedC: uint = 3u
+    let const numC: uint = 10u
+    let const seedD: uint = 5u
+    let const numD: uint = 9u
+    let const totalCD: uint = numC + numD
+
+    let const expectedC: uint = foldChecksum(seedC, numC)
+    let const expectedD: uint = foldChecksum(seedD, numD)
+
+    let chC: channel<Item> = channel<Item>(numC)
+    let chD: channel<Item> = channel<Item>(numD)
+
+    let pC = spawn producer(seedC, numC, chC.getSender())
+    let pD = spawn producer(seedD, numD, chD.getSender())
+
+    // Select-based fan-in: whichever stream is ready fires next, but each
+    // channel is single-producer so within one channel items must still
+    // arrive in strictly increasing seq order. The loop stops exactly at
+    // the known total, so it never probes either channel after it closes.
+    let received: uint = 0u
+    let mergedChecksum: uint = 0u
+    let nextSeqC: uint = 0u
+    let nextSeqD: uint = 0u
+    let countC: uint = 0u
+    let countD: uint = 0u
+    while received < totalCD {
+        select {
+            c << chC {
+                if c.seq != nextSeqC {
+                    return 1
+                }
+                mergedChecksum = (mergedChecksum + c.value) % 1000000007u
+                nextSeqC = nextSeqC + 1u
+                countC = countC + 1u
+                received = received + 1u
+            }
+            d << chD {
+                if d.seq != nextSeqD {
+                    return 2
+                }
+                mergedChecksum = (mergedChecksum + d.value) % 1000000007u
+                nextSeqD = nextSeqD + 1u
+                countD = countD + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if countC != numC || countD != numD {
+        return 3
+    }
+
+    let const expectedMerged: uint = (expectedC + expectedD) % 1000000007u
+    if mergedChecksum != expectedMerged {
+        return 4
+    }
+
+    let (rC, stC) = pC.await()
+    let (rD, stD) = pD.await()
+    if stC != ProcessStatus.Ok || stD != ProcessStatus.Ok {
+        return 5
+    }
+    if rC.sent != numC || rD.sent != numD {
+        return 6
+    }
+    if rC.sendFailures != 0u || rD.sendFailures != 0u {
+        return 7
+    }
+    if rC.checksum != expectedC || rD.checksum != expectedD {
+        return 8
+    }
+
+    // ---- Part 2: close-while-buffered drain deep dive ------------------
+    let const seedA: uint = 11u
+    let const numA: uint = 6u
+    let const seedB: uint = 13u
+    let const numB: uint = 4u
+
+    let const expectedA: uint = foldChecksum(seedA, numA)
+    let const expectedB: uint = foldChecksum(seedB, numB)
+
+    // Capacity >= count on both, so the producer never blocks on send and
+    // finishes (including the close()) before await() returns -- the
+    // buffer is guaranteed full and closed by the time we start draining.
+    let chA: channel<Item> = channel<Item>(numA)
+    let chB: channel<Item> = channel<Item>(numB)
+
+    let pA = spawn producer(seedA, numA, chA.getSender())
+    let pB = spawn producer(seedB, numB, chB.getSender())
+
+    let (rA, stA) = pA.await()
+    let (rB, stB) = pB.await()
+    if stA != ProcessStatus.Ok || stB != ProcessStatus.Ok {
+        return 9
+    }
+    if rA.sent != numA || rB.sent != numB {
+        return 10
+    }
+    if rA.checksum != expectedA || rB.checksum != expectedB {
+        return 11
+    }
+
+    // chA is now CLOSED but still holds numA unread items. Draining it
+    // must yield every item with ChannelStatus.Ok, in order, and only
+    // transition to ChannelStatus.Closed once the buffer is exhausted.
+    let drainSeqA: uint = 0u
+    let drainSumA: uint = 0u
+    let drainCountA: uint = 0u
+    let drainingA: bool = true
+    while drainingA {
+        let (item, status) = chA.recv()
+        if status == ChannelStatus.Ok {
+            if item.seq != drainSeqA {
+                return 12
+            }
+            drainSumA = (drainSumA + item.value) % 1000000007u
+            drainSeqA = drainSeqA + 1u
+            drainCountA = drainCountA + 1u
+        } else if status == ChannelStatus.Closed {
+            drainingA = false
+        } else {
+            return 13
+        }
+    }
+    if drainCountA != numA {
+        return 14
+    }
+    if drainSumA != expectedA {
+        return 15
+    }
+
+    // Idempotency: a fully-drained closed channel must keep reporting
+    // Closed on every further recv(), never resurrecting old data or
+    // flipping to some other status.
+    foreach probe: uint in 0u, 3u {
+        let (_, again) = chA.recv()
+        if again != ChannelStatus.Closed {
+            return 16
+        }
+    }
+
+    // Non-blocking tryRecv() on the same drained, closed channel must
+    // agree with blocking recv().
+    let (_, tryAgain) = chA.tryRecv()
+    if tryAgain != ChannelStatus.Closed {
+        return 17
+    }
+
+    // Sending into an already-closed channel must fail cleanly with
+    // Closed, not silently succeed and not corrupt the (already empty)
+    // buffer.
+    let lateItem: Item = {seq: 999u, value: 0u}
+    let sendAfterClose: ChannelStatus = chA.send(lateItem)
+    if sendAfterClose != ChannelStatus.Closed {
+        return 18
+    }
+    let trySendAfterClose: ChannelStatus = chA.trySend(lateItem)
+    if trySendAfterClose != ChannelStatus.Closed {
+        return 19
+    }
+
+    // Repeat the close-while-buffered drain on a second, differently
+    // sized channel -- confirms this is a general property, not a fluke
+    // of one particular capacity/count combination.
+    let drainSeqB: uint = 0u
+    let drainSumB: uint = 0u
+    let drainCountB: uint = 0u
+    let drainingB: bool = true
+    while drainingB {
+        let (item, status) = chB.recv()
+        if status == ChannelStatus.Ok {
+            if item.seq != drainSeqB {
+                return 20
+            }
+            drainSumB = (drainSumB + item.value) % 1000000007u
+            drainSeqB = drainSeqB + 1u
+            drainCountB = drainCountB + 1u
+        } else if status == ChannelStatus.Closed {
+            drainingB = false
+        } else {
+            return 21
+        }
+    }
+    if drainCountB != numB {
+        return 22
+    }
+    if drainSumB != expectedB {
+        return 23
+    }
+
+    // Final cross-check: producer-side checksums (accumulated while
+    // sending), consumer-side checksums (accumulated while draining after
+    // close), and the pure sequential oracle must all agree.
+    if (drainSumA + drainSumB) % 1000000007u != (rA.checksum + rB.checksum) % 1000000007u {
+        return 24
+    }
+    if (rA.checksum + rB.checksum) % 1000000007u != (expectedA + expectedB) % 1000000007u {
+        return 25
+    }
+
+    return 42
+}

@@ -1,0 +1,84 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One reading streamed by a source worker: its position in that source's own
+// sequence and the deterministic value at that position. Carrying `seq` lets
+// the receiver in main.tc verify that a single channel delivers its own
+// producer's messages strictly in order, even though the *interleaving*
+// between the two channels (decided by select) is unconstrained.
+type Reading = struct {
+    seq: uint,
+    value: uint
+}
+
+// What a source worker hands back through await(): the sum of every value it
+// streamed, how many readings it actually sent, and how many of those sends
+// reported a non-Ok status. Used as an independent cross-check against the
+// select-merged total computed in main.tc.
+type SourceResult = struct {
+    total: uint,
+    sent: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Source A's deterministic per-index value: Knuth multiplicative hash,
+// xor-shift fold, masked to 16 bits so partial sums stay small and readable.
+// No randomness, no time-of-day -- same seq always yields the same value.
+fn valueA(seq: uint) -> uint {
+    let h: uint = seq * 2654435761u
+    let x: uint = h ^ (h >> 13u)
+    return x & 0xFFFFu
+}
+
+// Source B's deterministic per-index value: a different multiplier and a
+// different shift/mask, so B's stream is not just a relabeling of A's.
+fn valueB(seq: uint) -> uint {
+    let h: uint = seq * 40503u
+    let x: uint = h ^ (h >> 11u)
+    return (x & 0xFFFFu) + 1u
+}
+
+// Purely sequential ground truth: sum valueA(0..count) with no concurrency
+// involved at all. Used by main.tc to check the concurrent merge against.
+fn foldA(count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + valueA(i)
+    }
+    return acc
+}
+
+// Same, for source B.
+fn foldB(count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + valueB(i)
+    }
+    return acc
+}
+
+// A source worker. Waits for a start signal on `ctrl` (explicit
+// recv-with-status), then streams `count` readings over `out` in strictly
+// increasing seq order, one per call to `gen` -- each send's status is
+// checked explicitly. The worker's own running total is returned via
+// await() as an independent cross-check against whatever main.tc's
+// select-merge computes.
+fn sourceWorker(count: uint, gen: fn(uint) -> uint, out: sender<Reading>, ctrl: receiver<bool>) -> SourceResult {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let total: uint = 0u
+    let sendFailures: uint = 0u
+
+    foreach i: uint in 0u, count {
+        let v: uint = gen(i)
+        total = total + v
+
+        let st: ChannelStatus = out.send({seq: i, value: v})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {total: total, sent: count, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

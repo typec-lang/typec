@@ -1,0 +1,54 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Each worker computes the lcm of an assigned slice; the coordinator folds the
+// per-slice lcms into the overall lcm. lcm is associative and commutative, so the
+// fold order does not matter. Mix: processes (await flat scalar) + recursion (gcd
+// backing lcm) + reduction.
+
+fn gcd(a: uint, b: uint) -> uint {
+    if b == 0u {
+        return a
+    }
+    return gcd(b, a % b)
+}
+
+fn lcm(a: uint, b: uint) -> uint {
+    return (a / gcd(a, b)) * b
+}
+
+fn sliceLcm(data: uint[], start: uint, end: uint) -> uint {
+    let l: uint = data[start]
+    let i: uint = start + 1u
+    while i < end {
+        l = lcm(l, data[i])
+        i = i + 1u
+    }
+    return l
+}
+
+fn t_workers_lcm_reduce(mut rn: TestUnit) {
+    // values chosen so lcm stays well under 2^53: {2,3,4,5,6,7,8,9}
+    let data: uint[] = [2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u]
+    let p0 = spawn sliceLcm(data, 0u, 4u)   // lcm(2,3,4,5) = 60
+    let p1 = spawn sliceLcm(data, 4u, 8u)   // lcm(6,7,8,9) = 504
+
+    let (l0, s0) = p0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    let (l1, s1) = p1.await()
+
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(l0, 60u)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(l1, 504u)
+
+    let overall: uint = lcm(l0, l1)
+    // lcm(1..9) = 2520
+    rn.assertEq(overall, 2520u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-lcm-reduce", "per-slice lcm folded to overall lcm", t_workers_lcm_reduce)
+    let set = new UnitSet("layer2/pipe_workers_lcm_reduce", "pipe workers lcm reduce", [t1])
+    return set.run()
+}

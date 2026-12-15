@@ -1,0 +1,64 @@
+// Runtime guard: a nullable-SCALAR argument keeps its null bit through a GENERIC method call, and a
+// generic method's nullable-scalar RETURN is marked at the call site — with the method's type
+// arguments substituted first.
+//
+// `assertNull<T>(actual: T?)` called with `bool?`: whether the argument carries a BNT null bit is
+// decided from the parameter type AS SEEN AT THIS CALL. That type was substituted with the enclosing
+// context only, never with the method's own T, so `T?` (T unbound) was "not a nullable scalar", the
+// argument travelled with a plain MOV, and the callee's `actual == null` saw non-null. The reference's
+// std.testing is built on exactly this method, so ~80 layered-corpus programs failed with
+// "Expected null but got non-null" (bpt/bas/bnax/nullables families).
+//
+// Now every method-typing question at a call — param type for hints and null-bit discipline, return
+// nullability — goes through one function, method_sem_at(): enclosing binds, then the receiver's class
+// binds, then the method's own.
+//@exit 42
+
+type Probe = class {
+    let nulls: int
+    mut fn init() { this.nulls = 0 }
+    // method-level generic taking a nullable scalar
+    mut fn seeNull<T>(v: T?) -> void { if v == null { this.nulls = this.nulls + 1 } }
+    // method-level generic RETURNING a nullable scalar
+    mut fn maybe<T>(v: T?, give: bool) -> T? = if give => v else null
+}
+// class-level generic: the receiver's binds must be applied too
+type Box<T> = class {
+    let v: T?
+    mut fn init(v: T?) { this.v = v }
+    fn isNull() -> bool = this.v == null
+    fn get() -> T? = this.v
+}
+
+fn main() -> int {
+    let p = new Probe()
+    let b: bool? = null
+    let u: uint? = null
+    let f: f64? = null
+    let s: string? = null
+    p.seeNull(b)                     // bool?  null
+    p.seeNull(u)                     // uint?  null
+    p.seeNull(f)                     // f64?   null
+    p.seeNull(s)                     // string? null (pointer nullable — must still count)
+    p.seeNull<int>(7)                // explicit T, non-null
+    p.seeNull(3.5)                   // inferred, non-null
+    if p.nulls != 4 { return 1 }
+
+    // nullable-scalar RETURN from a generic method: the null must survive into `??`
+    let r1 = p.maybe<uint>(5u, false) ?? 99u
+    if r1 != 99u { return 2 }
+    let r2 = p.maybe<uint>(5u, true) ?? 99u
+    if r2 != 5u { return 3 }
+    let r3 = p.maybe(2.5, false) ?? 0.5
+    if r3 != 0.5 { return 4 }
+
+    // class-level binds: Box<int?> with a null payload
+    let bx = new Box<int>(null)
+    if !bx.isNull() { return 5 }
+    let g = bx.get() ?? 41
+    if g != 41 { return 6 }
+    let by = new Box<int>(1)
+    if by.isNull() { return 7 }
+    if (by.get() ?? 0) != 1 { return 8 }
+    return 42
+}

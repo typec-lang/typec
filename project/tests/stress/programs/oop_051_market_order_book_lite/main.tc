@@ -1,0 +1,145 @@
+//@exit 42
+// Features: classes (LimitOrder, IcebergOrder, MarketStats, Book), an
+// interface (Order) dispatched through both single interface-typed locals
+// (`h`, `hb`) and interface-typed arrays (Book's internal bids/asks, and
+// an explicit `allOrders: Order[]` built here), stats objects (each order
+// class's own `created` counter plus MarketStats' book-wide ledger), and
+// an impl bundle (FillTracking) shared by both order classes. main()
+// drives a small limit order book through resting orders, a crossing
+// iceberg order that must partially fill across several peak refreshes,
+// a second crossing sweep, and cancellations — checking algebraic
+// invariants (per-order and book-wide quantity conservation) rather than
+// only spot values.
+from mylib import Side, OrderStatus, Order, LimitOrder, IcebergOrder, MarketStats, Book, MarketStatsStats, LimitOrderStats, IcebergOrderStats
+
+fn main() -> int {
+    let marketStatsStats = new MarketStatsStats()
+    let limitOrderStats = new LimitOrderStats()
+    let icebergOrderStats = new IcebergOrderStats()
+    let b = new Book(marketStatsStats)
+
+    let s1 = new LimitOrder(limitOrderStats, 1u, Side.Sell, 100, 50u)
+    let s2 = new LimitOrder(limitOrderStats, 2u, Side.Sell, 105, 30u)
+    let b1 = new LimitOrder(limitOrderStats, 3u, Side.Buy, 95, 20u)
+    let s3 = new LimitOrder(limitOrderStats, 4u, Side.Sell, 95, 25u)
+    let b2 = new IcebergOrder(icebergOrderStats, 5u, Side.Buy, 102, 80u, 20u)
+
+    if limitOrderStats.created != 4u { return 1 }
+    if icebergOrderStats.created != 1u { return 2 }
+
+    // -- interface dispatch through single locals, on pristine orders --
+    let h: Order = s2
+    if h.id() != 2u { return 3 }
+    if h.side() != Side.Sell { return 4 }
+    if h.limitPrice() != 105 { return 5 }
+    if h.originalQty() != 30u { return 6 }
+    if h.remaining() != 30u { return 7 }
+    if h.filled() != 0u { return 8 }
+    if h.status() != OrderStatus.Open { return 9 }
+    if h.maxFillable() != 30u { return 10 }
+
+    let hb: Order = b2
+    if hb.remaining() != 80u { return 11 }
+    if hb.maxFillable() != 20u { return 12 }   // iceberg exposes only its peak
+
+    // -- resting orders, none crossing yet (95 < 100 < 105) --
+    b.submit(s1)
+    b.submit(s2)
+    b.submit(b1)
+    if b.depthAsk() != 2u { return 13 }
+    if b.depthBid() != 1u { return 14 }
+    if marketStatsStats.totalTrades != 0u { return 15 }
+    if !b.asksSorted() { return 16 }
+    if !b.bidsSorted() { return 17 }
+    if b.askAt(0u).id() != 1u { return 18 }    // best ask: cheapest price first
+    if b.askAt(1u).id() != 2u { return 19 }
+
+    // -- crossing iceberg buy at 102: sweeps s1 (100) across 3 partial
+    //    fills (peak 20, remaining 80 -> 60 -> 40 -> 10 fill), never
+    //    reaching s2 (105) --
+    b.submit(b2)
+    if marketStatsStats.totalTrades != 3u { return 20 }
+    if marketStatsStats.totalVolume != 50u { return 21 }
+    if marketStatsStats.totalNotional != 5000 { return 22 }   // 50 units @ 100
+    if s1.status() != OrderStatus.Filled { return 23 }
+    if s1.remaining() != 0u { return 24 }
+    if s1.filled() != 50u { return 25 }
+    if b2.remaining() != 30u { return 26 }
+    if b2.filled() != 50u { return 27 }
+    if b2.status() != OrderStatus.PartiallyFilled { return 28 }
+    if b2.refreshes() != 2u { return 29 }      // peak (20) refreshed twice
+    if b.depthAsk() != 1u { return 30 }        // s1 fully filled, dropped
+    if b.depthBid() != 2u { return 31 }        // b2 still resting (partial)
+    if b.bidAt(0u).id() != 5u { return 32 }    // best bid: b2 (102) over b1 (95)
+    if b.askAt(0u).id() != 2u { return 33 }
+
+    if s1.filled() + s1.remaining() != s1.originalQty() { return 34 }
+    if b2.filled() + b2.remaining() != b2.originalQty() { return 35 }
+
+    // -- a fresh sell at 95 sweeps b2's remaining 5+15 across one more
+    //    peak refresh, still without ever touching b1 or s2 --
+    b.submit(s3)
+    if marketStatsStats.totalTrades != 5u { return 36 }
+    if marketStatsStats.totalVolume != 75u { return 37 }
+    if marketStatsStats.totalNotional != 7375 { return 38 }   // 5000 + 10@95 + 15@95
+    if b2.remaining() != 5u { return 39 }
+    if b2.filled() != 75u { return 40 }
+    if b2.status() != OrderStatus.PartiallyFilled { return 41 }
+    // (42 reserved for overall success)
+    if b2.refreshes() != 3u { return 43 }
+    if s3.remaining() != 0u { return 44 }
+    if s3.filled() != 25u { return 45 }
+    if s3.status() != OrderStatus.Filled { return 46 }
+    if b.depthAsk() != 1u { return 47 }        // only s2 left resting
+    if b.depthBid() != 2u { return 48 }        // b2 (partial), b1 (untouched)
+    if !b.bidsSorted() { return 49 }
+    if !b.asksSorted() { return 50 }
+    if b.bidAt(0u).id() != 5u { return 51 }
+    if b.bidAt(1u).id() != 3u { return 52 }
+    if b.askAt(0u).id() != 2u { return 53 }
+
+    // -- book-wide conservation, dispatched purely through an Order[]
+    //    interface array spanning both concrete order classes --
+    let allOrders: Order[] = [s1, s2, b1, s3, b2]
+    let sumOrig = 0u
+    let sumRemain = 0u
+    let sumFilled = 0u
+    foreach o in allOrders {
+        sumOrig = sumOrig + o.originalQty()
+        sumRemain = sumRemain + o.remaining()
+        sumFilled = sumFilled + o.filled()
+    }
+    if sumFilled != 2u * marketStatsStats.totalVolume { return 54 }   // each trade fills 2 orders
+    if sumOrig != sumRemain + sumFilled { return 55 }
+
+    // -- cancellations --
+    if !b.cancelOrder(3u) { return 56 }        // b1: untouched, still Open
+    if marketStatsStats.cancelledCount != 1u { return 57 }
+    if b1.status() != OrderStatus.Cancelled { return 58 }
+    if b.depthBid() != 1u { return 59 }
+
+    if !b.cancelOrder(5u) { return 60 }        // b2: partially filled, still active
+    if marketStatsStats.cancelledCount != 2u { return 61 }
+    if b2.status() != OrderStatus.Cancelled { return 62 }
+    if b.depthBid() != 0u { return 63 }
+
+    if b.cancelOrder(3u) { return 64 }         // already gone from the book
+    if marketStatsStats.rejectedCancels != 1u { return 65 }
+    if b1.cancel() { return 66 }               // direct interface call: already cancelled
+    if b.cancelOrder(999u) { return 67 }       // never existed
+    if marketStatsStats.rejectedCancels != 2u { return 68 }
+
+    // -- final system-wide ledger --
+    if limitOrderStats.created != 4u { return 69 }
+    if icebergOrderStats.created != 1u { return 70 }
+    if marketStatsStats.totalTrades != 5u { return 71 }
+    if marketStatsStats.totalVolume != 75u { return 72 }
+    if marketStatsStats.totalNotional != 7375 { return 73 }
+    if b.depthBid() != 0u { return 74 }
+    if b.depthAsk() != 1u { return 75 }
+    if s2.status() != OrderStatus.Open { return 76 }
+    if s2.remaining() != 30u { return 77 }
+    if s2.filled() != 0u { return 78 }
+
+    return 42
+}

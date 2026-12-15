@@ -1,0 +1,71 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, classes, sibling import.
+// Theme: TCP connection state machine (RFC 793 subset). Drives an active
+// (client) handshake/teardown and a passive (server) one through the shared
+// transition table and checks algebraic invariants of the sequence-number
+// arithmetic plus history bookkeeping, rather than eyeballing state names.
+from tcp import TcpState, TcpEvent, Connection, stateName, phase, isEstablished, isClosed
+
+fn countMatching(history: TcpState[], pred: fn(const TcpState) -> bool) -> uint {
+    let count: uint = 0u
+    foreach s in history {
+        if pred(s) {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+fn main() -> int {
+    // ---- active open: client drives the full handshake + close -------
+    let client = new Connection()
+    client.apply(TcpEvent.ActiveOpen(100u))
+    client.apply(TcpEvent.RecvSynAck(500u, 101u))
+
+    let established = client.state
+    if !(established is TcpState.Established) { return 1 }
+    let est = (established as? TcpState.Established)!
+    if est.sndNxt != 101u { return 2 }
+    if est.rcvNxt != 501u { return 3 }
+    if stateName(established) != "ESTABLISHED" { return 4 }
+    if phase(established) != "ACTIVE" { return 5 }
+
+    client.apply(TcpEvent.AppClose())
+    client.apply(TcpEvent.RecvAck(102u))
+    client.apply(TcpEvent.RecvFin())
+    client.apply(TcpEvent.Timeout())
+
+    if !isClosed(client.state) { return 6 }
+    if client.history.length != 7u { return 7 }
+    if countMatching(client.history, isEstablished) != 1u { return 8 }
+    if countMatching(client.history, isClosed) != 2u { return 9 }
+
+    // ---- passive open: server side, closed via peer FIN first --------
+    let server = new Connection()
+    server.apply(TcpEvent.PassiveOpen())
+    server.apply(TcpEvent.RecvSyn(300u))
+    server.apply(TcpEvent.RecvAck(1u))
+
+    let srvEstablished = server.state
+    if !(srvEstablished is TcpState.Established) { return 10 }
+    let srvEst = (srvEstablished as? TcpState.Established)!
+    if srvEst.sndNxt != 1u { return 11 }
+    if srvEst.rcvNxt != 301u { return 12 }
+
+    server.apply(TcpEvent.RecvFin())
+    server.apply(TcpEvent.AppClose())
+    server.apply(TcpEvent.RecvAck(2u))
+
+    if !isClosed(server.state) { return 13 }
+    if server.history.length != 7u { return 14 }
+    if phase(server.history[4u]) != "TEARDOWN" { return 15 }
+
+    // ---- robustness: an out-of-order segment is dropped, not fatal ---
+    let stray = new Connection()
+    stray.apply(TcpEvent.RecvFin())
+    if !isClosed(stray.state) { return 16 }
+    if stray.history.length != 2u { return 17 }
+
+    return 42
+}

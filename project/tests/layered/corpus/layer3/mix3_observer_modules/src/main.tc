@@ -1,0 +1,77 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from payloads import Event, EventKind, kindCode
+from observer import Observer, EvenKindCounter, SumCollector, PositiveCounter
+from subject import Subject
+
+// mix3_observer_modules — cross-file: observer.tc (Observer interface + 3 impls),
+// payloads.tc (generic Event<T> + EventKind enum), subject.tc (Subject dispatch).
+// A worker process decides how many events to emit; the dispatch is then a fixed
+// deterministic sequence, so per-observer tallies are hand-derived.
+//
+// Features mixed: interfaces (Observer) + impls (3 classes) + generics
+// (Event<T>) + enums (EventKind) + processes + cross-file linking.
+
+// worker: returns the number of pending events (length of a passed plan).
+fn planSize(kinds: uint[]) -> uint = kinds.length
+
+fn t_observers(mut rn: TestUnit) {
+    let even = new EvenKindCounter()
+    let sum = new SumCollector()
+    let pos = new PositiveCounter()
+
+    let subj = new Subject()
+    subj.subscribe(even).subscribe(sum).subscribe(pos)
+    rn.assertEq<uint>(subj.observerCount(), 3u)
+
+    // event plan: (kind, value)
+    let kinds: uint[] = [0u, 1u, 2u, 0u, 3u]
+    let vals: int[] = [5, -3, 10, 2, -1]
+
+    // worker decides the count to dispatch (= plan length = 5)
+    let p = spawn planSize(kinds)
+    let (n, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(n, 5u)
+
+    // dispatch exactly n events
+    let i = 0u
+    while i < n {
+        let ev = new Event<int>(kinds[i], vals[i])
+        subj.emit(ev)
+        i = i + 1u
+    }
+    rn.assertEq<uint>(subj.count(), 5u)
+
+    // tallies:
+    //   EvenKindCounter: even kinds 0,2,0 -> 3
+    //   SumCollector:    5 - 3 + 10 + 2 - 1 = 13
+    //   PositiveCounter: values 5,10,2 > 0 -> 3
+    rn.assertEq<int>(even.tally(), 3)
+    rn.assertEq<int>(sum.tally(), 13)
+    rn.assertEq<int>(pos.tally(), 3)
+}
+
+fn t_payloads(mut rn: TestUnit) {
+    // generic Event<T> for two payload types
+    let ei = new Event<int>(0u, 42)
+    rn.assertEq<uint>(ei.getKind(), 0u)
+    rn.assertEq<int>(ei.getPayload(), 42)
+
+    let es = new Event<string>(2u, "hello")
+    rn.assertEq<uint>(es.getKind(), 2u)
+    rn.assertEq<string>(es.getPayload(), "hello")
+
+    // enum kind codes
+    rn.assertEq<uint>(kindCode(EventKind.Tick), 0u)
+    rn.assertEq<uint>(kindCode(EventKind.Reset), 1u)
+    rn.assertEq<uint>(kindCode(EventKind.Data), 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("observers", "interface dispatch + tallies + process plan", t_observers)
+    let t2 = new TestUnit("payloads", "generic Event<T> + enum kinds", t_payloads)
+    let set = new UnitSet("layer3/mix3_observer_modules", "cross-file observer", [t1, t2])
+    return set.run()
+}

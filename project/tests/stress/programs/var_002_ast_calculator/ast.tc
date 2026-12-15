@@ -1,0 +1,155 @@
+// ast.tc — a tiny arithmetic-expression AST: evaluator, constant-folding
+// simplifier, and a free-variable collector.
+//
+// Expr is a recursive variant (self-referential payload fields — a node,
+// not an expansion). Num/Var are leaves; Add/Sub/Mul/Div/Neg are recursive.
+
+type Expr = variant {
+    Num(value: f64),
+    Var(name: string),
+    Add(lhs: Expr, rhs: Expr),
+    Sub(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr),
+    Div(lhs: Expr, rhs: Expr),
+    Neg(inner: Expr)
+}
+
+type Binding = struct {
+    name: string,
+    value: f64
+}
+
+fn lookup(env: Binding[], name: string) -> f64 {
+    foreach b in env {
+        if b.name == name {
+            return b.value
+        }
+    }
+    return 0.0
+}
+
+// Recursive evaluation — match EXPRESSION, one value per arm.
+fn eval(e: Expr, env: Binding[]) -> f64 {
+    return match e {
+        Expr.Num(v) => v,
+        Expr.Var(n) => lookup(env, n),
+        Expr.Add(l, r) => eval(l, env) + eval(r, env),
+        Expr.Sub(l, r) => eval(l, env) - eval(r, env),
+        Expr.Mul(l, r) => eval(l, env) * eval(r, env),
+        Expr.Div(l, r) => eval(l, env) / eval(r, env),
+        Expr.Neg(inner) => -eval(inner, env)
+    }
+}
+
+// Node count — a size measure used to check the simplifier actually shrinks
+// the tree, rather than asserting a specific shape.
+fn nodeCount(e: Expr) -> uint {
+    return match e {
+        Expr.Num(v) => 1u,
+        Expr.Var(n) => 1u,
+        Expr.Add(l, r) => 1u + nodeCount(l) + nodeCount(r),
+        Expr.Sub(l, r) => 1u + nodeCount(l) + nodeCount(r),
+        Expr.Mul(l, r) => 1u + nodeCount(l) + nodeCount(r),
+        Expr.Div(l, r) => 1u + nodeCount(l) + nodeCount(r),
+        Expr.Neg(inner) => 1u + nodeCount(inner)
+    }
+}
+
+// Free-variable collector — match STATEMENT, pure side effect (append into
+// an out-array), no per-arm value.
+fn collectVars(e: Expr, mut out: string[]) -> void {
+    match e {
+        Expr.Num(v) {
+            // leaf, nothing to collect
+        }
+        Expr.Var(n) {
+            if !out.contains(n) {
+                out.push(n)
+            }
+        }
+        Expr.Add(l, r) {
+            collectVars(l, out)
+            collectVars(r, out)
+        }
+        Expr.Sub(l, r) {
+            collectVars(l, out)
+            collectVars(r, out)
+        }
+        Expr.Mul(l, r) {
+            collectVars(l, out)
+            collectVars(r, out)
+        }
+        Expr.Div(l, r) {
+            collectVars(l, out)
+            collectVars(r, out)
+        }
+        Expr.Neg(inner) {
+            collectVars(inner, out)
+        }
+    }
+}
+
+// -- constant-folding helpers: is-check both sides, as!-narrow to read the
+//    payload, otherwise rebuild the node unchanged. --
+
+fn simplifyAdd(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Num && r is Expr.Num {
+        let ln = (l as? Expr.Num)!
+        let rn = (r as? Expr.Num)!
+        return Expr.Num(ln.value + rn.value)
+    }
+    return Expr.Add(l, r)
+}
+
+fn simplifySub(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Num && r is Expr.Num {
+        let ln = (l as? Expr.Num)!
+        let rn = (r as? Expr.Num)!
+        return Expr.Num(ln.value - rn.value)
+    }
+    return Expr.Sub(l, r)
+}
+
+fn simplifyMul(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Num && r is Expr.Num {
+        let ln = (l as? Expr.Num)!
+        let rn = (r as? Expr.Num)!
+        return Expr.Num(ln.value * rn.value)
+    }
+    return Expr.Mul(l, r)
+}
+
+fn simplifyDiv(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Num && r is Expr.Num {
+        let ln = (l as? Expr.Num)!
+        let rn = (r as? Expr.Num)!
+        return Expr.Num(ln.value / rn.value)
+    }
+    return Expr.Div(l, r)
+}
+
+// Double-negation elimination: Neg(Neg(x)) -> x.
+fn simplifyNeg(*inner: Expr) -> Expr {
+    if inner is Expr.Num {
+        let n = (inner as? Expr.Num)!
+        return Expr.Num(-n.value)
+    }
+    if inner is Expr.Neg {
+        let neg = (inner as? Expr.Neg)!
+        return neg.inner
+    }
+    return Expr.Neg(inner)
+}
+
+// Recursive simplification — match EXPRESSION driving per-shape folding.
+fn simplify(e: Expr) -> Expr {
+    return match e {
+        Expr.Num(v) => Expr.Num(v),
+        Expr.Var(n) => Expr.Var(n),
+        Expr.Add(l, r) => simplifyAdd(simplify(l), simplify(r)),
+        Expr.Sub(l, r) => simplifySub(simplify(l), simplify(r)),
+        Expr.Mul(l, r) => simplifyMul(simplify(l), simplify(r)),
+        Expr.Div(l, r) => simplifyDiv(simplify(l), simplify(r)),
+        Expr.Neg(inner) => simplifyNeg(simplify(inner))
+    }
+}

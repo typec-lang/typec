@@ -1,0 +1,125 @@
+//@exit 42
+// Features: variants w/ payload ctors (LintFinding.Pass/Issue), match
+// statement AND match expression, is-checks, as! narrowing, sibling import.
+// Theme: run a small naming-lint engine over a fixed table of variable
+// declarations and check the aggregate results against hand-derived
+// algebraic invariants (counts by severity, a partition identity, a
+// duplicate-name identity) rather than against magic totals alone.
+from lintrules import Severity, VarDecl, LintFinding, severityWeight, runAllRules, findDuplicateNames
+
+// Statement-form match: tally Pass vs Issue without inspecting payload.
+fn countPasses(findings: LintFinding[]) -> uint {
+    let count: uint = 0u
+    foreach f in findings {
+        match f {
+            LintFinding.Pass(rule) {
+                count = count + 1u
+            }
+            LintFinding.Issue(rule, sev, msg, line) {
+                // not a pass; nothing to tally here
+            }
+        }
+    }
+    return count
+}
+
+// is-check + as! narrowing: count issues whose severity matches `target`.
+fn countIssuesBySeverity(findings: LintFinding[], target: Severity) -> uint {
+    let count: uint = 0u
+    foreach f in findings {
+        if f is LintFinding.Issue {
+            let issue = (f as? LintFinding.Issue)!
+            if severityWeight(issue.severity) == severityWeight(target) {
+                count = count + 1u
+            }
+        }
+    }
+    return count
+}
+
+// Statement-form match again, folding through severityWeight (which is
+// itself a match expression) — sum of weights over Issue findings only.
+fn totalIssueWeight(findings: LintFinding[]) -> uint {
+    let sum: uint = 0u
+    foreach f in findings {
+        match f {
+            LintFinding.Pass(rule) {
+                // weight 0, nothing to add
+            }
+            LintFinding.Issue(rule, sev, msg, line) {
+                sum = sum + severityWeight(sev)
+            }
+        }
+    }
+    return sum
+}
+
+fn main() -> int {
+    let decls: VarDecl[] = [
+        {name: "count", isConst: false, isUsed: true, line: 1u},
+        {name: "Total", isConst: false, isUsed: true, line: 2u},
+        {name: "MAX_SIZE", isConst: true, isUsed: true, line: 3u},
+        {name: "limit", isConst: true, isUsed: true, line: 4u},
+        {name: "x", isConst: false, isUsed: true, line: 5u},
+        {name: "ab", isConst: false, isUsed: false, line: 6u},
+        {name: "flag", isConst: false, isUsed: false, line: 7u},
+        {name: "count", isConst: false, isUsed: true, line: 8u}
+    ]
+
+    let allFindings: LintFinding[] = []
+    foreach decl in decls {
+        let findings = runAllRules(decl)
+        foreach f in findings {
+            allFindings.push(f)
+        }
+    }
+
+    // invariant: exactly 3 rules ran per declaration
+    if allFindings.length != decls.length * 3u { return 1 }
+
+    let errorCount = countIssuesBySeverity(allFindings, Severity.Error)
+    let warningCount = countIssuesBySeverity(allFindings, Severity.Warning)
+    let infoCount = countIssuesBySeverity(allFindings, Severity.Info)
+    let passCount = countPasses(allFindings)
+
+    // hand-derived from the table above:
+    //   errors:   "ab" unused, "flag" unused                    -> 2
+    //   warnings: "Total" naming, "limit" const-naming, "ab" too-short -> 3
+    if errorCount != 2u { return 2 }
+    if warningCount != 3u { return 3 }
+    if infoCount != 0u { return 4 }
+
+    // partition invariant: every finding is exactly one of
+    // Pass / Info-issue / Warning-issue / Error-issue
+    if passCount + infoCount + warningCount + errorCount != allFindings.length { return 5 }
+
+    // duplicate-name invariant: "count" appears at lines 1 and 8
+    let dups = findDuplicateNames(decls)
+    if dups.length != 1u { return 6 }
+    if dups[0u] != "count" { return 7 }
+
+    // weight invariant: total issue weight must equal the weighted sum
+    // derived independently from the per-severity counts
+    let tw = totalIssueWeight(allFindings)
+    let expectedWeight = errorCount * severityWeight(Severity.Error) + warningCount * severityWeight(Severity.Warning)
+    if tw != expectedWeight { return 8 }
+
+    // targeted is-check + as! narrowing on a single declaration's findings
+    let totalFindings = runAllRules(decls[1u])
+    let namingFinding = totalFindings[0u]
+    if !(namingFinding is LintFinding.Issue) { return 9 }
+    let namingIssue = (namingFinding as? LintFinding.Issue)!
+    if namingIssue.rule != "naming" { return 10 }
+    if severityWeight(namingIssue.severity) != severityWeight(Severity.Warning) { return 11 }
+    if namingIssue.line != 2u { return 12 }
+    if namingIssue.message != "variable Total should start lowercase" { return 13 }
+
+    // a clean declaration produces three Pass findings, none an Issue
+    let cleanFindings = runAllRules(decls[0u])
+    foreach f in cleanFindings {
+        if f is LintFinding.Issue { return 14 }
+    }
+    if countPasses(cleanFindings) != 3u { return 15 }
+
+    return 42
+}

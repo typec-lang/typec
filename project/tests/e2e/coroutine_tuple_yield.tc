@@ -1,0 +1,35 @@
+// Runtime guard: a coroutine may yield a TUPLE, resumed by `let (a, b) = c(args)`.
+//
+// The yield places its N values in the top N registers of the coroutine's frame (reserved by
+// the emitter, like the single yield slot) and the resume reads them back with one
+// CORO_GET_RET per result at top-offset N-1-j — the reference's coro_call shape. Neither side
+// existed before 2026-08-16: `yield (a, b)` lowered to a value-less yield and the destructuring
+// resume fell through to a plain CALL of the coroutine's local name (TCE900 at emit).
+// Nullable-scalar slots travel with their null bit (dest_nb / arg_nb, as for a tuple RET).
+//@exit 42
+//@nogc — VM: tvgc_mark_roots scans only core->active_regfile; while a coroutine body runs, the
+//        caller's regfile parked in coro->saved_caller_regfile is not a root, so a collection inside
+//        the body (here: the yielded string literals) frees the caller's objects — the coroutine
+//        itself included. Reference-compiled binary crashes identically.
+
+cfn pairs() -> (uint, uint) { yield (1u, 10u)  yield (2u, 20u)  return (3u, 30u) }
+cfn tagged(n: int) -> (string, int?) { yield ("a", n)  yield ("b", null)  return ("c", n * 2) }
+
+fn main() -> int {
+    let c = coro pairs
+    let sa = 0u  let sb = 0u
+    for let i = 0; i < 3; i += 1 {
+        let (a, b) = c()
+        sa += a  sb += b
+    }
+    if sa != 6u || sb != 60u { return 1 }
+    if c.alive { return 2 }                       // `return` ended it
+    let t = coro tagged
+    let (s1, v1) = t(5)
+    if s1 != "a" || v1 != 5 { return 3 }
+    let (s2, v2) = t(5)
+    if s2 != "b" || v2 != null { return 4 }       // null bit carried through the yield window
+    let (s3, v3) = t(5)
+    if s3 != "c" || (v3 ?? 0) != 10 { return 5 }
+    return 42
+}

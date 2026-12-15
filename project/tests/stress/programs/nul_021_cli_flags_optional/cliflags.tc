@@ -1,0 +1,137 @@
+// cliflags.tc — a small CLI flag parser/resolver. "--limit=20", "--verbose",
+// "positional" tokenize into Flag[] (key + optional raw value; presence-only
+// flags carry a null value). Nullable getters (int?/f64?/bool?) parse on
+// demand; resolveConfig layers them over defaults with `??`. A "remote"
+// struct is present only when --host was supplied (absent stays distinct
+// from supplied-empty).
+
+type Flag = struct { key: string, value: string? }
+
+fn tokenize(args: string[]) -> Flag[] {
+    let out: Flag[] = []
+    foreach a in args {
+        if !a.startsWith("--") { continue }
+        let body = a.substring(2u, a.length())
+        if body.isEmpty() { continue }
+        let eq = body.indexOf("=")
+        if eq >= body.length() {
+            out.push({key: body, value: null})
+        } else {
+            let k = body.substring(0u, eq)
+            let v = body.substring(eq + 1u, body.length())
+            if k.isEmpty() { continue }
+            out.push({key: k, value: v})
+        }
+    }
+    return out
+}
+
+fn findFlag(*flags: Flag[], key: string) -> Flag? {
+    foreach f in flags { if f.key == key { return f } }
+    return null
+}
+
+fn hasFlag(flags: Flag[], key: string) -> bool = findFlag(flags, key) != null
+
+// 1-hop ?. chain: Flag? -> .value (string?).
+fn rawValue(flags: Flag[], key: string) -> string? = findFlag(flags, key)?.value
+
+// 2-hop ?. chain: Flag? -> .value (string?) -> .length() (uint?).
+fn flagValueLen(flags: Flag[], key: string) -> uint? = findFlag(flags, key)?.value?.length()
+
+fn parseIntFlag(flags: Flag[], key: string) -> int? {
+    let raw = rawValue(flags, key)
+    if raw == null {
+        return null
+    } else {
+        let s = raw!
+        let digits = s
+        if s.startsWith("-") { digits = s.substring(1u, s.length()) }
+        if digits.isEmpty() || !digits.isNumeric() { return null }
+        return s.toInt()
+    }
+}
+
+fn parseF64Flag(flags: Flag[], key: string) -> f64? {
+    let raw = rawValue(flags, key)
+    if raw == null {
+        return null
+    } else {
+        let s = raw!
+        let body = s
+        if s.startsWith("-") { body = s.substring(1u, s.length()) }
+        let dot = body.indexOf(".")
+        if dot >= body.length() {
+            if body.isEmpty() || !body.isNumeric() { return null }
+        } else {
+            let ip = body.substring(0u, dot)
+            let fp = body.substring(dot + 1u, body.length())
+            if ip.isEmpty() || fp.isEmpty() || !ip.isNumeric() || !fp.isNumeric() { return null }
+        }
+        return s.toFloat()
+    }
+}
+
+// Presence-only means true; an explicit value must be "true"/"false".
+fn parseBoolFlag(flags: Flag[], key: string) -> bool? {
+    let f = findFlag(flags, key)
+    if f == null {
+        return null
+    } else {
+        if f.value == null { return true }
+        let v = f.value!
+        if v == "true" { return true }
+        if v == "false" { return false }
+        return null
+    }
+}
+
+type Config = struct { limit: int, retries: int, tag: string, verbose: bool, factor: f64 }
+
+fn resolveConfig(flags: Flag[], defaults: Config) -> Config {
+    return {
+        limit: parseIntFlag(flags, "limit") ?? defaults.limit,
+        retries: parseIntFlag(flags, "retries") ?? defaults.retries,
+        tag: rawValue(flags, "tag") ?? defaults.tag,
+        verbose: parseBoolFlag(flags, "verbose") ?? defaults.verbose,
+        factor: parseF64Flag(flags, "factor") ?? defaults.factor
+    }
+}
+
+fn configsEqual(a: Config, b: Config) -> bool {
+    return a.limit == b.limit && a.retries == b.retries && a.tag == b.tag &&
+        a.verbose == b.verbose && a.factor == b.factor
+}
+
+fn validateConfig(c: Config) -> string? {
+    if c.limit <= 0 { return "limit must be positive" }
+    if c.retries < 0 { return "retries cannot be negative" }
+    if c.retries > c.limit { return "retries exceed limit" }
+    if c.factor <= 0.0 { return "factor must be positive" }
+    if c.tag.isEmpty() { return "tag cannot be empty" }
+    return null
+}
+
+type Remote = struct { host: string, port: int?, user: string?, token: string? }
+
+// Remote is present iff --host was supplied at all (even as "").
+fn resolveRemote(flags: Flag[]) -> Remote? {
+    let hostRaw = rawValue(flags, "host")
+    if hostRaw == null {
+        return null
+    } else {
+        return {host: hostRaw!, port: parseIntFlag(flags, "port"),
+            user: rawValue(flags, "user"), token: rawValue(flags, "token")}
+    }
+}
+
+fn describeRemote(r: Remote?) -> string {
+    if r == null {
+        return "local"
+    } else {
+        let const rem = r!
+        let portPart = if rem.port == null => "" else ":" + rem.port!
+        let userPart = if rem.user == null => "" else "@" + rem.user!
+        return rem.host + portPart + userPart
+    }
+}

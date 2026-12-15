@@ -1,0 +1,117 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Smoke density field on a bounded f64 grid. One step:
+//   1) DIFFUSE: each cell keeps half its density and gives the other half away,
+//      split equally among its in-bounds orthogonal neighbors.
+//   2) DECAY: multiply every cell by a decay factor applied via an injected
+//      closure.
+// Total density after step = decayFactor * (original total) because diffusion
+// is mass-conserving (every unit given away is received by a neighbor and the
+// boundary "gift" is reflected back — see redistribute). We assert the exact
+// post-step total via _pre and the center cell value.
+// Mix: class (Smoke), f64 grid, closure (decay), BNT anchor.
+
+type Smoke = class {
+    let n: uint
+    let d: f64[]
+
+    mut fn init(n: uint) {
+        this.n = n
+        this.d = []
+        this.d.resize(n * n, 0.0)
+        for let i: uint = 0; i < n * n; i += 1 { this.d[i] = 0.0 }
+    }
+
+    mut fn idx(r: uint, c: uint) -> uint = r * this.n + c
+    fn get(r: uint, c: uint) -> f64 = this.d[this.idx(r, c)]
+    mut fn set(r: uint, c: uint, v: f64) -> void { this.d[this.idx(r, c)] = v }
+
+    mut fn inBoundsNeighborCount(r: uint, c: uint) -> uint {
+        let cnt: uint = 0
+        let ni: int = this.n as int
+        let ri: int = r as int
+        let ci: int = c as int
+        let dr: int[] = [-1, 1, 0, 0]
+        let dc: int[] = [0, 0, -1, 1]
+        for let k: uint = 0; k < 4u; k += 1 {
+            let nr: int = ri + dr[k]
+            let nc: int = ci + dc[k]
+            if nr >= 0 && nr < ni && nc >= 0 && nc < ni { cnt += 1u }
+        }
+        return cnt
+    }
+
+    // diffuse (mass-conserving): each cell keeps half, distributes half equally to
+    // its in-bounds neighbors. Cells with fewer neighbors give less (only what
+    // they can place) -> the kept fraction grows to keep mass exactly conserved.
+    mut fn diffuse() -> void {
+        let next: f64[] = []
+        next.resize(this.n * this.n, 0.0)
+        for let i: uint = 0; i < this.n * this.n; i += 1 { next[i] = 0.0 }
+        let ni: int = this.n as int
+        for let r: uint = 0; r < this.n; r += 1 {
+            for let c: uint = 0; c < this.n; c += 1 {
+                let v = this.get(r, c)
+                let nbCount = this.inBoundsNeighborCount(r, c)
+                let half = v / 2.0
+                let perNb = half / (nbCount as f64)
+                // keep half PLUS nothing leaks out of bounds (all neighbors valid)
+                next[this.idx(r, c)] += half
+                let ri: int = r as int
+                let ci: int = c as int
+                let dr: int[] = [-1, 1, 0, 0]
+                let dc: int[] = [0, 0, -1, 1]
+                for let k: uint = 0; k < 4u; k += 1 {
+                    let nr: int = ri + dr[k]
+                    let nc: int = ci + dc[k]
+                    if nr >= 0 && nr < ni && nc >= 0 && nc < ni {
+                        next[this.idx(nr as uint, nc as uint)] += perNb
+                    }
+                }
+            }
+        }
+        this.d = next
+    }
+
+    mut fn decay(factor: fn(f64) -> f64) -> void {
+        for let i: uint = 0; i < this.n * this.n; i += 1 {
+            this.d[i] = factor(this.d[i])
+        }
+    }
+
+    mut fn total() -> f64 {
+        let t: f64 = 0.0
+        for let i: uint = 0; i < this.n * this.n; i += 1 { t += this.d[i] }
+        return t
+    }
+}
+
+fn t_smoke(mut rn: TestUnit) {
+    let anchor: uint? = 8
+    rn.assertEq(anchor ?? 0, 8u)
+
+    // 3x3 grid, center has 100 density.
+    let s = new Smoke(3u)
+    s.set(1u, 1u, 100.0)
+    rn.assertF64EqPre(s.total(), 100.0, 1e-9)
+
+    s.diffuse()
+    // center keeps half=50, gives 50 split among its 4 neighbors = 12.5 each.
+    rn.assertF64EqPre(s.get(1u, 1u), 50.0, 1e-9)
+    rn.assertF64EqPre(s.get(0u, 1u), 12.5, 1e-9)
+    rn.assertF64EqPre(s.get(1u, 0u), 12.5, 1e-9)
+    // mass conserved (all neighbors in-bounds for center)
+    rn.assertF64EqPre(s.total(), 100.0, 1e-9)
+
+    // decay by 0.9 via closure
+    let nine: f64 = 9.0 / 10.0
+    s.decay(fn(x: f64) -> f64 = x * nine)
+    rn.assertF64EqPre(s.total(), 90.0, 1e-9)
+    rn.assertF64EqPre(s.get(1u, 1u), 45.0, 1e-9)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-smoke-decay-grid", "Smoke diffuse + decay step", t_smoke)
+    let set = new UnitSet("layer2/sim_smoke_decay_grid", "Smoke decay", [t1])
+    return set.run()
+}

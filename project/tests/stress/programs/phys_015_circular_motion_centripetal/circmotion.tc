@@ -1,0 +1,150 @@
+// circmotion.tc — uniform & non-uniform circular motion library
+// Features: structural structs of floats, struct-returning fns, simulation loops
+//
+// Uniform circular motion: a particle on a circle of radius R centered at
+// the origin, angular speed omega, has position/velocity/acceleration
+//   pos   = R (cos wt, sin wt)
+//   vel   = R w (-sin wt, cos wt)          |vel| = R w         (tangential)
+//   accel = -w^2 * pos                     |accel| = w^2 R = v^2/R  (centripetal)
+// always perpendicular to vel and pointing from pos toward the center.
+//
+// Non-uniform circular motion adds a constant angular acceleration alpha
+// (tangential force). It's integrated with a trapezoidal update, which is
+// exact (up to floating-point rounding) whenever alpha is constant, since
+// omega(t) is then affine and the trapezoidal rule integrates affine
+// integrands exactly.
+
+let const PI: f64 = 3.141592653589793
+
+type Vec2 = struct {
+    x: f64,
+    y: f64
+}
+
+type Trig = struct {
+    s: f64,
+    c: f64
+}
+
+type MotionSample = struct {
+    pos: Vec2,
+    vel: Vec2,
+    accel: Vec2,
+    speed: f64,
+    centripetalMag: f64
+}
+
+type KinState = struct {
+    theta: f64,
+    omega: f64,
+    t: f64
+}
+
+type SpinResult = struct {
+    last: KinState,
+    work: f64,
+    keDelta: f64
+}
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => -x else x
+
+// Newton-Raphson square root (no std math dependency).
+fn sqrtNewton(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let r = if x > 1.0 => x else 1.0
+    foreach i in 0, 200 {
+        let next = 0.5 * (r + x / r)
+        if fabs(next - r) <= 1e-15 * r {
+            r = next
+            break
+        }
+        r = next
+    }
+    return r
+}
+
+// sin+cos in one pass: halve the argument until small, run a Taylor series,
+// then rebuild with the double-angle identities.
+fn sinCos(x: f64) -> Trig {
+    let neg = x < 0.0
+    let y = fabs(x)
+    let halvings = 0
+    while y > 0.1 {
+        y = y / 2.0
+        halvings = halvings + 1
+    }
+    let y2 = y * y
+    let c = 1.0
+    let ct = 1.0
+    let s = y
+    let st = y
+    foreach k in 1, 10 {
+        let kf = k as f64
+        ct = -ct * y2 / ((2.0 * kf - 1.0) * (2.0 * kf))
+        c = c + ct
+        st = -st * y2 / ((2.0 * kf) * (2.0 * kf + 1.0))
+        s = s + st
+    }
+    foreach j in 0, halvings {
+        let s2 = 2.0 * s * c
+        let c2 = c * c - s * s
+        s = s2
+        c = c2
+    }
+    if neg { s = -s }
+    return {s, c}
+}
+
+fn vecLen(v: Vec2) -> f64 = sqrtNewton(v.x * v.x + v.y * v.y)
+
+fn dot(a: Vec2, b: Vec2) -> f64 = a.x * b.x + a.y * b.y
+
+fn period(omega: f64) -> f64 = 2.0 * PI / omega
+
+// Uniform circular motion sample at time t: radius R, angular speed omega.
+fn uniformSample(radius: f64, omega: f64, t: f64) -> MotionSample {
+    let tr = sinCos(omega * t)
+    let pos: Vec2 = {x: radius * tr.c, y: radius * tr.s}
+    let vel: Vec2 = {x: -radius * omega * tr.s, y: radius * omega * tr.c}
+    let accel: Vec2 = {x: -radius * omega * omega * tr.c, y: -radius * omega * omega * tr.s}
+    let speed = radius * fabs(omega)
+    let centripetalMag = omega * omega * radius
+    return {pos, vel, accel, speed, centripetalMag}
+}
+
+// Cord tension for a mass whirled in a vertical circle (centripetal force
+// balance, net radial force = m v^2 / r):
+//   top:    T + mg = m v^2/r   ->  T = m(v^2/r - g)
+//   bottom: T - mg = m v^2/r   ->  T = m(v^2/r + g)
+fn tensionTop(mass: f64, v: f64, r: f64, g: f64) -> f64 = mass * (v * v / r - g)
+fn tensionBottom(mass: f64, v: f64, r: f64, g: f64) -> f64 = mass * (v * v / r + g)
+
+// Minimum speed for the cord to stay taut at the top (T_top == 0).
+fn minTopSpeed(r: f64, g: f64) -> f64 = sqrtNewton(r * g)
+
+// One trapezoidal step of constant-angular-acceleration motion.
+fn spinStep(st: KinState, alpha: f64, dt: f64) -> KinState {
+    let omegaNew = st.omega + alpha * dt
+    let thetaNew = st.theta + 0.5 * (st.omega + omegaNew) * dt
+    let tNew = st.t + dt
+    return {theta: thetaNew, omega: omegaNew, t: tNew}
+}
+
+// Spin a particle at radius r up from omega0 under constant angular
+// acceleration alpha for `steps` steps of size dt, tracking the numerical
+// work done by the tangential force (per unit mass) alongside the state.
+fn spinUp(radius: f64, omega0: f64, alpha: f64, dt: f64, steps: uint) -> SpinResult {
+    let st: KinState = {theta: 0.0, omega: omega0, t: 0.0}
+    let ke0 = 0.5 * (st.omega * radius) * (st.omega * radius)
+    let work = 0.0
+    foreach i: uint in 0u, steps, 1u {
+        let next = spinStep(st, alpha, dt)
+        // dW = a_t * v_t_avg * dt = alpha*r * 0.5*(omega+omegaNew) * r * dt
+        //    = alpha * r^2 * (thetaNew - theta)     [trapezoidal identity]
+        work = work + alpha * radius * radius * (next.theta - st.theta)
+        st = next
+    }
+    let keFinal = 0.5 * (st.omega * radius) * (st.omega * radius)
+    let keDelta = keFinal - ke0
+    return {last: st, work: work, keDelta: keDelta}
+}

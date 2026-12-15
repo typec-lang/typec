@@ -1,0 +1,214 @@
+// vm.tc -- a small stack-based bytecode VM. Value = runtime value
+// (payload ctors); Instr = instruction set (payload + zero-arity ctors);
+// VM executes Instr[] against a stack + fixed local slots via a match
+// STATEMENT (VM.run below).
+
+type Value = variant {
+    Int(value: int),
+    Bool(value: bool)
+}
+
+type Instr = variant {
+    PushInt(value: int),
+    PushBool(value: bool),
+    Add(),
+    Sub(),
+    Mul(),
+    Lt(),
+    Le(),
+    Eq(),
+    Dup(),
+    Pop(),
+    Load(slot: uint),
+    Store(slot: uint),
+    Jmp(target: uint),
+    JmpIfFalse(target: uint),
+    Halt()
+}
+
+// match EXPRESSION: render a Value for diagnostics.
+fn describe(v: Value) -> string = match v {
+    Value.Int(n) => "Int(" + n + ")",
+    Value.Bool(b) => "Bool(" + b + ")"
+}
+
+// is-checks + as! narrowing: cross-constructor values are never equal.
+fn valuesEqual(a: Value, b: Value) -> bool {
+    if a is Value.Int && b is Value.Int {
+        let av = (a as? Value.Int)!
+        let bv = (b as? Value.Int)!
+        return av.value == bv.value
+    }
+    if a is Value.Bool && b is Value.Bool {
+        let av = (a as? Value.Bool)!
+        let bv = (b as? Value.Bool)!
+        return av.value == bv.value
+    }
+    return false
+}
+
+type VM = class {
+    let stack: Value[]
+    let locals: Value[]
+    let program: Instr[]
+    let pc: uint
+
+    mut fn init(*program: Instr[], numLocals: uint) {
+        this.stack = []
+        this.locals = []
+        this.program = program
+        this.pc = 0u
+        let i: uint = 0u
+        while i < numLocals {
+            this.locals.push(Value.Int(0))
+            i = i + 1u
+        }
+    }
+
+    mut fn popInt() -> int {
+        let v = this.stack.pop()
+        let iv = (v as? Value.Int)!
+        return iv.value
+    }
+
+    mut fn popBool() -> bool {
+        let v = this.stack.pop()
+        let bv = (v as? Value.Bool)!
+        return bv.value
+    }
+
+    // Runs to Halt (or off the end) and returns the top-of-stack value.
+    mut fn *run() -> Value {
+        this.pc = 0u
+        let running = true
+        while running {
+            if this.pc >= this.program.length { return this.stack.pop() }
+            let instr = this.program[this.pc]
+            let nextPc = this.pc + 1u
+            match instr {
+                Instr.PushInt(n) {
+                    this.stack.push(Value.Int(n))
+                }
+                Instr.PushBool(b) {
+                    this.stack.push(Value.Bool(b))
+                }
+                Instr.Add() {
+                    let b = this.popInt()
+                    let a = this.popInt()
+                    this.stack.push(Value.Int(a + b))
+                }
+                Instr.Sub() {
+                    let b = this.popInt()
+                    let a = this.popInt()
+                    this.stack.push(Value.Int(a - b))
+                }
+                Instr.Mul() {
+                    let b = this.popInt()
+                    let a = this.popInt()
+                    this.stack.push(Value.Int(a * b))
+                }
+                Instr.Lt() {
+                    let b = this.popInt()
+                    let a = this.popInt()
+                    this.stack.push(Value.Bool(a < b))
+                }
+                Instr.Le() {
+                    let b = this.popInt()
+                    let a = this.popInt()
+                    this.stack.push(Value.Bool(a <= b))
+                }
+                Instr.Eq() {
+                    let b = this.popInt()
+                    let a = this.popInt()
+                    this.stack.push(Value.Bool(a == b))
+                }
+                Instr.Dup() {
+                    let v = this.stack.pop()
+                    this.stack.push(v)
+                    this.stack.push(v)
+                }
+                Instr.Pop() {
+                    this.stack.pop()
+                }
+                Instr.Load(slot) {
+                    this.stack.push(this.locals[slot])
+                }
+                Instr.Store(slot) {
+                    let v = this.stack.pop()
+                    this.locals[slot] = v
+                }
+                Instr.Jmp(target) {
+                    nextPc = target
+                }
+                Instr.JmpIfFalse(target) {
+                    let cond = this.popBool()
+                    if !cond {
+                        nextPc = target
+                    }
+                }
+                Instr.Halt() {
+                    running = false
+                }
+            }
+            this.pc = nextPc
+        }
+        return this.stack.pop()
+    }
+}
+
+fn runVM(program: Instr[], numLocals: uint) -> Value {
+    let vm = new VM(program, numLocals)
+    return vm.run()
+}
+
+// Assembles a counted-loop program summing 1..n (locals: 0=sum, 1=i).
+// Two-pass assemble-then-patch: jump targets are patched in after the
+// surrounding code is emitted, using prog.length as the address.
+fn buildSumProgram(n: uint) -> Instr[] {
+    let prog: Instr[] = []
+    prog.push(Instr.PushInt(0))
+    prog.push(Instr.Store(0u))
+    prog.push(Instr.PushInt(1))
+    prog.push(Instr.Store(1u))
+    let loopStart = prog.length
+    prog.push(Instr.Load(1u))
+    prog.push(Instr.PushInt(n as int))
+    prog.push(Instr.Le())
+    let exitJumpIdx = prog.length
+    prog.push(Instr.JmpIfFalse(0u))
+    prog.push(Instr.Load(0u))
+    prog.push(Instr.Load(1u))
+    prog.push(Instr.Add())
+    prog.push(Instr.Store(0u))
+    prog.push(Instr.Load(1u))
+    prog.push(Instr.PushInt(1))
+    prog.push(Instr.Add())
+    prog.push(Instr.Store(1u))
+    prog.push(Instr.Jmp(loopStart))
+    let exitTarget = prog.length
+    prog.push(Instr.Load(0u))
+    prog.push(Instr.Halt())
+    prog[exitJumpIdx] = Instr.JmpIfFalse(exitTarget)
+    return prog
+}
+
+// Assembles max(a, b) via compare + conditional branch: exercises both
+// directions of JmpIfFalse plus a forward Jmp over the else-branch.
+fn buildMaxProgram(a: int, b: int) -> Instr[] {
+    let prog: Instr[] = []
+    prog.push(Instr.PushInt(a))
+    prog.push(Instr.PushInt(b))
+    prog.push(Instr.Lt())
+    let branchIdx = prog.length
+    prog.push(Instr.JmpIfFalse(0u))
+    prog.push(Instr.PushInt(b))
+    let skipIdx = prog.length
+    prog.push(Instr.Jmp(0u))
+    let elseTarget = prog.length
+    prog.push(Instr.PushInt(a))
+    let endTarget = prog.length
+    prog.push(Instr.Halt())
+    prog[branchIdx] = Instr.JmpIfFalse(elseTarget)
+    prog[skipIdx] = Instr.Jmp(endTarget)
+    return prog
+}

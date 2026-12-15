@@ -1,0 +1,57 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Two worker processes each scan a half of the entity HP array and emit a
+// partial {min, max} struct onto a shared channel. The coordinator drains both
+// results and reduces to a GLOBAL min/max (order-independent: min/max are
+// associative+commutative). Asserts the exact global min and max. Mix:
+// processes/channels, struct payload, reduction, deterministic aggregate.
+
+type MinMax = struct {
+    lo: int,
+    hi: int
+}
+
+// worker: scan hp[from..to) (exclusive), send local min/max
+fn scanRange(ch: channel<MinMax>, hp: int[], from: uint, to: uint) -> void {
+    let lo = hp[from]
+    let hi = hp[from]
+    let i = from + 1u
+    while i < to {
+        let v = hp[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i += 1u
+    }
+    ch.send({lo: lo, hi: hi})
+}
+
+fn t_minmax(mut rn: TestUnit) {
+    let hp: int[] = [42, 7, 88, 19, 63, 5, 71, 33]
+    // global min = 5, global max = 88
+    let mid = hp.length / 2u   // 4
+    let ch = channel<MinMax>(4)
+    spawn scanRange(ch, hp, 0u, mid)
+    spawn scanRange(ch, hp, mid, hp.length)
+
+    let gLo = 1000000
+    let gHi = -1000000
+    let got: uint = 0u
+    while got < 2u {
+        let (r, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        if r.lo < gLo { gLo = r.lo }
+        if r.hi > gHi { gHi = r.hi }
+        got += 1u
+    }
+
+    rn.assertEq(gLo, 5)
+    rn.assertEq(gHi, 88)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_process_aggregate_min_max_hp", "parallel min/max reduce", t_minmax)
+    let set = new UnitSet("layer2/ecs_process_aggregate_min_max_hp", "ECS process aggregate min/max HP", [t1])
+    return set.run()
+}

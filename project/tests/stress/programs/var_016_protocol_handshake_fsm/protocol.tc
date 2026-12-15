@@ -1,0 +1,124 @@
+// protocol.tc — simplified SYN/SYN-ACK/ACK handshake protocol FSM.
+// Connection.step() is the single transition fn: feed an inbound Message,
+// get back the outbound Message (or a violation Rst); state advances in place.
+
+type Message = variant {
+    Syn(seq: uint),
+    SynAck(seq: uint, ack: uint),
+    Ack(ack: uint),
+    Data(seq: uint, payload: string),
+    Fin(seq: uint),
+    Rst(code: uint)
+}
+
+type ConnState = variant {
+    Closed(),
+    SynRcvd(clientSeq: uint, serverSeq: uint),
+    Established(clientSeq: uint, serverSeq: uint, bytesRecv: uint),
+    Done(totalBytes: uint)
+}
+
+// match EXPRESSION — human-readable state tag.
+fn stateName(s: ConnState) -> string {
+    return match s {
+        ConnState.Closed() => "CLOSED",
+        ConnState.SynRcvd(_, _) => "SYN_RCVD",
+        ConnState.Established(_, _, _) => "ESTABLISHED",
+        ConnState.Done(_) => "DONE"
+    }
+}
+
+type Connection = class {
+    let state: ConnState
+    let serverSeqBase: uint
+    let history: Message[]
+
+    mut fn init(serverSeqBase: uint) {
+        this.state = ConnState.Closed()
+        this.serverSeqBase = serverSeqBase
+        this.history = []
+    }
+
+    // match STATEMENT, nested: outer arm on current state, inner arm on the
+    // inbound frame. Mutates `this.state` and `outbound` in place.
+    mut fn step(*inbound: Message) -> Message {
+        this.history.push(inbound)
+        let outbound: Message = Message.Rst(0u)
+        match this.state {
+            ConnState.Closed() {
+                match inbound {
+                    Message.Syn(seq) {
+                        this.state = ConnState.SynRcvd(seq, this.serverSeqBase)
+                        outbound = Message.SynAck(this.serverSeqBase, seq + 1u)
+                    }
+                    _ { outbound = Message.Rst(1u) }
+                }
+            }
+            ConnState.SynRcvd(clientSeq, serverSeq) {
+                if inbound is Message.Ack {
+                    let ack = (inbound as? Message.Ack)!
+                    if ack.ack == serverSeq + 1u {
+                        this.state = ConnState.Established(clientSeq + 1u, serverSeq + 1u, 0u)
+                        outbound = Message.Ack(clientSeq + 1u)
+                    } else {
+                        this.state = ConnState.Closed()
+                        outbound = Message.Rst(2u)
+                    }
+                } else {
+                    this.state = ConnState.Closed()
+                    outbound = Message.Rst(3u)
+                }
+            }
+            ConnState.Established(clientSeq, serverSeq, bytesRecv) {
+                match inbound {
+                    Message.Data(seq, payload) {
+                        if seq == clientSeq {
+                            let n: uint = payload.length()
+                            this.state = ConnState.Established(clientSeq + 1u, serverSeq, bytesRecv + n)
+                            outbound = Message.Ack(clientSeq + 1u)
+                        } else {
+                            outbound = Message.Rst(4u)
+                        }
+                    }
+                    Message.Fin(seq) {
+                        if seq == clientSeq {
+                            this.state = ConnState.Done(bytesRecv)
+                            outbound = Message.Ack(clientSeq + 1u)
+                        } else {
+                            outbound = Message.Rst(5u)
+                        }
+                    }
+                    _ { outbound = Message.Rst(6u) }
+                }
+            }
+            ConnState.Done(_) { outbound = Message.Rst(7u) }
+        }
+        return outbound
+    }
+
+    fn isEstablished() -> bool = this.state is ConnState.Established
+    fn isDone() -> bool = this.state is ConnState.Done
+}
+
+// Independent replay of a connection's recorded history recomputing total
+// payload bytes accepted while Established, via explicit is/as! narrowing
+// (not a match) — must agree with Connection's own bookkeeping.
+fn auditBytes(history: Message[]) -> uint {
+    let total: uint = 0u
+    let expectedSeq: uint = 0u
+    let tracking = false
+    foreach msg in history {
+        if msg is Message.Syn {
+            let s = (msg as? Message.Syn)!
+            expectedSeq = s.seq + 1u
+            tracking = true
+        } else if tracking && msg is Message.Data {
+            let d = (msg as? Message.Data)!
+            if d.seq == expectedSeq {
+                total = total + d.payload.length()
+                expectedSeq = expectedSeq + 1u
+            }
+        }
+    }
+    return total
+}

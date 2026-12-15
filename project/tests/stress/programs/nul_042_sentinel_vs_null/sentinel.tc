@@ -1,0 +1,216 @@
+// sentinel.tc -- legacy "magic number" sentinel encoding vs Type-C's native
+// null-based encoding, applied to a tiny weather-station telemetry model.
+//
+// The legacy wire format used out-of-band magic numbers to mean "no data":
+//   temperature -> SENTINEL_TEMP  (f64) -- readings are a CONTINUOUS domain
+//                  (negatives are physically valid), so a numeric sentinel
+//                  can collide with a genuine reading. Lossy.
+//   retry count -> SENTINEL_COUNT (int) -- counts are naturally >= 0, so a
+//                  negative sentinel can NEVER collide with a real value.
+//                  Lossless.
+//   calib flag  -> SENTINEL_FLAG  (int tri-state -1/0/1) -- the domain is
+//                  EXACTLY 3 states and the encoding has exactly 3 states,
+//                  so it is also collision-free. Lossless.
+// The modern format uses f64?/int?/bool? with `null` standing for "no
+// data", which is unambiguous regardless of domain shape. main.tc checks
+// both the lossy and the lossless cases algebraically.
+//
+// All functions here are plain top-level fns operating on plain values/
+// structs (no classes, no lambdas, no struct-prototype methods, no
+// pre-allocated nullable-primitive arrays) -- direct calls only.
+
+let const SENTINEL_TEMP: f64 = -999.0
+let const SENTINEL_COUNT: int = -1
+let const SENTINEL_FLAG: int = -1
+
+// --- Temperature: continuous domain, sentinel CAN collide -----------------
+
+fn isSentinelTemp(v: f64) -> bool = v == SENTINEL_TEMP
+
+fn migrateTemp(v: f64) -> f64? {
+    if isSentinelTemp(v) {
+        return null
+    }
+    return v
+}
+
+fn demigrateTemp(v: f64?) -> f64 = v ?? SENTINEL_TEMP
+
+fn sumKnownSentinel(arr: f64[]) -> f64 {
+    let total: f64 = 0.0
+    foreach v in arr {
+        if !isSentinelTemp(v) {
+            total = total + v
+        }
+    }
+    return total
+}
+
+fn countKnownSentinel(arr: f64[]) -> uint {
+    let n: uint = 0u
+    foreach v in arr {
+        if !isSentinelTemp(v) {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn sumKnownNullable(arr: f64?[]) -> f64 {
+    let total: f64 = 0.0
+    foreach v in arr {
+        if v == null {
+            // genuinely absent -- skip
+        } else {
+            total = total + v!
+        }
+    }
+    return total
+}
+
+fn countKnownNullable(arr: f64?[]) -> uint {
+    let n: uint = 0u
+    foreach v in arr {
+        if v == null {
+            // not counted
+        } else {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn avgKnownNullable(arr: f64?[]) -> f64? {
+    let n = countKnownNullable(arr)
+    if n == 0u {
+        return null
+    }
+    return sumKnownNullable(arr) / (n as f64)
+}
+
+fn minKnownNullable(arr: f64?[]) -> f64? {
+    let best: f64? = null
+    foreach v in arr {
+        if v != null {
+            if best == null {
+                best = v
+            } else {
+                if v! < best! {
+                    best = v
+                }
+            }
+        }
+    }
+    return best
+}
+
+fn maxKnownNullable(arr: f64?[]) -> f64? {
+    let best: f64? = null
+    foreach v in arr {
+        if v != null {
+            if best == null {
+                best = v
+            } else {
+                if v! > best! {
+                    best = v
+                }
+            }
+        }
+    }
+    return best
+}
+
+// --- Retry count: non-negative domain, sentinel CANNOT collide -----------
+
+fn isSentinelCount(v: int) -> bool = v == SENTINEL_COUNT
+
+fn migrateCount(v: int) -> int? {
+    if isSentinelCount(v) {
+        return null
+    }
+    return v
+}
+
+fn demigrateCount(v: int?) -> int = v ?? SENTINEL_COUNT
+
+fn sumKnownCount(arr: int?[]) -> int {
+    let total: int = 0
+    foreach v in arr {
+        if v != null {
+            total = total + v!
+        }
+    }
+    return total
+}
+
+fn countKnownCount(arr: int?[]) -> uint {
+    let n: uint = 0u
+    foreach v in arr {
+        if v != null {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// --- Calibration flag: exactly-3-state domain, sentinel is lossless ------
+
+fn migrateFlag(v: int) -> bool? {
+    if v == SENTINEL_FLAG {
+        return null
+    }
+    if v == 0 {
+        return false
+    }
+    return true
+}
+
+fn demigrateFlag(v: bool?) -> int {
+    if v == null {
+        return SENTINEL_FLAG
+    } else {
+        if v! {
+            return 1
+        } else {
+            return 0
+        }
+    }
+}
+
+fn describeFlag(v: bool?) -> string {
+    if v == null {
+        return "unknown"
+    } else {
+        if v! {
+            return "calibrated"
+        } else {
+            return "uncalibrated"
+        }
+    }
+}
+
+// --- Station/batch model for `?.` chain checks ----------------------------
+
+type Reading = struct {
+    station: string,
+    tempLegacy: f64,
+    tempModern: f64?,
+    retriesLegacy: int,
+    retriesModern: int?,
+    flagLegacy: int
+}
+
+type Batch = struct {
+    label: string,
+    primary: Reading?,
+    backup: Reading?
+}
+
+fn primaryModernTemp(b: Batch?) -> f64? = b?.primary?.tempModern
+fn backupModernTemp(b: Batch?) -> f64? = b?.backup?.tempModern
+fn primaryRetries(b: Batch?) -> int? = b?.primary?.retriesModern
+
+// 2-hop chain with a `??`-chained fallback: primary reading, else backup
+// reading, else caller-supplied default.
+fn resolvedTemp(b: Batch?, fallback: f64) -> f64 =
+    primaryModernTemp(b) ?? backupModernTemp(b) ?? fallback

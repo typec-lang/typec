@@ -1,0 +1,124 @@
+// Map-reduce word-frequency toolkit for conc_015_map_reduce_words.
+// Reusable logic: a fixed document corpus, a whitespace tokenizer, a
+// per-document word-count "map" step, an order-independent "reduce" merge
+// (a commutative/associative monoid on word-count tables), and the single
+// map worker spawned in parallel by main.
+from std.concurrent.primitives import ChannelStatus
+
+// One word's frequency within some (possibly partial) count table.
+type WordCount = struct {
+    word: string,
+    count: uint
+}
+
+// A map worker's output: which document it processed, plus that
+// document's local word-count table.
+type PartialResult = struct {
+    docIdx: uint,
+    entries: WordCount[]
+}
+
+// Fixed, deterministic corpus -- four short documents sharing a vocabulary
+// (so the reduce step has real merging to do across overlapping words).
+fn buildDocs() -> string[] {
+    return [
+        "the quick brown fox jumps over the lazy dog",
+        "the dog barks at the lazy fox in the yard",
+        "a quick fox and a quick dog run in the muddy yard",
+        "the lazy dog sleeps while the quick fox jumps over the fence"
+    ]
+}
+
+// Split on single spaces, dropping any empty tokens a run of repeated
+// separators would otherwise produce.
+fn tokenize(doc: string) -> string[] {
+    let raw = doc.split(" ")
+    let out: string[] = []
+    foreach w in raw {
+        if w.length() > 0u { out.push(w) }
+    }
+    return out
+}
+
+// Linear lookup of `word` in a word-count table. Returns entries.length
+// (an out-of-range sentinel) when absent -- mirrors the array builtins'
+// "compare against .length, not -1" convention.
+fn findIndex(entries: WordCount[], word: string) -> uint {
+    let i = 0u
+    while i < entries.length {
+        if entries[i].word == word { return i }
+        i = i + 1u
+    }
+    return entries.length
+}
+
+// MAP step: build a word-count table from one tokenized document.
+fn countWordsInDoc(words: string[]) -> WordCount[] {
+    let out: WordCount[] = []
+    foreach w in words {
+        let idx = findIndex(out, w)
+        if idx == out.length {
+            out.push({word: w, count: 1u})
+        } else {
+            out[idx].count = out[idx].count + 1u
+        }
+    }
+    return out
+}
+
+// REDUCE step: merge two word-count tables into a new one. Commutative and
+// associative in the multiset of (word, count) pairs it represents, so
+// folding partial results in any arrival order yields the same table.
+fn mergeCounts(a: WordCount[], b: WordCount[]) -> WordCount[] {
+    let out: WordCount[] = []
+    foreach e in a {
+        out.push({word: e.word, count: e.count})
+    }
+    foreach e in b {
+        let idx = findIndex(out, e.word)
+        if idx == out.length {
+            out.push({word: e.word, count: e.count})
+        } else {
+            out[idx].count = out[idx].count + e.count
+        }
+    }
+    return out
+}
+
+// Sum of every entry's count -- total word instances represented.
+fn sumCounts(entries: WordCount[]) -> uint {
+    let total = 0u
+    foreach e in entries { total = total + e.count }
+    return total
+}
+
+// Count for a single word, or 0 if absent.
+fn findCount(entries: WordCount[], word: string) -> uint {
+    let idx = findIndex(entries, word)
+    if idx == entries.length { return 0u }
+    return entries[idx].count
+}
+
+// One MAP worker: tokenizes and counts its assigned document, reports the
+// partial table over `resultChan` and the document's raw word-instance
+// count over `statChan`, then returns that same raw count directly -- a
+// third, independent path (reachable only via spawn/await) to the exact
+// same value, so a lost or corrupted channel message and a corrupted
+// return value are distinguishable failure modes.
+fn mapWorker(docIdx: uint, doc: string, resultChan: sender<PartialResult>, statChan: sender<uint>) -> uint {
+    let words = tokenize(doc)
+
+    // the partial table is an array, so it is built inside the message from a copy of the document
+    let st1 = with resultChan.send {
+        let entries = countWordsInDoc(tokenize(doc.copy()))
+        let partial: PartialResult = {docIdx, entries}
+        return partial
+    }
+    let st2 = statChan.send(words.length)
+
+    let penalty: uint = 0u
+    if st1 != ChannelStatus.Ok { penalty = penalty + 1000000u }
+    if st2 != ChannelStatus.Ok { penalty = penalty + 2000000u }
+
+    return words.length + penalty
+}

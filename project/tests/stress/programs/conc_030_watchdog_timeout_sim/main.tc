@@ -1,0 +1,142 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select-based
+// concurrent watchdog polling of three heartbeat channels against a
+// shared, fixed per-worker tick budget -- the timeout verdict is a pure
+// function of workload-vs-budget, never of wall-clock time or scheduling
+// interleaving.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from heartbeat import Signal, WorkerOutcome, wouldTimeout, expectedReads, expectedTickSum, worker
+
+fn main() -> int {
+    let const numWorkers: uint = 3u
+    let const budget: uint = 6u
+    // Deliberately spans the boundary: well under budget, exactly one
+    // short of it, and exactly at it (which still times out, since the
+    // completion marker would need one read past the last beat).
+    let const workloads: uint[] = [3u, 5u, 6u]
+
+    let const ch0: channel<Signal> = channel<Signal>(workloads[0u] + 1u)
+    let const ch1: channel<Signal> = channel<Signal>(workloads[1u] + 1u)
+    let const ch2: channel<Signal> = channel<Signal>(workloads[2u] + 1u)
+
+    let p0 = spawn worker(0u, workloads[0u], ch0.getSender())
+    let p1 = spawn worker(1u, workloads[1u], ch1.getSender())
+    let p2 = spawn worker(2u, workloads[2u], ch2.getSender())
+
+    let finished: bool[] = [false, false, false]
+    let completed: bool[] = [false, false, false]
+    let readCounts: uint[] = [0u, 0u, 0u]
+    let tickSums: uint[] = [0u, 0u, 0u]
+    let activeCount: uint = numWorkers
+
+    // The watchdog multiplexes all three heartbeat channels via select.
+    // Per-channel message order is FIFO from a single sender, so the
+    // final verdict per worker never depends on which channel select
+    // happens to service first -- only on that worker's own budget math.
+    while activeCount > 0u {
+        select {
+            s0 << ch0 {
+                if !finished[0u] {
+                    readCounts[0u] = readCounts[0u] + 1u
+                    if s0.done {
+                        completed[0u] = true
+                        finished[0u] = true
+                        activeCount = activeCount - 1u
+                    } else {
+                        tickSums[0u] = tickSums[0u] + s0.tick
+                        if readCounts[0u] >= budget {
+                            completed[0u] = false
+                            finished[0u] = true
+                            activeCount = activeCount - 1u
+                        }
+                    }
+                }
+            }
+            s1 << ch1 {
+                if !finished[1u] {
+                    readCounts[1u] = readCounts[1u] + 1u
+                    if s1.done {
+                        completed[1u] = true
+                        finished[1u] = true
+                        activeCount = activeCount - 1u
+                    } else {
+                        tickSums[1u] = tickSums[1u] + s1.tick
+                        if readCounts[1u] >= budget {
+                            completed[1u] = false
+                            finished[1u] = true
+                            activeCount = activeCount - 1u
+                        }
+                    }
+                }
+            }
+            s2 << ch2 {
+                if !finished[2u] {
+                    readCounts[2u] = readCounts[2u] + 1u
+                    if s2.done {
+                        completed[2u] = true
+                        finished[2u] = true
+                        activeCount = activeCount - 1u
+                    } else {
+                        tickSums[2u] = tickSums[2u] + s2.tick
+                        if readCounts[2u] >= budget {
+                            completed[2u] = false
+                            finished[2u] = true
+                            activeCount = activeCount - 1u
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ground truth: completion vs. timeout is a pure function of workload
+    // against the shared budget.
+    foreach i: uint in 0u, numWorkers {
+        let expectComplete: bool = !wouldTimeout(workloads[i], budget)
+        if completed[i] != expectComplete { return 1 }
+    }
+
+    foreach i: uint in 0u, numWorkers {
+        if readCounts[i] != expectedReads(workloads[i], budget) { return 2 }
+    }
+
+    foreach i: uint in 0u, numWorkers {
+        if tickSums[i] != expectedTickSum(workloads[i], budget) { return 3 }
+    }
+
+    // Await every worker -- none of them actually crash. A watchdog
+    // timeout is a supervisory classification, not a process outcome: the
+    // process keeps running to a normal completion regardless of what the
+    // watchdog concluded about it from the channel alone.
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok { return 4 }
+
+    if r0.workerId != 0u || r1.workerId != 1u || r2.workerId != 2u { return 5 }
+    if r0.ticksSent != workloads[0u] || r1.ticksSent != workloads[1u] || r2.ticksSent != workloads[2u] { return 6 }
+    if r0.sendFailures != 0u || r1.sendFailures != 0u || r2.sendFailures != 0u { return 7 }
+
+    // Independent cross-check that never touches the channels: the sum of
+    // each worker's own reported tick count equals the sum of the
+    // assigned workloads.
+    let const expectedTotalTicks: uint = workloads[0u] + workloads[1u] + workloads[2u]
+    if r0.ticksSent + r1.ticksSent + r2.ticksSent != expectedTotalTicks { return 8 }
+
+    // Exactly one worker (the one whose workload reached the budget)
+    // should have been classified as timed out.
+    let timedOutCount: uint = 0u
+    foreach i: uint in 0u, numWorkers {
+        if !completed[i] { timedOutCount = timedOutCount + 1u }
+    }
+    if timedOutCount != 1u { return 9 }
+
+    // Worker 0 completed well within budget, so its channel's buffer is
+    // fully drained by the time the watchdog marked it finished -- close
+    // it and confirm a subsequent recv reports Closed, not Ok/Empty.
+    ch0.close()
+    let (_, closedStatus) = ch0.recv()
+    if closedStatus != ChannelStatus.Closed { return 10 }
+
+    return 42
+}

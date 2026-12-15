@@ -1,0 +1,89 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a Rateable-typed field, a
+// Rateable-typed convert() parameter, and a Rateable[] array), stats objects
+// (Currency's per-class registry + Converter's conversion tally), and a
+// reused impl bundle
+// (Ledger) providing all fixed-point conversion arithmetic on Money.
+//
+// Every conversion is checked against the algebraic floor-division identity
+//   converted * rate <= base < (converted + 1) * rate
+// rather than a hardcoded expected amount — it holds for ANY correctly
+// rounded fixed-point conversion, so it stress-tests the actual arithmetic
+// instead of one baked-in number.
+from currency import Rateable, Currency, PeggedCurrency, Money, Converter, totalRateMicros, maxRateMicros, CurrencyStats, ConverterStats
+
+fn main() -> int {
+    let currencyStats = new CurrencyStats()
+    let converterStats = new ConverterStats()
+    let expectedCurrencies: uint = 0u
+
+    let usd = new Currency(currencyStats, "USD", 1000000u)
+    expectedCurrencies = expectedCurrencies + 1u
+    let eur = new Currency(currencyStats, "EUR", 1090000u)
+    expectedCurrencies = expectedCurrencies + 1u
+    let gbp = new Currency(currencyStats, "GBP", 1270000u)
+    expectedCurrencies = expectedCurrencies + 1u
+
+    // -- stats objects: registry grows exactly once per Currency created --
+    if Currency.getRegistrySize(currencyStats) != expectedCurrencies { return 1 }
+    if usd.currencyCode() != "USD" { return 2 }
+
+    // -- interfaces: PeggedCurrency dispatches through a Rateable-typed field --
+    let eurAsRateable: Rateable = eur
+    let pegged = new PeggedCurrency(eurAsRateable, 3u, 2u)
+
+    // A peg does not register as a plain Currency.
+    if Currency.getRegistrySize(currencyStats) != expectedCurrencies { return 3 }
+
+    let peggedRate = pegged.rateMicros()
+    let eurRate = eur.rateMicros()
+    // Floor-division identity for the peg computation itself.
+    if peggedRate * 2u > eurRate * 3u { return 4 }
+    if (peggedRate + 1u) * 2u <= eurRate * 3u { return 5 }
+
+    // -- interface dispatch through a Rateable[] array must agree with
+    //    calling rateMicros() on the concrete, statically-typed handles --
+    let rates: Rateable[] = [usd, eur, gbp, pegged]
+    if rates[0u].rateMicros() != usd.rateMicros() { return 6 }
+    if rates[1u].rateMicros() != eur.rateMicros() { return 7 }
+    if rates[2u].rateMicros() != gbp.rateMicros() { return 8 }
+    if rates[3u].rateMicros() != peggedRate { return 9 }
+
+    let sumDirect = usd.rateMicros() + eur.rateMicros() + gbp.rateMicros() + peggedRate
+    if totalRateMicros(rates) != sumDirect { return 10 }
+
+    let maxAB = if usd.rateMicros() > eurRate => usd.rateMicros() else eurRate
+    let maxCD = if gbp.rateMicros() > peggedRate => gbp.rateMicros() else peggedRate
+    let expectedMax = if maxAB > maxCD => maxAB else maxCD
+    if maxRateMicros(rates) != expectedMax { return 11 }
+
+    // -- impl bundle (Ledger): Money's baseValueMicros() is authored ONLY
+    //    inside the impl block, never on Money itself --
+    let m = new Money(2500, usd.rateMicros(), "USD")
+    let expectedBase: int = 2500 * (usd.rateMicros() as int)
+    if m.baseValueMicros() != expectedBase { return 12 }
+
+    // -- Converter.convert(Money, Rateable): interface-typed PARAMETER
+    //    dispatches to two structurally-unrelated concrete classes --
+    let conv = new Converter(converterStats)
+    let base = m.baseValueMicros()
+
+    let toEur = conv.convert(m, eur)
+    let eurRateInt = eurRate as int
+    if toEur.amountMinor * eurRateInt > base { return 13 }
+    if (toEur.amountMinor + 1) * eurRateInt <= base { return 14 }
+
+    let toPegged = conv.convert(m, pegged)
+    let peggedRateInt = peggedRate as int
+    if toPegged.amountMinor * peggedRateInt > base { return 15 }
+    if (toPegged.amountMinor + 1) * peggedRateInt <= base { return 16 }
+
+    if Converter.getTotalConversions(converterStats) != 2u { return 17 }
+
+    // Converting to the SAME rate it was minted at is exact (no rounding).
+    let toUsd = conv.convert(m, usd)
+    if toUsd.amountMinor != m.amountMinor { return 18 }
+    if Converter.getTotalConversions(converterStats) != 3u { return 19 }
+
+    return 42
+}

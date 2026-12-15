@@ -1,0 +1,153 @@
+//@exit 42
+// gen_064_generic_rate_window — sliding-window rate tracking over generic
+// numeric samples.
+// Features: a union-constrained generic class (Window<T: int | uint |
+// f64>) used purely for ring-buffer storage/eviction, operator-
+// constrained generic functions (sumWindow<T || (T+T)->T>,
+// maxWindow<T || (T<T)->bool>) that fold/scan with native operators, BOTH
+// explicit and inferred type-argument instantiation for the class and
+// the functions, and a request-rate simulation (int counts -> f64
+// average rate, plus a parallel uint throughput window) whose invariants
+// are cross-checked against independently-written manual loops rather
+// than hardcoded constants.
+from ratewindow import Window, sumWindow, maxWindow
+
+fn manualSumInt(items: int[]) -> int {
+    let total = 0
+    foreach v in items {
+        total = total + v
+    }
+    return total
+}
+
+fn manualMaxInt(items: int[], first: int) -> int {
+    let best = first
+    foreach v in items {
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+
+fn manualSumUint(items: uint[]) -> uint {
+    let total = 0u
+    foreach v in items {
+        total = total + v
+    }
+    return total
+}
+
+fn manualMaxUint(items: uint[], first: uint) -> uint {
+    let best = first
+    foreach v in items {
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+
+fn minUint(a: uint, b: uint) -> uint = if a < b => a else b
+
+fn main() -> int {
+    // ---- explicit generic-fn instantiation, verified by a closed form ----
+    let smallInts: int[] = [1, 2, 3, 4]
+    let n = 4
+    if sumWindow<int>(smallInts, 0) != (n * (n + 1)) / 2 {
+        return 1
+    }
+
+    // ---- explicit generic-fn instantiation, cross-checked manually ----
+    let smallUints: uint[] = [4u, 1u, 9u, 2u]
+    let explicitMax = maxWindow<uint>(smallUints, smallUints[0u])
+    if explicitMax != manualMaxUint(smallUints, smallUints[0u]) {
+        return 2
+    }
+
+    // ---- explicit generic-class instantiation: Window<int> request window ----
+    let capacity: uint = 4u
+    let reqWindow = new Window<int>(capacity, 0)
+    // ---- inferred generic-class instantiation: Window<f64> rate window ----
+    let rateWindow = new Window(capacity, 0.0)
+
+    let requests: int[] = [3, 7, 2, 9, 4, 6, 1, 8, 5, 10, 0, 12]
+    let total: uint = requests.length
+
+    foreach i: uint in 0u, total {
+        reqWindow.push(requests[i])
+        let arr = reqWindow.toArray()
+
+        // structural invariant: buffered size tracks min(capacity, ticks so far)
+        let expectedSize = minUint(capacity, i + 1u)
+        if reqWindow.size() != expectedSize {
+            return 3
+        }
+        if arr.length != expectedSize {
+            return 4
+        }
+        // structural invariant: most recently pushed value is the tail element
+        if arr[arr.length - 1u] != requests[i] {
+            return 5
+        }
+
+        // inferred sumWindow/maxWindow, cross-checked against manual loops
+        let genSum = sumWindow(arr, 0)
+        if genSum != manualSumInt(arr) {
+            return 6
+        }
+        let genMax = maxWindow(arr, arr[0u])
+        if genMax != manualMaxInt(arr, arr[0u]) {
+            return 7
+        }
+
+        let avgRate = (genSum as f64) / (arr.length as f64)
+        rateWindow.push(avgRate)
+    }
+
+    // ---- end-to-end invariant tying request window + rate window together ----
+    let finalReqArr = reqWindow.toArray()
+    let finalSum = sumWindow<int>(finalReqArr, 0)                  // explicit
+    let finalMax = maxWindow<int>(finalReqArr, finalReqArr[0u])    // explicit
+    if finalMax != manualMaxInt(finalReqArr, finalReqArr[0u]) {
+        return 8
+    }
+
+    let rateArr = rateWindow.toArray()
+    let lastRate = rateArr[rateArr.length - 1u]
+    let expectedLastRate = (finalSum as f64) / (finalReqArr.length as f64)
+    let diff = lastRate - expectedLastRate
+    let absDiff = if diff < 0.0 => -diff else diff
+    if absDiff > 0.0000001 {
+        return 9
+    }
+    if rateWindow.size() != reqWindow.size() {
+        return 10
+    }
+
+    // ---- union constraint's uint member, driven through the same API ----
+    let uintCapacity: uint = 3u
+    let uintWindow = new Window(uintCapacity, 0u)   // inferred: T = uint
+    let uintSeq: uint[] = [4u, 2u, 9u, 1u, 7u, 3u]
+    let uintTotal: uint = uintSeq.length
+
+    foreach i: uint in 0u, uintTotal {
+        uintWindow.push(uintSeq[i])
+        let uArr = uintWindow.toArray()
+        let expectedUSize = minUint(uintCapacity, i + 1u)
+        if uintWindow.size() != expectedUSize {
+            return 11
+        }
+        if sumWindow(uArr, 0u) != manualSumUint(uArr) {
+            return 12
+        }
+    }
+
+    let finalUArr = uintWindow.toArray()
+    let finalUMax = maxWindow<uint>(finalUArr, finalUArr[0u])   // explicit
+    if finalUMax != manualMaxUint(finalUArr, finalUArr[0u]) {
+        return 13
+    }
+
+    return 42
+}

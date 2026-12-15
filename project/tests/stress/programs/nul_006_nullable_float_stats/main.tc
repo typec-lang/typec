@@ -1,0 +1,169 @@
+//@exit 42
+// Features: nullable BASIC types (int?, f64?, bool?), ?? nullish coalescing
+// (single- and multi-level chains), ! denull, ?. optional-chain access
+// (including a 2-level chain through a nested nullable struct field), and
+// explicit null checks with BOTH branches doing real work, over a
+// confidence-weighted batch of float sensor readings.
+from statslib import Batch, Summary, Station, absF64, confidenceWeight, emptySummary, summarize, mean, variance, stddevOrNull, rangeOf, zscore, weightedMean, totalSamples
+
+fn main() -> int {
+    // ---- a batch series with real gaps and mixed confidence ----------------
+    let b1: Batch = {value: 10.0, confidence: true, sampleCount: 5}
+    let b2: Batch = {value: null, confidence: false, sampleCount: null}
+    let b3: Batch = {value: 12.0, confidence: null, sampleCount: null}
+    let b4: Batch = {value: 8.0, confidence: false, sampleCount: 3}
+    let b5: Batch = {value: null, confidence: null, sampleCount: 7}
+    let b6: Batch = {value: 14.0, confidence: true, sampleCount: null}
+    let batches: Batch[] = [b1, b2, b3, b4, b5, b6]
+
+    let s = summarize(batches)
+    if s.count != 4u { return 1 }
+    if s.sum != 44.0 { return 2 }
+    if s.sumSq != 504.0 { return 3 }
+
+    if s.min == null {
+        return 4
+    } else {
+        if s.min! != 8.0 { return 5 }
+    }
+    if s.max == null {
+        return 6
+    } else {
+        if s.max! != 14.0 { return 7 }
+    }
+
+    let m = mean(s)
+    if m == null {
+        return 8
+    } else {
+        if m! != 11.0 { return 9 }
+    }
+
+    let v = variance(s)
+    if v == null {
+        return 10
+    } else {
+        if v! != 5.0 { return 11 }
+    }
+
+    // stddev is checked algebraically against variance rather than against
+    // a hardcoded sqrt(5.0) literal: squaring it back must reproduce v.
+    let sd = stddevOrNull(s)
+    if sd == null {
+        return 12
+    } else {
+        if absF64(sd! * sd! - v!) > 1e-9 { return 13 }
+        if sd! <= 0.0 { return 14 }
+    }
+
+    let r = rangeOf(s)
+    if r == null {
+        return 15
+    } else {
+        if r! != 6.0 { return 16 }
+    }
+
+    // z-score round trip: reconstructing x from its own z-score, mean and
+    // stddev must return x -- a structural invariant, not a magic number.
+    let z = zscore(10.0, s)
+    if z == null {
+        return 17
+    } else {
+        let reconstructed = z! * sd! + m!
+        if absF64(reconstructed - 10.0) > 1e-9 { return 18 }
+    }
+    if zscore(null, s) != null { return 19 }
+    if zscore(5.0, emptySummary()) != null { return 20 }
+
+    // ---- confidence weighting -----------------------------------------------
+    if confidenceWeight(null) != 1.0 { return 21 }
+    if confidenceWeight(true) != 2.0 { return 22 }
+    if confidenceWeight(false) != 0.5 { return 23 }
+
+    // weightedMean cross-checked against an independently accumulated pass
+    // over the same batches (algebraic consistency, not a magic constant).
+    let wm = weightedMean(batches)
+    if wm == null {
+        return 24
+    } else {
+        let wsumCheck = 0.0
+        let wtotalCheck = 0.0
+        foreach b in batches {
+            if b.value == null {
+                // gap: skipped
+            } else {
+                let w = confidenceWeight(b.confidence)
+                wsumCheck = wsumCheck + w * b.value!
+                wtotalCheck = wtotalCheck + w
+            }
+        }
+        if absF64(wm! - wsumCheck / wtotalCheck) > 1e-9 { return 25 }
+    }
+
+    if totalSamples(batches, 1) != 18 { return 26 }
+
+    // ---- an all-gap summary is null in every derived statistic -------------
+    let empty = emptySummary()
+    if mean(empty) != null { return 27 }
+    if variance(empty) != null { return 28 }
+    if stddevOrNull(empty) != null { return 29 }
+    if rangeOf(empty) != null { return 30 }
+    if !empty.isEmpty() { return 31 }
+    if s.isEmpty() { return 32 }
+
+    // a single-sample summary has a defined mean/range but no variance
+    let onlyBatch: Batch = {value: 5.0, confidence: null, sampleCount: null}
+    let s2 = summarize([onlyBatch])
+    let m2 = s2.meanValue()
+    if m2 == null {
+        return 33
+    } else {
+        if m2! != 5.0 { return 34 }
+    }
+    if variance(s2) != null { return 35 }
+    let r2 = rangeOf(s2)
+    if r2 == null {
+        return 36
+    } else {
+        if r2! != 0.0 { return 37 }
+    }
+
+    // ---- standalone nullable bool / int checks ------------------------------
+    let highConf: bool? = true
+    let unknownConf: bool? = null
+    if unknownConf == null {
+        // expected: unknown confidence is genuinely absent
+    } else {
+        return 38
+    }
+    if highConf! != true { return 39 }
+
+    let rawCount: int? = 7
+    let backupCount: int? = null
+    if (rawCount ?? 0) != 7 { return 40 }
+    if (backupCount ?? 0) != 0 { return 41 }
+    let maybeCount: int? = 12
+    if maybeCount == null {
+        return 43
+    } else {
+        if maybeCount! != 12 { return 44 }
+    }
+
+    // ---- a sparse rack of Station?: prototype methods + a 2-level ?. chain -
+    let stationA: Station = {name: "A", latest: b1, backupSampleCount: null}
+    let stationB: Station = {name: "B", latest: null, backupSampleCount: 42}
+    let stationC: Station = {name: "C", latest: null, backupSampleCount: null}
+    let stations: Station?[] = [stationA, null, stationB, stationC]
+
+    if (stations[0]?.latestValue() ?? -1.0) != 10.0 { return 45 }
+    if (stations[1]?.latestValue() ?? -1.0) != -1.0 { return 46 }
+    if (stations[2]?.latestValue() ?? -1.0) != -1.0 { return 47 }
+    if (stations[3]?.latestValue() ?? -1.0) != -1.0 { return 48 }
+
+    if (stations[0]?.latestSampleCount(99) ?? -1) != 5 { return 49 }
+    if (stations[1]?.latestSampleCount(99) ?? -1) != -1 { return 50 }
+    if (stations[2]?.latestSampleCount(99) ?? -1) != 42 { return 51 }
+    if (stations[3]?.latestSampleCount(99) ?? -1) != 99 { return 52 }
+
+    return 42
+}

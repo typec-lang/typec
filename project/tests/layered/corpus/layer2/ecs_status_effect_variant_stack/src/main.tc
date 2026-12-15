@@ -1,0 +1,108 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Status effects as a variant carrying a remaining duration and a magnitude. An
+// entity holds a stack (array) of effects. Each tick: decrement every effect's
+// duration, drop those that hit 0, and apply the per-tick magnitude sum to HP.
+// Assert remaining-effect count + HP after N ticks. Mix: variant (Effect), class
+// (Actor), `if is` dispatch, helper-built variant ctors (value bound to local first).
+
+type Effect = variant {
+    Poison(remaining: int, dmg: int),
+    Regen(remaining: int, heal: int),
+    Shield(remaining: int)
+}
+
+// per-tick HP delta of an effect (negative = damage)
+fn effectDelta(e: Effect) -> int {
+    if e is Effect.Poison {
+        let p = (e as? Effect.Poison)!
+        return 0 - p.dmg
+    }
+    if e is Effect.Regen {
+        let r = (e as? Effect.Regen)!
+        return r.heal
+    }
+    return 0   // Shield: no HP delta
+}
+
+// build the next-tick version of an effect with duration-1 (caller filters expired)
+fn decay(e: Effect) -> Effect {
+    if e is Effect.Poison {
+        let p = (e as? Effect.Poison)!
+        let nd = p.remaining - 1
+        return Effect.Poison(nd, p.dmg)
+    }
+    if e is Effect.Regen {
+        let r = (e as? Effect.Regen)!
+        let nd = r.remaining - 1
+        return Effect.Regen(nd, r.heal)
+    }
+    let s = (e as? Effect.Shield)!
+    let nd = s.remaining - 1
+    return Effect.Shield(nd)
+}
+
+fn remainingOf(e: Effect) -> int {
+    if e is Effect.Poison { return (e as? Effect.Poison)!.remaining }
+    if e is Effect.Regen { return (e as? Effect.Regen)!.remaining }
+    return (e as? Effect.Shield)!.remaining
+}
+
+type Actor = class {
+    let hp: int
+    let effects: Effect[]
+    mut fn init(hp: int) {
+        this.hp = hp
+        this.effects = []
+    }
+    mut fn apply(*e: Effect) -> void { this.effects.push(e) }
+    mut fn tick() -> void {
+        // apply deltas from current effects
+        for let i: uint = 0; i < this.effects.length; i += 1 {
+            this.hp += effectDelta(this.effects[i])
+        }
+        // decay + drop expired
+        let next: Effect[] = []
+        for let i: uint = 0; i < this.effects.length; i += 1 {
+            let d = decay(this.effects[i])
+            if remainingOf(d) > 0 {
+                next.push(d)
+            }
+        }
+        this.effects = next
+    }
+    fn effectCount() -> uint = this.effects.length
+}
+
+fn t_status(mut rn: TestUnit) {
+    let a = new Actor(100)
+    a.apply(Effect.Poison(3, 5))   // -5/tick for 3 ticks
+    a.apply(Effect.Regen(2, 2))    // +2/tick for 2 ticks
+    a.apply(Effect.Shield(4))      // no HP delta, 4 ticks
+
+    // tick1: hp += (-5) + (+2) + 0 = -3 -> 97 ; durations -> Poison2,Regen1,Shield3
+    a.tick()
+    rn.assertEq(a.hp, 97)
+    rn.assertEq<uint>(a.effectCount(), 3u)
+
+    // tick2: -5 +2 +0 = -3 -> 94 ; Poison1, Regen0(dropped), Shield2 => 2 effects
+    a.tick()
+    rn.assertEq(a.hp, 94)
+    rn.assertEq<uint>(a.effectCount(), 2u)
+
+    // tick3: -5 +0 = -5 -> 89 ; Poison0(dropped), Shield1 => 1 effect
+    a.tick()
+    rn.assertEq(a.hp, 89)
+    rn.assertEq<uint>(a.effectCount(), 1u)
+
+    // tick4: only Shield (no delta) -> hp 89 ; Shield0(dropped) => 0 effects
+    a.tick()
+    rn.assertEq(a.hp, 89)
+    rn.assertEq<uint>(a.effectCount(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_status_effect_variant_stack", "status effect durations tick down", t_status)
+    let set = new UnitSet("layer2/ecs_status_effect_variant_stack", "ECS status effect variant stack", [t1])
+    return set.run()
+}

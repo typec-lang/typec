@@ -1,0 +1,99 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a Loan-typed array),
+// stats objects (independent per-class loan counters), and an impl bundle
+// (AmortizationMath) reused verbatim by two nominally unrelated classes
+// (FixedRateLoan, InterestOnlyLoan). Checks are algebraic/structural
+// invariants of amortization math (balance conservation, monotonic payoff,
+// payment decomposition) rather than hardcoded currency figures.
+from loanlib import Loan, FixedRateLoan, InterestOnlyLoan, totalPrincipal, totalMonthlyBurden, describeAll, sumPrincipalPaid, sumInterestPaid, finalBalance, isMonotonicNonIncreasing, approxEq, FixedRateLoanStats, InterestOnlyLoanStats
+
+fn main() -> int {
+    let fixedRateLoanStats = new FixedRateLoanStats()
+    let interestOnlyLoanStats = new InterestOnlyLoanStats()
+    let const EPS: f64 = 0.0000001
+
+    let loan1 = new FixedRateLoan(fixedRateLoanStats, 12000.0, 6.0, 12u)
+    let loan2 = new FixedRateLoan(fixedRateLoanStats, 50000.0, 4.5, 24u)
+
+    // -- stats objects: independent per-class counters --
+    if fixedRateLoanStats.loanCount != 2u { return 1 }
+    if interestOnlyLoanStats.loanCount != 0u { return 2 }
+
+    let ioLoan = new InterestOnlyLoan(interestOnlyLoanStats, 20000.0, 8.0, 6u)
+    if interestOnlyLoanStats.loanCount != 1u { return 3 }
+    if fixedRateLoanStats.loanCount != 2u { return 4 }   // untouched by InterestOnlyLoan creation
+
+    // -- FixedRateLoan: standard amortizing schedule (impl-bundle math) --
+    let s1 = loan1.schedule()
+    if s1.length != 12u { return 5 }
+    if !approxEq(finalBalance(s1), 0.0, EPS) { return 6 }                 // fully paid off
+    if !approxEq(sumPrincipalPaid(s1), loan1.principalAmount(), EPS) { return 7 }  // conservation of principal
+    if !isMonotonicNonIncreasing(s1) { return 8 }                          // balance never rises
+
+    // Every level payment (interest + principal portion) equals the fixed
+    // monthly payment reported through the interface — check a mid-schedule
+    // row, not just the first, since both portions shift month to month.
+    let midRow = s1[5u]
+    if !approxEq(midRow.interestPaid + midRow.principalPaid, loan1.monthlyPayment(), EPS) { return 9 }
+    let firstRow = s1[0u]
+    if !approxEq(firstRow.interestPaid + firstRow.principalPaid, loan1.monthlyPayment(), EPS) { return 10 }
+
+    // Total of all payments == principal + total interest, by construction.
+    let totalPaid1 = sumPrincipalPaid(s1) + sumInterestPaid(s1)
+    if !approxEq(totalPaid1, loan1.monthlyPayment() * 12.0, EPS) { return 11 }
+    if sumInterestPaid(s1) <= 0.0 { return 12 }   // a non-zero rate must accrue some interest
+
+    // -- second FixedRateLoan instance: same impl bundle, different terms,
+    //    must independently satisfy the same invariants --
+    let s2 = loan2.schedule()
+    if s2.length != 24u { return 13 }
+    if !approxEq(finalBalance(s2), 0.0, EPS) { return 14 }
+    if !approxEq(sumPrincipalPaid(s2), loan2.principalAmount(), EPS) { return 15 }
+    if !isMonotonicNonIncreasing(s2) { return 16 }
+
+    // -- InterestOnlyLoan: same AmortizationMath bundle, different payoff
+    //    shape (flat interest, balloon principal on the last row) --
+    let sIO = ioLoan.schedule()
+    if sIO.length != 6u { return 17 }
+    if !approxEq(finalBalance(sIO), 0.0, EPS) { return 18 }
+    if !approxEq(sumPrincipalPaid(sIO), ioLoan.principalAmount(), EPS) { return 19 }
+
+    // Structural signature of interest-only: every row's interest portion
+    // is identical (principal never shrinks until the balloon row).
+    let ioFirst = sIO[0u]
+    let ioMid = sIO[3u]
+    if !approxEq(ioFirst.interestPaid, ioMid.interestPaid, EPS) { return 20 }
+    if !approxEq(ioFirst.interestPaid, ioLoan.monthlyPayment(), EPS) { return 21 }
+
+    // Only the final row carries a principal payment.
+    let ioPenultimate = sIO[4u]
+    if !approxEq(ioPenultimate.principalPaid, 0.0, EPS) { return 22 }
+    let ioLast = sIO[5u]
+    if !approxEq(ioLast.principalPaid, ioLoan.principalAmount(), EPS) { return 23 }
+    if !isMonotonicNonIncreasing(sIO) { return 24 }
+
+    // -- interface dispatch through a Loan[] array, mixing both classes --
+    let loans: Loan[] = [loan1, loan2, ioLoan]
+    let expectedTotalPrincipal = loan1.principalAmount() + loan2.principalAmount() + ioLoan.principalAmount()
+    if !approxEq(totalPrincipal(loans), expectedTotalPrincipal, EPS) { return 25 }
+
+    let expectedBurden = loan1.monthlyPayment() + loan2.monthlyPayment() + ioLoan.monthlyPayment()
+    if !approxEq(totalMonthlyBurden(loans), expectedBurden, EPS) { return 26 }
+
+    let desc = describeAll(loans)
+    if !desc.contains("FixedRateLoan") { return 27 }
+    if !desc.contains("InterestOnlyLoan") { return 28 }
+    if !desc.contains("|") { return 29 }   // three descriptions joined
+
+    // A fixed-rate loan pays down more total principal per dollar of
+    // interest than an interest-only loan of comparable size/term/rate,
+    // by construction (interest-only defers ALL principal to the end) —
+    // an algebraic cross-check between the two class implementations.
+    let ioComparable = new InterestOnlyLoan(interestOnlyLoanStats, 12000.0, 6.0, 12u)
+    let sIOComparable = ioComparable.schedule()
+    if sumInterestPaid(sIOComparable) <= sumInterestPaid(s1) { return 30 }
+
+    if interestOnlyLoanStats.loanCount != 2u { return 31 }   // second InterestOnlyLoan counted independently
+
+    return 42
+}

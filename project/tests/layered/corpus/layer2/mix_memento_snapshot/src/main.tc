@@ -1,0 +1,119 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_memento_snapshot — an Originator (class) holds editable state (a numeric
+// register + a label). It produces Memento snapshots (struct) on demand and can
+// restore from any of them. Variant Ops (Set/Bump/Label) mutate the state. A
+// caretaker (class) keeps a stack of mementos. A worker process re-derives the
+// expected register value after a restore (single scalar). Asserts: state across
+// snapshots + restores, caretaker depth, and the process cross-check.
+//
+// Features: class (Originator/Caretaker), struct (Memento), variant (Op),
+// closures (an op-applier passed to the originator), generics (Stack<T>),
+// process/channel.
+
+type Memento = struct {
+    reg: int,
+    label: string
+}
+
+type Op = variant {
+    Set(value: int),
+    Bump(delta: int),
+    Label(name: string)
+}
+
+type Stack<T> = class {
+    let items: T[]
+    mut fn init() { this.items = [] }
+    mut fn push(*x: T) -> void { this.items.push(x) }
+    mut fn *pop() -> T = this.items.pop()
+    fn size() -> uint = this.items.length
+}
+
+type Originator = class {
+    let reg: int
+    let label: string
+    mut fn init() {
+        this.reg = 0
+        this.label = "init"
+    }
+    mut fn apply(op: Op) -> void {
+        if op is Op.Set {
+            let s = (op as? Op.Set)!
+            this.reg = s.value
+        } else if op is Op.Bump {
+            let b = (op as? Op.Bump)!
+            this.reg = this.reg + b.delta
+        } else {
+            let l = (op as? Op.Label)!
+            this.label = l.name
+        }
+    }
+    fn snapshot() -> Memento = {reg: this.reg, label: this.label}
+    mut fn restore(m: Memento) -> void {
+        this.reg = m.reg
+        this.label = m.label
+    }
+}
+
+type Caretaker = class {
+    let history: Stack<Memento>
+    mut fn init() { this.history = new Stack<Memento>() }
+    mut fn save(*m: Memento) -> void { this.history.push(m) }
+    mut fn *undo() -> Memento = this.history.pop()
+    fn depth() -> uint = this.history.size()
+}
+
+fn checkReg(ch: channel<int>, r: int) -> void {
+    ch.send(r)
+}
+
+fn t_memento(mut rn: TestUnit) {
+    let orig = new Originator()
+    let care = new Caretaker()
+
+    // Set 10, Label "a", snapshot -> {10,"a"}
+    orig.apply(Op.Set(10))
+    orig.apply(Op.Label("a"))
+    care.save(orig.snapshot())
+    rn.assertEq(orig.reg, 10)
+    rn.assertEq(orig.label, "a")
+
+    // Bump +5 -> 15, Label "b", snapshot -> {15,"b"}
+    orig.apply(Op.Bump(5))
+    orig.apply(Op.Label("b"))
+    care.save(orig.snapshot())
+    rn.assertEq(orig.reg, 15)
+
+    // Bump +100 -> 115 (no snapshot)
+    orig.apply(Op.Bump(100))
+    rn.assertEq(orig.reg, 115)
+    rn.assertEq(care.depth(), 2u)
+
+    // restore last snapshot {15,"b"}
+    orig.restore(care.undo())
+    rn.assertEq(orig.reg, 15)
+    rn.assertEq(orig.label, "b")
+    rn.assertEq(care.depth(), 1u)
+
+    // restore first snapshot {10,"a"}
+    orig.restore(care.undo())
+    rn.assertEq(orig.reg, 10)
+    rn.assertEq(orig.label, "a")
+    rn.assertEq(care.depth(), 0u)
+
+    // worker confirms restored register
+    let ch = channel<int>(2)
+    spawn checkReg(ch, orig.reg)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 10)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-memento-snapshot", "originator+caretaker class+memento struct+variant ops+generic stack+process", t_memento)
+    let set = new UnitSet("layer2/mix_memento_snapshot", "memento snapshot kitchen sink", [t1])
+    return set.run()
+}

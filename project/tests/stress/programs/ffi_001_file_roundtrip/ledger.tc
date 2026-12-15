@@ -1,0 +1,121 @@
+// ledger.tc — deterministic transaction-ledger persistence backing the
+// ffi_001_file_roundtrip stress program. A ledger is a sequence of
+// {account, kind, amount} transactions; encode/decode round-trips it
+// through a flat "account:kind:amount" line format, and replay() folds it
+// into a running balance — the algebraic invariant the program checks
+// end to end across disk writes, reads, and appends.
+
+from std.fs.fs import writeText, readText, appendText
+from std.common import Status, Result
+
+type Transaction = struct {
+    account: string,
+    kind: string,
+    amount: int
+}
+
+// Deterministic transaction generator (no randomness, no clock): amount
+// cycles through a fixed positive residue sequence, kind alternates
+// deposit/withdraw, account rotates through 4 fixed accounts.
+fn txAt(i: uint) -> Transaction {
+    let amount = (((i as int) * 7 + 3) % 23) + 1
+    let kind = if i % 2u == 0u => "D" else "W"
+    let account = "acct" + (i % 4u)
+    return {account: account, kind: kind, amount: amount}
+}
+
+fn generateLedger(n: uint) -> Transaction[] {
+    let txs: Transaction[] = []
+    foreach i: uint in 0u, n {
+        txs.push(txAt(i))
+    }
+    return txs
+}
+
+fn encodeTx(tx: Transaction) -> string = tx.account + ":" + tx.kind + ":" + tx.amount
+
+fn decodeTx(line: string) -> Transaction? {
+    let parts = line.split(":")
+    if parts.length != 3u {
+        return null
+    }
+    let kind = parts[1u]
+    if kind != "D" && kind != "W" {
+        return null
+    }
+    if !parts[2u].isNumeric() {
+        return null
+    }
+    return {account: parts[0u], kind: kind, amount: parts[2u].toInt()}
+}
+
+fn encodeLedger(txs: Transaction[]) -> string {
+    let out = ""
+    foreach idx, tx in txs {
+        if idx > 0u {
+            out = out + "\n"
+        }
+        out = out + encodeTx(tx)
+    }
+    return out
+}
+
+fn decodeLedger(text: string) -> Transaction[] {
+    let lines = text.split("\n")
+    let result: Transaction[] = []
+    foreach line in lines {
+        if line.length() > 0u {
+            let tx = decodeTx(line)
+            if tx != null {
+                result.push(tx!)
+            }
+        }
+    }
+    return result
+}
+
+fn applyTx(balance: int, tx: Transaction) -> int {
+    if tx.kind == "D" {
+        return balance + tx.amount
+    }
+    return balance - tx.amount
+}
+
+fn replay(txs: Transaction[]) -> int {
+    let balance = 0
+    foreach tx in txs {
+        balance = applyTx(balance, tx)
+    }
+    return balance
+}
+
+fn txEqual(a: Transaction, b: Transaction) -> bool {
+    return a.account == b.account && a.kind == b.kind && a.amount == b.amount
+}
+
+fn ledgerEqual(a: Transaction[], b: Transaction[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach idx, tx in a {
+        if !txEqual(tx, b[idx]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn saveLedger(path: string, txs: Transaction[]) -> Status<int> {
+    return writeText(path, encodeLedger(txs))
+}
+
+fn loadLedger(path: string) -> Result<Transaction[], int> {
+    return match readText(path) {
+        Result.Ok(text) => Result.Ok(decodeLedger(text)),
+        Result.Err(e) => Result.Err(e)
+    }
+}
+
+fn appendTxToFile(path: string, tx: Transaction) -> Status<int> {
+    return appendText(path, "\n" + encodeTx(tx))
+}

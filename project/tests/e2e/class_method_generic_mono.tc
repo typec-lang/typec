@@ -1,0 +1,88 @@
+// Runtime guard: a METHOD-level generic on a class is monomorphized per instantiation.
+//
+// `fn eq<T>(a: T, b: T) -> bool = a == b` used to be lowered ONCE with T erased to a pointer, so
+// `u.eq<string>("hello", "hello")` was a POINTER compare (false), `"v=" + a` printed the string's
+// address, and a float printed as its raw bits. Class-LEVEL generics (`Box<T>`) and free generic
+// functions were already monomorphized; only method-level ones fell through the erasure path in
+// tc_codegen_irtype. This is why every string/float assertion of the reference's `std.testing`
+// (`TestUnit.assertEq<T>`) failed under typec.
+//
+// Now: the checker binds the method's own T at each call (explicit `<T>`, unify, LUB, re-check)
+// and stamps the call node; codegen registers one instantiation per (class args, method args),
+// named "<class>.<method>$<margs>", lowered on the same worklist as class instantiations. A
+// generic method has NO erased base body and NO vtable slot — exactly the reference's policy —
+// so it can only be dispatched statically (class receiver, `this`, or `Class.m<T>()`); calling
+// one through an interface receiver is a hard TCE900.
+//@exit 42
+
+type TU = class {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn eq<T>(a: T, b: T) -> bool = a == b
+    fn show<T || (string + T) -> string>(a: T) -> string = "v=" + a
+    mut fn first<T>(xs: T[]) -> T = xs[0u]
+    mut fn pick<T>(a: T, b: T, useA: bool) -> T = if useA => a else b
+    // a generic method calling ANOTHER generic method on `this` — the self-call path
+    fn same<T>(a: T, b: T) -> bool = this.eq<T>(a, b)
+    // a method-level generic on a class that ALSO has a static generic
+    static fn ident<T>(x: T) -> T = x
+}
+
+// a generic CLASS whose method has its OWN generic: both bind sets must reach the body
+type Box<T || (string + T) -> string> = class {
+    let v: T
+    mut fn init(v: T) { this.v = v }
+    fn pair<U || (string + U) -> string>(u: U) -> string = "" + this.v + "/" + u
+    mut fn same<U>(a: U, b: U) -> bool = a == b
+}
+
+fn main() -> int {
+    let u = new TU()
+
+    // strings compare by CONTENT once T = string is a real instantiation
+    if u.eq<string>("hello", "hello") == false { return 1 }
+    if u.eq<string>("hello", "world") == true { return 2 }
+    // inferred, not explicit
+    if u.eq("abc", "abc") == false { return 3 }
+    if u.eq(7u, 7u) == false { return 4 }
+    if u.eq(1.5, 1.5) == false { return 5 }
+    if u.eq(true, false) == true { return 6 }
+
+    // string building through T sees the real value, not an address
+    if u.show(2u) != "v=2" { return 7 }
+    if u.show("x") != "v=x" { return 8 }
+    if u.show(1.5) != "v=1.5" { return 9 }
+
+    // the result type is the instantiated T (the checker used to say raw `T`)
+    let f: uint = u.first([10u, 20u])
+    if f != 10u { return 10 }
+    let s: string = u.first<string>(["a", "b"])
+    if s != "a" { return 11 }
+
+    // three-arg generic with a non-generic param mixed in
+    if u.pick("L", "R", true) != "L" { return 12 }
+    if u.pick(3, 4, false) != 4 { return 13 }
+
+    // self-call: `this.eq<T>` inside a generic method body
+    if u.same("q", "q") == false { return 14 }
+    if u.same(9, 8) == true { return 15 }
+
+    // static generic method
+    if TU.ident<string>("id") != "id" { return 16 }
+    if TU.ident(41) + 1 != 42 { return 17 }
+
+    // class-level T AND method-level U, both live in one body
+    let bi = new Box<int>(7)
+    if bi.pair("z") != "7/z" { return 18 }
+    if bi.pair(2.5) != "7/2.5" { return 19 }
+    if bi.same("m", "m") == false { return 20 }
+    let bs = new Box<string>("k")
+    if bs.pair(1u) != "k/1" { return 21 }
+    if bs.same(5, 5) == false { return 22 }
+
+    // the SAME instantiation reached from two call sites is one body (dedup, and no double emit)
+    let u2 = new TU()
+    if u2.eq<string>("dup", "dup") == false { return 23 }
+
+    return 42
+}

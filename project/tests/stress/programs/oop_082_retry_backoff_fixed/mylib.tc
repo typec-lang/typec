@@ -1,0 +1,151 @@
+// mylib.tc — a tiny fixed-backoff retry engine for oop_082_retry_backoff_fixed.
+//
+// `Retrier` retries a `RetryableTask` (an interface) up to a fixed number of
+// attempts, waiting the SAME fixed delay between every retry (fixed backoff,
+// as opposed to exponential). It never sleeps for real (deterministic) —
+// it just accumulates the backoff total it would have waited, which is
+// exactly the quantity the caller can check algebraically:
+//   totalBackoff == (attemptsUsed - 1) * backoffMs
+//
+// Three nominally-distinct classes implement `RetryableTask`:
+//   FlakyTask   — fails until a fixed attempt threshold, then succeeds
+//   DoomedTask  — never succeeds (exhausts every attempt)
+//   StableTask  — succeeds on the very first attempt
+// FlakyTask and DoomedTask both mix in the `AttemptCounter` impl bundle
+// (bound to their own `attempts` field, names matching exactly) to keep
+// their own independent tally, which is then cross-checked against the
+// count `Retrier` itself observed while driving them through the
+// interface — two different vantage points on the same invariant.
+// `retrierStats.totalCalls` is a class-level counter that accumulates
+// across every call to `Retrier.run`, regardless of which task instance
+// (or which of the three classes) was being driven.
+
+type RetryableTask = interface {
+    mut fn attempt(tryNum: uint) -> bool
+    fn label() -> string
+}
+
+type RetryResult = variant {
+    Success(attempts: uint, totalBackoff: uint),
+    Failure(attemptsUsed: uint)
+}
+
+// Reusable tally mixin: bound to a host's own `attempts: uint` field.
+type AttemptCounter = impl (attempts: uint) {
+    mut fn recordAttempt() -> void {
+        this.attempts = this.attempts + 1u
+    }
+
+    fn getAttempts() -> uint = this.attempts
+}
+
+// Fails on every attempt strictly below `threshold`, succeeds from
+// `threshold` onward.
+type FlakyTask = class RetryableTask {
+    let attempts: uint
+    let threshold: uint
+    let name: string
+    impl AttemptCounter(attempts)
+
+    mut fn init(threshold: uint, name: string) {
+        this.attempts = 0u
+        this.threshold = threshold
+        this.name = name
+    }
+
+    mut fn attempt(tryNum: uint) -> bool {
+        this.recordAttempt()
+        return tryNum >= this.threshold
+    }
+
+    fn label() -> string = this.name
+}
+
+// Never succeeds — every attempt fails, so the retrier always exhausts
+// its budget.
+type DoomedTask = class RetryableTask {
+    let attempts: uint
+    let name: string
+    impl AttemptCounter(attempts)
+
+    mut fn init(name: string) {
+        this.attempts = 0u
+        this.name = name
+    }
+
+    mut fn attempt(tryNum: uint) -> bool {
+        this.recordAttempt()
+        return false
+    }
+
+    fn label() -> string = this.name
+}
+
+// Always succeeds immediately — the "happy path" baseline (no impl
+// bundle: it has nothing to tally since it never retries).
+type StableTask = class RetryableTask {
+    let name: string
+
+    mut fn init(name: string) {
+        this.name = name
+    }
+
+    fn attempt(tryNum: uint) -> bool = true
+
+    fn label() -> string = this.name
+}
+
+// The running numbers kept for Retrier as a whole: main creates one and hands it to the code that uses it.
+type RetrierStats = class {
+    let totalCalls: uint = 0u
+}
+
+// Drives any `RetryableTask` with a fixed backoff between attempts.
+// Never instantiated — used purely through its surface.
+type Retrier = class {
+    static fn run(mut retrierStats: RetrierStats, mut task: RetryableTask, maxAttempts: uint, backoffMs: uint) -> RetryResult {
+        let attempt: uint = 0u
+        let totalBackoff: uint = 0u
+        while attempt < maxAttempts {
+            attempt = attempt + 1u
+            retrierStats.totalCalls = retrierStats.totalCalls + 1u
+            let succeeded = task.attempt(attempt)
+            if succeeded {
+                return RetryResult.Success(attempt, totalBackoff)
+            }
+            if attempt < maxAttempts {
+                totalBackoff = totalBackoff + backoffMs
+            }
+        }
+        return RetryResult.Failure(attempt)
+    }
+
+    static fn callCount(retrierStats: RetrierStats) -> uint = retrierStats.totalCalls
+}
+
+// -- helpers operating purely through RetryResult / RetryableTask --
+
+fn resultAttempts(r: RetryResult) -> uint = match r {
+    RetryResult.Success(a, _) => a,
+    RetryResult.Failure(a) => a
+}
+
+fn resultBackoff(r: RetryResult) -> uint = match r {
+    RetryResult.Success(_, b) => b,
+    RetryResult.Failure(_) => 0u
+}
+
+fn resultSucceeded(r: RetryResult) -> bool = match r {
+    RetryResult.Success(_, _) => true,
+    RetryResult.Failure(_) => false
+}
+
+// Runs every task through the interface, joining labels in iteration
+// order — exercises dispatch through an interface-typed array parameter.
+fn joinLabels(tasks: RetryableTask[]) -> string {
+    let joined: string = ""
+    foreach t in tasks {
+        joined = joined + t.label() + ","
+    }
+    return joined
+}

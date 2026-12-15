@@ -1,0 +1,135 @@
+//@exit 42
+// Features: generic classes (Bus<T>, Subscriber<T>), generic functions
+// (newBus, publishAll, mergeInboxes, sumReceived, maxReceived), explicit
+// instantiation (new Bus<uint>(...), new Subscriber<int>(...),
+// newBus<string>(), sumReceived<int>(...)) AND inferred instantiation
+// (publishAll(bus, events) infers T from bus/events; sumReceived(sub)
+// infers T from sub's own type), union-constrained generics
+// (sumReceived<T: int | uint>, maxReceived<T: int | uint>) dispatched
+// through overloaded per-type helpers, monomorphized independently for
+// int, uint AND (for the unconstrained generics) string.
+from eventbus import Bus, Subscriber, newBus, publishAll, mergeInboxes, sumReceived, maxReceived
+
+local fn absInt(x: int) -> int = if x < 0 => -x else x
+
+local fn sumInts(arr: int[]) -> int {
+    let total = 0
+    foreach v in arr { total = total + v }
+    return total
+}
+
+local fn sumUints(arr: uint[]) -> uint {
+    let total = 0u
+    foreach v in arr { total = total + v }
+    return total
+}
+
+local fn isAlarm(v: int) -> bool = absInt(v) >= 15
+local fn alwaysTrueInt(v: int) -> bool = true
+local fn isBigReq(v: uint) -> bool = v >= 50u
+local fn alwaysTrueUint(v: uint) -> bool = true
+local fn alwaysTrueStr(v: string) -> bool = true
+
+local fn arraysEqualInt(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a {
+        if v != b[i] { return false }
+    }
+    return true
+}
+
+fn main() -> int {
+    // 1. int bus, explicit-instantiation factory, two differently-filtered
+    // subscribers of the SAME event stream.
+    let tempBus = newBus<int>()
+    let allTemp = new Subscriber<int>("all", alwaysTrueInt)
+    let alarmTemp = new Subscriber<int>("alarm", isAlarm)
+    tempBus.subscribe(allTemp)
+    tempBus.subscribe(alarmTemp)
+    if tempBus.subscriberCount() != 2u { return 1 }
+
+    let deltas: int[] = [5, -20, 3, 15, -2, 30, -1, 8]
+    let totalAccepts = publishAll(tempBus, deltas)
+
+    let expectedAlarms: uint = 0u
+    foreach d in deltas {
+        if isAlarm(d) { expectedAlarms = expectedAlarms + 1u }
+    }
+    if totalAccepts != deltas.length + expectedAlarms { return 2 }
+    if tempBus.eventCount() != deltas.length { return 3 }
+    if allTemp.count() != deltas.length { return 4 }
+    if !arraysEqualInt(allTemp.mailbox, deltas) { return 5 }
+    if alarmTemp.count() != expectedAlarms { return 6 }
+
+    // 2. union-constrained reduction — explicit and inferred instantiation
+    // must agree, and both must match an independently-computed oracle.
+    if sumReceived<int>(allTemp) != sumReceived(allTemp) { return 7 }
+    if sumReceived(allTemp) != sumInts(deltas) { return 8 }
+    let expectMax = deltas[0u]
+    foreach d in deltas {
+        if d > expectMax { expectMax = d }
+    }
+    if maxReceived(allTemp) != expectMax { return 9 }
+
+    // 3. same generic function, applied to the filtered subscriber, still
+    // matches an independently re-filtered-and-summed oracle.
+    let alarmVals: int[] = []
+    foreach d in deltas {
+        if isAlarm(d) { alarmVals.push(d) }
+    }
+    if sumReceived<int>(alarmTemp) != sumInts(alarmVals) { return 10 }
+
+    // 4. unsubscribe freezes future events for that subscriber only.
+    let removed = tempBus.unsubscribe(1u)
+    if !removed || tempBus.subscriberCount() != 1u { return 11 }
+    let moreDeltas: int[] = [100, -100]
+    publishAll(tempBus, moreDeltas)
+    if alarmTemp.count() != expectedAlarms { return 12 }
+    if allTemp.count() != deltas.length + moreDeltas.length { return 13 }
+
+    // 5. structural (unconstrained) generic merge over the frozen/live pair
+    // — length must equal the sum of their current sizes.
+    let merged = mergeInboxes(allTemp, alarmTemp)
+    if merged.length != allTemp.count() + alarmTemp.count() { return 14 }
+
+    // 6. the SAME generic class + functions, monomorphized for uint,
+    // proves independence from the int monomorphization above and
+    // exercises the other union member.
+    let reqBus = new Bus<uint>()
+    let allReq = new Subscriber<uint>("all-req", alwaysTrueUint)
+    let bigReq = new Subscriber<uint>("big-req", isBigReq)
+    reqBus.subscribe(allReq)
+    reqBus.subscribe(bigReq)
+
+    let reqs: uint[] = [10u, 60u, 5u, 90u, 40u, 50u]
+    publishAll(reqBus, reqs)
+    if allReq.count() != reqs.length { return 15 }
+
+    let expectedBig: uint = 0u
+    foreach r in reqs {
+        if isBigReq(r) { expectedBig = expectedBig + 1u }
+    }
+    if bigReq.count() != expectedBig { return 16 }
+    if sumReceived(allReq) != sumUints(reqs) { return 17 }
+    let expectMaxReq = reqs[0u]
+    foreach r in reqs {
+        if r > expectMaxReq { expectMaxReq = r }
+    }
+    if maxReceived(allReq) != expectMaxReq { return 18 }
+
+    // 7. int monomorphization is untouched by all the uint-bus activity.
+    if allTemp.count() != deltas.length + moreDeltas.length { return 19 }
+    if sumReceived(allTemp) != sumInts(deltas) + sumInts(moreDeltas) { return 20 }
+
+    // 8. non-numeric T: Bus<string>/Subscriber<string> need no union
+    // constraint at all — only the unconstrained generics apply to them.
+    let logBus = newBus<string>()
+    let logSub = new Subscriber<string>("logs", alwaysTrueStr)
+    logBus.subscribe(logSub)
+    let msgs: string[] = ["boot", "connect", "ready"]
+    publishAll(logBus, msgs)
+    if logSub.count() != msgs.length { return 21 }
+    if logSub.mailbox[0u] != "boot" || logSub.mailbox[2u] != "ready" { return 22 }
+
+    return 42
+}

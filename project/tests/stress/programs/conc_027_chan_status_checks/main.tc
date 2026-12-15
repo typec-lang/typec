@@ -1,0 +1,100 @@
+//@exit 42
+// Features: spawn/await worker pool, channel send/recv/trySend/tryRecv
+// status checks across Ok/Full/Empty/Closed, select-based fan-in merge.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from statuslib import transform, oracleSum, oracleXor, worker
+
+fn main() -> int {
+    // ---- Phase 1: direct status-transition probe on a scratch channel ----
+    let scratch: channel<uint> = channel<uint>(2u)
+
+    let (_, emptyStatus1) = scratch.tryRecv()
+    if emptyStatus1 != ChannelStatus.Empty { return 1 }
+
+    if scratch.trySend(10u) != ChannelStatus.Ok { return 2 }
+    if scratch.trySend(20u) != ChannelStatus.Ok { return 3 }
+    if scratch.trySend(30u) != ChannelStatus.Full { return 4 }
+
+    let (v1, s1) = scratch.recv()
+    if s1 != ChannelStatus.Ok { throw "status not Ok" }
+    if v1 != 10u || s1 != ChannelStatus.Ok { return 5 }
+
+    let (v2, s2) = scratch.tryRecv()
+    if s2 != ChannelStatus.Ok { throw "status not Ok" }
+    if v2 != 20u || s2 != ChannelStatus.Ok { return 6 }
+
+    let (_, emptyStatus2) = scratch.tryRecv()
+    if emptyStatus2 != ChannelStatus.Empty { return 7 }
+
+    scratch.close()
+    if scratch.send(99u) != ChannelStatus.Closed { return 8 }
+    if scratch.trySend(99u) != ChannelStatus.Closed { return 9 }
+    let (_, closedStatus) = scratch.recv()
+    if closedStatus != ChannelStatus.Closed { return 10 }
+
+    // ---- Phase 2: real worker-pool pipeline, status-checked end to end ----
+    let const taskCount: uint = 12u
+    let taskChan: channel<uint> = channel<uint>(4u)
+    let chanA: channel<uint> = channel<uint>(4u)
+    let chanB: channel<uint> = channel<uint>(4u)
+
+    let pA: process<uint> = spawn worker(taskChan.getReceiver(), chanA.getSender())
+    let pB: process<uint> = spawn worker(taskChan.getReceiver(), chanB.getSender())
+
+    let allSendsOk: bool = true
+    foreach t: uint in 1u, taskCount + 1u {
+        if taskChan.send(t) != ChannelStatus.Ok { allSendsOk = false }
+    }
+    if !allSendsOk { return 11 }
+    taskChan.close()
+
+    // Select-based fan-in: exactly taskCount results total, regardless of
+    // which worker produced which one -- assignment races, the aggregate
+    // sum/xor and the total count do not.
+    let received: uint = 0u
+    let countA: uint = 0u
+    let countB: uint = 0u
+    let runningSum: uint = 0u
+    let runningXor: uint = 0u
+    while received < taskCount {
+        select {
+            a << chanA {
+                runningSum = runningSum + a
+                runningXor = runningXor ^ a
+                countA = countA + 1u
+                received = received + 1u
+            }
+            b << chanB {
+                runningSum = runningSum + b
+                runningXor = runningXor ^ b
+                countB = countB + 1u
+                received = received + 1u
+            }
+        }
+    }
+    if countA + countB != taskCount { return 12 }
+
+    let const expectedSum: uint = oracleSum(taskCount)
+    let const expectedXor: uint = oracleXor(taskCount)
+    if runningSum != expectedSum { return 13 }
+    if runningXor != expectedXor { return 14 }
+
+    let (localSumA, statusA) = pA.await()
+    if statusA != ProcessStatus.Ok { return 15 }
+    let (localSumB, statusB) = pB.await()
+    if statusB != ProcessStatus.Ok { return 16 }
+    if localSumA + localSumB != expectedSum { return 17 }
+
+    // Final status probe: closing the drained output channels must flip
+    // recv/trySend from Ok to Closed, mirroring Phase 1's semantics under
+    // real concurrent traffic rather than a hand-fed scratch channel.
+    chanA.close()
+    chanB.close()
+    let (_, drainA) = chanA.recv()
+    if drainA != ChannelStatus.Closed { return 18 }
+    let (_, drainB) = chanB.recv()
+    if drainB != ChannelStatus.Closed { return 19 }
+    if chanA.trySend(1u) != ChannelStatus.Closed { return 20 }
+
+    return 42
+}

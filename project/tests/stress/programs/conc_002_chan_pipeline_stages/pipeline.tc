@@ -1,0 +1,92 @@
+// Reusable multi-stage channel pipeline: generate -> fan-in merge+transform -> reduce.
+// Kept deterministic by construction: the merge stage only selects across two
+// channels while BOTH still have outstanding items (so an empty-but-open arm
+// simply isn't ready), then linearly drains whichever source still has a
+// remainder — it never touches a channel after it could be closed/empty in a
+// select arm, so the interleaving select picks is irrelevant to the result.
+from std.concurrent.primitives import ChannelStatus
+
+let const MOD: uint = 1000003u
+
+// Deterministic per-source generator (small, bounded range).
+fn genValue(id: uint, i: uint) -> uint = (id * 131u + i * 17u + 5u) % 89u
+
+// Per-item transform applied by the merge stage.
+fn transformValue(x: uint) -> uint = (x * x + 13u) % 97u
+
+// Sequential ground truth: fold `count` transformed values from source `id`
+// into an accumulator. Used from main (no concurrency) as the oracle.
+fn foldValues(id: uint, count: uint, acc: uint) -> uint {
+    let a = acc
+    foreach i: uint in 0u, count {
+        a = (a + transformValue(genValue(id, i))) % MOD
+    }
+    return a
+}
+
+// Stage 1: source process. Sends `count` generated values, reports whether
+// every send observed ChannelStatus.Ok.
+fn producer(id: uint, count: uint, out: sender<uint>) -> bool {
+    let allOk = true
+    foreach i: uint in 0u, count {
+        let st = out.send(genValue(id, i))
+        if st != ChannelStatus.Ok { allOk = false }
+    }
+    return allOk
+}
+
+// Stage 2: fan-in merge process. Selects across two sources while both still
+// have pending items, transforms each value, forwards it downstream. Once one
+// source is exhausted (by count, not by close), drains the other directly.
+fn mergeStage(inA: receiver<uint>, inB: receiver<uint>, countA: uint, countB: uint, out: sender<uint>) -> bool {
+    let recvA: uint = 0u
+    let recvB: uint = 0u
+    let allOk = true
+    while recvA < countA && recvB < countB {
+        select {
+            a << inA {
+                let st = out.send(transformValue(a))
+                if st != ChannelStatus.Ok { allOk = false }
+                recvA = recvA + 1u
+            }
+            b << inB {
+                let st = out.send(transformValue(b))
+                if st != ChannelStatus.Ok { allOk = false }
+                recvB = recvB + 1u
+            }
+        }
+    }
+    while recvA < countA {
+        let (a, sta) = inA.recv()
+        if sta != ChannelStatus.Ok { allOk = false }
+        if sta != ChannelStatus.Ok { throw "status not Ok" }
+        let st = out.send(transformValue(a))
+        if st != ChannelStatus.Ok { allOk = false }
+        recvA = recvA + 1u
+    }
+    while recvB < countB {
+        let (b, stb) = inB.recv()
+        if stb != ChannelStatus.Ok { allOk = false }
+        if stb != ChannelStatus.Ok { throw "status not Ok" }
+        let st = out.send(transformValue(b))
+        if st != ChannelStatus.Ok { allOk = false }
+        recvB = recvB + 1u
+    }
+    return allOk
+}
+
+// Stage 3: reduce. Plain (non-process) function — drains exactly `total`
+// already-transformed values and folds them the same way foldValues does.
+fn reduceStage(inCh: receiver<uint>, total: uint) -> (uint, bool) {
+    let sum: uint = 0u
+    let allOk = true
+    let i: uint = 0u
+    while i < total {
+        let (v, st) = inCh.recv()
+        if st != ChannelStatus.Ok { allOk = false }
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        sum = (sum + v) % MOD
+        i = i + 1u
+    }
+    return (sum, allOk)
+}

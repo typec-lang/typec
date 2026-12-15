@@ -1,0 +1,90 @@
+//@exit 42
+// Two measurement chains built from interface-dispatched stages; checked
+// against a hand-simulated reference pipeline, plus impl-bundle range logic
+// and per-class counters across both chains.
+
+from stages import Stage, CalibrationStage, ClampStage, SmoothingStage, MeasurementChain, CalibrationStageStats, ClampStageStats, SmoothingStageStats, MeasurementChainStats
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = if a > b => (a - b) < eps else (b - a) < eps
+
+fn main() -> int {
+    let calibrationStageStats = new CalibrationStageStats()
+    let clampStageStats = new ClampStageStats()
+    let smoothingStageStats = new SmoothingStageStats()
+    let measurementChainStats = new MeasurementChainStats()
+    let calib = new CalibrationStage(calibrationStageStats, 2.0, 1.0)   // y = 2x + 1
+    let clamp = new ClampStage(clampStageStats, 0.0, 10.0)
+    let smooth = new SmoothingStage(smoothingStageStats, 0.5)
+
+    let stageList: Stage[] = [calib, clamp, smooth]
+    let chain = new MeasurementChain(measurementChainStats, "primary", stageList)
+
+    // interface-typed array dispatches to the right concrete label, in order
+    let labels = chain.stageLabels()
+    if labels.length != 3u { return 1 }
+    if labels[0u] != "calibration" || labels[1u] != "clamp" || labels[2u] != "smoothing" { return 2 }
+
+    // impl-bundle methods (RangeOps bound onto ClampStage's own min/max)
+    if clamp.inRange(5.0) != true { return 3 }
+    if clamp.inRange(-1.0) != false { return 4 }
+    if clamp.inRange(11.0) != false { return 5 }
+    if !approxEq(clamp.clampValue(-1.0), 0.0, 0.0000001) { return 6 }
+    if !approxEq(clamp.clampValue(11.0), 10.0, 0.0000001) { return 7 }
+    if !approxEq(clamp.clampValue(5.0), 5.0, 0.0000001) { return 8 }
+
+    // run readings through the chain, compare against a hand-simulated pipeline
+    let readings: f64[] = [1.0, 2.0, 100.0, -5.0, 3.0]
+    let calScale = 2.0
+    let calOffset = 1.0
+    let clMin = 0.0
+    let clMax = 10.0
+    let alpha = 0.5
+    let state = 0.0
+    let hasState = false
+
+    let i: uint = 0u
+    while i < readings.length {
+        let r = readings[i]
+        let afterCal = r * calScale + calOffset
+        let afterClamp = if afterCal < clMin => clMin else if afterCal > clMax => clMax else afterCal
+        let afterSmooth = if hasState => alpha * afterClamp + (1.0 - alpha) * state else afterClamp
+        state = afterSmooth
+        hasState = true
+
+        let got = chain.run(r)
+        if !approxEq(got, afterSmooth, 0.0000001) { return 9 }
+        i = i + 1u
+    }
+
+    // stats objects: one instance of each stage, one chain, one run/reading
+    if CalibrationStage.instances(calibrationStageStats) != 1u { return 10 }
+    if ClampStage.instances(clampStageStats) != 1u { return 11 }
+    if SmoothingStage.instances(smoothingStageStats) != 1u { return 12 }
+    if MeasurementChain.chains(measurementChainStats) != 1u { return 13 }
+    if MeasurementChain.processed(measurementChainStats) != readings.length { return 14 }
+
+    // a second chain, different order/constants, fresh stage instances —
+    // counts must accumulate across BOTH chains (per-class, not per-instance)
+    let calib2 = new CalibrationStage(calibrationStageStats, 1.5, -2.0)
+    let clamp2 = new ClampStage(clampStageStats, -3.0, 3.0)
+    let stageList2: Stage[] = [clamp2, calib2]
+    let chain2 = new MeasurementChain(measurementChainStats, "secondary", stageList2)
+
+    let labels2 = chain2.stageLabels()
+    if labels2.length != 2u { return 15 }
+    if labels2[0u] != "clamp" || labels2[1u] != "calibration" { return 16 }
+
+    let r2 = 10.0
+    let afterClamp2 = if r2 < -3.0 => -3.0 else if r2 > 3.0 => 3.0 else r2
+    let afterCal2 = afterClamp2 * 1.5 - 2.0
+    let got2 = chain2.run(r2)
+    if !approxEq(got2, afterCal2, 0.0000001) { return 17 }
+
+    if CalibrationStage.instances(calibrationStageStats) != 2u { return 18 }
+    if ClampStage.instances(clampStageStats) != 2u { return 19 }
+    if SmoothingStage.instances(smoothingStageStats) != 1u { return 20 }
+    if MeasurementChain.chains(measurementChainStats) != 2u { return 21 }
+    if MeasurementChain.processed(measurementChainStats) != readings.length + 1u { return 22 }
+
+    return 42
+}

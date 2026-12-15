@@ -1,0 +1,139 @@
+// Return-reason flow library: models the decision logic a retail
+// return-processing pipeline runs for every incoming return request.
+
+type ReturnReason = variant {
+    Defective(description: string, severity: uint),
+    ChangedMind(),
+    WrongItem(expectedSku: string, receivedSku: string),
+    Late(daysLate: uint)
+}
+
+type ReturnRequest = struct {
+    orderId: uint,
+    itemPrice: f64,
+    reason: ReturnReason
+}
+
+type BatchTally = class {
+    let defectiveCount: uint
+    let changedMindCount: uint
+    let wrongItemCount: uint
+    let lateCount: uint
+    let logCount: uint
+
+    mut fn init() {
+        this.defectiveCount = 0u
+        this.changedMindCount = 0u
+        this.wrongItemCount = 0u
+        this.lateCount = 0u
+        this.logCount = 0u
+    }
+
+    // match STATEMENT: block bodies, no `=>`
+    mut fn record(reason: ReturnReason) -> void {
+        match reason {
+            ReturnReason.Defective(description, severity) {
+                this.defectiveCount = this.defectiveCount + 1u
+            }
+            ReturnReason.ChangedMind() {
+                this.changedMindCount = this.changedMindCount + 1u
+            }
+            ReturnReason.WrongItem(expectedSku, receivedSku) {
+                this.wrongItemCount = this.wrongItemCount + 1u
+            }
+            ReturnReason.Late(daysLate) {
+                this.lateCount = this.lateCount + 1u
+            }
+        }
+        this.logCount = this.logCount + 1u
+    }
+}
+
+// match EXPRESSION: refund owed for a single request.
+//   Defective  -> full refund (the merchant's fault)
+//   ChangedMind-> 80% refund (20% restocking fee)
+//   WrongItem  -> full refund (the merchant's fault)
+//   Late       -> refund shrinks 5%/day late, floor at 50%
+fn refundAmount(req: ReturnRequest) -> f64 {
+    return match req.reason {
+        ReturnReason.Defective(description, severity) => req.itemPrice,
+        ReturnReason.ChangedMind() => req.itemPrice * 0.8,
+        ReturnReason.WrongItem(expectedSku, receivedSku) => req.itemPrice,
+        ReturnReason.Late(daysLate) => do {
+            let reduction = 0.05 * (daysLate as f64)
+            let capped = if reduction > 0.5 => 0.5 else reduction
+            return req.itemPrice * (1.0 - capped)
+        }
+    }
+}
+
+// match EXPRESSION: only defective items are blocked from restocking.
+fn shouldRestock(reason: ReturnReason) -> bool {
+    return match reason {
+        ReturnReason.Defective(description, severity) => false,
+        ReturnReason.ChangedMind() => true,
+        ReturnReason.WrongItem(expectedSku, receivedSku) => true,
+        ReturnReason.Late(daysLate) => true
+    }
+}
+
+// match EXPRESSION: human-facing category label.
+fn classify(reason: ReturnReason) -> string {
+    return match reason {
+        ReturnReason.Defective(description, severity) => "DEFECTIVE",
+        ReturnReason.ChangedMind() => "CHANGED_MIND",
+        ReturnReason.WrongItem(expectedSku, receivedSku) => "WRONG_ITEM",
+        ReturnReason.Late(daysLate) => "LATE"
+    }
+}
+
+fn totalRefund(requests: ReturnRequest[]) -> f64 {
+    let total = 0.0
+    foreach req in requests {
+        total = total + refundAmount(req)
+    }
+    return total
+}
+
+fn restockCount(requests: ReturnRequest[]) -> uint {
+    let count: uint = 0u
+    foreach req in requests {
+        if shouldRestock(req.reason) {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// is-check + as! narrowing (bound to a let first, never inline-field-read,
+// per the known compiler workaround): sum severities across all Defective
+// requests.
+fn sumDefectiveSeverity(requests: ReturnRequest[]) -> uint {
+    let total: uint = 0u
+    foreach req in requests {
+        if req.reason is ReturnReason.Defective {
+            let d = (req.reason as? ReturnReason.Defective)!
+            total = total + d.severity
+        }
+    }
+    return total
+}
+
+// is-check + as! narrowing: how many defective items are severe enough
+// (severity >= 4) to escalate to the quality team.
+fn countEscalations(requests: ReturnRequest[]) -> uint {
+    let count: uint = 0u
+    foreach req in requests {
+        if req.reason is ReturnReason.Defective {
+            let d = (req.reason as? ReturnReason.Defective)!
+            if d.severity >= 4u {
+                count = count + 1u
+            }
+        }
+    }
+    return count
+}
+
+// Round a non-negative money amount to integer cents, for exact-integer
+// cross-checks instead of comparing f64 values directly.
+fn roundCents(x: f64) -> uint = (x * 100.0 + 0.5) as uint

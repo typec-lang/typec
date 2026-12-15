@@ -1,0 +1,111 @@
+//@exit 42
+// Maybe-monad laws over nullable BASIC types (int?/f64?/bool?): left/right
+// identity, associativity, functor identity/composition, bind-via-map,
+// `??`/`!` agreement, `?.` chain flattening (join), null checks with real
+// work on BOTH branches. Library in mylib.tc; checks here.
+from mylib import pureF64, safeReciprocal, safeSqrt, bindF64, mapF64, addOne, double, addOneOpt, composeRecipSqrt, f64OptEq, safeDivInt, isPositive, mapIntToBool, makeCell, Cell
+
+fn main() -> int {
+    let xs: f64[] = [4.0, 16.0, 100.0, 0.25, -1.0, 0.0]
+
+    // 0. Sanity: the happy path must be real and non-null, else every
+    //    "both sides null" comparison below could pass vacuously.
+    let sane = safeReciprocal(4.0)
+    if sane == null { return 1 }
+    if sane! != 0.25 { return 1 }
+    if safeSqrt(0.25) == null { return 1 }
+    if safeSqrt(0.25)! != 0.5 { return 1 }
+    if safeDivInt(10, 2) == null { return 1 }
+    if safeDivInt(10, 2)! != 5 { return 1 }
+
+    // 1. Left identity: bind(pure(x), f) == f(x)
+    foreach x in xs {
+        if !f64OptEq(bindF64(pureF64(x), safeReciprocal), safeReciprocal(x)) { return 2 }
+    }
+
+    // 2. Right identity: bind(m, pure) == m
+    foreach x in xs {
+        let m = pureF64(x)
+        if !f64OptEq(bindF64(m, pureF64), m) { return 3 }
+    }
+    let none1: f64? = safeReciprocal(0.0)
+    if !f64OptEq(bindF64(none1, pureF64), none1) { return 3 }
+
+    // 3. Associativity: bind(bind(m, f), g) == bind(m, composeRecipSqrt),
+    //    where composeRecipSqrt IS the Kleisli composition of f and g.
+    foreach x in xs {
+        let m = pureF64(x)
+        let lhs = bindF64(bindF64(m, safeReciprocal), safeSqrt)
+        let rhs = bindF64(m, composeRecipSqrt)
+        if !f64OptEq(lhs, rhs) { return 4 }
+    }
+
+    // 4. Functor identity: map(m, id) == m (inline lambda returning a
+    //    plain f64, not a nullable primitive -- that path is safe).
+    let idF = fn(x: f64) -> f64 = x
+    foreach x in xs {
+        let m = pureF64(x)
+        if !f64OptEq(mapF64(m, idF), m) { return 5 }
+    }
+    if !f64OptEq(mapF64(none1, idF), none1) { return 5 }
+
+    // 5. Functor composition: map(map(m, f), g) == map(m, g-after-f)
+    let addThenDouble = fn(x: f64) -> f64 = double(addOne(x))
+    foreach x in xs {
+        let m = pureF64(x)
+        let lhs = mapF64(mapF64(m, addOne), double)
+        let rhs = mapF64(m, addThenDouble)
+        if !f64OptEq(lhs, rhs) { return 6 }
+    }
+
+    // 6. map(m, f) == bind(m, pure . f)
+    foreach x in xs {
+        let m = pureF64(x)
+        if !f64OptEq(mapF64(m, addOne), bindF64(m, addOneOpt)) { return 7 }
+    }
+    if !f64OptEq(mapF64(none1, addOne), bindF64(none1, addOneOpt)) { return 7 }
+
+    // 7. `??` and `!` must agree: folding maybe-values with `??` must equal
+    //    folding via an explicit null check doing real work on BOTH branches.
+    let sumCoalesce = 0.0
+    let sumChecked = 0.0
+    foreach x in xs {
+        let r = safeReciprocal(x)
+        sumCoalesce = sumCoalesce + (r ?? 0.0)
+        if r == null {
+            sumChecked = sumChecked + 0.0
+        } else {
+            sumChecked = sumChecked + r!
+        }
+    }
+    if sumCoalesce != sumChecked { return 8 }
+    if sumCoalesce == 0.0 { return 8 }
+
+    // 8. int? -> bool? functor, cross-checked against direct arithmetic.
+    let numerators: int[] = [7, -8, 0, 9]
+    let denominators: int[] = [2, 3, 5, 0]
+    foreach idx, a in numerators {
+        let b = denominators[idx]
+        let r = mapIntToBool(safeDivInt(a, b), isPositive)
+        if b == 0 {
+            if r != null { return 9 }
+        } else {
+            if r == null { return 9 }
+            if r! != ((a / b) > 0) { return 9 }
+        }
+    }
+
+    // 9. `?.` chain flattens (the Maybe "join" law): present-outer with
+    //    present-inner unwraps once; present-outer with null-inner, and
+    //    an absent outer, both collapse to null -- never a non-null zero.
+    let cellOk: Cell? = makeCell(true, 4.0)
+    let r1 = cellOk?.reciprocalOrNull()
+    if r1 == null { return 10 }
+    if r1! != 0.25 { return 10 }
+    let cellAbsent: Cell? = makeCell(false, 0.0)
+    if cellAbsent?.reciprocalOrNull() != null { return 10 }
+    let cellZero: Cell? = makeCell(true, 0.0)
+    if cellZero?.reciprocalOrNull() != null { return 10 }
+
+    return 42
+}

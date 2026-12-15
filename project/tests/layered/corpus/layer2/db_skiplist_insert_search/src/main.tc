@@ -1,0 +1,133 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_skiplist_insert_search — a skip-list with DETERMINISTIC levels (level derived
+// from key, not random) so behaviour is reproducible. Each node carries an array of
+// forward pointers (one per level) stored as node indices (-1 sentinel) to avoid
+// nullable-array-of-class issues. Features: class (SkipList + node), level array,
+// recursion-free search/insert, deterministic hit/miss + ordered traversal.
+
+let const MAXLVL: uint = 4u
+
+type SLNode = class {
+    let key: int
+    let value: int
+    let forward: int[]   // forward[l] = next-node index at level l, -1 = nil
+    mut fn init(key: int, value: int, level: uint) {
+        this.key = key
+        this.value = value
+        this.forward = []
+        this.forward.resize(level + 1u, 0)
+        for let i: uint = 0u; i <= level; i += 1 {
+            this.forward[i] = -1
+        }
+    }
+}
+
+type SkipList = class {
+    let nodes: SLNode[]
+    let head: uint        // index of the head sentinel
+    mut fn init() {
+        this.nodes = []
+        // head sentinel: key = min, with MAXLVL+1 forward slots
+        this.nodes.push(new SLNode(-2147483648, 0, MAXLVL))
+        this.head = 0u
+    }
+    // deterministic level: number of trailing set bits of (key+1), capped
+    mut fn levelFor(key: int) -> uint {
+        let k = (key + 1) as uint
+        let lvl: uint = 0u
+        while (k & 1u) == 1u && lvl < MAXLVL {
+            lvl += 1u
+            k = k >> 1u
+        }
+        return lvl
+    }
+    mut fn insert(key: int, value: int) -> void {
+        let lvl = this.levelFor(key)
+        this.nodes.push(new SLNode(key, value, lvl))
+        let newIdx = (this.nodes.length - 1u)
+        // walk from top level down, splicing at each level <= lvl
+        let l: int = MAXLVL as int
+        while l >= 0 {
+            let lu = l as uint
+            // find predecessor at this level
+            let cur = this.head
+            let nxt = this.nodes[cur].forward[lu]
+            while nxt >= 0 && this.nodes[nxt as uint].key < key {
+                cur = nxt as uint
+                nxt = this.nodes[cur].forward[lu]
+            }
+            if lu <= lvl {
+                this.nodes[newIdx].forward[lu] = this.nodes[cur].forward[lu]
+                this.nodes[cur].forward[lu] = newIdx as int
+            }
+            l -= 1
+        }
+    }
+    // search returns the value, or -1 if not found
+    mut fn search(key: int) -> int {
+        let cur = this.head
+        let l: int = MAXLVL as int
+        while l >= 0 {
+            let lu = l as uint
+            let nxt = this.nodes[cur].forward[lu]
+            while nxt >= 0 && this.nodes[nxt as uint].key < key {
+                cur = nxt as uint
+                nxt = this.nodes[cur].forward[lu]
+            }
+            l -= 1
+        }
+        let cand = this.nodes[cur].forward[0u]
+        if cand >= 0 && this.nodes[cand as uint].key == key {
+            return this.nodes[cand as uint].value
+        }
+        return -1
+    }
+    // collect keys in order via level-0 chain
+    fn keysInOrder() -> int[] {
+        let out: int[] = []
+        let cur = this.nodes[this.head].forward[0u]
+        while cur >= 0 {
+            out.push(this.nodes[cur as uint].key)
+            cur = this.nodes[cur as uint].forward[0u]
+        }
+        return out
+    }
+}
+
+fn t_skiplist(mut rn: TestUnit) {
+    let sl = new SkipList()
+    let keys: int[] = [7, 3, 9, 1, 5, 8, 2, 6, 4]
+    foreach k in keys {
+        sl.insert(k, k * 10)
+    }
+
+    // search hits return value = key*10
+    rn.assertEq(sl.search(5), 50)
+    rn.assertEq(sl.search(1), 10)
+    rn.assertEq(sl.search(9), 90)
+    rn.assertEq(sl.search(4), 40)
+
+    // misses
+    rn.assertEq(sl.search(0), -1)
+    rn.assertEq(sl.search(10), -1)
+
+    // level-0 chain is fully sorted ascending: 1..9
+    let ordered = sl.keysInOrder()
+    rn.assertEq(ordered.length, 9u)
+    rn.assertEq(ordered[0], 1)
+    rn.assertEq(ordered[8], 9)
+    let sorted = true
+    for let i: uint = 1u; i < ordered.length; i += 1 {
+        if ordered[i] < ordered[i - 1u] {
+            sorted = false
+        }
+    }
+    rn.assertEq(sorted, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-skiplist-insert-search", "deterministic skiplist insert/search", t_skiplist)
+    let set = new UnitSet("layer2/db_skiplist_insert_search", "Skiplist insert search", [t1])
+    return set.run()
+}

@@ -1,0 +1,93 @@
+//@exit 42
+// Features: variant with payload ctors (FieldValue 5 ctors, FormResult 2
+// ctors), match expression (validateField, describeField, weightOf), match
+// statement (tally), is-checks (isBlank, isAccepted/isRejected, direct `is`
+// in main), as! narrowing (isBlank, direct `as!` in main), sibling import.
+// Theme: a dynamic form-field engine. A submission is FieldValue[] (Text /
+// Number / Bool / Choice / MultiChoice payload variants); a FieldSpec[]
+// describes each slot's constraints; main drives three submissions
+// (all-valid, mixed-invalid, blank-vs-required) and checks the results
+// against structural invariants — tally counts summing to the submission
+// length, weight sums cross-checked against an as!-narrowed component,
+// accepted+rejected summing to the result length — plus direct is!/as!
+// narrowings on both FieldValue and FormResult.
+from formfield import FieldValue, FieldSpec, FormResult, validateField, validateForm, isBlank, isAccepted, isRejected, countAccepted, describeField, weightOf, sumWeights, tally, hasInvalidIndex
+
+fn main() -> int {
+    let specUsername: FieldSpec = {label: "username", required: true, minLen: 3u, maxLen: 20u, minVal: 0, maxVal: 0, optionCount: 0u}
+    let specAge: FieldSpec = {label: "age", required: false, minLen: 0u, maxLen: 0u, minVal: 0, maxVal: 120, optionCount: 0u}
+    let specSubscribe: FieldSpec = {label: "subscribe", required: false, minLen: 0u, maxLen: 0u, minVal: 0, maxVal: 0, optionCount: 0u}
+    let specPlan: FieldSpec = {label: "plan", required: false, minLen: 0u, maxLen: 0u, minVal: 0, maxVal: 0, optionCount: 3u}
+    let specInterests: FieldSpec = {label: "interests", required: false, minLen: 0u, maxLen: 0u, minVal: 0, maxVal: 0, optionCount: 4u}
+    let specs: FieldSpec[] = [specUsername, specAge, specSubscribe, specPlan, specInterests]
+
+    // -- submission A: every field within its spec's bounds --
+    let valuesA: FieldValue[] = [FieldValue.Text("alice99"), FieldValue.Number(34), FieldValue.Bool(true), FieldValue.Choice(1u), FieldValue.MultiChoice([0u, 2u])]
+    let resultsA = validateForm(specs, valuesA)
+    if resultsA.length != valuesA.length { return 1 }
+    if countAccepted(resultsA) != valuesA.length { return 2 }
+
+    let (tA, nA, bA, cA, mA) = tally(valuesA)
+    if tA + nA + bA + cA + mA != valuesA.length { return 3 }
+    if !(tA == 1u && nA == 1u && bA == 1u && cA == 1u && mA == 1u) { return 4 }
+
+    // algebraic cross-check: sumWeights recomputed via a fresh as!
+    // narrowing of the MultiChoice payload, not a hand-typed constant
+    let interestsMC = (valuesA[4] as? FieldValue.MultiChoice)!
+    let expectedWeightA = 1u + 2u + 1u + 3u + interestsMC.indices.length
+    if sumWeights(valuesA) != expectedWeightA { return 5 }
+
+    // -- submission B: every field except Bool violates its spec --
+    let valuesB: FieldValue[] = [FieldValue.Text("ab"), FieldValue.Number(200), FieldValue.Bool(false), FieldValue.Choice(5u), FieldValue.MultiChoice([1u, 5u])]
+    let resultsB = validateForm(specs, valuesB)
+    let acceptedB = countAccepted(resultsB)
+    if acceptedB != 1u { return 6 }
+    // rejected count is structurally "the rest": accepted + rejected == total
+    if acceptedB + (resultsB.length - acceptedB) != resultsB.length { return 7 }
+
+    if !(resultsB[0] is FormResult.Rejected) { return 8 }
+    let rej0 = (resultsB[0] as? FormResult.Rejected)!
+    if rej0.reason != "too short" { return 8 }
+
+    if !(resultsB[1] is FormResult.Rejected) { return 9 }
+    let rej1 = (resultsB[1] as? FormResult.Rejected)!
+    if rej1.reason != "too high" { return 9 }
+
+    if !isAccepted(resultsB[2]) || isRejected(resultsB[2]) { return 10 }
+
+    if !(valuesB[3] is FieldValue.Choice) { return 11 }
+    let choiceVal = (valuesB[3] as? FieldValue.Choice)!
+    if choiceVal.index != 5u { return 11 }
+    if !(resultsB[3] is FormResult.Rejected) { return 11 }
+
+    if !(valuesB[4] is FieldValue.MultiChoice) { return 12 }
+    let multiVal = (valuesB[4] as? FieldValue.MultiChoice)!
+    if multiVal.indices.length != 2u { return 12 }
+    if !hasInvalidIndex(multiVal.indices, specInterests.optionCount) { return 12 }
+    if !(resultsB[4] is FormResult.Rejected) { return 12 }
+
+    // -- submission C: blank values, required vs not-required contrast --
+    let valuesC: FieldValue[] = [FieldValue.Text(""), FieldValue.Number(50), FieldValue.Bool(true), FieldValue.Choice(0u), FieldValue.MultiChoice([])]
+    if !isBlank(valuesC[0]) { return 13 }
+    if !isBlank(valuesC[4]) { return 13 }
+    if isBlank(valuesC[1]) || isBlank(valuesC[2]) || isBlank(valuesC[3]) { return 14 }
+
+    let resultsC = validateForm(specs, valuesC)
+    if !(resultsC[0] is FormResult.Rejected) { return 15 }   // username is required
+    let rejC0 = (resultsC[0] as? FormResult.Rejected)!
+    if rejC0.reason != "required" { return 15 }
+    if !isAccepted(resultsC[4]) { return 16 }                 // interests is not required
+
+    // match-expression renderings
+    if describeField(valuesA[0]) != "text:alice99" { return 17 }
+    if describeField(valuesA[3]) != "choice:1" { return 18 }
+    if describeField(valuesB[4]) != "multi:2" { return 19 }
+
+    // weightOf is the per-element building block sumWeights folds over —
+    // verify the fold is consistent with a manual re-sum over resultsA-sized
+    // submission B (weights are defined independent of validity)
+    let manualWeightB = weightOf(valuesB[0]) + weightOf(valuesB[1]) + weightOf(valuesB[2]) + weightOf(valuesB[3]) + weightOf(valuesB[4])
+    if sumWeights(valuesB) != manualWeightB { return 20 }
+
+    return 42
+}

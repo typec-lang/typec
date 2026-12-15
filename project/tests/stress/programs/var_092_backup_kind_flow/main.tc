@@ -1,0 +1,85 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, classes, structs, sibling import.
+// Theme: backup-chain kind flow. Builds a chain of BackupJob entries whose
+// BackupKind (Full/Incremental/Differential/Skipped) forms a dependency
+// graph by index, then checks algebraic/structural invariants: the chain
+// validator agrees with hand-derived expectations, two independent ways of
+// summing bytes agree, restore-set sizes match hand-computed chain walks,
+// and the validator correctly REJECTS both a self-referencing chain and a
+// chain that depends on a Skipped job.
+from backup import BackupKind, BackupJob, ChainStats, NO_BASE, kindName,
+    effectiveBytes, isAnchor, baseOf, countKinds, validateChain, restoreSetSize,
+    chainTotalBytes
+
+fn main() -> int {
+    // A realistic chain: two anchors (idx0, idx6), each followed by a
+    // small tree of incremental/differential dependents, one Skipped slot.
+    let jobs: BackupJob[] = [
+        new BackupJob(0u, BackupKind.Full(100u)),
+        new BackupJob(1u, BackupKind.Incremental(10u, 0u)),
+        new BackupJob(2u, BackupKind.Incremental(5u, 1u)),
+        new BackupJob(3u, BackupKind.Differential(30u, 0u)),
+        new BackupJob(4u, BackupKind.Skipped("disk full")),
+        new BackupJob(5u, BackupKind.Incremental(8u, 3u)),
+        new BackupJob(6u, BackupKind.Full(120u)),
+        new BackupJob(7u, BackupKind.Incremental(4u, 6u))
+    ]
+
+    // ---- check 1: the well-formed chain validates -------------------
+    if !validateChain(jobs) { return 1 }
+
+    // ---- check 2: match-expression labels ----------------------------
+    if kindName(jobs[0u].kind) != "Full" { return 2 }
+    if kindName(jobs[3u].kind) != "Differential" { return 2 }
+    if kindName(jobs[4u].kind) != "Skipped" { return 2 }
+    if kindName(jobs[7u].kind) != "Incremental" { return 2 }
+
+    // ---- check 3: total bytes (independent summation path) ----------
+    let expectedTotal: uint = 100u + 10u + 5u + 30u + 0u + 8u + 120u + 4u
+    if chainTotalBytes(jobs) != expectedTotal { return 3 }
+
+    // ---- check 4: match-statement tally agrees with the chain shape --
+    let stats: ChainStats = countKinds(jobs)
+    if stats.fullCount != 2u { return 4 }
+    if stats.incrCount != 4u { return 4 }
+    if stats.diffCount != 1u { return 4 }
+    if stats.skipCount != 1u { return 4 }
+    let countedTotal = stats.fullCount + stats.incrCount + stats.diffCount + stats.skipCount
+    if countedTotal != jobs.length { return 4 }
+
+    // ---- checks 5-7: restore-set sizes (walk back to nearest anchor) --
+    // idx2 -> idx1 -> idx0(Full):  5 + 10 + 100
+    if restoreSetSize(jobs, 2u) != 115u { return 5 }
+    // idx5 -> idx3 -> idx0(Full):  8 + 30 + 100
+    if restoreSetSize(jobs, 5u) != 138u { return 6 }
+    // idx7 -> idx6(Full):          4 + 120
+    if restoreSetSize(jobs, 7u) != 124u { return 7 }
+
+    // ---- check 8: isAnchor is-check ------------------------------------
+    if !isAnchor(jobs[0u].kind) { return 8 }
+    if isAnchor(jobs[1u].kind) { return 8 }
+    if !isAnchor(jobs[6u].kind) { return 8 }
+
+    // ---- check 9: baseOf as!-narrowing + sentinel for base-less kinds --
+    if baseOf(jobs[0u].kind) != NO_BASE { return 9 }
+    if baseOf(jobs[4u].kind) != NO_BASE { return 9 }
+    if baseOf(jobs[2u].kind) != 1u { return 9 }
+
+    // ---- check 10: validator rejects a self-referencing dependency ----
+    let badSelfRef: BackupJob[] = [
+        new BackupJob(0u, BackupKind.Full(50u)),
+        new BackupJob(1u, BackupKind.Incremental(5u, 1u))
+    ]
+    if validateChain(badSelfRef) { return 10 }
+
+    // ---- check 11: validator rejects depending on a Skipped job --------
+    let badSkipRef: BackupJob[] = [
+        new BackupJob(0u, BackupKind.Full(50u)),
+        new BackupJob(1u, BackupKind.Skipped("io error")),
+        new BackupJob(2u, BackupKind.Incremental(5u, 1u))
+    ]
+    if validateChain(badSkipRef) { return 11 }
+
+    return 42
+}

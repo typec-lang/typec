@@ -1,0 +1,106 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// A generic Buffer<T> class accumulates items pushed into it and can flush them out.
+// A producer process feeds a channel; a middle stage process pulls items, pushes
+// them into its Buffer<uint>, and once the buffer reaches a threshold it flushes the
+// buffered sum downstream, then continues. At end-of-stream it flushes the remainder.
+// The sink sums all flushed totals. Single producer => deterministic; the SUM is
+// order-independent regardless. Mix: processes/channels + generics (Buffer<T>) + class state.
+
+// Buffer<T> is generic; it only stores/forwards T (no arithmetic on T, which is
+// rejected for a bare unconstrained T). drainAll() hands back the buffered array and
+// resets; the uint-typed stage computes the sum.
+type Buffer<T> = class {
+    let items: T[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn push(*x: T) -> void {
+        this.items.push(x)
+    }
+    mut fn size() -> uint {
+        return this.items.length
+    }
+    mut fn *drainAll() -> T[] {
+        let out = this.items
+        this.items = []
+        return out
+    }
+}
+
+fn source(out: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        out.send(i)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn sumOf(xs: uint[]) -> uint {
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < xs.length {
+        s = s + xs[i]
+        i = i + 1u
+    }
+    return s
+}
+
+fn buffered(inp: channel<uint>, out: channel<uint>, threshold: uint) -> void {
+    let buf = new Buffer<uint>()
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            buf.push(v)
+            if buf.size() >= threshold {
+                out.send(sumOf(buf.drainAll()))
+            }
+        }
+    }
+    // flush remainder
+    if buf.size() > 0u {
+        out.send(sumOf(buf.drainAll()))
+    }
+    out.close()
+}
+
+fn sink(inp: channel<uint>) -> uint {
+    let total: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + v
+        }
+    }
+    return total
+}
+
+fn t_pipeline_with_buffer_class(mut rn: TestUnit) {
+    let a = channel<uint>(8)
+    let b = channel<uint>(8)
+    spawn source(a, 25u)
+    spawn buffered(a, b, 4u)
+    let ps = spawn sink(b)
+
+    let (total, st) = ps.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    // every value 1..25 is flushed exactly once -> total == sum 1..25 = 325
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 325u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-with-buffer-class", "generic Buffer<T> batches between stages", t_pipeline_with_buffer_class)
+    let set = new UnitSet("layer2/pipe_pipeline_with_buffer_class", "pipe pipeline with buffer class", [t1])
+    return set.run()
+}

@@ -1,0 +1,93 @@
+//@exit 42
+// Features: generic functions (lazyOf<T>, mapLazy<T,U>, forceAllLazy<T>)
+// with BOTH explicit and inferred type-argument instantiation, a generic
+// class (Lazy<T>) built via factory AND direct `new Lazy<T>(...)`, and a
+// second union-constrained generic class (Numeric<T: int | uint | f64>)
+// exercised via a generic factory AND direct instantiation. Domain: a
+// deferred int -> int -> uint -> f64 pipeline (double, widen, scale)
+// checked for laziness, idempotency, a per-element algebraic invariant
+// (result == 3 * input), and a fold-vs-independent-formula cross-check.
+from mylib import Lazy, Numeric, lazyOf, mapLazy, forceAllLazy, wrapNumeric, doubleInt, intToUint, scaleToF64
+
+fn main() -> int {
+    let inputs: int[] = [3, 7, 12, 0, 100]
+
+    // Build one flat Lazy<int> -> Lazy<int> -> Lazy<uint> -> Lazy<f64>
+    // chain per input. Construction alone must do no work.
+    let chains: Lazy<f64>[] = []
+    foreach v in inputs {
+        let stage0: Lazy<int> = lazyOf(v)                              // inferred
+        let stage1: Lazy<int> = mapLazy(stage0, doubleInt)              // inferred
+        let stage2: Lazy<uint> = mapLazy<int, uint>(stage1, intToUint)  // explicit
+        let stage3: Lazy<f64> = mapLazy(stage2, scaleToF64)             // inferred
+        chains.push(stage3)
+    }
+
+    // Check 1: laziness — nothing forced yet.
+    if chains[0u].forceCount != 0u { return 1 }
+
+    // Check 2: per-element algebraic invariant, result == 3 * input.
+    let i: uint = 0u
+    while i < chains.length {
+        let expected: f64 = 3.0 * (inputs[i] as f64)
+        if chains[i].force() != expected { return 2 }
+        i = i + 1u
+    }
+
+    // Check 3: forceCount reflects exactly one force() per chain.
+    let j: uint = 0u
+    while j < chains.length {
+        if chains[j].forceCount != 1u { return 3 }
+        j = j + 1u
+    }
+
+    // Check 4: idempotency — forcing the same uncached chain again agrees.
+    let expectedAgain: f64 = 3.0 * (inputs[2u] as f64)
+    if chains[2u].force() != expectedAgain { return 4 }
+    if chains[2u].forceCount != 2u { return 5 }
+
+    // Check 5: a fresh int chain, doubled twice, forced three times, must
+    // bump forceCount by exactly 3 and stay idempotent.
+    let stageA: Lazy<int> = lazyOf(9)
+    let stageB: Lazy<int> = mapLazy(stageA, doubleInt)
+    let doubleTwice: Lazy<int> = mapLazy(stageB, doubleInt)
+    let d1: int = doubleTwice.force()
+    let d2: int = doubleTwice.force()
+    let d3: int = doubleTwice.force()
+    if d1 != 36 || d2 != 36 || d3 != 36 { return 6 }
+    if doubleTwice.forceCount != 3u { return 7 }
+
+    // Check 6: forceAllLazy<T> (explicit instantiation) sums to an
+    // INDEPENDENTLY computed value (3 * sum(inputs)), not re-derived
+    // through the chain itself.
+    let batch: f64[] = forceAllLazy<f64>(chains)
+    if batch.length != chains.length { return 8 }
+    let sumInputs: int = 0
+    foreach v in inputs { sumInputs = sumInputs + v }
+    let expectedSum: f64 = 3.0 * (sumInputs as f64)
+    let sum: f64 = 0.0
+    let k: uint = 0u
+    while k < batch.length {
+        sum = sum + batch[k]
+        k = k + 1u
+    }
+    if sum != expectedSum { return 9 }
+
+    // Check 7: batch forcing bumped every chain's counter again.
+    if chains[2u].forceCount != 3u { return 10 }
+    if chains[0u].forceCount != 2u { return 11 }
+
+    // Checks 8-10: Numeric<T: int | uint | f64> — explicit factory,
+    // inferred factory, and direct `new Numeric<T>(...)` — round-trip the
+    // stored value unchanged, across all three constraint members.
+    let boxedInt = wrapNumeric<int>(sumInputs)
+    if boxedInt.get() != sumInputs { return 12 }
+
+    let boxedUint = wrapNumeric(122u)
+    if boxedUint.get() != 122u { return 13 }
+
+    let boxedF64: Numeric<f64> = new Numeric<f64>(expectedSum)
+    if boxedF64.get() != expectedSum { return 14 }
+
+    return 42
+}

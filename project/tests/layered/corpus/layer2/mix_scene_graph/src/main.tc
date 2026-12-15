@@ -1,0 +1,130 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_scene_graph — a 2D scene graph. Nodes (class) hold a local transform
+// (translate + uniform scale) and children. World transforms are computed by
+// recursive top-down composition. Each node carries a component (variant
+// Sprite/Camera/Light). A worker process echoes a computed world coordinate.
+// Asserts a deep node's world position + scale (f64, with _pre) and a component
+// tally.
+//
+// Features: classes (nodes), structs (transform), variant (components), recursion
+// (traversal), closures, processes/channel, f64 math.
+
+type Transform = struct {
+    tx: f64,
+    ty: f64,
+    scale: f64
+}
+
+type Component = variant {
+    Sprite(tex: uint),
+    Camera(),
+    Light(intensity: uint)
+}
+
+type SceneNode = class {
+    let id: uint
+    let xform: Transform
+    let comp: Component
+    let children: SceneNode[]
+    // computed world transform (filled by updateWorld)
+    let wx: f64
+    let wy: f64
+    let wscale: f64
+    mut fn init(id: uint, mut *xform: Transform, *comp: Component) {
+        this.id = id
+        this.xform = xform
+        this.comp = comp
+        this.children = []
+        this.wx = 0.0
+        this.wy = 0.0
+        this.wscale = 1.0
+    }
+    mut fn addChild(mut *c: SceneNode) -> void { this.children.push(c) }
+}
+
+// recursive world-transform composition.
+// world = parentWorld ∘ local :
+//   wscale = pscale * local.scale
+//   wx = px + pscale * local.tx
+//   wy = py + pscale * local.ty
+fn updateWorld(mut node: SceneNode, px: f64, py: f64, pscale: f64) -> void {
+    node.wscale = pscale * node.xform.scale
+    node.wx = px + pscale * node.xform.tx
+    node.wy = py + pscale * node.xform.ty
+    let i: uint = 0u
+    while i < node.children.length {
+        updateWorld(node.children[i], node.wx, node.wy, node.wscale)
+        i = i + 1u
+    }
+}
+
+// recursive component tally: count Sprite nodes in the subtree
+fn countSprites(node: SceneNode) -> uint {
+    let c = 0u
+    if node.comp is Component.Sprite { c = 1u }
+    let i: uint = 0u
+    while i < node.children.length {
+        c = c + countSprites(node.children[i])
+        i = i + 1u
+    }
+    return c
+}
+
+// worker echoes a world coordinate scaled to an int (flat scalar)
+fn echoCoord(ch: channel<int>, n: int) -> void {
+    ch.send(n)
+}
+
+fn t_scene(mut rn: TestUnit) {
+    // root at (10,20) scale 2
+    let root = new SceneNode(0u, {tx: 10.0, ty: 20.0, scale: 2.0}, Component.Camera())
+    // child A: local translate (5, 0) scale 1.5 ; Sprite
+    let childA = new SceneNode(1u, {tx: 5.0, ty: 0.0, scale: 1.5}, Component.Sprite(7u))
+    // grandchild: local translate (0, 3) scale 2 ; Sprite
+    let grand = new SceneNode(2u, {tx: 0.0, ty: 3.0, scale: 2.0}, Component.Sprite(9u))
+    // child B: Light
+    let childB = new SceneNode(3u, {tx: 0.0, ty: 0.0, scale: 1.0}, Component.Light(5u))
+
+    childA.addChild(grand)
+    root.addChild(childA)
+    root.addChild(childB)
+
+    updateWorld(root, 0.0, 0.0, 1.0)
+
+    // Hand-derived world transforms:
+    //  root: scale=1*2=2 ; x=0+1*10=10 ; y=0+1*20=20
+    //  childA: scale=2*1.5=3 ; x=10+2*5=20 ; y=20+2*0=20
+    //  grand:  scale=3*2=6 ; x=20+3*0=20 ; y=20+3*3=29
+    //  childB: scale=2*1=2 ; x=10 ; y=20
+    rn.assertEq(root.wscale, 2.0)
+    rn.assertEq(root.wx, 10.0)
+    rn.assertEq(root.wy, 20.0)
+
+    rn.assertEq(childA.wscale, 3.0)
+    rn.assertEq(childA.wx, 20.0)
+
+    rn.assertEq(grand.wscale, 6.0)
+    rn.assertEq(grand.wx, 20.0)
+    rn.assertEq(grand.wy, 29.0)
+
+    rn.assertEq(childB.wscale, 2.0)
+
+    // sprite tally over the whole tree = childA + grand = 2
+    rn.assertEq(countSprites(root), 2u)
+
+    // worker echoes grand's world-y truncated to int (29)
+    let ch = channel<int>(1)
+    spawn echoCoord(ch, grand.wy as int)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 29)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-scene-graph", "scene nodes+transform struct+component variant+recursion+process", t_scene)
+    let set = new UnitSet("layer2/mix_scene_graph", "scene graph kitchen sink", [t1])
+    return set.run()
+}

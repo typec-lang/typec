@@ -1,0 +1,145 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// REPRO — VM CRASH (uncaught exception, exit 1, BEFORE the RUN banner prints).
+//
+//   typev: uncaught exception (reg 11 = 0x70000007e0)
+//   typev: process crashed (exit_status=1)
+//
+// Trigger (bisected): a `struct` whose field names (price/qty) MATCH a `variant`
+// constructor's payload field names (Order.Buy/Sell price/qty), used together with
+// a class (BookSide) holding parallel arrays + a RECURSIVE matcher that pushes the
+// struct literal `{price, qty}` while mutating two `mut`-class params and recursing.
+//
+// MINIMAL FLIP CONFIRMED: renaming ONLY this struct's two fields from price/qty to
+// any distinct names (e.g. fprice/fqty) makes the IDENTICAL program GREEN (3/3).
+// Removing the variant, OR removing the recursion, OR removing the BookSide class
+// each makes it GREEN — all three pieces plus the field-name overlap are required.
+// The crash is at frame/codegen setup (before any test output), smelling like a
+// register/frame-layout interaction keyed on the shared field-name set.
+//
+// The shipped GREEN test tests/layer2/mix_trading_simulator/ uses fprice/fqty.
+
+type Order = variant {
+    Buy(price: uint, qty: uint),
+    Sell(price: uint, qty: uint)
+}
+
+type Fill = struct {
+    price: uint,
+    qty: uint
+}
+
+type BookSide = class {
+    let prices: uint[]
+    let qtys: uint[]
+    let isBid: bool
+    mut fn init(isBid: bool) {
+        this.prices = []
+        this.qtys = []
+        this.isBid = isBid
+    }
+    fn isEmpty() -> bool = this.prices.length == 0u
+    mut fn add(price: uint, qty: uint) -> void {
+        this.prices.push(price)
+        this.qtys.push(qty)
+    }
+    mut fn bestIdx() -> uint {
+        let bi: uint = 0u
+        let i: uint = 1u
+        while i < this.prices.length {
+            let better = if this.isBid => this.prices[i] > this.prices[bi]
+                         else this.prices[i] < this.prices[bi]
+            if better {
+                bi = i
+            }
+            i = i + 1u
+        }
+        return bi
+    }
+    fn bestPrice() -> uint = this.prices[this.bestIdx()]
+    fn bestQty() -> uint = this.qtys[this.bestIdx()]
+    mut fn reduceBest(by: uint) -> void {
+        let bi = this.bestIdx()
+        if this.qtys[bi] <= by {
+            this.prices.remove(bi)
+            this.qtys.remove(bi)
+        } else {
+            this.qtys[bi] = this.qtys[bi] - by
+        }
+    }
+}
+
+fn matchRec(mut bids: BookSide, mut asks: BookSide, mut fills: Fill[]) -> void {
+    if bids.isEmpty() || asks.isEmpty() {
+        return
+    }
+    let bp = bids.bestPrice()
+    let ap = asks.bestPrice()
+    if bp < ap {
+        return
+    }
+    let bq = bids.bestQty()
+    let aq = asks.bestQty()
+    let traded = if bq < aq => bq else aq
+    fills.push({price: ap, qty: traded})
+    bids.reduceBest(traded)
+    asks.reduceBest(traded)
+    matchRec(bids, asks, fills)
+}
+
+fn reportVolume(ch: channel<uint>, vols: uint[]) -> void {
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < vols.length {
+        s = s + vols[i]
+        i = i + 1u
+    }
+    ch.send(s)
+}
+
+fn t_trading(mut rn: TestUnit) {
+    let bids = new BookSide(true)
+    let asks = new BookSide(false)
+    let orders: Order[] = []
+    orders.push(Order.Sell(100u, 5u))
+    orders.push(Order.Sell(102u, 3u))
+    orders.push(Order.Buy(101u, 4u))
+    orders.push(Order.Buy(103u, 6u))
+    let i: uint = 0u
+    while i < orders.length {
+        let o = orders[i]
+        if o is Order.Buy {
+            let b = (o as? Order.Buy)!
+            bids.add(b.price, b.qty)
+        } else {
+            let s = (o as? Order.Sell)!
+            asks.add(s.price, s.qty)
+        }
+        i = i + 1u
+    }
+    let fills: Fill[] = []
+    matchRec(bids, asks, fills)
+    rn.assertEq(fills.length, 2u)
+    rn.assertEq(fills[0u].price, 100u)
+    rn.assertEq(fills[1u].qty, 1u)
+
+    let vols: uint[] = []
+    i = 0u
+    while i < fills.length {
+        vols.push(fills[i].qty)
+        i = i + 1u
+    }
+    let ch = channel<uint>(2)
+    spawn reportVolume(ch, vols)
+    let (vol, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(vol, 6u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("repro", "field-name overlap crash", t_trading)
+    let set = new UnitSet("repro", "trading field-name crash", [t1])
+    return set.run()
+}

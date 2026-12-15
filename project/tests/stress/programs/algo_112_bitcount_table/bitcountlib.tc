@@ -1,0 +1,168 @@
+// bitcountlib.tc — a byte-indexed popcount (bit-count) lookup table built
+// via the classic DP recurrence table[i] = table[i >> 1] + (i & 1), plus
+// independent bit-by-bit reference implementations used to cross-check it,
+// plus a table-driven full-uint (64-bit) popcount used to bulk-process an
+// array of values.
+// Features: arrays, nested while loops, break/continue, uint indexing.
+
+let const TABLE_SIZE: uint = 256u
+let const BITS_PER_BYTE: uint = 8u
+let const BYTES_PER_UINT: uint = 8u   // uint is 64-bit -> 8 bytes
+let const BYTE_MASK: uint = 0xFFu
+
+// Build the 256-entry table. Indices are visited in strictly increasing
+// order (group*16 + low, group and low both 0..15), so table[idx >> 1]
+// is always already-computed by the time idx needs it.
+fn buildBitcountTable() -> uint[] {
+    let table: uint[] = []
+    let fill: uint = 0u
+    while fill < TABLE_SIZE {
+        table.push(0u)
+        fill = fill + 1u
+    }
+
+    let group: uint = 0u
+    while group < 16u {
+        let low: uint = 0u
+        while low < 16u {
+            let idx: uint = group * 16u + low
+            if idx == 0u {
+                table[idx] = 0u
+            } else {
+                table[idx] = table[idx >> 1u] + (idx & 1u)
+            }
+            low = low + 1u
+        }
+        group = group + 1u
+    }
+    return table
+}
+
+// Independent bit-by-bit popcount of a single byte (masked to 8 bits),
+// with no reference to the table at all. `break`s out once the remaining
+// value has drained to zero (no more set bits possible); `continue`s past
+// bit positions that are already zero.
+fn naivePopcountByte(b: uint) -> uint {
+    let v: uint = b & BYTE_MASK
+    let count: uint = 0u
+    let iterations: uint = 0u
+    while iterations < BITS_PER_BYTE {
+        if v == 0u {
+            break
+        }
+        if (v & 1u) == 0u {
+            v = v >> 1u
+            iterations = iterations + 1u
+            continue
+        }
+        count = count + 1u
+        v = v >> 1u
+        iterations = iterations + 1u
+    }
+    return count
+}
+
+// Independent bit-by-bit popcount of a full 64-bit uint. Same shape as
+// naivePopcountByte but walks all 64 bit positions; used to cross-check
+// the table-driven bulk path (popcountArray) without ever consulting the
+// table.
+fn naivePopcountUint(x: uint) -> uint {
+    let v: uint = x
+    let count: uint = 0u
+    let bitPos: uint = 0u
+    while bitPos < 64u {
+        if v == 0u {
+            break
+        }
+        if (v & 1u) == 0u {
+            v = v >> 1u
+            bitPos = bitPos + 1u
+            continue
+        }
+        count = count + 1u
+        v = v >> 1u
+        bitPos = bitPos + 1u
+    }
+    return count
+}
+
+// Confirms table[i] matches the independent bit-by-bit reference for
+// every one of the 256 entries. Skips index 0 (trivially zero, and
+// naivePopcountByte(0) would just confirm the same trivial case anyway).
+fn crossCheckTable(table: uint[]) -> bool {
+    let i: uint = 0u
+    while i < TABLE_SIZE {
+        if i == 0u {
+            i = i + 1u
+            continue
+        }
+        let expected: uint = naivePopcountByte(i)
+        if table[i] != expected {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// Structural invariant: a byte and its bitwise complement (within 8 bits)
+// always have popcounts summing to BITS_PER_BYTE, since every one of the
+// 8 positions is set in exactly one of the pair.
+fn complementCheckPasses(table: uint[]) -> bool {
+    let i: uint = 0u
+    while i < TABLE_SIZE {
+        let complement: uint = BYTE_MASK - i
+        if table[i] + table[complement] != BITS_PER_BYTE {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// Combinatorial identity: across all 2^n possible n-bit values, each of
+// the n bit positions is set in exactly half of them, so the total number
+// of set bits summed over the whole table is n * 2^(n-1). For n = 8 that
+// is BITS_PER_BYTE * (TABLE_SIZE / 2).
+fn sumIdentityHolds(table: uint[]) -> bool {
+    let total: uint = 0u
+    let i: uint = 0u
+    while i < TABLE_SIZE {
+        total = total + table[i]
+        i = i + 1u
+    }
+    let expected: uint = BITS_PER_BYTE * (TABLE_SIZE / 2u)
+    return total == expected
+}
+
+// Bulk table-driven popcount: for every value in `values`, decompose it
+// into up to 8 bytes (a genuinely nested loop — outer over the array,
+// inner over byte positions) and sum the per-byte table lookups. Breaks
+// out of the inner loop once the remaining high bytes are all zero, and
+// continues past zero bytes without touching the table.
+fn popcountArray(values: uint[], table: uint[]) -> uint[] {
+    let results: uint[] = []
+    let idx: uint = 0u
+    while idx < values.length {
+        let remaining: uint = values[idx]
+        let total: uint = 0u
+        let byteIdx: uint = 0u
+        while byteIdx < BYTES_PER_UINT {
+            if remaining == 0u {
+                break
+            }
+            let b: uint = remaining & BYTE_MASK
+            if b == 0u {
+                remaining = remaining >> BITS_PER_BYTE
+                byteIdx = byteIdx + 1u
+                continue
+            }
+            total = total + table[b]
+            remaining = remaining >> BITS_PER_BYTE
+            byteIdx = byteIdx + 1u
+        }
+        results.push(total)
+        idx = idx + 1u
+    }
+    return results
+}

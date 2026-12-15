@@ -1,0 +1,108 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through Sweepable-typed arrays
+// and a nullable Sweepable? return), stats objects (per-class created /
+// expiredCount counters, independent between UserSession and AdminSession),
+// and a reused impl bundle (Activity) shared verbatim by both classes.
+from sessions import Sweepable, UserSession, AdminSession, sweep, activeCount, touchAll, findById, countActiveByPrefix, UserSessionStats, AdminSessionStats
+
+fn main() -> int {
+    let userSessionStats = new UserSessionStats()
+    let adminSessionStats = new AdminSessionStats()
+    let u1 = new UserSession(userSessionStats, "alice", 0u)
+    let u2 = new UserSession(userSessionStats, "bob", 0u)
+    let u3 = new UserSession(userSessionStats, "carol", 2u)
+    let a1 = new AdminSession(adminSessionStats, "root", 0u)
+    let a2 = new AdminSession(adminSessionStats, "ops", 0u)
+
+    // -- stats objects: independent per-class counters --
+    if userSessionStats.created != 3u { return 1 }
+    if adminSessionStats.created != 2u { return 2 }
+    if userSessionStats.expiredCount != 0u { return 3 }
+    if adminSessionStats.expiredCount != 0u { return 4 }
+
+    // -- impl bundle (Activity) reused verbatim by two unrelated classes --
+    if u1.sessionId() != "user:alice" { return 5 }
+    if a1.sessionId() != "admin:root" { return 6 }
+    if u1.idleFor(3u) != 3u { return 7 }
+    if u3.idleFor(3u) != 1u { return 8 }
+    if u1.isExpired(4u) { return 9 }          // idle 4 < timeout 5
+    if !u1.isExpired(5u) { return 10 }        // idle 5 >= timeout 5
+
+    let sessions: Sweepable[] = [u1, u2, u3, a1, a2]
+    if activeCount(sessions) != 5u { return 11 }
+
+    // Renew bob directly before the first sweep.
+    u2.touch(3u)
+
+    // Sweep at now=3: nobody has crossed their own timeout yet.
+    if sweep(sessions, 3u) != 0u { return 12 }
+    if userSessionStats.expiredCount != 0u { return 13 }
+    if adminSessionStats.expiredCount != 0u { return 14 }
+    if activeCount(sessions) != 5u { return 15 }
+
+    // Sweep at now=6: alice (idle 6-0=6 >= 5) times out; bob (idle 6-3=3)
+    // and carol (idle 6-2=4) are still inside their 5-tick window.
+    if sweep(sessions, 6u) != 1u { return 16 }
+    if userSessionStats.expiredCount != 1u { return 17 }
+    if adminSessionStats.expiredCount != 0u { return 18 }
+    if activeCount(sessions) != 4u { return 19 }
+    if u1.isActive() { return 20 }
+
+    // Idempotent: sweeping again at the same tick expires nobody new,
+    // because already-inactive sessions are skipped outright.
+    if sweep(sessions, 6u) != 0u { return 21 }
+    if userSessionStats.expiredCount != 1u { return 22 }
+
+    // Sweep at now=9: bob (idle 9-3=6 >= 5) and carol (idle 9-2=7 >= 5)
+    // both cross their timeout in the same pass.
+    if sweep(sessions, 9u) != 2u { return 23 }
+    if userSessionStats.expiredCount != 3u { return 24 }
+    if activeCount(sessions) != 2u { return 25 }      // only the two admins remain
+
+    // Admins have a much longer timeout (20 ticks) and are still fine.
+    if a1.isExpired(9u) { return 26 }
+    if a2.isExpired(9u) { return 27 }
+
+    // Renew root directly, leave ops untouched.
+    a1.touch(15u)
+
+    // Sweep at now=25: root (idle 25-15=10 < 20) survives; ops
+    // (idle 25-0=25 >= 20) times out.
+    if sweep(sessions, 25u) != 1u { return 28 }
+    if adminSessionStats.expiredCount != 1u { return 29 }
+    if activeCount(sessions) != 1u { return 30 }
+    if !a1.isActive() { return 31 }
+    if a2.isActive() { return 32 }
+
+    // touchAll renews only the still-active session (root); the already-
+    // expired ops session is left untouched.
+    touchAll(sessions, 30u)
+    if a1.idleFor(30u) != 0u { return 33 }
+    if a2.idleFor(30u) != 30u { return 34 }
+
+    // -- interface-typed nullable lookup --
+    let found = findById(sessions, "admin:root")
+    if found == null { return 35 }
+    if !found!.isActive() { return 36 }
+    if found!.sessionId() != "admin:root" { return 37 }
+
+    let notFound = findById(sessions, "user:dave")
+    if notFound != null { return 38 }
+
+    // A lookup for an already-expired session still resolves (findById
+    // does not filter by active state) but reports inactive.
+    let expiredLookup = findById(sessions, "user:alice")
+    if expiredLookup == null { return 39 }
+    if expiredLookup!.isActive() { return 40 }
+
+    // -- per-class active counts recovered purely through the structural
+    //    interface (nominal-blind prefix match on sessionId()) must agree
+    //    with the conservation invariant: created == expired + still-active
+    //    for each class independently. --
+    if countActiveByPrefix(sessions, "user:") != 0u { return 41 }
+    if countActiveByPrefix(sessions, "admin:") != 1u { return 43 }
+    if userSessionStats.created != userSessionStats.expiredCount + countActiveByPrefix(sessions, "user:") { return 44 }
+    if adminSessionStats.created != adminSessionStats.expiredCount + countActiveByPrefix(sessions, "admin:") { return 45 }
+
+    return 42
+}

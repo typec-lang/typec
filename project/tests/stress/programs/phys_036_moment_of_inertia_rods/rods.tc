@@ -1,0 +1,107 @@
+// rods.tc — rigid multi-spoke rotors built from thin uniform rods.
+// A rotor is a list of rods, each rigidly fixed to a common pivot at a
+// body-frame angle and a (possibly nonzero) radial gap between the pivot
+// and the rod's near end. Every rod's moment of inertia about the pivot
+// is computed via the parallel axis theorem: I = m*L^2/12 + m*d^2, where
+// d is the signed distance from the pivot to the rod's own center of mass
+// measured along the rod. The whole rotor then behaves as a rigid body
+// swinging under gravity — a generalized physical pendulum.
+// Features: structural structs of floats, struct-returning fns, simulation loops.
+from std.math import PI, sin, cos, sqrt, absF
+
+type Rod = struct { mass: f64, length: f64, offset: f64, angle: f64 }
+type State = struct { theta: f64, omega: f64 }
+type EnergyRange = struct { minE: f64, maxE: f64 }
+
+fn fabs(x: f64) -> f64 = absF(x)
+
+fn makeRod(mass: f64, length: f64, offset: f64, angle: f64) -> Rod = {mass: mass, length: length, offset: offset, angle: angle}
+
+// Signed distance from the pivot to this rod's own center of mass,
+// measured along the rod's line (the rod occupies [offset, offset+length]
+// on that line, so its midpoint sits at offset + length/2).
+fn rodComOffset(r: Rod) -> f64 = r.offset + r.length / 2.0
+
+// Parallel axis theorem: I_about_pivot = I_about_own_com + mass * d^2.
+fn rodInertiaAboutPivot(r: Rod) -> f64 {
+    let icm = r.mass * r.length * r.length / 12.0
+    let d = rodComOffset(r)
+    return icm + r.mass * d * d
+}
+
+fn totalInertia(rods: Rod[]) -> f64 {
+    let sum = 0.0
+    foreach r in rods { sum = sum + rodInertiaAboutPivot(r) }
+    return sum
+}
+
+fn totalMass(rods: Rod[]) -> f64 {
+    let sum = 0.0
+    foreach r in rods { sum = sum + r.mass }
+    return sum
+}
+
+// Gravitational potential energy of the whole rotor at body orientation
+// theta (pivot is the height origin, y measured upward, angle=0/theta=0
+// means a spoke hangs straight down).
+fn potentialEnergy(rods: Rod[], theta: f64, g: f64) -> f64 {
+    let pe = 0.0
+    foreach r in rods {
+        let d = rodComOffset(r)
+        pe = pe - g * r.mass * d * cos(theta + r.angle)
+    }
+    return pe
+}
+
+// Net gravity torque about the pivot: tau = -dPE/dtheta.
+fn gravityTorque(rods: Rod[], theta: f64, g: f64) -> f64 {
+    let tau = 0.0
+    foreach r in rods {
+        let d = rodComOffset(r)
+        tau = tau - g * r.mass * d * sin(theta + r.angle)
+    }
+    return tau
+}
+
+fn kineticEnergy(inertia: f64, omega: f64) -> f64 = 0.5 * inertia * omega * omega
+
+fn totalEnergy(rods: Rod[], inertia: f64, s: State, g: f64) -> f64 = kineticEnergy(inertia, s.omega) + potentialEnergy(rods, s.theta, g)
+
+// Small-oscillation period of a physical pendulum about theta = 0:
+// T = 2*pi*sqrt(I / (mass * g * comDist)).
+fn period(inertia: f64, mass: f64, comDist: f64, g: f64) -> f64 = 2.0 * PI * sqrt(inertia / (mass * g * comDist))
+
+// One semi-implicit ("symplectic") Euler step. `damping` is a linear drag
+// torque coefficient (0.0 = frictionless).
+fn stepState(rods: Rod[], inertia: f64, s: State, g: f64, damping: f64, dt: f64) -> State {
+    let tau = gravityTorque(rods, s.theta, g) - damping * s.omega
+    let alpha = tau / inertia
+    let newOmega = s.omega + alpha * dt
+    let newTheta = s.theta + newOmega * dt
+    return {theta: newTheta, omega: newOmega}
+}
+
+fn simulate(rods: Rod[], inertia: f64, s0: State, g: f64, damping: f64, dt: f64, steps: uint) -> State {
+    let cur = { ...s0 }
+    foreach i: uint in 0u, steps, 1u {
+        cur = stepState(rods, inertia, cur, g, damping, dt)
+    }
+    return cur
+}
+
+// Runs the full simulation tracking min/max total energy seen at every
+// step (not just start/end) — catches transient blow-ups a start/end-only
+// comparison would miss.
+fn energyRange(rods: Rod[], inertia: f64, s0: State, g: f64, damping: f64, dt: f64, steps: uint) -> EnergyRange {
+    let cur = { ...s0 }
+    let e0 = totalEnergy(rods, inertia, cur, g)
+    let lo = e0
+    let hi = e0
+    foreach i: uint in 0u, steps, 1u {
+        cur = stepState(rods, inertia, cur, g, damping, dt)
+        let e = totalEnergy(rods, inertia, cur, g)
+        if e < lo { lo = e }
+        if e > hi { hi = e }
+    }
+    return {minE: lo, maxE: hi}
+}

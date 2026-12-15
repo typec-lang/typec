@@ -1,0 +1,67 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// One producer pushes N work items then closes the channel. Three consumer
+// processes compete to claim items; each consumer counts how many it personally
+// claimed and also accumulates the sum of the values it processed, returning both
+// folded into a single uint encoding (count in high part, sum in low part). Which
+// consumer claims which item is nondeterministic, BUT the TOTAL claimed-count must
+// equal N and the TOTAL processed-sum must equal the known sum, regardless of how
+// work is split. We assert only those two order-independent aggregates.
+// Mix: processes/channels + work-stealing fan-out + flat scalar await + reduction.
+
+// encode count and sum into one uint: count * 1_000_000 + sum (sums stay small).
+fn worker(ch: channel<uint>) -> uint {
+    let count: uint = 0u
+    let sum: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = ch.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            count = count + 1u
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            sum = sum + v
+        }
+    }
+    return count * 1000000u + sum
+}
+
+fn producer(ch: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        ch.send(i)
+        i = i + 1u
+    }
+    ch.close()
+}
+
+fn t_single_producer_multi_consumer(mut rn: TestUnit) {
+    let ch = channel<uint>(8)
+    let w0 = spawn worker(ch)
+    let w1 = spawn worker(ch)
+    let w2 = spawn worker(ch)
+    spawn producer(ch, 60u)
+
+    let (r0, s0) = w0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    let (r1, s1) = w1.await()
+    let (r2, s2) = w2.await()
+
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    let totalCount: uint = (r0 / 1000000u) + (r1 / 1000000u) + (r2 / 1000000u)
+    let totalSum: uint = (r0 % 1000000u) + (r1 % 1000000u) + (r2 % 1000000u)
+
+    rn.assertEq(totalCount, 60u)
+    // sum 1..60 = 1830
+    rn.assertEq(totalSum, 1830u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("single-producer-multi-consumer", "1 producer, 3 consumers claim work", t_single_producer_multi_consumer)
+    let set = new UnitSet("layer2/pipe_single_producer_multi_consumer", "pipe single producer multi consumer", [t1])
+    return set.run()
+}

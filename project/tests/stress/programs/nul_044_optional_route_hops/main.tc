@@ -1,0 +1,116 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?(/uint? for links), `??`
+// nullish-coalescing, `!` denull, `?.` optional-chain fallback lookups
+// (including a 2-hop chain), and null checks with real logic on BOTH
+// branches. Domain: a RouteNetwork of hops whose next-link, cost,
+// distance, and toll status are each independently optional, plus an
+// AltRoute fallback stack that hops to an alternate start when the
+// primary route's cost is unknown.
+//
+// Two nullable-primitive paths are load-bearing here, and both are about a
+// null surviving a STORE rather than a comparison:
+//  1. Hop fields are configured through per-field setters taking concrete
+//     values; a field that must stay unknown is never set, so init()'s
+//     explicit null has to survive untouched in an array element.
+//  2. Toll status is a real bool?[] class field. All three states must hold
+//     at rest — null, false and true — and false must not read as null.
+//
+from mylib import RouteNetwork, AltRoute, totalCost, lenientDistance, allTollFree, hopsToEnd, describeCost, thirdFallbackCost
+
+fn main() -> int {
+    let net = new RouteNetwork(10u)
+
+    // Chain A (0->1->2->3->end): every field known throughout.
+    let okA = net.linkNext(0u, 1u) && net.setCost(0u, 5) && net.setDist(0u, 2.5) && net.setToll(0u, true) &&
+        net.linkNext(1u, 2u) && net.setCost(1u, 7) && net.setDist(1u, 3.0) && net.setToll(1u, true) &&
+        net.linkNext(2u, 3u) && net.setCost(2u, 4) && net.setDist(2u, 1.5) && net.setToll(2u, false) &&
+        net.setCost(3u, 6) && net.setDist(3u, 2.0) && net.setToll(3u, true)
+        // hop3 has no linkNext -- it stays the chain's terminal hop.
+    // Chain B (4->5->6->7->end): hop5's cost and toll status are unknown,
+    // hop6's distance is unknown -- unknown segments interspersed with
+    // known ones.
+    let okB = net.linkNext(4u, 5u) && net.setCost(4u, 10) && net.setDist(4u, 4.0) && net.setToll(4u, true) &&
+        net.linkNext(5u, 6u) && net.setDist(5u, 1.0) &&
+        // hop5 has no setCost / setToll -- both stay unknown.
+        net.linkNext(6u, 7u) && net.setCost(6u, 3) && net.setToll(6u, false) &&
+        // hop6 has no setDist -- stays unknown.
+        net.setCost(7u, 2) && net.setDist(7u, 0.5) && net.setToll(7u, true)
+        // hop7 has no linkNext -- terminal.
+    // Cycle (8<->9): never reaches a terminal hop -- exercises the
+    // maxHops cycle guard.
+    let okC = net.linkNext(8u, 9u) && net.setCost(8u, 1) && net.setDist(8u, 1.0) && net.setToll(8u, true) &&
+        net.linkNext(9u, 8u) && net.setCost(9u, 1) && net.setDist(9u, 1.0) && net.setToll(9u, true)
+    if !okA || !okB || !okC { return 1 }
+
+    // -- Chain A: everything determinable. --
+    if totalCost(net, 0u, 10u) != 22 { return 2 }
+    if lenientDistance(net, 0u, 10u) != 9.0 { return 3 }
+
+    let tollA = allTollFree(net, 0u, 10u)
+    if tollA == null {
+        return 4
+    } else {
+        // hop2 is a toll road, so the AND across the chain is false --
+        // real logic on the non-null branch, not a pass-through.
+        if tollA! != false { return 5 }
+    }
+
+    let hopsA = hopsToEnd(net, 0u, 10u)
+    if hopsA == null {
+        return 6
+    } else {
+        if hopsA! != 4u { return 7 }
+    }
+
+    // -- Chain B: cost and toll-free status are undeterminable because a
+    // hop along the way is unknown; distance is still computable
+    // best-effort via `??`. --
+    if totalCost(net, 4u, 10u) != null { return 8 }
+    if lenientDistance(net, 4u, 10u) != 5.5 { return 9 }
+    if allTollFree(net, 4u, 10u) != null { return 10 }
+
+    let hopsB = hopsToEnd(net, 4u, 10u)
+    if hopsB == null {
+        return 11
+    } else {
+        if hopsB! != 4u { return 12 }
+    }
+
+    if describeCost(totalCost(net, 0u, 10u)) != "cost:22" { return 13 }
+    if describeCost(totalCost(net, 4u, 10u)) != "cost:unknown" { return 14 }
+
+    if (totalCost(net, 0u, 10u) ?? -1) != 22 { return 15 }
+    if (totalCost(net, 4u, 10u) ?? -1) != -1 { return 16 }
+
+    // -- Fallback stack: base has a known cost; mid and top don't, so
+    // they must hop over via `?.` to find it. --
+    let base = new AltRoute(net, 0u, null)
+    let mid = new AltRoute(net, 4u, base)
+    let top = new AltRoute(net, 4u, mid)
+
+    if base.bestCost(10u) != 22 { return 17 }
+    if mid.bestCost(10u) != 22 { return 18 }
+    if top.bestCost(10u) != 22 { return 19 }
+    // Bypasses bestCost's own resolution: top.fallback?.fallback? lands
+    // straight on base, a plain 2-hop `?.` chain.
+    if thirdFallbackCost(top, 10u) != 22 { return 20 }
+
+    let lone = new AltRoute(net, 4u, null)
+    if lone.bestCost(10u) != null { return 21 }
+
+    let noAlt: AltRoute? = null
+    if noAlt?.bestCost(10u) != null { return 22 }
+
+    // -- Cycle guard: the 8<->9 loop never terminates within 5 hops. --
+    if hopsToEnd(net, 8u, 5u) != null { return 23 }
+    if totalCost(net, 8u, 5u) != null { return 24 }
+
+    let knownTotal = totalCost(net, 0u, 10u)
+    if knownTotal == null {
+        return 25
+    } else {
+        if knownTotal! != 22 { return 26 }
+    }
+
+    return 42
+}

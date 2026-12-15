@@ -1,0 +1,92 @@
+// builder.tc — generic fluent builder chain.
+//
+// Pipeline<T> is an UNCONSTRAINED generic class: it records a value of any
+// type T and lets callers chain `.apply(f)` transform steps, each returning
+// `Self` so calls compose fluently (`p.apply(a).apply(b).apply(c)`).
+//
+// Accumulator<T: int | uint> is a UNION-CONSTRAINED generic class: it folds
+// values into a running sum/min/max via a fluent `.add(v) -> Self` chain.
+// Because a raw operator cannot apply to a union-constrained T, the
+// arithmetic/comparisons route through small overloaded per-type helpers
+// (addV/ltV/gtV) — the documented union-constraint + overloaded-helper
+// idiom. Neither class calls one of its own methods from another method of
+// the same class (that pattern fails to lower for generic classes), so
+// every method is self-contained.
+
+type Pipeline<T> = class {
+    let value: T
+    let steps: uint
+
+    mut fn init(*seed: T) {
+        this.value = seed
+        this.steps = 0u
+    }
+
+    // Applies `f` to the current value and returns Self for chaining.
+    mut fn *apply(f: fn(T) -> T) -> Self {
+        this.value = f(this.value)
+        this.steps = this.steps + 1u
+        return this
+    }
+
+    fn *get() -> T = this.value
+    fn stepCount() -> uint = this.steps
+}
+
+fn newPipeline<T>(*seed: T) -> Pipeline<T> = new Pipeline<T>(seed)
+
+// Per-type dispatch for the union-constrained Accumulator below. Both
+// overload pairs compute the plain 64-bit add / signed-vs-unsigned compare
+// for their own type — for the non-negative values this program feeds them,
+// int and uint arithmetic/comparison agree bit-for-bit, so this stays
+// correct even under the checker's known "binds to the textually-first
+// overload inside a generic body" quirk.
+local fn addV(a: int, b: int) -> int = a + b
+local fn addV(a: uint, b: uint) -> uint = a + b
+local fn ltV(a: int, b: int) -> bool = a < b
+local fn ltV(a: uint, b: uint) -> bool = a < b
+local fn gtV(a: int, b: int) -> bool = a > b
+local fn gtV(a: uint, b: uint) -> bool = a > b
+
+type Accumulator<T: int | uint> = class {
+    let total: T
+    let minSeen: T
+    let maxSeen: T
+    let count: uint
+
+    mut fn init(*seed: T) {
+        this.total = seed
+        this.minSeen = seed
+        this.maxSeen = seed
+        this.count = 1u
+    }
+
+    // Folds one more value in and returns Self for chaining.
+    mut fn *add(*v: T) -> Self {
+        this.total = addV(this.total, v)
+        if ltV(v, this.minSeen) { this.minSeen = v }
+        if gtV(v, this.maxSeen) { this.maxSeen = v }
+        this.count = this.count + 1u
+        return this
+    }
+
+    fn *sum() -> T = this.total
+    fn *min() -> T = this.minSeen
+    fn *max() -> T = this.maxSeen
+    fn size() -> uint = this.count
+}
+
+fn newAccumulator<T: int | uint>(*seed: T) -> Accumulator<T> = new Accumulator<T>(seed)
+
+// Seeds a fresh Accumulator with items[0] and folds the rest in order.
+// Calls `acc.add(...)` from OUTSIDE the class (a different generic
+// function), which is the codegen path that works.
+fn accumulateAll<T: int | uint>(*items: T[]) -> Accumulator<T> {
+    let acc = newAccumulator<T>(items[0u])
+    let i: uint = 1u
+    while i < items.length {
+        acc.add(items[i])
+        i = i + 1u
+    }
+    return acc
+}

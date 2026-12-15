@@ -1,0 +1,150 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, classes, sibling import.
+// Theme: payment settlement batch state machine. Drives batches through
+// validate -> post -> reverse and validate -> reject, and separately checks
+// that illegal/stray events are dropped rather than corrupting state, using
+// algebraic invariants (recomputed sums/counts, monotonic phase ordinals,
+// history-length bookkeeping) rather than magic constants.
+from settlement import SettlementItem, SettlementState, SettlementEvent, Batch, stateName, phaseCode, isTerminal
+
+// Independent recomputation of "how many items are valid" and "their total",
+// so we can cross-check the library's own bookkeeping instead of trusting it.
+fn manualValidCount(items: SettlementItem[]) -> uint {
+    let n: uint = 0u
+    foreach item in items {
+        if item.valid { n = n + 1u }
+    }
+    return n
+}
+
+fn manualValidTotal(items: SettlementItem[]) -> int {
+    let total: int = 0
+    foreach item in items {
+        if item.valid { total = total + item.amount }
+    }
+    return total
+}
+
+// Every element of a Batch's history must have a strictly higher phase
+// ordinal than the one before it (the batch only ever moves forward).
+fn isMonotonic(history: SettlementState[]) -> bool {
+    let ok: bool = true
+    foreach idx, s in history {
+        if idx > 0u {
+            if phaseCode(s) <= phaseCode(history[idx - 1u]) {
+                ok = false
+            }
+        }
+    }
+    return ok
+}
+
+fn main() -> int {
+    // ---- scenario 1: full happy path, validate -> post -> reverse -----
+    let items1: SettlementItem[] = [
+        {amount: 1200, valid: true},
+        {amount: 850, valid: true},
+        {amount: -300, valid: false},
+        {amount: 4000, valid: true}
+    ]
+    let expectCount1 = manualValidCount(items1)
+    let expectTotal1 = manualValidTotal(items1)
+
+    let batch1 = new Batch(1u)
+    if !batch1.apply(SettlementEvent.Validate(items1)) { return 1 }
+    if !(batch1.state is SettlementState.Validated) { return 2 }
+    let v1 = (batch1.state as? SettlementState.Validated)!
+    if v1.count != expectCount1 { return 3 }
+    if v1.totalAmount != expectTotal1 { return 4 }
+    if v1.failedCount != 1u { return 5 }
+    if stateName(batch1.state) != "VALIDATED" { return 6 }
+
+    if !batch1.apply(SettlementEvent.Post(555u)) { return 7 }
+    if !(batch1.state is SettlementState.Posted) { return 8 }
+    let p1 = (batch1.state as? SettlementState.Posted)!
+    if p1.count != expectCount1 { return 9 }
+    if p1.totalAmount != expectTotal1 { return 10 }
+    if p1.ledgerRef != 555u { return 11 }
+
+    if !batch1.apply(SettlementEvent.Reverse("customer chargeback")) { return 12 }
+    if !(batch1.state is SettlementState.Reversed) { return 13 }
+    let r1 = (batch1.state as? SettlementState.Reversed)!
+    if r1.originalRef != 555u { return 14 }
+    if r1.reason != "customer chargeback" { return 15 }
+    if stateName(batch1.state) != "REVERSED" { return 16 }
+    if !isTerminal(batch1.state) { return 17 }
+    if batch1.history.length != 4u { return 18 }
+    if !isMonotonic(batch1.history) { return 19 }
+
+    // ---- scenario 2: reject straight from PENDING ----------------------
+    let batch2 = new Batch(2u)
+    if !batch2.apply(SettlementEvent.Reject("duplicate submission")) { return 20 }
+    if !(batch2.state is SettlementState.Rejected) { return 21 }
+    let rj2 = (batch2.state as? SettlementState.Rejected)!
+    if rj2.reason != "duplicate submission" { return 22 }
+    if rj2.failedCount != 0u { return 23 }
+    if batch2.history.length != 2u { return 24 }
+    if !isTerminal(batch2.state) { return 25 }
+
+    // ---- scenario 3: validate then reject, failedCount must carry over -
+    let items3: SettlementItem[] = [
+        {amount: 10, valid: false},
+        {amount: 20, valid: false},
+        {amount: 500, valid: true}
+    ]
+    let batch3 = new Batch(3u)
+    if !batch3.apply(SettlementEvent.Validate(items3)) { return 26 }
+    let v3 = (batch3.state as? SettlementState.Validated)!
+    if v3.count != manualValidCount(items3) { return 27 }
+    if v3.totalAmount != manualValidTotal(items3) { return 28 }
+    if v3.failedCount != 2u { return 29 }
+    if !batch3.apply(SettlementEvent.Reject("failure rate too high")) { return 30 }
+    let rj3 = (batch3.state as? SettlementState.Rejected)!
+    if rj3.failedCount != 2u { return 31 }
+    if batch3.history.length != 3u { return 32 }
+
+    // ---- scenario 4: illegal events are stray-dropped, never corrupt ---
+    let items4: SettlementItem[] = [{amount: 100, valid: true}]
+    let batch4 = new Batch(4u)
+
+    if batch4.apply(SettlementEvent.Post(1u)) { return 33 }
+    if batch4.apply(SettlementEvent.Reverse("nope")) { return 34 }
+    if !(batch4.state is SettlementState.Pending) { return 35 }
+    if batch4.history.length != 1u { return 36 }
+
+    if !batch4.apply(SettlementEvent.Validate(items4)) { return 37 }
+    let v4a = (batch4.state as? SettlementState.Validated)!
+    if v4a.count != 1u { return 38 }
+    if v4a.totalAmount != 100 { return 39 }
+
+    // double-validate must be dropped, and the ORIGINAL numbers preserved
+    let items4b: SettlementItem[] = [{amount: 999, valid: true}, {amount: 1, valid: true}]
+    if batch4.apply(SettlementEvent.Validate(items4b)) { return 40 }
+    if batch4.apply(SettlementEvent.Reverse("early")) { return 41 }
+    let v4b = (batch4.state as? SettlementState.Validated)!
+    if v4b.totalAmount != 100 { return 41 }
+    if batch4.history.length != 2u { return 43 }
+
+    if !batch4.apply(SettlementEvent.Post(42u)) { return 44 }
+    let p4 = (batch4.state as? SettlementState.Posted)!
+    if p4.ledgerRef != 42u { return 45 }
+    if p4.totalAmount != 100 { return 46 }
+
+    if batch4.apply(SettlementEvent.Validate(items4)) { return 47 }
+    if batch4.history.length != 3u { return 48 }
+
+    if !batch4.apply(SettlementEvent.Reverse("late fee dispute")) { return 49 }
+    let r4 = (batch4.state as? SettlementState.Reversed)!
+    if r4.originalRef != 42u { return 50 }
+    if r4.reason != "late fee dispute" { return 51 }
+    if batch4.history.length != 4u { return 52 }
+
+    // reversing an already-terminal batch must also be dropped
+    if batch4.apply(SettlementEvent.Reverse("again")) { return 53 }
+    if batch4.history.length != 4u { return 54 }
+    if !isTerminal(batch4.state) { return 55 }
+    if !isMonotonic(batch4.history) { return 56 }
+
+    return 42
+}

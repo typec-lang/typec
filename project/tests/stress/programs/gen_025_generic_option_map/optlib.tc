@@ -1,0 +1,195 @@
+// optlib.tc — a hand-rolled Option<T> (own variant, distinct from the
+// builtin `T?`) with a small functor/monad combinator set (map / flatMap /
+// filter / getOrElse), plus a union-constrained generic class
+// OptionBox<T: int | f64> that folds a stream of Option<T> readings into a
+// running total, treating None as the absorbing identity element of a
+// combine operation. Domain: a sparse sensor log where each row is either
+// an integer packet-count reading or an f64 temperature reading, some
+// entries malformed or out of the plausible range.
+
+type Option<T> = variant {
+    Some(value: T),
+    None()
+}
+
+// ---- constructors ---------------------------------------------------------
+
+fn some<T>(*v: T) -> Option<T> = Option.Some(v)
+fn none<T>() -> Option<T> = Option.None()
+
+// ---- predicates / extraction ----------------------------------------------
+
+fn isSome<T>(o: Option<T>) -> bool = o is Option.Some
+fn isNone<T>(o: Option<T>) -> bool = o is Option.None
+
+// is-check + as! narrowing: caller already trusts isSome(o) holds.
+fn forceGet<T>(*o: Option<T>) -> T {
+    return (o as? Option.Some)!.value
+}
+
+fn getOrElse<T>(*o: Option<T>, *fallback: T) -> T {
+    return match o {
+        Option.Some(v) => v,
+        Option.None() => fallback
+    }
+}
+
+// ---- functor / monad combinators -------------------------------------------
+
+fn mapOption<T, U>(o: Option<T>, f: fn(T) -> U) -> Option<U> {
+    return match o {
+        Option.Some(v) => Option.Some(f(v)),
+        Option.None() => Option.None()
+    }
+}
+
+fn flatMapOption<T, U>(o: Option<T>, f: fn(T) -> Option<U>) -> Option<U> {
+    return match o {
+        Option.Some(v) => f(v),
+        Option.None() => Option.None()
+    }
+}
+
+// Match STATEMENT form (block bodies, no `=>`) — the twin of the match
+// EXPRESSIONS used everywhere else in this file.
+fn filterOption<T>(*o: Option<T>, pred: fn(T) -> bool) -> Option<T> {
+    match o {
+        Option.Some(v) {
+            if pred(v) { return o }
+            return Option.None()
+        }
+        Option.None() {
+            return Option.None()
+        }
+    }
+}
+
+// ---- union-constrained numeric dispatch ------------------------------------
+// Raw operators on a union-constrained T are not allowed, so both
+// optionEquals and OptionBox route arithmetic/equality through these
+// per-type overloads instead.
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+fn valEq(a: int, b: int) -> bool = a == b
+fn valEq(a: f64, b: f64) -> bool = a == b
+
+// Structural equality for two Option<T> values — used everywhere in
+// main.tc to check functor/monad laws instead of hardcoding results.
+fn optionEquals<T: int | f64>(a: Option<T>, b: Option<T>) -> bool {
+    if isNone(a) && isNone(b) { return true }
+    if isSome(a) && isSome(b) { return valEq(forceGet(a), forceGet(b)) }
+    return false
+}
+
+// ---- OptionBox<T>: union-constrained generic class -------------------------
+// A single-slot accumulator over Option<T>. `combine` treats None as the
+// absorbing identity element: combine(x, None) == x, combine(None, None)
+// == None, combine(Some a, Some b) == Some(addVal(a, b)). main.tc checks
+// this actually forms a commutative monoid rather than assuming it.
+
+type OptionBox<T: int | f64> = class {
+    let slot: Option<T>
+
+    mut fn init() {
+        this.slot = Option.None()
+    }
+
+    mut fn set(*v: T) -> void {
+        this.slot = Option.Some(v)
+    }
+
+    fn *get() -> Option<T> = this.slot
+
+    mut fn has() -> bool = isSome(this.slot)
+
+    fn *combine(*other: OptionBox<T>) -> OptionBox<T> {
+        let out = new OptionBox<T>()
+        if this.has() && other.has() {
+            out.set(addVal(forceGet(this.slot), forceGet(other.slot)))
+        } else if this.has() {
+            out.set(forceGet(this.slot))
+        } else if other.has() {
+            out.set(forceGet(other.slot))
+        }
+        return out
+    }
+}
+
+// Explicit-instantiation-friendly factory (no value args to infer T from).
+fn emptyBox<T: int | f64>() -> OptionBox<T> = new OptionBox<T>()
+
+// T is inferred here purely from `o` — never given explicitly by callers.
+fn boxFromOption<T: int | f64>(*o: Option<T>) -> OptionBox<T> {
+    let b = new OptionBox<T>()
+    if isSome(o) {
+        b.set(forceGet(o))
+    }
+    return b
+}
+
+// Folds an array of Option<T> readings into one OptionBox<T>, left to
+// right, via repeated combine — None entries vanish, Some entries sum.
+fn foldOptions<T: int | f64>(*readings: Option<T>[]) -> OptionBox<T> {
+    let acc = emptyBox<T>()
+    foreach r in readings {
+        acc = acc.combine(boxFromOption(r))
+    }
+    return acc
+}
+
+// Counts how many entries in an Option<T>[] are Some — fully generic, T
+// unconstrained since it never inspects the payload.
+fn countSome<T>(readings: Option<T>[]) -> uint {
+    let n: uint = 0u
+    foreach r in readings {
+        if isSome(r) { n = n + 1u }
+    }
+    return n
+}
+
+// ---- domain: sparse sensor log parsing -------------------------------------
+
+// A packet-count token: digits only, in [0, 1000]. Anything else -> None
+// (covers non-numeric AND out-of-range in a single pass).
+fn parseCount(tok: string) -> Option<int> {
+    if !tok.isNumeric() { return Option.None() }
+    let v = tok.toInt()
+    if v < 0 || v > 1000 { return Option.None() }
+    return Option.Some(v)
+}
+
+// A temperature token: optional leading '-', digits, optional '.digits'.
+// "NA" and anything malformed -> None. Range-checked to [-50.0, 150.0].
+fn parseTemp(tok: string) -> Option<f64> {
+    if tok == "NA" { return Option.None() }
+    let body = tok
+    if tok.startsWith("-") { body = tok.substring(1u, tok.length()) }
+    if body.isEmpty() { return Option.None() }
+    let dot = body.indexOf(".")
+    let plausible = if dot >= body.length() => body.isNumeric()
+        else body.substring(0u, dot).isNumeric() && dot + 1u < body.length() && body.substring(dot + 1u, body.length()).isNumeric()
+    if !plausible { return Option.None() }
+    let v = tok.toFloat()
+    if v < -50.0 || v > 150.0 { return Option.None() }
+    return Option.Some(v)
+}
+
+// Doubling a count reading — used to check mapOption's functor laws.
+fn doubleCount(c: int) -> int = c * 2
+
+// Converts a count reading to a load factor against a fixed capacity —
+// used to check mapOption composition against a manually fused function.
+fn loadFactor(c: int, capacity: int) -> f64 = (c as f64) / (capacity as f64)
+
+// A safe-division step used to check flatMap's monad laws: divides a
+// count by a divisor, None on divide-by-zero instead of trapping.
+fn safeDivCount(c: int, divisor: int) -> Option<int> {
+    if divisor == 0 { return Option.None() }
+    return Option.Some(c / divisor)
+}
+
+// Whether a temperature sits in the "safe operating band" — used with
+// filterOption.
+fn inSafeBand(t: f64) -> bool = t >= 0.0 && t <= 100.0

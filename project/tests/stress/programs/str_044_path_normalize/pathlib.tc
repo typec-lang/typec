@@ -1,0 +1,224 @@
+// pathlib.tc — Unix-style ("/"-separated) path normalization library.
+// Pure string/array logic, no filesystem access. Exercises string
+// builtins (charAt, substring, split, indexOf, toInt, cat) plus string
+// arrays throughout.
+
+// Split `path` into a normalized segment stack: collapses "//" and drops
+// "." entries, resolving ".." against the previous real segment.
+// Leading ".." segments survive for RELATIVE paths (can't resolve
+// upward past an unknown root) but are dropped for ABSOLUTE paths
+// (can't go above "/").
+fn toSegments(path: string, isAbs: bool) -> string[] {
+    let raw = path.split("/")
+    let stack: string[] = []
+    foreach part in raw {
+        if part.length() == 0u || part == "." {
+            continue
+        }
+        if part == ".." {
+            if stack.length > 0u && stack[stack.length - 1u] != ".." {
+                stack.pop()
+            } else if !isAbs {
+                stack.push("..")
+            }
+            // absolute + no real segment to pop: ".." above root is a no-op
+            continue
+        }
+        stack.push(part)
+    }
+    return stack
+}
+
+fn isAbsolute(path: string) -> bool {
+    return path.length() > 0u && path.charAt(0u) == "/"
+}
+
+// Re-join a segment stack, given absoluteness.
+fn joinSegments(segs: string[], isAbs: bool) -> string {
+    let body: string = ""
+    let i: uint = 0u
+    while i < segs.length {
+        if i == 0u {
+            body = segs[i]
+        } else {
+            body = body.cat("/").cat(segs[i])
+        }
+        i = i + 1u
+    }
+    if isAbs {
+        if body.length() == 0u {
+            return "/"
+        }
+        return "/".cat(body)
+    }
+    if body.length() == 0u {
+        return "."
+    }
+    return body
+}
+
+fn normalize(path: string) -> string {
+    let abs = isAbsolute(path)
+    let segs = toSegments(path, abs)
+    return joinSegments(segs, abs)
+}
+
+// Join two path fragments, normalizing the combined result.
+fn joinPath(a: string, b: string) -> string {
+    if a.length() == 0u {
+        return normalize(b)
+    }
+    if b.length() == 0u {
+        return normalize(a)
+    }
+    return normalize(a.cat("/").cat(b))
+}
+
+// Last path component after normalization; "/" for the root itself.
+fn baseName(path: string) -> string {
+    let n = normalize(path)
+    if n == "/" {
+        return "/"
+    }
+    let abs = isAbsolute(n)
+    let segs = toSegments(n, abs)
+    if segs.length == 0u {
+        return "."
+    }
+    return segs[segs.length - 1u]
+}
+
+// Path without its last component, after normalization.
+fn dirName(path: string) -> string {
+    let n = normalize(path)
+    let abs = isAbsolute(n)
+    let segs = toSegments(n, abs)
+    if segs.length == 0u {
+        if abs {
+            return "/"
+        }
+        return "."
+    }
+    let parent = segs.slice(0u, segs.length - 1u)
+    return joinSegments(parent, abs)
+}
+
+// Number of real segments in the normalized path.
+fn depth(path: string) -> uint {
+    let n = normalize(path)
+    let segs = toSegments(n, isAbsolute(n))
+    return segs.length
+}
+
+// Length of the common leading-segment run of two segment stacks.
+fn commonPrefixLen(a: string[], b: string[]) -> uint {
+    let n: uint = 0u
+    let limit = a.length
+    if b.length < limit {
+        limit = b.length
+    }
+    while n < limit && a[n] == b[n] {
+        n = n + 1u
+    }
+    return n
+}
+
+// Relative path FROM `fromPath` TO `toPath` (both treated as absolute):
+// walk up out of `fromPath` past the shared prefix, then back down into
+// `toPath`'s remaining segments.
+fn relative(fromPath: string, toPath: string) -> string {
+    let fromSegs = toSegments(normalize(fromPath), true)
+    let toSegs = toSegments(normalize(toPath), true)
+    let common = commonPrefixLen(fromSegs, toSegs)
+
+    let result: string[] = []
+    let ups = fromSegs.length - common
+    let i: uint = 0u
+    while i < ups {
+        result.push("..")
+        i = i + 1u
+    }
+    let j = common
+    while j < toSegs.length {
+        result.push(toSegs[j])
+        j = j + 1u
+    }
+    if result.length == 0u {
+        return "."
+    }
+    return joinSegments(result, false)
+}
+
+// Trailing decimal-digit run of a segment (e.g. "release-12" -> 12),
+// scanned back-to-front via charAt. -1 if the segment has no trailing
+// digits (also covers the empty-segment case).
+fn trailingNumber(segment: string) -> int {
+    let n = segment.length()
+    if n == 0u {
+        return -1
+    }
+    let end = n
+    let start = n
+    while start > 0u {
+        let c = segment.charAt(start - 1u)
+        let isDigit = c == "0" || c == "1" || c == "2" || c == "3" || c == "4" || c == "5" || c == "6" || c == "7" || c == "8" || c == "9"
+        if !isDigit {
+            break
+        }
+        start = start - 1u
+    }
+    if start == end {
+        return -1
+    }
+    return segment.substring(start, end).toInt()
+}
+
+// Highest trailing-number found among a path's segments (e.g. picking
+// out the newest "release-N" directory along a path). -1 if none.
+fn maxSegmentVersion(path: string) -> int {
+    let segs = toSegments(normalize(path), isAbsolute(path))
+    let best = -1
+    foreach s in segs {
+        let v = trailingNumber(s)
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+
+// Extension of a path's final segment: text after the LAST "." — found
+// via the two-argument indexOf(sub, fromPos) overload rather than a
+// manual scan. "" when the base name has no dot, or when its only dot
+// is the leading character of a dotfile (e.g. ".gitignore").
+fn extension(path: string) -> string {
+    let base = baseName(path)
+    let n = base.length()
+    if n == 0u {
+        return ""
+    }
+    let last = n
+    let pos: uint = 0u
+    while pos < n {
+        let found = base.indexOf(".", pos)
+        if found >= n {
+            break
+        }
+        last = found
+        pos = found + 1u
+    }
+    if last >= n || last == 0u {
+        return ""
+    }
+    return base.substring(last + 1u, n)
+}
+
+// Base name with its extension (if any) stripped off.
+fn stem(path: string) -> string {
+    let base = baseName(path)
+    let ext = extension(path)
+    if ext.length() == 0u {
+        return base
+    }
+    return base.substring(0u, base.length() - ext.length() - 1u)
+}

@@ -1,0 +1,86 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A transform stage runs over a stream of inputs. For each input it either
+// succeeds (Ok carrying a computed value) or fails (Err carrying a code). The
+// rule is deterministic: a value divisible by 7 is an Err, otherwise Ok(value*2).
+// Inputs flow from a single producer, so the Ok/Err split is fully determined and
+// independent of scheduling. The reducer drains the result channel and tallies Ok
+// count + Ok sum + Err count by matching the variant arm.
+// Mix: processes/channels + variants (Outcome) + match + closed-form reduction.
+
+type Outcome = variant {
+    Ok(value: uint),
+    Err(code: uint)
+}
+
+fn classify(n: uint) -> Outcome {
+    if n % 7u == 0u {
+        return Outcome.Err(n)
+    }
+    return Outcome.Ok(n * 2u)
+}
+
+fn source(out: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        out.send(i)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn stage(inp: channel<uint>, out: channel<Outcome>) -> void {
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(classify(v))
+        }
+    }
+    out.close()
+}
+
+fn t_pipeline_error_variant(mut rn: TestUnit) {
+    let a = channel<uint>(16)
+    let b = channel<Outcome>(16)
+    spawn source(a, 20u)
+    spawn stage(a, b)
+
+    let okCount: uint = 0u
+    let errCount: uint = 0u
+    let okSum: uint = 0u
+    let done: bool = false
+    while !done {
+        let (o, st) = b.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            match o {
+                Outcome.Ok(value) {
+                    okCount = okCount + 1u
+                    okSum = okSum + value
+                }
+                Outcome.Err(code) {
+                    errCount = errCount + 1u
+                }
+            }
+        }
+    }
+    // inputs 1..20; divisible by 7 -> 7, 14 => 2 Errs, 18 Oks.
+    // Ok values doubled: sum over 1..20 of 2n minus the doubled 7 and 14.
+    // sum 1..20 = 210; *2 = 420; remove 2*(7+14)=42 -> 378.
+    rn.assertEq(errCount, 2u)
+    rn.assertEq(okCount, 18u)
+    rn.assertEq(okSum, 378u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-error-variant", "stage emits Ok/Err, reducer tallies", t_pipeline_error_variant)
+    let set = new UnitSet("layer2/pipe_pipeline_error_variant", "pipe pipeline error variant", [t1])
+    return set.run()
+}

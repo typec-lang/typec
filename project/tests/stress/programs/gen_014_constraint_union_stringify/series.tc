@@ -1,0 +1,173 @@
+// series.tc — a union-constrained (f32 | f64) numeric series with a
+// hand-rolled fixed-point stringifier (no built-in float->string
+// conversion). Raw operators (`+`, `<`, `/`) cannot be applied directly to
+// a union-constrained T, so every arithmetic/compare step routes through a
+// pair of per-type overloads (one for f32, one for f64) and the compiler
+// dispatches the right one per monomorphization. Series<T: f32 | f64> is a
+// generic class that records readings and renders an aligned report built
+// entirely on top of these primitives. countIf<T> is a plain (non-union)
+// generic used alongside the constrained ones.
+
+// ---- per-type arithmetic overloads (union-constraint dispatch helpers) ----
+
+fn addVal(a: f32, b: f32) -> f32 = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+fn ltVal(a: f32, b: f32) -> bool = a < b
+fn ltVal(a: f64, b: f64) -> bool = a < b
+
+fn divByCount(a: f32, n: uint) -> f32 = a / (n as f32)
+fn divByCount(a: f64, n: uint) -> f64 = a / (n as f64)
+
+fn isNeg(v: f32) -> bool = v < 0f
+fn isNeg(v: f64) -> bool = v < 0.0
+
+fn absVal(v: f32) -> f32 = if v < 0f => -v else v
+fn absVal(v: f64) -> f64 = if v < 0.0 => -v else v
+
+// Fixed-point (2 decimal places) magnitude scaled to an integer number of
+// hundredths, rounded half-up. Routed per-type since the `as uint` cast
+// target differs in precision path only by the source type, and keeping it
+// as an overload (rather than a cast on generic T) keeps every conversion
+// explicit and auditable.
+fn scaledHundredths(v: f32) -> uint = ((absVal(v) * 100f) + 0.5f) as uint
+fn scaledHundredths(v: f64) -> uint = ((absVal(v) * 100.0) + 0.5) as uint
+
+// ---- shared decimal digit helpers (int/uint domain, type-agnostic) ----
+
+fn digitsOf(mag: uint) -> string {
+    if mag == 0u { return "0" }
+    let out = ""
+    let m = mag
+    while m > 0u {
+        let d = m % 10u
+        out = "0123456789".substring(d, d + 1u) + out
+        m = m / 10u
+    }
+    return out
+}
+
+fn digitCountOf(mag: uint) -> uint {
+    if mag == 0u { return 1u }
+    let count: uint = 0u
+    let m = mag
+    while m > 0u {
+        count = count + 1u
+        m = m / 10u
+    }
+    return count
+}
+
+fn padZerosLeft(s: string, width: uint) -> string {
+    let out = s
+    while out.length() < width { out = "0" + out }
+    return out
+}
+
+fn padSpacesLeft(s: string, width: uint) -> string {
+    let out = s
+    while out.length() < width { out = " " + out }
+    return out
+}
+
+// ---- union-constrained stringify: fixed 2-decimal-place formatting ----
+
+fn stringifyFixed<T: f32 | f64>(v: T) -> string {
+    let hundredths = scaledHundredths(v)
+    let whole = hundredths / 100u
+    let frac = hundredths % 100u
+    let body = digitsOf(whole) + "." + padZerosLeft(digitsOf(frac), 2u)
+    return if isNeg(v) => "-" + body else body
+}
+
+fn sumSeries<T: f32 | f64>(*arr: T[]) -> T {
+    let acc: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        acc = addVal(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+fn meanSeries<T: f32 | f64>(arr: T[]) -> T = divByCount(sumSeries(arr), arr.length)
+
+fn minSeries<T: f32 | f64>(*arr: T[]) -> T {
+    let best: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        if ltVal(arr[i], best) { best = arr[i] }
+        i = i + 1u
+    }
+    return best
+}
+
+fn maxSeries<T: f32 | f64>(*arr: T[]) -> T {
+    let best: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        if ltVal(best, arr[i]) { best = arr[i] }
+        i = i + 1u
+    }
+    return best
+}
+
+// Plain (unconstrained) generic helper — counts elements satisfying a
+// predicate. Used both on numeric series and on the rendered text lines,
+// showing generic dispatch independent of the union constraint above.
+fn countIf<T>(arr: T[], pred: fn(const T) -> bool) -> uint {
+    let c: uint = 0u
+    foreach v in arr {
+        if pred(v) { c = c + 1u }
+    }
+    return c
+}
+
+// ---- Series<T>: a titled, ordered numeric series with report rendering ----
+
+type Series<T: f32 | f64> = class {
+    let label: string
+    let readings: T[]
+
+    mut fn init(label: string) {
+        this.label = label
+        this.readings = []
+    }
+
+    mut fn record(*v: T) -> void { this.readings.push(v) }
+
+    fn count() -> uint = this.readings.length
+    fn *total() -> T = sumSeries(this.readings)
+    mut fn mean() -> T = meanSeries(this.readings)
+    fn *low() -> T = minSeries(this.readings)
+    fn *high() -> T = maxSeries(this.readings)
+
+    mut fn line(i: uint, width: uint) -> string {
+        return "  " + this.label + " #" + digitsOf(i) + ": " + padSpacesLeft(stringifyFixed(this.readings[i]), width)
+    }
+
+    mut fn render() -> string {
+        let width: uint = 0u
+        let i: uint = 0u
+        while i < this.readings.length {
+            let w = stringifyFixed(this.readings[i]).length()
+            if w > width { width = w }
+            i = i + 1u
+        }
+        let out = this.label + " (" + digitsOf(this.readings.length) + " readings)"
+        i = 0u
+        while i < this.readings.length {
+            out = out + "\n" + this.line(i, width)
+            i = i + 1u
+        }
+        return out
+    }
+}
+
+fn seriesFromArray<T: f32 | f64>(label: string, *arr: T[]) -> Series<T> {
+    let s = new Series<T>(label)
+    foreach v in arr {
+        s.record(v)
+    }
+    return s
+}

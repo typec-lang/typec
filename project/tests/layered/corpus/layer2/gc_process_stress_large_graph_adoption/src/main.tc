@@ -1,0 +1,136 @@
+from std.concurrent.primitives import ProcessStatus
+from std.testing.test import TestUnit, UnitSet
+
+// Stress: workers build large interconnected object graphs spanning multiple
+// GC arenas; parent adopts and traverses every leaf.
+// Deterministic: 0 mismatches, 6000 leaves, leafSum 574257000.
+
+type Leaf = class {
+    let value: uint
+    let tag: string
+
+    mut fn init(value: uint, tag: string) {
+        this.value = value
+        this.tag = tag
+    }
+}
+
+type Branch = class {
+    let id: uint
+    let leaves: Leaf[]
+    let label: string
+
+    mut fn init(id: uint, label: string) {
+        this.id = id
+        this.leaves = []
+        this.label = label
+    }
+}
+
+type Forest = class {
+    let workerId: uint
+    let branches: Branch[]
+    let totalLeaves: uint
+
+    mut fn init(workerId: uint) {
+        this.workerId = workerId
+        this.branches = []
+        this.totalLeaves = 0u
+    }
+}
+
+fn buildForest(workerId: uint) -> Forest {
+    let forest = new Forest(workerId)
+
+    foreach b: uint in 0, 15 {
+        let branch = new Branch(b, "br_" + workerId + "_" + b)
+        foreach l: uint in 0, 20 {
+            let leaf = new Leaf(
+                workerId * 10000u + b * 100u + l,
+                "leaf_" + workerId + "_" + b + "_" + l
+            )
+            branch.leaves = [...branch.leaves, leaf]
+        }
+        forest.branches = [...forest.branches, branch]
+        forest.totalLeaves = forest.totalLeaves + branch.leaves.length
+    }
+
+    return forest
+}
+
+fn t_large_graph(mut rn: TestUnit) {
+    let n: uint = 20u
+
+    let handles: process<Forest>[] = []
+    foreach i: uint in 0, n {
+        handles = [...handles, spawn buildForest(i)]
+    }
+
+    let forests: Forest[] = []
+    foreach h in handles {
+        let (f, _s) = h.await()
+        if _s != ProcessStatus.Ok { throw "status not Ok" }
+        forests = [...forests, f]
+    }
+
+    let mismatches: uint = 0u
+    let totalLeafSum: uint = 0u
+    let totalLeafCount: uint = 0u
+
+    foreach fidx, forest in forests {
+        let wid = fidx as uint
+        if forest.workerId != wid {
+            mismatches = mismatches + 1u
+        }
+        if forest.branches.length != 15u {
+            mismatches = mismatches + 1u
+        }
+        if forest.totalLeaves != 300u {
+            mismatches = mismatches + 1u
+        }
+
+        foreach bidx, branch in forest.branches {
+            let bid = bidx as uint
+            if branch.id != bid {
+                mismatches = mismatches + 1u
+            }
+            if branch.leaves.length != 20u {
+                mismatches = mismatches + 1u
+            }
+            if branch.label.length() == 0u {
+                mismatches = mismatches + 1u
+            }
+
+            foreach lidx, leaf in branch.leaves {
+                let lid = lidx as uint
+                let expected = wid * 10000u + bid * 100u + lid
+                if leaf.value != expected {
+                    mismatches = mismatches + 1u
+                }
+                if leaf.tag.length() == 0u {
+                    mismatches = mismatches + 1u
+                }
+                totalLeafSum = totalLeafSum + leaf.value
+                totalLeafCount = totalLeafCount + 1u
+            }
+        }
+
+        // GC pressure between forest verifications
+        if wid % 4u == 3u {
+            let noise: Leaf[] = []
+            foreach k: uint in 0, 50 {
+                noise = [...noise, new Leaf(k, "noise_" + k)]
+            }
+        }
+    }
+
+    rn.assertEq(mismatches, 0u)
+    rn.assertEq(totalLeafCount, 6000u)
+    rn.assertEq(totalLeafSum, 574257000u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("gc-process-stress-large-graph-adoption", "large object graph adoption stress", t_large_graph)
+    let set = new UnitSet("layer2/gc_process_stress_large_graph_adoption", "large graph adoption stress", [t1])
+    return set.run()
+}

@@ -1,0 +1,116 @@
+// aclrules.tc -- ACL evaluation: rules checked IN ORDER, first applicable
+// rule wins (an earlier DENY shadows a later, more specific ALLOW).
+
+type Rule = variant {
+    AllowExact(subject: string, resource: string, action: string),
+    DenyExact(subject: string, resource: string, action: string),
+    AllowWildcard(subject: string, action: string),
+    DenyWildcard(subject: string, action: string)
+}
+
+type Request = struct { subject: string, resource: string, action: string }
+
+type Decision = variant {
+    Permit(matchedIndex: uint),
+    Reject(matchedIndex: uint),
+    Undecided()
+}
+
+// Does this rule's scope cover the given request? (match EXPRESSION)
+fn ruleApplies(rule: Rule, req: Request) -> bool {
+    return match rule {
+        Rule.AllowExact(subj, res, act) =>
+            subj == req.subject && res == req.resource && act == req.action,
+        Rule.DenyExact(subj, res, act) =>
+            subj == req.subject && res == req.resource && act == req.action,
+        Rule.AllowWildcard(subj, act) => subj == req.subject && act == req.action,
+        Rule.DenyWildcard(subj, act) => subj == req.subject && act == req.action
+    }
+}
+
+// Does this rule (once applicable) grant or refuse access? (match EXPRESSION)
+fn ruleGrants(rule: Rule) -> bool {
+    return match rule {
+        Rule.AllowExact(s1, r1, a1) => true,
+        Rule.AllowWildcard(s2, a2) => true,
+        Rule.DenyExact(s3, r3, a3) => false,
+        Rule.DenyWildcard(s4, a4) => false
+    }
+}
+
+// Walk the rule list in order; first applicable rule decides.
+fn evaluateRequest(rules: Rule[], req: Request) -> Decision {
+    foreach idx, rule in rules {
+        if ruleApplies(rule, req) {
+            if ruleGrants(rule) { return Decision.Permit(idx) }
+            else { return Decision.Reject(idx) }
+        }
+    }
+    return Decision.Undecided()
+}
+
+// Partition counts via `is` checks.
+fn countAllowRules(rules: Rule[]) -> uint {
+    let count: uint = 0u
+    foreach rule in rules {
+        if rule is Rule.AllowExact || rule is Rule.AllowWildcard { count = count + 1u }
+    }
+    return count
+}
+fn countDenyRules(rules: Rule[]) -> uint {
+    let count: uint = 0u
+    foreach rule in rules {
+        if rule is Rule.DenyExact || rule is Rule.DenyWildcard { count = count + 1u }
+    }
+    return count
+}
+
+// Human-readable description, built via a match STATEMENT (block bodies,
+// no `=>`) rather than a match expression.
+fn describeRule(rule: Rule) -> string {
+    let desc: string = ""
+    match rule {
+        Rule.AllowExact(subject, resource, action) {
+            desc = "allow " + subject + " " + action + " on " + resource
+        }
+        Rule.DenyExact(subject, resource, action) {
+            desc = "deny " + subject + " " + action + " on " + resource
+        }
+        Rule.AllowWildcard(subject, action) {
+            desc = "allow " + subject + " " + action + " on *"
+        }
+        Rule.DenyWildcard(subject, action) {
+            desc = "deny " + subject + " " + action + " on *"
+        }
+    }
+    return desc
+}
+
+// Subject of a wildcard-scoped rule, via `is` + `as!` narrowing (bound to
+// a `let` first, never an inline cast-then-field access). "" if not
+// wildcard-scoped.
+fn wildcardSubject(rule: Rule) -> string {
+    if rule is Rule.AllowWildcard {
+        let narrowed = (rule as? Rule.AllowWildcard)!
+        return narrowed.subject
+    }
+    if rule is Rule.DenyWildcard {
+        let narrowed2 = (rule as? Rule.DenyWildcard)!
+        return narrowed2.subject
+    }
+    return ""
+}
+
+// A Decision must agree with the grant/refuse nature of the rule it names.
+// Uses `is` + `as!` narrowing on Decision.
+fn decisionConsistentWithRules(d: Decision, rules: Rule[]) -> bool {
+    if d is Decision.Permit {
+        let p = (d as? Decision.Permit)!
+        return ruleGrants(rules[p.matchedIndex])
+    }
+    if d is Decision.Reject {
+        let r = (d as? Decision.Reject)!
+        return !ruleGrants(rules[r.matchedIndex])
+    }
+    return true
+}

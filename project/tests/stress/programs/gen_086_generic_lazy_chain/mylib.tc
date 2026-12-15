@@ -1,0 +1,93 @@
+// mylib.tc — a lazy evaluation chain via defunctionalized composition.
+// Producer<T> is the "thunk" abstraction; MapProducer<T,U> composes a prior
+// Producer<T> with a mapping function into a Producer<U> WITHOUT touching
+// the source until produce() actually runs. Lazy<T> is the generic handle
+// users chain through; it never caches (each force() re-runs the whole
+// composed chain), so idempotency of a pure chain becomes a checkable
+// invariant on the caller's side. Numeric<T> is a second, union-constrained
+// ("int | uint | f64") generic class used as a terminal typed box.
+
+type Producer<T> = interface {
+    mut fn *produce() -> T
+}
+
+// Always yields one fixed, already-known value.
+type ValueProducer<T> = class Producer<T> {
+    let value: T
+    mut fn init(*value: T) { this.value = value }
+    fn *produce() -> T = this.value
+}
+
+// Composes a Producer<T> with a mapper into a Producer<U>. Building this
+// never pulls the source; only produce() does.
+type MapProducer<T, U> = class Producer<U> {
+    let source: Producer<T>
+    let mapper: fn(T) -> U
+
+    mut fn init(*source: Producer<T>, *mapper: fn(T) -> U) {
+        this.source = source
+        this.mapper = mapper
+    }
+
+    mut fn produce() -> U {
+        let v: T = this.source.produce()
+        // Bind the function-typed field to a local before calling it.
+        let apply = this.mapper
+        return apply(v)
+    }
+}
+
+// The user-facing generic handle.
+type Lazy<T> = class {
+    let producer: Producer<T>
+    let forceCount: uint
+
+    mut fn init(*producer: Producer<T>) {
+        this.producer = producer
+        this.forceCount = 0u
+    }
+
+    // No memoization: every call re-runs the composed chain, so N calls
+    // must bump forceCount by exactly N and (for a pure chain) agree.
+    mut fn *force() -> T {
+        this.forceCount = this.forceCount + 1u
+        return this.producer.produce()
+    }
+}
+
+// Wraps a plain value into a one-stage Lazy<T> chain.
+fn lazyOf<T>(*value: T) -> Lazy<T> {
+    let vp = new ValueProducer<T>(value)
+    return new Lazy<T>(vp)
+}
+
+// Appends one more stage to an existing Lazy<T>, producing Lazy<U>. Reuses
+// the original's producer (flat composition, not nested Lazy objects).
+fn mapLazy<T, U>(*l: Lazy<T>, *mapper: fn(T) -> U) -> Lazy<U> {
+    let mp = new MapProducer<T, U>(l.producer, mapper)
+    return new Lazy<U>(mp)
+}
+
+// Forces every element of an array of chains, in order.
+fn forceAllLazy<T>(mut *items: Lazy<T>[]) -> T[] {
+    let results: T[] = []
+    foreach item in items {
+        results.push(item.force())
+    }
+    return results
+}
+
+// Union-constrained generic terminal box. Deliberately does no arithmetic
+// on T (only stores/returns it) — just a structural numeric-kind guarantee.
+type Numeric<T: int | uint | f64> = class {
+    let value: T
+    mut fn init(*value: T) { this.value = value }
+    fn *get() -> T = this.value
+}
+
+fn wrapNumeric<T: int | uint | f64>(*x: T) -> Numeric<T> = new Numeric<T>(x)
+
+// Named, non-capturing transformation stages (no lambdas needed).
+fn doubleInt(x: int) -> int = x * 2
+fn intToUint(x: int) -> uint = x as uint
+fn scaleToF64(x: uint) -> f64 = (x as f64) * 1.5

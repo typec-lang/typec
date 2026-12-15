@@ -1,0 +1,59 @@
+// Three selects nested through send arm values: the outermost arm's message comes from a
+// call whose own select arm's message comes from a call that selects again. Each level keeps
+// its cases and delivers its own winner.
+//@exit 42
+from std.concurrent.primitives import ChannelStatus
+
+type Msg = struct { id: int, text: string }
+
+fn third(k: int, c3: channel<int>, idle: channel<int>) -> int {
+    let w = select {
+        v << idle => v,
+        c3 >> k * 3 => 3,
+        _ => 0
+    }
+    let (back, s) = c3.recv()
+    if s != ChannelStatus.Ok || back != k * 3 { return -100 }
+    return w
+}
+
+fn second(k: int, c2: channel<int>, c3: channel<int>, idle: channel<int>, stuck: channel<int>) -> Msg {
+    let w = select {
+        v << idle => v,
+        c2 >> k + third(k, c3, idle) => 20,
+        stuck >> third(k + 1, c3, idle) => 30,
+        _ => 0
+    }
+    let (back, s) = c2.recv()
+    if s != ChannelStatus.Ok || back != k + 3 { return {id: -200, text: "bad"} }
+    return {id: w + k, text: "deep"}
+}
+
+fn main() -> int {
+    let c1 = channel<Msg>(1u)
+    let c2 = channel<int>(1u)
+    let c3 = channel<int>(1u)
+    let idle = channel<int>(1u)
+    let busy = channel<Msg>(1u)
+    let fill: Msg = {id: 0, text: "full"}
+    let s0 = busy.send(fill)
+    let stuck = channel<int>(1u)
+    let s1 = stuck.send(0)
+
+    let i = 0
+    let sum = 0
+    while i < 5 {
+        let r = select {
+            busy >> second(100, c2, c3, idle, stuck) => -1,
+            c1 >> second(i, c2, c3, idle, stuck) => 1,
+            _ => -2
+        }
+        if r != 1 { return 1 + i }
+        let (m, s2) = c1.recv()
+        if s2 != ChannelStatus.Ok || m.text != "deep" { return 10 + i }
+        sum = sum + m.id
+        i = i + 1
+    }
+    if sum != 110 { return 20 }
+    return 42
+}

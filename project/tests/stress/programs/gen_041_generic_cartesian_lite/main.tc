@@ -1,0 +1,127 @@
+//@exit 42
+// Features: generic functions (cartesian<A,B>, mapPairs<A,B,C>,
+// filterPairs<A,B>) with BOTH explicit and inferred type-argument
+// instantiation, a plain generic class (Pair<A,B>) exercised across THREE
+// distinct type-argument combos (IntAxis x RatioAxis, string x uint,
+// implicitly int x int via swap), and a union-constrained generic function
+// + generic class (axisValue<T: IntAxis | RatioAxis>, AxisSet<T>) built
+// both directly and via a generic factory. Domain: a tiny 2D layout engine
+// that forms the cartesian product of a row axis (whole-tick IntAxis
+// positions) and a column axis (fractional-tick RatioAxis positions),
+// scores every cell, and self-checks the result against independently
+// written oracle loops and algebraic identities (not magic constants).
+from cart import Pair, cartesian, mapPairs, filterPairs, sumF64Arr, IntAxis, RatioAxis, axisValue, AxisSet, axisSetFromArray
+
+fn main() -> int {
+    let rows: IntAxis[] = [new IntAxis(0), new IntAxis(2), new IntAxis(5)]
+    let cols: RatioAxis[] = [new RatioAxis(1, 2), new RatioAxis(3, 4), new RatioAxis(5, 1), new RatioAxis(7, 2)]
+
+    // ---- cartesian: explicit vs. inferred instantiation agree ----
+    let gridExplicit = cartesian<IntAxis, RatioAxis>(rows, cols)
+    let grid = cartesian(rows, cols)
+    if grid.length != gridExplicit.length { return 1 }
+    if grid.length != rows.length * cols.length { return 2 }
+
+    // ---- structural correctness: reconstruct (i, j) from the flat index
+    // and check every cell against the source axes (row-major: x outer,
+    // y inner, matching cartesian's own iteration order) ----
+    let k: uint = 0u
+    while k < grid.length {
+        let i = k / cols.length
+        let j = k % cols.length
+        if grid[k].first.pos != rows[i].pos { return 3 }
+        if grid[k].second.num != cols[j].num { return 4 }
+        if grid[k].second.den != cols[j].den { return 5 }
+        k = k + 1u
+    }
+
+    // ---- swap is involutive on a generic class built from two unrelated
+    // nominal element types ----
+    let sample = grid[3u]
+    let backAgain = sample.swap().swap()
+    if backAgain.first.pos != sample.first.pos { return 6 }
+    if backAgain.second.num != sample.second.num { return 7 }
+    if backAgain.second.den != sample.second.den { return 8 }
+
+    // ---- union-constrained axisValue: explicit vs. inferred agree, and
+    // dispatch is genuinely type-differentiated (an IntAxis(5) and a
+    // RatioAxis(5,1) both denote "5.0" but go through different arms) ----
+    let av0 = axisValue(rows[0u])              // inferred, T = IntAxis
+    let av0e = axisValue<IntAxis>(rows[0u])    // explicit
+    if av0 != av0e { return 9 }
+    if av0 != 0.0 { return 10 }
+    if axisValue(rows[2u]) != 5.0 { return 11 }
+
+    let rv0 = axisValue(cols[0u])              // inferred, T = RatioAxis
+    let rv0e = axisValue<RatioAxis>(cols[0u])  // explicit
+    if rv0 != rv0e { return 12 }
+    if rv0 != 0.5 { return 13 }
+    if axisValue(cols[2u]) != 5.0 { return 14 }   // 5/1 == IntAxis(5) numerically, different arm
+
+    // ---- AxisSet<T>: union-constrained generic class, direct vs. factory
+    // instantiation, total cross-checked against an independent loop ----
+    let rowSet = new AxisSet<IntAxis>()
+    foreach r in rows {
+        rowSet.add(r)
+    }
+    let rowSetInferred = axisSetFromArray(rows)     // inferred T = IntAxis
+    if rowSet.count() != rowSetInferred.count() { return 15 }
+    if rowSet.count() != rows.length { return 16 }
+
+    let rowExpectedSum: f64 = 0.0
+    let ri: uint = 0u
+    while ri < rows.length {
+        rowExpectedSum = rowExpectedSum + (rows[ri].pos as f64)
+        ri = ri + 1u
+    }
+    if rowSet.totalValue() != rowExpectedSum { return 17 }
+    if rowSetInferred.totalValue() != rowExpectedSum { return 18 }
+
+    let colSet = axisSetFromArray<RatioAxis>(cols)   // explicit T = RatioAxis
+    let colExpectedSum: f64 = 0.0
+    let ci: uint = 0u
+    while ci < cols.length {
+        colExpectedSum = colExpectedSum + ((cols[ci].num as f64) / (cols[ci].den as f64))
+        ci = ci + 1u
+    }
+    if colSet.totalValue() != colExpectedSum { return 19 }
+
+    // ---- mapPairs: per-cell combined score, checked against the
+    // algebraic identity sum_ij (row_i + col_j) = |cols| * sum(rows) +
+    // |rows| * sum(cols) — not a hardcoded constant ----
+    let combined = mapPairs(grid, fn(a: IntAxis, b: RatioAxis) -> f64 = axisValue(a) + axisValue(b))
+    if combined.length != grid.length { return 20 }
+    let cellSum = sumF64Arr(combined)
+    let expectedCellSum = (cols.length as f64) * rowExpectedSum + (rows.length as f64) * colExpectedSum
+    if cellSum != expectedCellSum { return 21 }
+
+    // ---- filterPairs: keep cells whose combined score exceeds a fixed
+    // threshold, cross-checked against an independently written loop, plus
+    // a soundness check that every kept cell truly exceeds the threshold ----
+    let kept = filterPairs(grid, fn(a: const IntAxis, b: const RatioAxis) -> bool = axisValue<IntAxis>(a) + axisValue<RatioAxis>(b) > 5.0)
+    let manualCount: uint = 0u
+    let mk: uint = 0u
+    while mk < grid.length {
+        if axisValue(grid[mk].first) + axisValue(grid[mk].second) > 5.0 {
+            manualCount = manualCount + 1u
+        }
+        mk = mk + 1u
+    }
+    if kept.length != manualCount { return 22 }
+    foreach p in kept {
+        if axisValue(p.first) + axisValue(p.second) <= 5.0 { return 23 }
+    }
+
+    // ---- Pair<A,B> reused with a THIRD, unrelated type combo (string x
+    // uint) — plain generics, inferred instantiation ----
+    let labels: string[] = ["a", "b", "c"]
+    let weights: uint[] = [10u, 20u]
+    let labeled = cartesian(labels, weights)
+    if labeled.length != labels.length * weights.length { return 24 }
+    if labeled[0u].first != "a" { return 25 }
+    if labeled[0u].second != 10u { return 26 }
+    if labeled[5u].first != "c" { return 27 }
+    if labeled[5u].second != 20u { return 28 }
+
+    return 42
+}

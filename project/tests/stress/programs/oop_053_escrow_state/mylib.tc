@@ -1,0 +1,179 @@
+// mylib.tc — a small escrow state machine.
+//
+// Escrow.state walks a fixed lattice:
+//   CREATED -> FUNDED -> APPROVED -> RELEASED -> CLOSED
+//                 \-> DISPUTED -> REFUNDED -> CLOSED
+// Every transition is guarded (wrong-state calls are rejected, not thrown)
+// and only accepted transitions append to the audit log, so log length is
+// an exact witness of how many transitions actually took place.
+
+type EscrowState = "CREATED" | "FUNDED" | "APPROVED" | "RELEASED" | "DISPUTED" | "REFUNDED" | "CLOSED"
+
+// Every party that can push an escrow forward implements Actor; main.tc
+// drives contracts purely through Actor-typed variables/arrays.
+type Actor = interface {
+    mut fn label() -> string
+    mut fn perform(mut escrow: Escrow) -> bool
+}
+
+// Shared fund-movement bookkeeping, bound onto Escrow's own fields.
+type Ledger = impl (balance: uint, moved: uint) {
+    mut fn credit(amt: uint) -> void {
+        this.balance += amt
+        this.moved += amt
+    }
+    mut fn debit(amt: uint) -> void {
+        this.balance -= amt
+        this.moved += amt
+    }
+}
+
+// The running numbers kept for Escrow as a whole: main creates one and hands it to every Escrow.
+type EscrowStats = class {
+    let created: uint = 0u
+    let released: uint = 0u
+    let refunded: uint = 0u
+}
+
+type Escrow = class {
+    let state: EscrowState
+    let balance: uint
+    let moved: uint
+    let price: uint
+    let log: string[]
+    let escrowStats: EscrowStats
+
+    impl Ledger(balance, moved)
+
+    mut fn init(mut *escrowStats: EscrowStats, price: uint) {
+        this.escrowStats = escrowStats
+        this.state = "CREATED"
+        this.balance = 0u
+        this.moved = 0u
+        this.price = price
+        this.log = []
+        escrowStats.created = escrowStats.created + 1u
+    }
+
+    mut fn fund(amount: uint) -> bool {
+        if this.state != "CREATED" || amount != this.price {
+            return false
+        }
+        this.credit(amount)
+        this.state = "FUNDED"
+        this.log.push("funded")
+        return true
+    }
+
+    mut fn approve() -> bool {
+        if this.state != "FUNDED" {
+            return false
+        }
+        this.state = "APPROVED"
+        this.log.push("approved")
+        return true
+    }
+
+    mut fn dispute() -> bool {
+        if this.state != "FUNDED" && this.state != "APPROVED" {
+            return false
+        }
+        this.state = "DISPUTED"
+        this.log.push("disputed")
+        return true
+    }
+
+    mut fn release() -> bool {
+        if this.state != "APPROVED" {
+            return false
+        }
+        this.debit(this.balance)
+        this.state = "RELEASED"
+        this.log.push("released")
+        this.escrowStats.released = this.escrowStats.released + 1u
+        return true
+    }
+
+    mut fn refund() -> bool {
+        if this.state != "DISPUTED" {
+            return false
+        }
+        this.debit(this.balance)
+        this.state = "REFUNDED"
+        this.log.push("refunded")
+        this.escrowStats.refunded = this.escrowStats.refunded + 1u
+        return true
+    }
+
+    mut fn close() -> bool {
+        if this.state != "RELEASED" && this.state != "REFUNDED" {
+            return false
+        }
+        this.state = "CLOSED"
+        this.log.push("closed")
+        return true
+    }
+
+    fn getState() -> EscrowState = this.state
+    fn getBalance() -> uint = this.balance
+    fn getMoved() -> uint = this.moved
+    fn historyLength() -> uint = this.log.length
+
+    static fn totalCreated(escrowStats: EscrowStats) -> uint = escrowStats.created
+    static fn totalReleased(escrowStats: EscrowStats) -> uint = escrowStats.released
+    static fn totalRefunded(escrowStats: EscrowStats) -> uint = escrowStats.refunded
+}
+
+type Buyer = class Actor {
+    let name: string
+    let amount: uint
+
+    mut fn init(name: string, amount: uint) {
+        this.name = name
+        this.amount = amount
+    }
+
+    fn label() -> string = "Buyer:" + this.name
+    fn perform(mut escrow: Escrow) -> bool = escrow.fund(this.amount)
+}
+
+type Seller = class Actor {
+    let name: string
+
+    mut fn init(name: string) {
+        this.name = name
+    }
+
+    fn label() -> string = "Seller:" + this.name
+    fn perform(mut escrow: Escrow) -> bool = escrow.approve()
+}
+
+type Auditor = class Actor {
+    let name: string
+
+    mut fn init(name: string) {
+        this.name = name
+    }
+
+    fn label() -> string = "Auditor:" + this.name
+    fn perform(mut escrow: Escrow) -> bool = escrow.dispute()
+}
+
+type Arbiter = class Actor {
+    let name: string
+    let favorSeller: bool
+
+    mut fn init(name: string, favorSeller: bool) {
+        this.name = name
+        this.favorSeller = favorSeller
+    }
+
+    fn label() -> string = "Arbiter:" + this.name
+
+    fn perform(mut escrow: Escrow) -> bool {
+        if this.favorSeller {
+            return escrow.release()
+        }
+        return escrow.refund()
+    }
+}

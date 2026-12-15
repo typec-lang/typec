@@ -1,0 +1,265 @@
+// std.collections.map.hashmap — the default Map<K,V>.
+//
+// Open-addressing hash table with linear probing and tombstone deletion.
+// O(1) average lookup/insert/remove, unordered. Implements Map<K,V> (the
+// contract) and Iterable<K, V> (foreach). Supports the [] and []= operators.
+// Auto-grows when the load factor exceeds 75%.
+//
+// Keys must be `Hashable` (for bucketing) AND `Equatable<K>` (to resolve
+// collisions). The two contracts are separate in `std.core`, so the key bound
+// is their intersection.
+//
+// Usage:
+//   from collections.map.hashmap import HashMap, MapEntry
+
+from std.core import Hashable, Equatable, Iterator, Iterable
+from std.collections.interfaces import Map
+
+/** A key/value pair, as returned by `entries()`. */
+type MapEntry<K, V> = struct {
+    key: K,
+    value: V
+}
+
+/**
+ * Iterator over a HashMap, yielding (key, value) pairs in slot order. Drives
+ * `foreach key, value in map { }`.
+ */
+type HashMapIterator<K: Hashable & Equatable<K>, V> = class Iterator<K, V> {
+    let local keyData: K[]
+    let local valData: V[]
+    let local slotState: uint[]
+    let local capacity: uint
+    let local pos: uint
+
+    mut fn init(*keyData: K[], *valData: V[], *slotState: uint[], capacity: uint) {
+        this.keyData = keyData
+        this.valData = valData
+        this.slotState = slotState
+        this.capacity = capacity
+        this.pos = 0
+    }
+
+    mut fn hasNext() -> bool {
+        while this.pos < this.capacity {
+            if this.slotState[this.pos] == 1 {
+                return true
+            }
+            this.pos = this.pos + 1
+        }
+        return false
+    }
+
+    mut fn *next() -> (K, V) {
+        let idx = this.pos
+        this.pos = this.pos + 1
+        return (this.keyData[idx], this.valData[idx])
+    }
+}
+
+type HashMap<K: Hashable & Equatable<K>, V> = class Map<K, V>, Iterable<K, V> {
+    let local keyData: K[]
+    let local valData: V[]
+    let local slotState: uint[]
+    let local count: uint
+    let local capacity: uint
+
+    // Slot states: 0 = empty, 1 = occupied, 2 = tombstone
+
+    /** Create an empty map with default capacity (16). */
+    mut fn init() {
+        this.capacity = 16
+        this.count = 0
+        this.keyData = []
+        this.valData = []
+        this.slotState = []
+        this.slotState.resize(this.capacity, 0)
+    }
+
+    /** Create an empty map with the given initial capacity. */
+    mut fn init(initialCapacity: uint) {
+        this.capacity = initialCapacity
+        this.count = 0
+        this.keyData = []
+        this.valData = []
+        this.slotState = []
+        this.slotState.resize(this.capacity, 0)
+    }
+
+    /**
+     * Find the slot for a key: either the key's own slot (occupied), or the
+     * first available slot for insertion (tombstone preferred, else empty).
+     */
+    local fn findSlot(key: const K) -> uint {
+        let idx = key.hash() % this.capacity
+        let firstTombstone: uint = this.capacity
+
+        while this.slotState[idx] != 0 {
+            if this.slotState[idx] == 2 {
+                if firstTombstone == this.capacity {
+                    firstTombstone = idx
+                }
+            } else {
+                // Equality observes a key; retaining this view cannot expose writable key data.
+                let const storedKey = this.keyData[idx]
+                if storedKey.eq(key) {
+                    return idx
+                }
+            }
+            idx = (idx + 1) % this.capacity
+        }
+
+        return if firstTombstone != this.capacity => firstTombstone else idx
+    }
+
+    /** Returns the number of entries. */
+    fn size() -> uint {
+        return this.count
+    }
+
+    /** Returns true if the map has no entries. */
+    fn isEmpty() -> bool {
+        return this.count == 0
+    }
+
+    /** Remove all entries. */
+    mut fn clear() -> void {
+        this.capacity = 16
+        this.count = 0
+        this.keyData = []
+        this.valData = []
+        this.slotState = []
+        this.slotState.resize(this.capacity, 0)
+    }
+
+    /** Returns the value for a key. Throws if the key is absent. */
+    fn *get | [](key: K) -> V {
+        let idx = this.findSlot(key)
+        if this.slotState[idx] == 1 {
+            return this.valData[idx]
+        }
+        throw "HashMap: key not found"
+    }
+
+    /** Returns the value for a key, or `fallback` if the key is absent. */
+    fn *getOr(key: K, *fallback: V) -> V {
+        let idx = this.findSlot(key)
+        if this.slotState[idx] == 1 {
+            return this.valData[idx]
+        }
+        return fallback
+    }
+
+    /** Associate `value` with `key`. */
+    mut fn []=(*key: K, *value: V) -> void {
+        this.set(key, value)
+    }
+
+    /** Associate `value` with `key`. Returns the value. */
+    mut fn set(*key: K, *value: V) -> V {
+        let idx = this.findSlot(key)
+
+        if this.slotState[idx] == 1 {
+            this.valData[idx] = value
+        } else {
+            if this.keyData.length < this.capacity {
+                this.keyData.resize(this.capacity, key)
+                this.valData.resize(this.capacity, value)
+            }
+            this.keyData[idx] = key
+            this.valData[idx] = value
+            this.slotState[idx] = 1
+            this.count = this.count + 1
+
+            if this.count * 4 > this.capacity * 3 {
+                this.grow()
+            }
+        }
+        return value
+    }
+
+    /** Returns true if the key is present. */
+    fn has(key: K) -> bool {
+        let idx = this.findSlot(key)
+        return this.slotState[idx] == 1
+    }
+
+    /** Remove a key. Returns true if it was present. */
+    mut fn remove(key: K) -> bool {
+        let idx = this.findSlot(key)
+        if this.slotState[idx] == 1 {
+            this.slotState[idx] = 2
+            this.count = this.count - 1
+            return true
+        }
+        return false
+    }
+
+    /** Returns all keys as a new array. */
+    fn *keys() -> new K[] {
+        let result: K[] = []
+        foreach i: uint in 0, this.capacity {
+            if this.slotState[i] == 1 {
+                result.push(this.keyData[i])
+            }
+        }
+        return result
+    }
+
+    /** Returns all values as a new array. */
+    fn *values() -> new V[] {
+        let result: V[] = []
+        foreach i: uint in 0, this.capacity {
+            if this.slotState[i] == 1 {
+                result.push(this.valData[i])
+            }
+        }
+        return result
+    }
+
+    /** Returns all entries as an array of MapEntry structs. */
+    fn *entries() -> new MapEntry<K, V>[] {
+        let result: MapEntry<K, V>[] = []
+        foreach i: uint in 0, this.capacity {
+            if this.slotState[i] == 1 {
+                result.push({key: this.keyData[i], value: this.valData[i]})
+            }
+        }
+        return result
+    }
+
+    /** Call `f` for each key/value pair (slot order). */
+    fn forEach(f: fn(key: K, value: V) -> void) -> void {
+        foreach i: uint in 0, this.capacity {
+            if this.slotState[i] == 1 {
+                f(this.keyData[i], this.valData[i])
+            }
+        }
+    }
+
+    /** Returns an iterator for foreach: foreach key, value in map { } */
+    fn *getIterator() -> new Iterator<K, V> {
+        return new HashMapIterator<K, V>(this.keyData, this.valData, this.slotState, this.capacity)
+    }
+
+    /** Grow (double capacity) and rehash all live entries. */
+    local mut fn grow() -> void {
+        let oldKeys = this.keyData
+        let oldVals = this.valData
+        let oldState = this.slotState
+        let oldCapacity = this.capacity
+
+        this.capacity = this.capacity * 2
+        this.count = 0
+        this.keyData = []
+        this.valData = []
+        this.slotState = []
+        this.slotState.resize(this.capacity, 0)
+
+        foreach i: uint in 0, oldCapacity {
+            if oldState[i] == 1 {
+                this.set(oldKeys[i], oldVals[i])
+            }
+        }
+    }
+}

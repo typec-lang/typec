@@ -1,0 +1,109 @@
+//@exit 42
+// Features: classes (RangeGate, ToleranceGate, UpperCapGate, InspectionLine),
+// interfaces (QualityGate — every gate is driven purely through
+// QualityGate-typed variables/arrays, covering both inspect() and label()
+// dispatch), stats objects (InspectionLine's counters, shared across every
+// instance), impl bundles (GateStats, reused across all three gate classes
+// AND InspectionLine itself). Checks recompute expected accept/reject
+// outcomes with independent oracle formulas and compare structural
+// invariants (conservation of counts, cross-instance totals) rather
+// than hand-picked magic numbers.
+from std.io import println
+from mylib import QualityGate, RangeGate, ToleranceGate, UpperCapGate, InspectionLine, InspectionLineStats
+
+local fn oracleRange(value: f64, min: f64, max: f64) -> bool = value >= min && value <= max
+
+local fn oracleTolerance(value: f64, target: f64, tolerance: f64) -> bool {
+    let diff = value - target
+    let absDiff = if diff < 0.0 => -diff else diff
+    return absDiff <= tolerance
+}
+
+local fn oracleCap(value: f64, cap: f64) -> bool = value <= cap
+
+fn main() -> int {
+    let inspectionLineStats = new InspectionLineStats()
+    let const MIN: f64 = 4.5
+    let const MAX: f64 = 6.0
+    let const TARGET: f64 = 5.0
+    let const TOL: f64 = 0.3
+    let const CAP: f64 = 6.2
+
+    // --- interface-typed variable dispatch smoke test (standalone gates,
+    //     never attached to a line, so they never touch the totals) ---
+    let standaloneRange = new RangeGate(MIN, MAX)
+    let asIface: QualityGate = standaloneRange
+    if asIface.inspect(5.5) != oracleRange(5.5, MIN, MAX) { return 1 }
+    if standaloneRange.passCount != 1u || standaloneRange.failCount != 0u { return 2 }
+    if asIface.inspect(9.0) != oracleRange(9.0, MIN, MAX) { return 3 }
+    if standaloneRange.total() != 2u { return 4 }
+
+    // Two different concrete classes through the same interface-typed slot
+    // must dispatch to their own label().
+    let standaloneTol = new ToleranceGate(TARGET, TOL)
+    let asIface2: QualityGate = standaloneTol
+    if asIface2.label() != "ToleranceGate" || asIface.label() != "RangeGate" { return 5 }
+
+    // --- Line A: batch of ten measurements through three gates ---
+    let const valuesA: f64[] = [5.0, 5.2, 4.8, 6.5, 5.05, 4.5, 5.15, 7.0, 4.95, 6.1]
+    let range1 = new RangeGate(MIN, MAX)
+    let tol1 = new ToleranceGate(TARGET, TOL)
+    let cap1 = new UpperCapGate(CAP)
+    let gates1: QualityGate[] = [range1, tol1, cap1]
+    let line1 = new InspectionLine(inspectionLineStats, "LineA", gates1)
+
+    let rangePassA: uint = 0u
+    let tolPassA: uint = 0u
+    let capPassA: uint = 0u
+    let acceptA: uint = 0u
+    foreach v in valuesA {
+        let r = oracleRange(v, MIN, MAX)
+        let t = oracleTolerance(v, TARGET, TOL)
+        let c = oracleCap(v, CAP)
+        if r { rangePassA = rangePassA + 1u }
+        if t { tolPassA = tolPassA + 1u }
+        if c { capPassA = capPassA + 1u }
+        let expectAccept = r && t && c
+        let actualAccept = line1.inspect(v)
+        if actualAccept != expectAccept { return 6 }
+        if expectAccept { acceptA = acceptA + 1u }
+    }
+
+    if line1.passCount != acceptA { return 7 }
+    if line1.failCount != (valuesA.length - acceptA) { return 8 }
+    if range1.passCount != rangePassA { return 9 }
+    if tol1.passCount != tolPassA { return 10 }
+    if cap1.passCount != capPassA { return 11 }
+    if range1.total() != valuesA.length || tol1.total() != valuesA.length || cap1.total() != valuesA.length {
+        return 12
+    }
+
+    // --- Line B: a second, independent line ---
+    let const valuesB: f64[] = [5.0, 6.5, 4.95, 7.0, 5.15]
+    let range2 = new RangeGate(MIN, MAX)
+    let tol2 = new ToleranceGate(TARGET, TOL)
+    let cap2 = new UpperCapGate(CAP)
+    let gates2: QualityGate[] = [range2, tol2, cap2]
+    let line2 = new InspectionLine(inspectionLineStats, "LineB", gates2)
+
+    let acceptB: uint = 0u
+    foreach v in valuesB {
+        let expectAccept = oracleRange(v, MIN, MAX) && oracleTolerance(v, TARGET, TOL) && oracleCap(v, CAP)
+        let actualAccept = line2.inspect(v)
+        if actualAccept != expectAccept { return 13 }
+        if expectAccept { acceptB = acceptB + 1u }
+    }
+    if line2.passCount != acceptB { return 14 }
+
+    // --- stats objects: shared class-level state across BOTH line instances ---
+    let combinedInspections = valuesA.length + valuesB.length
+    if inspectionLineStats.totalInspections != combinedInspections { return 15 }
+    let combinedAccepted = acceptA + acceptB
+    if inspectionLineStats.totalAccepted != combinedAccepted { return 16 }
+    if inspectionLineStats.totalRejected != (combinedInspections - combinedAccepted) { return 17 }
+    if inspectionLineStats.linesCreated != 2u { return 18 }
+
+    println("quality control gates: " + combinedAccepted + "/" + combinedInspections +
+        " accepted across " + inspectionLineStats.linesCreated + " lines")
+    return 42
+}

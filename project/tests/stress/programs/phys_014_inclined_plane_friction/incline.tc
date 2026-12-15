@@ -1,0 +1,90 @@
+// incline.tc — inclined-plane friction library
+//
+// A block on a ramp tilted `angle` radians from horizontal. Along the ramp
+// surface, `pos`/`vel` are measured with positive = down-slope. Two
+// friction regimes:
+//   - at rest: static friction holds the block iff tan(angle) <= muS
+//     (mgsin(angle) <= muS*mgcos(angle), mass cancels)
+//   - moving:  kinetic friction opposes the velocity's direction, so the
+//     along-slope acceleration is g*(sin +/- muK*cos) depending on sign(vel)
+from std.math import sin, cos, tan, atan2
+
+type Plane = struct { angle: f64, muS: f64, muK: f64 }
+type Block = struct { mass: f64 }
+type State = struct { pos: f64, vel: f64 }
+type Forces = struct { gravityComp: f64, normal: f64, maxStatic: f64, kinetic: f64 }
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// Decompose gravity into components normal to / along the ramp, and derive
+// the maximum static hold and the kinetic friction magnitude.
+fn forces(plane: Plane, block: Block, g: f64) -> Forces {
+    let normal = block.mass * g * cos(plane.angle)
+    let gravityComp = block.mass * g * sin(plane.angle)
+    return {gravityComp: gravityComp, normal: normal, maxStatic: plane.muS * normal, kinetic: plane.muK * normal}
+}
+
+// Mass cancels out of the static-hold inequality, so this needs only the
+// ramp's own geometry and static coefficient.
+fn willSlideFromRest(plane: Plane) -> bool = tan(plane.angle) > plane.muS
+
+// The angle at which tan(angle) == mu — the "angle of repose".
+fn angleOfRepose(mu: f64) -> f64 = atan2(mu, 1.0)
+
+// Along-slope acceleration while sliding down (friction opposes, points up-slope).
+fn kineticAccelDown(plane: Plane, g: f64) -> f64 = g * (sin(plane.angle) - plane.muK * cos(plane.angle))
+
+// Along-slope acceleration while sliding up (friction opposes, points down-slope,
+// same direction as the gravity component — both slow the ascent).
+fn kineticAccelUp(plane: Plane, g: f64) -> f64 = g * (sin(plane.angle) + plane.muK * cos(plane.angle))
+
+// Along-slope acceleration for the current velocity's regime; at rest it is
+// zero unless the ramp is steeper than the angle of repose.
+fn accel(plane: Plane, g: f64, vel: f64) -> f64 {
+    if vel > 0.0 {
+        return kineticAccelDown(plane, g)
+    }
+    if vel < 0.0 {
+        return kineticAccelUp(plane, g)
+    }
+    if willSlideFromRest(plane) {
+        return kineticAccelDown(plane, g)
+    }
+    return 0.0
+}
+
+// One semi-implicit Euler step: update velocity first, then use the new
+// velocity for the position update.
+fn step(s: State, plane: Plane, g: f64, dt: f64) -> State {
+    let a = accel(plane, g, s.vel)
+    let nv = s.vel + a * dt
+    let np = s.pos + nv * dt
+    return {pos: np, vel: nv}
+}
+
+fn simulate(s0: State, plane: Plane, g: f64, dt: f64, n: uint) -> State {
+    let s: State = {pos: s0.pos, vel: s0.vel}
+    foreach i: uint in 0u, n {
+        s = step(s, plane, g, dt)
+    }
+    return s
+}
+
+// Closed form of step()'s recurrence when the along-slope acceleration `a`
+// stays constant for all n steps (single regime, no sign crossing): this is
+// an exact algebraic property of the update rule, not an approximation.
+fn expectedVel(vel0: f64, a: f64, dt: f64, n: uint) -> f64 = vel0 + (n as f64) * a * dt
+
+fn expectedPos(pos0: f64, vel0: f64, a: f64, dt: f64, n: uint) -> f64 {
+    let nf = n as f64
+    return pos0 + nf * vel0 * dt + a * dt * dt * nf * (nf + 1.0) / 2.0
+}
+
+// Total mechanical energy (kinetic + gravitational potential, taking pos=0
+// as the height datum). Height decreases as pos grows (down-slope), so
+// potential energy carries a minus sign.
+fn energy(s: State, plane: Plane, block: Block, g: f64) -> f64 {
+    let ke = 0.5 * block.mass * s.vel * s.vel
+    let pe = 0.0 - block.mass * g * sin(plane.angle) * s.pos
+    return ke + pe
+}

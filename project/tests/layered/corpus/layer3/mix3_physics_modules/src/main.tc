@@ -1,0 +1,75 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+from body import Body
+from integrator import Force, simulate, step
+from collision import resolveElastic, momentum, fallDistance
+
+// mix3_physics_modules — a 1D physics engine split across 4 files:
+//   body.tc       (Body class: pos/vel/mass + kinetic energy)
+//   integrator.tc (Force variant + semi-implicit Euler step/simulate)
+//   collision.tc  (elastic collision + momentum + a process-body fn)
+//   main.tc       (run simulations, collisions, and a worker process; assert _pre)
+// Features: classes, variants + match, f64 arithmetic, processes/channels,
+// cross-file linking. Asserts use _pre tolerance; concurrency reports a flat
+// f64-derived scalar via the process. Verified 3x.
+
+fn t_gravity_euler(mut rn: TestUnit) {
+    // semi-implicit Euler: g=10, dt=0.5, n=4, x0=0, v0=0
+    // step v: 5,10,15,20 ; x: 2.5,7.5,15,25
+    let b = new Body(0.0, 0.0, 1.0)
+    simulate(b, Force.Gravity(10.0), 5.0 / 10.0, 4u)
+    rn.assertF64EqPre(b.getPos(), 25.0, 0.0000001)
+    rn.assertF64EqPre(b.getVel(), 20.0, 0.0000001)
+    // kinetic energy = 1/2 * 1 * 20^2 = 200
+    rn.assertF64EqPre(b.kinetic(), 200.0, 0.0000001)
+}
+
+fn t_collision_equal_mass(mut rn: TestUnit) {
+    // equal masses swap velocities
+    let a = new Body(0.0, 3.0, 1.0)
+    let b = new Body(10.0, 0.0 - 1.0, 1.0)
+    let pBefore = momentum(a, b)
+    resolveElastic(a, b)
+    rn.assertF64EqPre(a.getVel(), 0.0 - 1.0, 0.0000001)
+    rn.assertF64EqPre(b.getVel(), 3.0, 0.0000001)
+    // momentum conserved
+    rn.assertF64EqPre(momentum(a, b), pBefore, 0.0000001)
+    rn.assertF64EqPre(pBefore, 2.0, 0.0000001)
+}
+
+fn t_collision_unequal_mass(mut rn: TestUnit) {
+    // m1=2 u1=4 ; m2=1 u2=0 -> v1=4/3, v2=16/3 ; momentum 8 conserved
+    let a = new Body(0.0, 4.0, 2.0)
+    let b = new Body(5.0, 0.0, 1.0)
+    resolveElastic(a, b)
+    rn.assertF64EqPre(a.getVel(), 4.0 / 3.0, 0.000001)
+    rn.assertF64EqPre(b.getVel(), 16.0 / 3.0, 0.000001)
+    rn.assertF64EqPre(momentum(a, b), 8.0, 0.000001)
+}
+
+fn t_process_fall(mut rn: TestUnit) {
+    // offload the fall computation to a process; same algorithm => 25.0.
+    // The process returns a flat scalar (the distance scaled to a uint by *1000).
+    let ch = channel<uint>(2)
+    spawn reportFall(ch)
+    let (mm, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    // 25.0 * 1000 = 25000 (exact since 25.0 is representable)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(mm, 25000u)
+}
+
+// process body: compute fall distance, scale to integer millimetres, report.
+fn reportFall(ch: channel<uint>) -> void {
+    let d = fallDistance(0.0, 10.0, 5.0 / 10.0, 4u)   // 25.0
+    ch.send((d * 1000.0) as uint)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("gravity-euler", "semi-implicit Euler under gravity", t_gravity_euler)
+    let t2 = new TestUnit("collision-equal", "elastic collision equal masses", t_collision_equal_mass)
+    let t3 = new TestUnit("collision-unequal", "elastic collision unequal masses", t_collision_unequal_mass)
+    let t4 = new TestUnit("process-fall", "worker computes fall distance", t_process_fall)
+    let set = new UnitSet("layer3/mix3_physics_modules", "cross-file physics engine", [t1, t2, t3, t4])
+    return set.run()
+}

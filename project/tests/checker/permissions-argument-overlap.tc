@@ -1,0 +1,261 @@
+// Spec 3.7: a need is met when the write and the protected graph are provably apart, and a call
+// is refused when they overlap or nothing proves that they do not. The receiver, a lambda's own
+// function parameters and an interface method keep the needs of a direct call.
+type St = struct { n: int }
+type Act = struct { k: int }
+type Item = struct { n: int }
+type Fs = struct { n: int, f: fn() -> void }
+type Src = interface {
+    mut fn next() -> St
+    mut fn nextF() -> Fs
+}
+
+fn set(mut a: St, b: St) { a.n = b.n + 1 }
+fn setF(mut a: Fs, b: Fs) { a.n = b.n + 1 }
+fn eachMut(xs: Item[], mut f: fn(Item) -> void) { foreach x in xs { f(x) } } /// @NoError
+fn copyInto(mut dst: int[], src: int[]) { foreach x in src { dst.push(x) } }
+
+// A callback that writes an object which cannot be in the protected argument: apart by type.
+type Bag = class {
+    let items: Item[]
+    let seen: Item[]
+    let total: int
+    let keep: St
+    mut fn init() { this.items = []  this.seen = []  this.total = 0  this.keep = {n: 0} }
+    mut fn sum() -> void {
+        eachMut(this.items, fn(x: Item) { this.total = this.total + x.n })   /// @Error(TCE30002) // closure capture write
+    }
+    mut fn keepAll() -> void {
+        /// @Error(TCE30002) // closure capture write
+        /// @Error(TCE30019)
+        eachMut(this.items, fn(x: Item) { this.seen.push(x) })      // @NoWarn(TCW30802)
+    }
+    mut fn bumpAll() -> void {
+        /// @Error(TCE30002) // closure capture write
+        eachMut(this.items, fn(x: Item) { this.items[0].n = 1 })    // @NoWarn(TCW30802)
+    }
+    mut fn bump(x: St) { this.keep.n = x.n }
+    mut fn count(x: St) { this.total = this.total + x.n }
+    mut fn merge(o: Bag) { this.total = o.total }
+    mut fn tally(f: fn() -> int) { this.total = f() }
+    mut fn tallyKeep(f: fn() -> int) { this.keep.n = f() }
+}
+
+// The receiver is written while an argument is protected: the same object, or data the
+// receiver holds, is an overlap.
+fn receiverIsTheArgument() {
+    let c = new Bag()
+    c.merge(c)                                      // @Warn(TCW30802)
+}
+fn receiverAndAnother() {
+    let c = new Bag()
+    let d = new Bag()
+    c.merge(d)
+}
+fn receiverHoldsTheArgument() {
+    let b = new Bag()
+    b.bump(b.keep)                                  // @Warn(TCW30802)
+}
+fn receiverHoldsTheArgumentAlias() {
+    let b = new Bag()
+    let k = b.keep
+    b.bump(k)                                       // @Warn(TCW30802)
+}
+fn anotherObjectIsWritten() {
+    let b = new Bag()
+    let k: St = {n: 1}
+    b.bump(k)
+    b.count(b.keep)
+}
+fn callbackReadsWhatIsWritten() {
+    let b = new Bag()
+    let k = b.keep
+    b.tallyKeep(fn() -> int = k.n)                  // @Warn(TCW30802)
+}
+fn callbackReadsAnotherObject() {
+    let b = new Bag()
+    let k = b.keep
+    let o: St = {n: 1}
+    b.tally(fn() -> int = k.n)
+    b.tallyKeep(fn() -> int = o.n)
+}
+
+// A reducer called with the holder's own data: an argument that holds no function is no callback.
+type Store = class {
+    let s: St
+    let r: fn(*St, Act) -> St
+    mut fn init(mut *r: fn(*St, Act) -> St) { this.s = {n: 0}  this.r = r }
+    mut fn *step(a: Act) { this.s = this.r(this.s, a) }
+}
+fn reducerWritesAnother() {
+    let y: St = {n: 0}
+    let st = new Store(fn(*s: St, a: Act) -> St { y.n = y.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    let x: Act = {k: 1}
+    st.step(x)
+}
+fn reducerWritesTheArgument() {
+    let x: Act = {k: 1}
+    let st = new Store(fn(*s: St, a: Act) -> St { x.k = 2  return s })   /// @Error(TCE30002) // closure capture write
+    st.step(x)                                      // @Warn(TCW30802)
+}
+
+// What a held function gives back is kept by the holder: the next call passes it. At the first
+// call the holder still has its own object.
+type Ticker = class {
+    let s: St
+    let r: fn(*St) -> St
+    mut fn init(mut *r: fn(*St) -> St) { this.s = {n: 0}  this.r = r }
+    mut fn *tick() { this.s = this.r(this.s) }
+}
+fn givesBackWhatItWrites() {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    st.tick()                                       /// @NoError
+    st.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+fn givesBackItsArgument() {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    st.tick()
+    st.tick()
+}
+
+// An interface method: its declared `mut` parameters against its unmarked ones.
+type Setter = interface { fn set(mut a: St, b: St) -> void }
+type Plain = class Setter {
+    mut fn init() {}
+    fn set(mut a: St, b: St) -> void { a.n = b.n + 1 }
+}
+fn throughInterface(mut i: Setter, mut p: St) {
+    i.set(p, p)                                     // @NoWarn(TCW30802)
+}
+fn throughInterfaceApart(mut i: Setter, mut p: St) {
+    let q: St = {n: 0}
+    i.set(p, q)
+}
+fn throughInterfaceRoots(mut i: Setter, mut p: St, q: St) { i.set(p, q) }
+fn throughInterfaceRootsCaller() {
+    let s: St = {n: 0}
+    throughInterfaceRoots(new Plain(), s, s)        // @NoWarn(TCW30802)
+}
+
+// A lambda's own function parameter: the callback given for it is checked where the lambda is called.
+fn lambdaTakesACallback(mut p: St) {
+    let q: St = {n: 0}
+    let l = fn(g: fn(St) -> void, y: St) { g(y) }
+    /// @Error(TCE30002) // closure capture write
+    l(fn(x: St) { p.n = 1 }, p)                     // @Warn(TCW30802)
+    /// @Error(TCE30002) // closure capture write
+    l(fn(x: St) { p.n = 1 }, q)                     // @Warn(TCW30802)
+    l(fn(x: St) { }, p)
+}
+fn lambdaTakesAMutCallback(mut p: St) {
+    let q: St = {n: 0}
+    let l = fn(mut g: fn(St) -> void, y: St) { g(y) }
+    /// @Error(TCE30002) // closure capture write
+    l(fn(x: St) { p.n = 1 }, p)                     // @Warn(TCW30802)
+    l(fn(x: St) { p.n = 1 }, q)   /// @Error(TCE30002) // closure capture write
+}
+
+// An empty array literal is one object like any other.
+fn emptyArrayTwice() {
+    let xs: int[] = []
+    copyInto(xs, xs)                                // @Warn(TCW30802)
+}
+fn emptyArrays() {
+    let xs: int[] = []
+    let ys: int[] = []
+    copyInto(xs, ys)
+}
+
+// Results of unknown origin: two of them may be one object, a local object nothing else saw is apart.
+fn unknownTwice(mut s: Src) {
+    let q = s.next()
+    let r = s.next()
+    set(q, r)                                       // @NoWarn(TCW30802)
+}
+fn unknownAndLocal(mut s: Src) {
+    let q = s.next()
+    let l: St = {n: 0}
+    set(q, l)
+    set(l, q)
+}
+fn unknownAndLocalHoldingAFunction(mut s: Src) {
+    let q = s.nextF()
+    let l: Fs = {n: 0, f: fn() {}}
+    setF(q, l)
+    setF(l, q)
+}
+
+// A store fills one field: a write through another field of the holder does not reach it.
+type In = struct { v: int }
+type P = struct { x: int, inner: In }
+type Pair = struct { v: P, inner: In }
+fn storeThenOtherField(mut b: Pair, *t: P) {
+    b.v = t
+    b.inner.v = 4
+}
+fn storeThenSameField(mut b: Pair, *t: P) {
+    b.v = t
+    b.v.x = 4                                       /// @Error(TCE30002)
+}
+fn storeCallerShared() {
+    let i: In = {v: 0}
+    let t: P = {x: 0, inner: i}
+    let b: Pair = {v: {x: 0, inner: {v: 0}}, inner: i}
+    storeThenOtherField(b, t)                       // @Warn(TCW30802)
+}
+fn storeCallerApart() {
+    let t: P = {x: 0, inner: {v: 0}}
+    let b: Pair = {v: {x: 0, inner: {v: 0}}, inner: {v: 0}}
+    storeThenOtherField(b, t)
+}
+
+// A function a call gives back writes what the callee's summary says, and no more.
+fn maker(mut *p: St) -> fn(St) -> void = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+fn wrapMut(mut f: fn(St) -> void, mut x: St) { f(x) }
+fn madeFunctionApart(mut p: St) {
+    let q: St = {n: 0}
+    wrapMut(fn(x: St) { }, q)
+    maker(p)(q)
+}
+fn madeFunctionSame(mut p: St) {
+    maker(p)(p)                                     // @Warn(TCW30802)
+}
+type Sender = class {
+    let cb: fn(St) -> void
+    mut fn init(mut *cb: fn(St) -> void) { this.cb = cb }
+    fn *handler() -> fn(St) -> void = fn(x: St) { this.cb(x) }
+}
+fn heldFunctionApart(mut p: St) {
+    let q: St = {n: 0}
+    let c = new Sender(fn(x: St) { q.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.handler()(p)   /// @Error(TCE30002) // known returned closure writes a capture
+}
+fn heldFunctionSame(mut p: St) {
+    let c = new Sender(fn(x: St) { p.n = 1 })   /// @Error(TCE30002) // closure capture write
+    /// @Error(TCE30002) // known returned closure writes a capture
+    c.handler()(p)                                  // @Warn(TCW30802)
+}
+fn heldFunctionGiven(mut p: St, mut cb: fn(St) -> void) {
+    let c = new Sender(cb)
+    c.handler()(p)
+}
+fn heldFunctionGivenCaller() {
+    let s: St = {n: 0}
+    let t: St = {n: 0}
+    /// @Error(TCE30002) // closure capture write
+    heldFunctionGiven(s, fn(x: St) { s.n = 1 })     // @Warn(TCW30802)
+    heldFunctionGiven(s, fn(x: St) { t.n = 1 })   /// @Error(TCE30002) // closure capture write
+}
+
+// Given to code that is not seen, a local object may be what an unknown function gives back.
+type Maker = interface { mut fn make() -> fn(*St) -> St }
+fn givenOutThenUnknown(mut m: Maker) {
+    let l: St = {n: 0}
+    let g = m.make()
+    let q = g(l)
+    set(q, l)                                       // @NoWarn(TCW30802)
+}
+
+fn main() -> int = 0

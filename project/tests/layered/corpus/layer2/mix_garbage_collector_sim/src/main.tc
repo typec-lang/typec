@@ -1,0 +1,142 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_garbage_collector_sim — a mock mark-sweep collector over a heap of objects
+// (class) with reference edges (id lists). Roots are a fixed set; mark proceeds
+// recursively; sweep reclaims unmarked. Objects carry a generation (enum). A
+// worker process tallies the reclaimed count (order-independent). Asserts the
+// exact reclaimed set + live set + a promoted generation.
+//
+// Features: classes, enum, recursion (mark), closures, processes/channel, BNT/nullable.
+
+type Gen = enum {
+    Young,
+    Old
+}
+
+type HObj = class {
+    let id: uint
+    let refs: uint[]     // ids this object points to
+    let marked: bool
+    let gen: Gen
+    let live: bool
+    mut fn init(id: uint) {
+        this.id = id
+        this.refs = []
+        this.marked = false
+        this.gen = Gen.Young
+        this.live = true
+    }
+    mut fn addRef(to: uint) -> void { this.refs.push(to) }
+    mut fn promote() -> void { this.gen = Gen.Old }
+}
+
+type Heap = class {
+    let objs: HObj[]
+    mut fn init() { this.objs = [] }
+    mut fn alloc(id: uint) -> HObj {
+        let o = new HObj(id)
+        this.objs.push(o)
+        return o
+    }
+    fn *byId(id: uint) -> HObj? {
+        let i: uint = 0u
+        while i < this.objs.length {
+            if this.objs[i].id == id { return this.objs[i] }
+            i = i + 1u
+        }
+        return null
+    }
+    // recursive mark from a root id
+    mut fn mark(id: uint) -> void {
+        let oOpt = this.byId(id)
+        if oOpt == null { return }
+        let o = oOpt!
+        if o.marked { return }
+        o.marked = true
+        let j: uint = 0u
+        while j < o.refs.length {
+            this.mark(o.refs[j])
+            j = j + 1u
+        }
+    }
+    // sweep: anything unmarked is reclaimed (live=false); marked survivors promote.
+    mut fn sweep() -> uint {
+        let reclaimed = 0u
+        let i: uint = 0u
+        while i < this.objs.length {
+            let o = this.objs[i]
+            if !o.marked {
+                o.live = false
+                reclaimed = reclaimed + 1u
+            } else {
+                o.promote()
+                o.marked = false   // reset for next cycle
+            }
+            i = i + 1u
+        }
+        return reclaimed
+    }
+    mut fn liveCount() -> uint {
+        let c = 0u
+        let i: uint = 0u
+        while i < this.objs.length {
+            if this.objs[i].live { c = c + 1u }
+            i = i + 1u
+        }
+        return c
+    }
+}
+
+// worker process: echo the reclaimed count (flat scalar)
+fn tallyReclaimed(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_gc(mut rn: TestUnit) {
+    let heap = new Heap()
+    // allocate 7 objects 0..6
+    let i: uint = 0u
+    while i < 7u {
+        heap.alloc(i)
+        i = i + 1u
+    }
+
+    // build object graph:
+    //  0 -> 1 -> 2
+    //  0 -> 3
+    //  4 -> 5   (separate island)
+    //  6 isolated
+    heap.byId(0u)!.addRef(1u)
+    heap.byId(1u)!.addRef(2u)
+    heap.byId(0u)!.addRef(3u)
+    heap.byId(4u)!.addRef(5u)
+
+    // root is object 0 only. Reachable: {0,1,2,3}. Unreachable: {4,5,6}.
+    heap.mark(0u)
+    let reclaimed = heap.sweep()
+
+    rn.assertEq(reclaimed, 3u)            // 4,5,6 reclaimed
+    rn.assertEq(heap.liveCount(), 4u)     // 0,1,2,3 live
+
+    // survivors must be promoted to Old
+    rn.assertEq(heap.byId(0u)!.gen == Gen.Old, true)
+    rn.assertEq(heap.byId(2u)!.gen == Gen.Old, true)
+    // a reclaimed object remains Young (never marked)
+    rn.assertEq(heap.byId(6u)!.gen == Gen.Young, true)
+    rn.assertEq(heap.byId(6u)!.live, false)
+
+    // worker process echoes reclaimed count
+    let ch = channel<uint>(1)
+    spawn tallyReclaimed(ch, reclaimed)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-gc-sim", "object graph+mark-sweep recursion+gen enum+nullable+process", t_gc)
+    let set = new UnitSet("layer2/mix_garbage_collector_sim", "gc sim kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,107 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json
+
+// Coverage gap: type-mismatched access (get on non-object, at on
+// non-array) and out-of-bounds array access. The C plugin's obj_get
+// / arr_get short-circuit with present=false on type mismatch, and
+// arr_get bounds-checks; only `values()` on non-array exercised the
+// type-mismatch path before. This test covers the rest.
+
+fn check_null(label: string, j: Json?) -> uint {
+    if j != null {
+        println("FAIL: " + label + " should be null")
+        return 1
+    }
+    println(label + "=null")
+    return 0
+}
+
+fn run() -> uint {
+    match parse("{\"num\":7,\"arr\":[10,20,30],\"obj\":{\"x\":1}}") {
+        ParseResult.Ok(j) {
+            // === get(key) on a non-object ===
+            let num = j["num"]!
+            if check_null("num.get(x)", num.get("x")) != 0 { return 1 }
+            if check_null("num[x]",     num["x"])        != 0 { return 1 }
+
+            let arr = j["arr"]!
+            if check_null("arr.get(x)", arr.get("x")) != 0 { return 1 }
+
+            // === at(idx) on a non-array ===
+            if check_null("num.at(0)", num.at(0))   != 0 { return 1 }
+            if check_null("num[0]",    num[0])      != 0 { return 1 }
+
+            let obj = j["obj"]!
+            if check_null("obj.at(0)", obj.at(0)) != 0 { return 1 }
+
+            // === at(idx) on an array — bounds ===
+            // In-bounds: 0..2 succeed
+            let v0 = arr.at(0)?.asInt() ?? -1
+            let v1 = arr.at(1)?.asInt() ?? -1
+            let v2 = arr.at(2)?.asInt() ?? -1
+            println("arr[0..2]=" + v0 + "," + v1 + "," + v2)
+
+            // Out-of-bounds (one-past-end + far)
+            if check_null("arr.at(3)",  arr.at(3))   != 0 { return 1 }
+            if check_null("arr.at(99)", arr.at(99))  != 0 { return 1 }
+
+            // Negative index — `at` takes int. Behavior is null
+            // (yyjson_arr_get takes size_t and would underflow into
+            // a huge index, which obj_get / arr_get correctly reject
+            // via the bounds check).
+            if check_null("arr.at(-1)", arr.at(-1))  != 0 { return 1 }
+
+            // === values() / entries() on wrong types ===
+            // values() on a non-array → null
+            let bad_vit = num.values()
+            if bad_vit != null {
+                println("FAIL: num.values() should be null")
+                return 1
+            }
+            // entries() on a non-object → null
+            let bad_eit = arr.entries()
+            if bad_eit != null {
+                println("FAIL: arr.entries() should be null")
+                return 1
+            }
+            println("values/entries on wrong-kind: null")
+
+            // === has() on a non-object → false (no crash) ===
+            if num.has("anything") {
+                println("FAIL: num.has should be false")
+                return 1
+            }
+            println("num.has=false")
+
+            // === size() on a number → 0 (defensive default) ===
+            if num.size() != 0 {
+                println("FAIL: num.size != 0")
+                return 1
+            }
+            println("num.size=0")
+
+            println("OK")
+            return 0
+        }
+        ParseResult.Err(e) {
+            println("FAIL parse: " + e.message)
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL OOM")
+            return 1
+        }
+    }
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("type-mismatch-and-bounds", "json-v2 type-mismatch-and-bounds", t_run)
+    let set = new UnitSet("layer2/json_v2_type_mismatch_and_bounds", "json-v2 type-mismatch-and-bounds", [t1])
+    return set.run()
+}

@@ -1,0 +1,121 @@
+//@exit 42
+// Features: spawn/await (5 ring workers + 1 monitor process), channel
+// send/recv with status (ring relay channels and parity tap channels),
+// select (the monitor draining two tap channels with an order-independent
+// sum), a fully deterministic single-token ring pass checked against a
+// purely sequential oracle.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from ringlib import Token, ringNode, monitor, oracle
+
+fn main() -> int {
+    let const n: uint = 5u
+    let const laps: uint = 6u
+    let const seed: uint = 11u
+
+    // Independent, purely sequential ground truth -- no concurrency at all.
+    let (expectedPerNode, expectedFinal, expectedEvenSum, expectedOddSum) = oracle(seed, n, laps)
+
+    // Ring relay channels: c[i] carries node i's output, which is node
+    // (i + 1) mod n's input. Capacity 1 is exactly enough -- the ring is
+    // a single-token bucket brigade, so a channel never holds more than
+    // one unread token at a time.
+    let c0: channel<Token> = channel<Token>(1u)
+    let c1: channel<Token> = channel<Token>(1u)
+    let c2: channel<Token> = channel<Token>(1u)
+    let c3: channel<Token> = channel<Token>(1u)
+    let c4: channel<Token> = channel<Token>(1u)
+
+    // Parity audit taps, generously buffered so no ring node ever blocks
+    // waiting on the monitor to catch up.
+    let evenTap: channel<Token> = channel<Token>(32u)
+    let oddTap: channel<Token> = channel<Token>(32u)
+
+    // Prime the ring: seed the token into node 0's inbound channel before
+    // any worker process exists.
+    let primeStatus: ChannelStatus = c4.send({value: seed, hop: 0u})
+    if primeStatus != ChannelStatus.Ok {
+        return 1
+    }
+
+    let const expectedEven: uint = 3u * laps   // ids 0, 2, 4
+    let const expectedOdd: uint = 2u * laps    // ids 1, 3
+
+    let pMon = spawn monitor(evenTap.getReceiver(), oddTap.getReceiver(), expectedEven, expectedOdd)
+
+    let p0 = spawn ringNode(0u, c4.getReceiver(), c0.getSender(), evenTap.getSender(), laps)
+    let p1 = spawn ringNode(1u, c0.getReceiver(), c1.getSender(), oddTap.getSender(), laps)
+    let p2 = spawn ringNode(2u, c1.getReceiver(), c2.getSender(), evenTap.getSender(), laps)
+    let p3 = spawn ringNode(3u, c2.getReceiver(), c3.getSender(), oddTap.getSender(), laps)
+    let p4 = spawn ringNode(4u, c3.getReceiver(), c4.getSender(), evenTap.getSender(), laps)
+
+    let (r0, s0) = p0.await()
+    let (r1, s1) = p1.await()
+    let (r2, s2) = p2.await()
+    let (r3, s3) = p3.await()
+    let (r4, s4) = p4.await()
+    let (rMon, sMon) = pMon.await()
+
+    // Check 1: every process completed cleanly.
+    if s0 != ProcessStatus.Ok || s1 != ProcessStatus.Ok || s2 != ProcessStatus.Ok || s3 != ProcessStatus.Ok || s4 != ProcessStatus.Ok || sMon != ProcessStatus.Ok {
+        return 2
+    }
+
+    // Check 2: no channel op anywhere in the ring reported a non-Ok status.
+    let totalOpFailures: uint = r0.opFailures + r1.opFailures + r2.opFailures + r3.opFailures + r4.opFailures
+    if totalOpFailures != 0u {
+        return 3
+    }
+
+    // Check 3: every node processed the token exactly `laps` times.
+    if r0.touches != laps || r1.touches != laps || r2.touches != laps || r3.touches != laps || r4.touches != laps {
+        return 4
+    }
+
+    // Checks 4-8: each node's running checksum matches the sequential
+    // oracle for that node id, position by position around the ring.
+    if r0.checksum != expectedPerNode[0u] {
+        return 5
+    }
+    if r1.checksum != expectedPerNode[1u] {
+        return 6
+    }
+    if r2.checksum != expectedPerNode[2u] {
+        return 7
+    }
+    if r3.checksum != expectedPerNode[3u] {
+        return 8
+    }
+    if r4.checksum != expectedPerNode[4u] {
+        return 9
+    }
+
+    // Check 9: the token's true final value -- node 4 is the last node to
+    // touch it in the final lap -- matches the oracle's final value.
+    if r4.lastValue != expectedFinal {
+        return 10
+    }
+
+    // Check 10: the monitor's select-drained parity sums match the
+    // oracle, independent of which arrival order select actually picked.
+    if rMon.evenSum != expectedEvenSum || rMon.oddSum != expectedOddSum {
+        return 11
+    }
+
+    // Check 11: the monitor drained exactly the expected message count
+    // from each parity tap -- no message lost, none double-counted.
+    if rMon.evenCount != expectedEven || rMon.oddCount != expectedOdd {
+        return 12
+    }
+
+    // Check 12: structural invariant -- summing every node's checksum
+    // must equal summing the two parity totals, since every hop lands in
+    // exactly one node and is tapped to exactly one parity channel, so
+    // the two decompositions cover the same multiset of hop values.
+    let totalByNode: uint = r0.checksum + r1.checksum + r2.checksum + r3.checksum + r4.checksum
+    let totalByParity: uint = rMon.evenSum + rMon.oddSum
+    if totalByNode != totalByParity {
+        return 13
+    }
+
+    return 42
+}

@@ -1,0 +1,189 @@
+// loanlib.tc — loan amortization math for oop_054_loan_amortization.
+//
+// One impl bundle (AmortizationMath) is reused verbatim by two nominally
+// unrelated classes: FixedRateLoan (standard amortizing schedule, level
+// payment) and InterestOnlyLoan (interest-only payments with a balloon
+// principal payment on the final month). Both implement the structural
+// `Loan` interface, so library helpers below dispatch across a `Loan[]`
+// array without knowing which concrete class backs each entry.
+
+from std.math import pow
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+// One row of an amortization table.
+type PaymentRow = struct {
+    month: uint,
+    interestPaid: f64,
+    principalPaid: f64,
+    balance: f64
+}
+
+type Loan = interface {
+    fn principalAmount() -> f64
+    fn monthlyPayment() -> f64
+    mut fn schedule() -> PaymentRow[]
+    mut fn describe() -> string
+}
+
+// Reused by both loan classes below: computes the monthly interest rate and
+// the level fixed-rate payment amount from principal / annualRatePct / termMonths.
+type AmortizationMath = impl (principal: f64, annualRatePct: f64, termMonths: uint) {
+    fn monthlyRate() -> f64 = this.annualRatePct / 100.0 / 12.0
+
+    mut fn fixedMonthlyPayment() -> f64 {
+        let r = this.monthlyRate()
+        if r == 0.0 {
+            return this.principal / (this.termMonths as f64)
+        }
+        let factor = pow(1.0 + r, this.termMonths as f64)
+        return this.principal * r * factor / (factor - 1.0)
+    }
+}
+
+// The running numbers kept for FixedRateLoan as a whole: main creates one and hands it to every FixedRateLoan.
+type FixedRateLoanStats = class {
+    let loanCount: uint = 0u
+}
+
+// Standard amortizing loan: every payment is the same size; the interest
+// portion shrinks and the principal portion grows as the balance falls.
+type FixedRateLoan = class Loan {
+    let principal: f64
+    let annualRatePct: f64
+    let termMonths: uint
+
+    impl AmortizationMath(principal, annualRatePct, termMonths)
+
+    mut fn init(mut fixedRateLoanStats: FixedRateLoanStats, principal: f64, annualRatePct: f64, termMonths: uint) {
+        this.principal = principal
+        this.annualRatePct = annualRatePct
+        this.termMonths = termMonths
+        fixedRateLoanStats.loanCount = fixedRateLoanStats.loanCount + 1u
+    }
+
+    fn principalAmount() -> f64 = this.principal
+    fn monthlyPayment() -> f64 = this.fixedMonthlyPayment()
+
+    fn schedule() -> PaymentRow[] {
+        let rows: PaymentRow[] = []
+        let balance = this.principal
+        let payment = this.fixedMonthlyPayment()
+        let r = this.monthlyRate()
+        let m = 1u
+        while m <= this.termMonths {
+            let interest = balance * r
+            let principalPaid = payment - interest
+            balance = balance - principalPaid
+            rows.push({month: m, interestPaid: interest, principalPaid: principalPaid, balance: balance})
+            m = m + 1u
+        }
+        return rows
+    }
+
+    fn describe() -> string = "FixedRateLoan(P=" + this.principal + ", rate=" + this.annualRatePct + "%, n=" + this.termMonths + ")"
+}
+
+// The running numbers kept for InterestOnlyLoan as a whole: main creates one and hands it to every InterestOnlyLoan.
+type InterestOnlyLoanStats = class {
+    let loanCount: uint = 0u
+}
+
+// Interest-only loan: every payment before the last covers interest on the
+// full (unchanged) principal; the last payment adds a balloon principal
+// repayment that zeroes the balance in one shot.
+type InterestOnlyLoan = class Loan {
+    let principal: f64
+    let annualRatePct: f64
+    let termMonths: uint
+
+    impl AmortizationMath(principal, annualRatePct, termMonths)
+
+    mut fn init(mut interestOnlyLoanStats: InterestOnlyLoanStats, principal: f64, annualRatePct: f64, termMonths: uint) {
+        this.principal = principal
+        this.annualRatePct = annualRatePct
+        this.termMonths = termMonths
+        interestOnlyLoanStats.loanCount = interestOnlyLoanStats.loanCount + 1u
+    }
+
+    fn principalAmount() -> f64 = this.principal
+    fn monthlyPayment() -> f64 = this.principal * this.monthlyRate()
+
+    fn schedule() -> PaymentRow[] {
+        let rows: PaymentRow[] = []
+        let r = this.monthlyRate()
+        let interest = this.principal * r
+        let m = 1u
+        while m <= this.termMonths {
+            let isLast = m == this.termMonths
+            let principalPaid = if isLast => this.principal else 0.0
+            let balance = if isLast => 0.0 else this.principal
+            rows.push({month: m, interestPaid: interest, principalPaid: principalPaid, balance: balance})
+            m = m + 1u
+        }
+        return rows
+    }
+
+    fn describe() -> string = "InterestOnlyLoan(P=" + this.principal + ", rate=" + this.annualRatePct + "%, n=" + this.termMonths + ")"
+}
+
+// -- library helpers operating purely through the Loan interface --
+
+fn totalPrincipal(loans: Loan[]) -> f64 {
+    let sum = 0.0
+    foreach l in loans {
+        sum = sum + l.principalAmount()
+    }
+    return sum
+}
+
+fn totalMonthlyBurden(loans: Loan[]) -> f64 {
+    let sum = 0.0
+    foreach l in loans {
+        sum = sum + l.monthlyPayment()
+    }
+    return sum
+}
+
+fn describeAll(mut loans: Loan[]) -> string {
+    let s = ""
+    foreach idx, l in loans {
+        if idx > 0u {
+            s = s + " | "
+        }
+        s = s + l.describe()
+    }
+    return s
+}
+
+// -- helpers over a single schedule (structural invariants, not classes) --
+
+fn sumPrincipalPaid(rows: PaymentRow[]) -> f64 {
+    let sum = 0.0
+    foreach row in rows {
+        sum = sum + row.principalPaid
+    }
+    return sum
+}
+
+fn sumInterestPaid(rows: PaymentRow[]) -> f64 {
+    let sum = 0.0
+    foreach row in rows {
+        sum = sum + row.interestPaid
+    }
+    return sum
+}
+
+fn finalBalance(rows: PaymentRow[]) -> f64 = rows[rows.length - 1u].balance
+
+fn isMonotonicNonIncreasing(rows: PaymentRow[]) -> bool {
+    let i = 1u
+    while i < rows.length {
+        if rows[i].balance > rows[i - 1u].balance + 0.0000001 {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}

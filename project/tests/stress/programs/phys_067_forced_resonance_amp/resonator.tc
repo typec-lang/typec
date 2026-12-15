@@ -1,0 +1,87 @@
+// resonator.tc — a driven, damped harmonic oscillator (mass-spring-damper
+// forced sinusoidally): m*x'' + c*x' + k*x = F0*cos(omega*t), integrated
+// with RK4. Near the natural frequency w0 = sqrt(k/m) the steady-state
+// response amplitude is amplified far above the static (omega -> 0)
+// displacement — the "forced resonance amplification" behind the module's
+// name — and the amplification factor at resonance equals the quality
+// factor Q = sqrt(m*k)/c exactly.
+
+from std.math import sqrt, cos
+
+type Oscillator = struct {
+    m: f64,
+    c: f64,
+    k: f64
+}
+
+type Drive = struct {
+    F0: f64,
+    omega: f64
+}
+
+type State = struct {
+    x: f64,
+    v: f64,
+    t: f64
+}
+
+type RunStats = struct {
+    maxX: f64,
+    minX: f64,
+    last: State
+}
+
+fn naturalOmega(osc: Oscillator) -> f64 = sqrt(osc.k / osc.m)
+fn dampingRatio(osc: Oscillator) -> f64 = osc.c / (2.0 * sqrt(osc.m * osc.k))
+fn qualityFactor(osc: Oscillator) -> f64 = sqrt(osc.m * osc.k) / osc.c
+
+// Closed-form steady-state amplitude of the particular solution:
+//   X(omega) = F0 / sqrt((k - m*omega^2)^2 + (c*omega)^2)
+fn amplitudeTheory(osc: Oscillator, drive: Drive) -> f64 {
+    let re = osc.k - osc.m * drive.omega * drive.omega
+    let im = osc.c * drive.omega
+    return drive.F0 / sqrt(re * re + im * im)
+}
+
+// Mechanical energy (kinetic + potential) — excludes work input by the drive.
+fn energy(osc: Oscillator, s: State) -> f64 = 0.5 * osc.m * s.v * s.v + 0.5 * osc.k * s.x * s.x
+
+fn accel(osc: Oscillator, drive: Drive, s: State) -> f64 =
+    (drive.F0 * cos(drive.omega * s.t) - osc.c * s.v - osc.k * s.x) / osc.m
+
+fn deriv(osc: Oscillator, drive: Drive, s: State) -> State = {x: s.v, v: accel(osc, drive, s), t: 1.0}
+
+fn addScaled(a: State, b: State, h: f64) -> State = {x: a.x + h * b.x, v: a.v + h * b.v, t: a.t + h * b.t}
+
+fn rk4Step(osc: Oscillator, drive: Drive, s: State, dt: f64) -> State {
+    let k1 = deriv(osc, drive, s)
+    let k2 = deriv(osc, drive, addScaled(s, k1, dt * 0.5))
+    let k3 = deriv(osc, drive, addScaled(s, k2, dt * 0.5))
+    let k4 = deriv(osc, drive, addScaled(s, k3, dt))
+    let nx = s.x + (dt / 6.0) * (k1.x + 2.0 * k2.x + 2.0 * k3.x + k4.x)
+    let nv = s.v + (dt / 6.0) * (k1.v + 2.0 * k2.v + 2.0 * k3.v + k4.v)
+    let nt = s.t + dt
+    return {x: nx, v: nv, t: nt}
+}
+
+fn simulate(osc: Oscillator, drive: Drive, s0: State, dt: f64, steps: uint) -> State {
+    let s: State = {x: s0.x, v: s0.v, t: s0.t}
+    foreach i: uint in 0u, steps, 1u {
+        s = rk4Step(osc, drive, s, dt)
+    }
+    return s
+}
+
+// Simulate while tracking the max/min x seen along the way (a cheap
+// running amplitude readback of a settled, near-periodic trajectory).
+fn analyze(osc: Oscillator, drive: Drive, s0: State, dt: f64, steps: uint) -> RunStats {
+    let s: State = {x: s0.x, v: s0.v, t: s0.t}
+    let maxX = s.x
+    let minX = s.x
+    foreach i: uint in 0u, steps, 1u {
+        s = rk4Step(osc, drive, s, dt)
+        if s.x > maxX { maxX = s.x }
+        if s.x < minX { minX = s.x }
+    }
+    return {maxX: maxX, minX: minX, last: s}
+}

@@ -1,0 +1,208 @@
+// breaker.tc — classic circuit-breaker state machine (Closed -> Open ->
+// HalfOpen -> Closed/Open) for guarding calls to a flaky dependency.
+//
+// A `Trippable` interface lets callers dispatch recordSuccess/recordFailure/
+// allow/state through an interface-typed variable regardless of which
+// concrete breaker class sits behind it. A `Tally` impl bundle centralizes
+// the success/failure counting shared by both breaker classes below. A
+// `BreakerRegistry` class holds counters shared across BOTH
+// ServiceBreaker and GatewayBreaker (two different, unrelated classes),
+// plus each concrete class keeps its own per-class instance count.
+
+type BreakerState = enum as byte {
+    Closed = 0,
+    Open = 1,
+    HalfOpen = 2
+}
+
+type Trippable = interface {
+    mut fn recordSuccess() -> void
+    mut fn recordFailure() -> void
+    mut fn allow() -> bool
+    mut fn state() -> BreakerState
+}
+
+// Shared success/failure tally math, reused verbatim by every breaker class
+// below (impl-bundle param names match the host classes' field names, per
+// the working convention — renamed impl params crash codegen).
+type Tally = impl (successCount: uint, failureCount: uint) {
+    mut fn bumpSuccess() -> void { this.successCount = this.successCount + 1u }
+    mut fn bumpFailure() -> void { this.failureCount = this.failureCount + 1u }
+    fn totalCalls() -> uint = this.successCount + this.failureCount
+}
+
+// The running numbers kept for BreakerRegistry as a whole: main creates one and hands it to the code that uses it.
+type BreakerRegistryStats = class {
+    let totalBreakersBuilt: uint = 0u
+    let totalTrips: uint = 0u
+    let totalRecoveries: uint = 0u
+}
+
+// Central ledger across ALL breaker classes, regardless of concrete type.
+type BreakerRegistry = class {
+    static fn recordBuilt(mut breakerRegistryStats: BreakerRegistryStats) -> void {
+        breakerRegistryStats.totalBreakersBuilt = breakerRegistryStats.totalBreakersBuilt + 1u
+    }
+    static fn recordTrip(mut breakerRegistryStats: BreakerRegistryStats) -> void {
+        breakerRegistryStats.totalTrips = breakerRegistryStats.totalTrips + 1u
+    }
+    static fn recordRecovery(mut breakerRegistryStats: BreakerRegistryStats) -> void {
+        breakerRegistryStats.totalRecoveries = breakerRegistryStats.totalRecoveries + 1u
+    }
+
+    static fn getTotalBreakersBuilt(breakerRegistryStats: BreakerRegistryStats) -> uint = breakerRegistryStats.totalBreakersBuilt
+    static fn getTotalTrips(breakerRegistryStats: BreakerRegistryStats) -> uint = breakerRegistryStats.totalTrips
+    static fn getTotalRecoveries(breakerRegistryStats: BreakerRegistryStats) -> uint = breakerRegistryStats.totalRecoveries
+}
+
+// The running numbers kept for ServiceBreaker as a whole: main creates one and hands it to every ServiceBreaker.
+type ServiceBreakerStats = class {
+    let instanceCount: uint = 0u
+}
+
+// ServiceBreaker: trips after `failureThreshold` CONSECUTIVE failures while
+// Closed; any single failure while HalfOpen immediately re-trips it; needs
+// `successThreshold` CONSECUTIVE successes while HalfOpen to close again.
+type ServiceBreaker = class Trippable {
+    let successCount: uint
+    let failureCount: uint
+    let consecutiveFailures: uint
+    let consecutiveHalfOpenSuccesses: uint
+    let failureThreshold: uint
+    let successThreshold: uint
+    let breakerState: BreakerState
+    let breakerRegistryStats: BreakerRegistryStats
+
+    impl Tally(successCount, failureCount)
+
+    mut fn init(mut *breakerRegistryStats: BreakerRegistryStats, mut serviceBreakerStats: ServiceBreakerStats, failureThreshold: uint, successThreshold: uint) {
+        this.breakerRegistryStats = breakerRegistryStats
+        this.successCount = 0u
+        this.failureCount = 0u
+        this.consecutiveFailures = 0u
+        this.consecutiveHalfOpenSuccesses = 0u
+        this.failureThreshold = failureThreshold
+        this.successThreshold = successThreshold
+        this.breakerState = BreakerState.Closed
+        serviceBreakerStats.instanceCount = serviceBreakerStats.instanceCount + 1u
+        BreakerRegistry.recordBuilt(breakerRegistryStats)
+    }
+
+    mut fn recordSuccess() -> void {
+        this.bumpSuccess()
+        if this.breakerState == BreakerState.HalfOpen {
+            this.consecutiveHalfOpenSuccesses = this.consecutiveHalfOpenSuccesses + 1u
+            if this.consecutiveHalfOpenSuccesses >= this.successThreshold {
+                this.breakerState = BreakerState.Closed
+                this.consecutiveFailures = 0u
+                this.consecutiveHalfOpenSuccesses = 0u
+                BreakerRegistry.recordRecovery(this.breakerRegistryStats)
+            }
+        } else if this.breakerState == BreakerState.Closed {
+            this.consecutiveFailures = 0u
+        }
+    }
+
+    mut fn recordFailure() -> void {
+        this.bumpFailure()
+        if this.breakerState == BreakerState.HalfOpen {
+            this.breakerState = BreakerState.Open
+            this.consecutiveHalfOpenSuccesses = 0u
+            BreakerRegistry.recordTrip(this.breakerRegistryStats)
+        } else if this.breakerState == BreakerState.Closed {
+            this.consecutiveFailures = this.consecutiveFailures + 1u
+            if this.consecutiveFailures >= this.failureThreshold {
+                this.breakerState = BreakerState.Open
+                BreakerRegistry.recordTrip(this.breakerRegistryStats)
+            }
+        }
+    }
+
+    fn allow() -> bool = this.breakerState != BreakerState.Open
+
+    fn state() -> BreakerState = this.breakerState
+
+    fn successes() -> uint = this.successCount
+
+    fn failures() -> uint = this.failureCount
+
+    mut fn probe() -> void {
+        if this.breakerState == BreakerState.Open {
+            this.breakerState = BreakerState.HalfOpen
+            this.consecutiveHalfOpenSuccesses = 0u
+        }
+    }
+
+    static fn getInstanceCount(serviceBreakerStats: ServiceBreakerStats) -> uint = serviceBreakerStats.instanceCount
+}
+
+// The running numbers kept for GatewayBreaker as a whole: main creates one and hands it to every GatewayBreaker.
+type GatewayBreakerStats = class {
+    let instanceCount: uint = 0u
+}
+
+// GatewayBreaker: same Closed/Open/HalfOpen skeleton but recovers in ONE
+// success from HalfOpen (no successThreshold needed). Different concrete
+// class, same Trippable interface, same Tally bundle.
+type GatewayBreaker = class Trippable {
+    let successCount: uint
+    let failureCount: uint
+    let consecutiveFailures: uint
+    let failureThreshold: uint
+    let breakerState: BreakerState
+    let breakerRegistryStats: BreakerRegistryStats
+
+    impl Tally(successCount, failureCount)
+
+    mut fn init(mut *breakerRegistryStats: BreakerRegistryStats, mut gatewayBreakerStats: GatewayBreakerStats, failureThreshold: uint) {
+        this.breakerRegistryStats = breakerRegistryStats
+        this.successCount = 0u
+        this.failureCount = 0u
+        this.consecutiveFailures = 0u
+        this.failureThreshold = failureThreshold
+        this.breakerState = BreakerState.Closed
+        gatewayBreakerStats.instanceCount = gatewayBreakerStats.instanceCount + 1u
+        BreakerRegistry.recordBuilt(breakerRegistryStats)
+    }
+
+    mut fn recordSuccess() -> void {
+        this.bumpSuccess()
+        if this.breakerState == BreakerState.HalfOpen {
+            this.breakerState = BreakerState.Closed
+            this.consecutiveFailures = 0u
+            BreakerRegistry.recordRecovery(this.breakerRegistryStats)
+        } else if this.breakerState == BreakerState.Closed {
+            this.consecutiveFailures = 0u
+        }
+    }
+
+    mut fn recordFailure() -> void {
+        this.bumpFailure()
+        if this.breakerState == BreakerState.HalfOpen {
+            this.breakerState = BreakerState.Open
+            BreakerRegistry.recordTrip(this.breakerRegistryStats)
+        } else if this.breakerState == BreakerState.Closed {
+            this.consecutiveFailures = this.consecutiveFailures + 1u
+            if this.consecutiveFailures >= this.failureThreshold {
+                this.breakerState = BreakerState.Open
+                BreakerRegistry.recordTrip(this.breakerRegistryStats)
+            }
+        }
+    }
+
+    fn allow() -> bool = this.breakerState != BreakerState.Open
+
+    fn state() -> BreakerState = this.breakerState
+
+    fn successes() -> uint = this.successCount
+
+    fn failures() -> uint = this.failureCount
+
+    mut fn probe() -> void {
+        if this.breakerState == BreakerState.Open {
+            this.breakerState = BreakerState.HalfOpen
+        }
+    }
+
+    static fn getInstanceCount(gatewayBreakerStats: GatewayBreakerStats) -> uint = gatewayBreakerStats.instanceCount
+}

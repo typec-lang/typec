@@ -1,0 +1,233 @@
+// editorlib.tc — a tiny "document" of int cells edited exclusively through
+// Command objects, plus an UndoRedoManager that drives two array-backed
+// stacks (undo / redo) over the structural Command interface.
+//
+// Classic linear undo/redo model:
+//   - perform(cmd): cmd.apply(doc), push cmd onto undoStack, CLEAR redoStack
+//     (the redo history is invalidated the moment a fresh edit happens).
+//   - undo(): pop undoStack, cmd.revert(doc), push cmd onto redoStack.
+//   - redo(): pop redoStack, cmd.apply(doc) again, push cmd onto undoStack.
+//
+// Both stacks are plain arrays of the `Command` interface, preallocated
+// small on purpose and grown (doubled) on demand — so the corpus exercises
+// interface-typed array storage, not just primitive arrays.
+
+type Command = interface {
+    mut fn apply(mut doc: Document) -> void
+    mut fn revert(mut doc: Document) -> void
+}
+
+type NoCommand = class Command {
+    mut fn init() {}
+    mut fn apply(doc: Document) -> void {}
+    mut fn revert(doc: Document) -> void {}
+}
+
+type Document = class {
+    let cells: int[]
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.cells = new int[](capacity, 0)
+        foreach i: uint in 0u, capacity {
+            this.cells[i] = 0
+        }
+    }
+
+    fn get(i: uint) -> int = this.cells[i]
+
+    mut fn set(i: uint, v: int) -> void {
+        this.cells[i] = v
+    }
+
+    mut fn checksum() -> int {
+        let s = 0
+        foreach v in this.cells {
+            s = s + v
+        }
+        return s
+    }
+}
+
+// Overwrites a single cell; remembers the prior value so it can be undone.
+type SetCommand = class Command {
+    let index: uint
+    let newValue: int
+    let oldValue: int
+
+    mut fn init(index: uint, newValue: int) {
+        this.index = index
+        this.newValue = newValue
+        this.oldValue = 0
+    }
+
+    mut fn apply(mut doc: Document) -> void {
+        this.oldValue = doc.get(this.index)
+        doc.set(this.index, this.newValue)
+    }
+
+    fn revert(mut doc: Document) -> void {
+        doc.set(this.index, this.oldValue)
+    }
+}
+
+// Fills cells[start, end) with `value`; snapshots the prior contents into a
+// preallocated buffer sized exactly to the range so revert is exact.
+type FillRangeCommand = class Command {
+    let start: uint
+    let end: uint
+    let value: int
+    let snapshot: int[]
+
+    mut fn init(start: uint, end: uint, value: int) {
+        this.start = start
+        this.end = end
+        this.value = value
+        this.snapshot = new int[](end - start, 0)
+    }
+
+    mut fn apply(mut doc: Document) -> void {
+        let k = 0u
+        foreach i: uint in this.start, this.end {
+            this.snapshot[k] = doc.get(i)
+            doc.set(i, this.value)
+            k = k + 1u
+        }
+    }
+
+    fn revert(mut doc: Document) -> void {
+        let k = 0u
+        foreach i: uint in this.start, this.end {
+            doc.set(i, this.snapshot[k])
+            k = k + 1u
+        }
+    }
+}
+
+// Swaps two cells. Self-inverse: revert just re-applies the same swap.
+type SwapCommand = class Command {
+    let i: uint
+    let j: uint
+
+    mut fn init(i: uint, j: uint) {
+        this.i = i
+        this.j = j
+    }
+
+    fn apply(mut doc: Document) -> void {
+        let a = doc.get(this.i)
+        let b = doc.get(this.j)
+        doc.set(this.i, b)
+        doc.set(this.j, a)
+    }
+
+    fn revert(mut doc: Document) -> void {
+        this.apply(doc)
+    }
+}
+
+type UndoRedoManager = class {
+    let doc: Document
+    let undoStack: Command[]
+    let undoCount: uint
+    let redoStack: Command[]
+    let redoCount: uint
+
+    mut fn init(*doc: Document, capacity: uint) {
+        let cap = if capacity == 0u => 1u else capacity
+        this.doc = doc
+        this.undoStack = new Command[](cap, new NoCommand())
+        this.undoCount = 0u
+        this.redoStack = new Command[](cap, new NoCommand())
+        this.redoCount = 0u
+    }
+
+    // Applies a brand-new edit. This is the point where "future" history
+    // (anything sitting on the redo stack) is discarded, per the standard
+    // undo/redo contract.
+    mut fn perform(mut *cmd: Command) -> void {
+        cmd.apply(this.doc)
+        this.pushUndo(cmd)
+        this.redoCount = 0u
+    }
+
+    mut fn *undo() -> Command? {
+        if this.undoCount == 0u { return null }
+        this.undoCount = this.undoCount - 1u
+        let cmd = this.undoStack[this.undoCount]
+        cmd.revert(this.doc)
+        this.pushRedo(cmd)
+        return cmd
+    }
+
+    mut fn *redo() -> Command? {
+        if this.redoCount == 0u { return null }
+        this.redoCount = this.redoCount - 1u
+        let cmd = this.redoStack[this.redoCount]
+        cmd.apply(this.doc)
+        this.pushUndo(cmd)
+        return cmd
+    }
+
+    fn canUndo() -> bool = this.undoCount > 0u
+    fn canRedo() -> bool = this.redoCount > 0u
+    fn undoDepth() -> uint = this.undoCount
+    fn redoDepth() -> uint = this.redoCount
+
+    // Read-only view over the currently-live undo history (indices
+    // [0, historyLength()) ), used by replayHistory() below to
+    // independently reconstruct the document from scratch.
+    fn historyLength() -> uint = this.undoCount
+    fn *historyAt(idx: uint) -> Command = this.undoStack[idx]
+
+    mut fn pushUndo(mut *cmd: Command) -> void {
+        if this.undoCount == this.undoStack.length {
+            this.undoStack = growCommands(this.undoStack)
+        }
+        this.undoStack[this.undoCount] = cmd
+        this.undoCount = this.undoCount + 1u
+    }
+
+    mut fn pushRedo(mut *cmd: Command) -> void {
+        if this.redoCount == this.redoStack.length {
+            this.redoStack = growCommands(this.redoStack)
+        }
+        this.redoStack[this.redoCount] = cmd
+        this.redoCount = this.redoCount + 1u
+    }
+}
+
+fn growCommands(*arr: Command[]) -> Command[] {
+    let oldCap = arr.length
+    let newCap = if oldCap == 0u => 1u else oldCap * 2u
+    let grown: Command[] = new Command[](newCap, new NoCommand())
+    foreach i, c in arr {
+        grown[i] = c
+    }
+    return grown
+}
+
+// Independent oracle: replays the manager's currently-live undo history,
+// in order, onto a brand-new Document of the given capacity. If the
+// manager's bookkeeping (stacks, counts, clearing on perform()) is correct,
+// this must always land on exactly the same cell values as mgr.doc.
+fn replayHistory(mut mgr: UndoRedoManager, capacity: uint) -> Document {
+    let fresh = new Document(capacity)
+    let n = mgr.historyLength()
+    foreach i: uint in 0u, n {
+        let cmd = mgr.historyAt(i)
+        cmd.apply(fresh)
+    }
+    return fresh
+}
+
+fn cellsEqual(a: Document, b: Document, n: uint) -> bool {
+    let ok = true
+    foreach i: uint in 0u, n {
+        if a.get(i) != b.get(i) {
+            ok = false
+        }
+    }
+    return ok
+}

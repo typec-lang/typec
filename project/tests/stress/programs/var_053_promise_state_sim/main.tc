@@ -1,0 +1,164 @@
+//@exit 42
+// Features: variants w/ payload ctors (Pending/Fulfilled/Rejected), match
+// statement, match expression, is-checks, as! narrowing, sibling import.
+// Theme: a tiny promise/settle simulation. A batch of integer "requests" is
+// resolved into settled promise states (Fulfilled(isqrt) or Rejected on
+// negative input), aggregated, and then chained through a value transform —
+// every check is a structural/algebraic invariant over the batch, never a
+// single magic expected number.
+from promiselib import PromiseState, isqrt, resolveRequest, chain, chainAll, describe
+from promiselib import isFulfilled, isRejected, isPending, valueOrDefault, reasonOrDefault
+from promiselib import isqrtValid, settleAll
+
+fn doubler(x: int) -> int = x * 2
+
+fn main() -> int {
+    // --- batch of requests: perfect squares interleaved with invalid (negative) ones ---
+    let requests: int[] = [0, 1, 4, 9, 16, 25, -3, 36, -1, 49]
+
+    let states: PromiseState[] = []
+    foreach n in requests {
+        states.push(resolveRequest(n))
+    }
+
+    // check 1/2/3/4: every settled state matches what resolveRequest should
+    // have produced for its source request — structurally, not by hardcoding
+    // the expected int/string.
+    let idx: uint = 0u
+    while idx < requests.length {
+        let n = requests[idx]
+        let s = states[idx]
+        if n < 0 {
+            if !(s is PromiseState.Rejected) {
+                return 1
+            }
+            let expectedReason = "negative input: " + n
+            let gotReason = reasonOrDefault(s, "")
+            if gotReason != expectedReason {
+                return 2
+            }
+        } else {
+            if !(s is PromiseState.Fulfilled) {
+                return 3
+            }
+            let v = valueOrDefault(s, -999)
+            if !isqrtValid(n, v) {
+                return 4
+            }
+        }
+        idx = idx + 1u
+    }
+
+    // check 5/6: settleAll's bucket counts agree with an independent pass
+    let (fulfilledCount, rejectedCount, sum) = settleAll(states)
+    let negCount: uint = 0u
+    foreach n in requests {
+        if n < 0 {
+            negCount = negCount + 1u
+        }
+    }
+    if rejectedCount != negCount {
+        return 5
+    }
+    if fulfilledCount + rejectedCount != requests.length {
+        return 6
+    }
+
+    // check 7: sum reported by settleAll equals the sum recomputed
+    // independently via valueOrDefault over the Fulfilled states only
+    let recomputedSum: int = 0
+    foreach s in states {
+        if isFulfilled(s) {
+            recomputedSum = recomputedSum + valueOrDefault(s, 0)
+        }
+    }
+    if sum != recomputedSum {
+        return 7
+    }
+
+    // --- chain(): map every Fulfilled value through `doubler`, leave others untouched ---
+    let doubled: PromiseState[] = chainAll(states, doubler)
+
+    // check 8..12: structural relationship between `states` and `doubled`,
+    // element-by-element — chain must preserve the constructor kind and
+    // (for Fulfilled) exactly double the payload.
+    let j: uint = 0u
+    while j < states.length {
+        let orig = states[j]
+        let dbl = doubled[j]
+        if isFulfilled(orig) {
+            if !isFulfilled(dbl) {
+                return 8
+            }
+            let ov = valueOrDefault(orig, 0)
+            let dv = valueOrDefault(dbl, 0)
+            if dv != ov * 2 {
+                return 9
+            }
+        } else if isRejected(orig) {
+            if !isRejected(dbl) {
+                return 10
+            }
+            if reasonOrDefault(orig, "a") != reasonOrDefault(dbl, "b") {
+                return 11
+            }
+        } else {
+            if !isPending(dbl) {
+                return 12
+            }
+        }
+        j = j + 1u
+    }
+
+    // check 13/14/15: bucket counts are unchanged by chaining; the sum exactly doubles
+    let (fc2, rc2, sum2) = settleAll(doubled)
+    if fc2 != fulfilledCount {
+        return 13
+    }
+    if rc2 != rejectedCount {
+        return 14
+    }
+    if sum2 != sum * 2 {
+        return 15
+    }
+
+    // --- Pending: a promise that never settles ---
+    let pending: PromiseState = PromiseState.Pending()
+    if !isPending(pending) {
+        return 16
+    }
+    if isFulfilled(pending) || isRejected(pending) {
+        return 17
+    }
+    if describe(pending) != "pending" {
+        return 18
+    }
+    let chainedPending = chain(pending, doubler)
+    if !isPending(chainedPending) {
+        return 19
+    }
+
+    // check 20/21: describe() composes the right label for each shape,
+    // checked against a string built the same way (not a hardcoded literal)
+    let sampleOk: PromiseState = resolveRequest(16)
+    let okValue = valueOrDefault(sampleOk, -1)
+    let expectedOkDesc = "fulfilled(" + okValue + ")"
+    if describe(sampleOk) != expectedOkDesc {
+        return 20
+    }
+
+    let sampleBad: PromiseState = resolveRequest(-7)
+    let badReason = reasonOrDefault(sampleBad, "")
+    let expectedBadDesc = "rejected(" + badReason + ")"
+    if describe(sampleBad) != expectedBadDesc {
+        return 21
+    }
+
+    // check 22: isqrt itself is self-consistent on a value outside the batch
+    let probe = isqrt(100)
+    if !isqrtValid(100, probe) {
+        return 22
+    }
+
+    return 42
+}

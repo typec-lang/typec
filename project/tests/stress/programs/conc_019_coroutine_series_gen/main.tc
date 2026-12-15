@@ -1,0 +1,166 @@
+//@exit 42
+// Features: coroutine (cfn/yield/return, alive), spawn/await, channel
+// send/recv with status, select-statement fan-in over four worker channels,
+// deterministic static partitioning of coroutine-generated data across a
+// process pool.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from serieslib import SeriesTerm, ClassifyMsg, WorkerSummary, SERIES_COUNT, NUM_WORKERS, fibSeries, fibClosedSum, digitSumAllSerial, expectedCountForWorker, classifyWorker
+
+fn main() -> int {
+    // Drive the coroutine by hand: resume it exactly SERIES_COUNT times to
+    // collect the real terms, without touching its terminating sentinel yet.
+    let co = coro fibSeries
+    let terms: SeriesTerm[] = []
+    let i: uint = 0u
+    while i < SERIES_COUNT {
+        let v: uint = co()
+        terms.push({index: i + 1u, value: v})
+        i = i + 1u
+    }
+
+    if terms.length != SERIES_COUNT {
+        return 1
+    }
+
+    // Independent, non-coroutine ground truth: sum of the first
+    // SERIES_COUNT Fibonacci terms via the closed-form identity.
+    let const expectedSum: uint = fibClosedSum(SERIES_COUNT)
+    let coroSum: uint = 0u
+    foreach t in terms { coroSum = coroSum + t.value }
+    if coroSum != expectedSum {
+        return 2
+    }
+
+    // After exactly SERIES_COUNT resumes the coroutine must be Suspended --
+    // one resume away from its terminating sentinel, never Completed yet.
+    if !co.alive {
+        return 3
+    }
+
+    // Consume the terminating sentinel: value 0u, coroutine now Completed.
+    let sentinel: uint = co()
+    if sentinel != 0u || co.alive {
+        return 4
+    }
+
+    // Fan out the generated terms to a static pool of worker processes.
+    let ch0: channel<ClassifyMsg> = channel<ClassifyMsg>(SERIES_COUNT)
+    let ch1: channel<ClassifyMsg> = channel<ClassifyMsg>(SERIES_COUNT)
+    let ch2: channel<ClassifyMsg> = channel<ClassifyMsg>(SERIES_COUNT)
+    let ch3: channel<ClassifyMsg> = channel<ClassifyMsg>(SERIES_COUNT)
+    let ctrl0: channel<bool> = channel<bool>(1u)
+    let ctrl1: channel<bool> = channel<bool>(1u)
+    let ctrl2: channel<bool> = channel<bool>(1u)
+    let ctrl3: channel<bool> = channel<bool>(1u)
+
+    let p0 = spawn classifyWorker(terms, 0u, NUM_WORKERS, ch0.getSender(), ctrl0.getReceiver())
+    let p1 = spawn classifyWorker(terms, 1u, NUM_WORKERS, ch1.getSender(), ctrl1.getReceiver())
+    let p2 = spawn classifyWorker(terms, 2u, NUM_WORKERS, ch2.getSender(), ctrl2.getReceiver())
+    let p3 = spawn classifyWorker(terms, 3u, NUM_WORKERS, ch3.getSender(), ctrl3.getReceiver())
+
+    // Explicit send-with-status: release every worker's start gate.
+    let g0: ChannelStatus = ctrl0.send(true)
+    let g1: ChannelStatus = ctrl1.send(true)
+    let g2: ChannelStatus = ctrl2.send(true)
+    let g3: ChannelStatus = ctrl3.send(true)
+    if g0 != ChannelStatus.Ok || g1 != ChannelStatus.Ok || g2 != ChannelStatus.Ok || g3 != ChannelStatus.Ok {
+        return 5
+    }
+
+    // Select-based fan-in: whichever worker channel is ready fires next.
+    // Reconstructing both sums from the streamed messages is order-
+    // independent (addition is commutative/associative), so the merged
+    // totals must match the coroutine / closed-form ground truth no matter
+    // which arrival order select happens to pick.
+    let received: uint = 0u
+    let mergedValueSum: uint = 0u
+    let mergedDigitSum: uint = 0u
+    let countByWorker: uint[] = [0u, 0u, 0u, 0u]
+    while received < SERIES_COUNT {
+        select {
+            m0 << ch0 {
+                mergedValueSum = mergedValueSum + m0.value
+                mergedDigitSum = mergedDigitSum + m0.digitSum
+                countByWorker[0u] = countByWorker[0u] + 1u
+                received = received + 1u
+            }
+            m1 << ch1 {
+                mergedValueSum = mergedValueSum + m1.value
+                mergedDigitSum = mergedDigitSum + m1.digitSum
+                countByWorker[1u] = countByWorker[1u] + 1u
+                received = received + 1u
+            }
+            m2 << ch2 {
+                mergedValueSum = mergedValueSum + m2.value
+                mergedDigitSum = mergedDigitSum + m2.digitSum
+                countByWorker[2u] = countByWorker[2u] + 1u
+                received = received + 1u
+            }
+            m3 << ch3 {
+                mergedValueSum = mergedValueSum + m3.value
+                mergedDigitSum = mergedDigitSum + m3.digitSum
+                countByWorker[3u] = countByWorker[3u] + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if mergedValueSum != expectedSum {
+        return 6
+    }
+
+    let const expectedDigitSum: uint = digitSumAllSerial(terms)
+    if mergedDigitSum != expectedDigitSum {
+        return 7
+    }
+
+    foreach w: uint in 0u, NUM_WORKERS {
+        if countByWorker[w] != expectedCountForWorker(SERIES_COUNT, NUM_WORKERS, w) {
+            return 8
+        }
+    }
+
+    // Independent cross-check via await: each worker's own totals must
+    // agree with the channel-side merge above.
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    let (r3, st3) = p3.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok || st3 != ProcessStatus.Ok {
+        return 9
+    }
+
+    let awaitedCount: uint = r0.ownedCount + r1.ownedCount + r2.ownedCount + r3.ownedCount
+    if awaitedCount != SERIES_COUNT {
+        return 10
+    }
+
+    let awaitedValueSum: uint = r0.valueSum + r1.valueSum + r2.valueSum + r3.valueSum
+    if awaitedValueSum != expectedSum {
+        return 11
+    }
+
+    let awaitedDigitSum: uint = r0.digitSumTotal + r1.digitSumTotal + r2.digitSumTotal + r3.digitSumTotal
+    if awaitedDigitSum != expectedDigitSum {
+        return 12
+    }
+
+    let totalFailures: uint = r0.sendFailures + r1.sendFailures + r2.sendFailures + r3.sendFailures
+    if totalFailures != 0u {
+        return 13
+    }
+
+    if !r0.gotGo || !r1.gotGo || !r2.gotGo || !r3.gotGo {
+        return 14
+    }
+
+    // After close, a receive on a drained closed channel must report
+    // Closed rather than Ok/Empty.
+    ch0.close()
+    let (drainVal, drainStatus) = ch0.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 15
+    }
+
+    return 42
+}

@@ -1,0 +1,82 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// "Loop select until all senders are done." This variant signals completion with a
+// DONE sentinel VALUE per sender (a variant arm) and counts sentinels, rather than
+// relying on select's channel-close handling. (Historically this avoided the
+// select-over-closed-channel hang, since fixed — see the sibling regression test
+// `pipe_select_close_detection`, which closes the channels directly.) The total
+// received is an order-independent sum. Mix: processes/channels + select + variants
+// (Item = Data/Done) + match + closed-form reduction.
+
+type Item = variant {
+    Data(value: uint),
+    Done()
+}
+
+fn emitter(ch: channel<Item>, base: uint, n: uint) -> void {
+    let i: uint = 0u
+    while i < n {
+        ch.send(Item.Data(base + i))
+        i = i + 1u
+    }
+    ch.send(Item.Done())
+}
+
+fn t_select_until_all_closed(mut rn: TestUnit) {
+    let ca = channel<Item>(32)
+    let cb = channel<Item>(32)
+    let cc = channel<Item>(32)
+    let per: uint = 8u
+
+    spawn emitter(ca, 0u, per)        // 0..7      sum = 28
+    spawn emitter(cb, 100u, per)      // 100..107  sum = 828
+    spawn emitter(cc, 1000u, per)     // 1000..1007 sum = 8028
+
+    let total: uint = 0u
+    let dataCount: uint = 0u
+    let doneSeen: uint = 0u
+    // each sender emits exactly one Done; stop once all 3 have signalled.
+    while doneSeen < 3u {
+        select {
+            ma << ca {
+                if ma is Item.Data {
+                    let d = (ma as? Item.Data)!
+                    total = total + d.value
+                    dataCount = dataCount + 1u
+                } else {
+                    doneSeen = doneSeen + 1u
+                }
+            }
+            mb << cb {
+                if mb is Item.Data {
+                    let d = (mb as? Item.Data)!
+                    total = total + d.value
+                    dataCount = dataCount + 1u
+                } else {
+                    doneSeen = doneSeen + 1u
+                }
+            }
+            mc << cc {
+                if mc is Item.Data {
+                    let d = (mc as? Item.Data)!
+                    total = total + d.value
+                    dataCount = dataCount + 1u
+                } else {
+                    doneSeen = doneSeen + 1u
+                }
+            }
+        }
+    }
+
+    rn.assertEq(dataCount, 24u)     // 3 * 8
+    rn.assertEq(doneSeen, 3u)
+    // 28 + 828 + 8028 = 8884
+    rn.assertEq(total, 8884u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("select-until-all-closed", "select until all senders signal done", t_select_until_all_closed)
+    let set = new UnitSet("layer2/pipe_select_until_all_closed", "pipe select until all closed", [t1])
+    return set.run()
+}

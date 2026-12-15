@@ -1,0 +1,184 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, stringify, setMany, merge, push, removeKey, removeAt, ParseResult, JsonValue, JsonEntry
+
+// Coverage for setMany / merge / push / removeKey / removeAt.
+// Asserts equivalence via stringify (compact). Each helper returns
+// 0 on pass, 1 on fail with diagnostic.
+
+fn parseObj(text: string) -> JsonValue {
+    match parse(text) {
+        ParseResult.Ok(j) { return j.toValue() },
+        _ { return JsonValue.Null() }
+    }
+}
+
+fn check(label: string, got: JsonValue, expected: string) -> uint {
+    let s = stringify(got, false)
+    if s != expected {
+        println("FAIL " + label + ":")
+        println("  got=" + s)
+        println("  exp=" + expected)
+        return 1
+    }
+    println(label + " ok")
+    return 0
+}
+
+fn run() -> uint {
+    // ---------- setMany ----------
+
+    let obj1 = parseObj("{\"a\":1,\"b\":2,\"c\":3}")
+
+    // In-place replace preserves position.
+    let edits1: JsonEntry[] = [
+        { key: "b", value: JsonValue.Int(20) }
+    ]
+    if check("setMany replace in-place",
+             setMany(obj1, edits1),
+             "{\"a\":1,\"b\":20,\"c\":3}") != 0 { return 1 }
+
+    // New keys append at the end (insertion-ordered).
+    let edits2: JsonEntry[] = [
+        { key: "d", value: JsonValue.Int(4) },
+        { key: "e", value: JsonValue.Int(5) }
+    ]
+    if check("setMany append new",
+             setMany(obj1, edits2),
+             "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5}") != 0 { return 1 }
+
+    // Mixed replace + append in one batch.
+    let edits3: JsonEntry[] = [
+        { key: "a", value: JsonValue.Str("hi") },
+        { key: "z", value: JsonValue.Bool(true) }
+    ]
+    if check("setMany mixed",
+             setMany(obj1, edits3),
+             "{\"a\":\"hi\",\"b\":2,\"c\":3,\"z\":true}") != 0 { return 1 }
+
+    // Last-write-wins on duplicate edit keys (within the batch).
+    let edits4: JsonEntry[] = [
+        { key: "b", value: JsonValue.Int(99) },
+        { key: "b", value: JsonValue.Int(100) }
+    ]
+    if check("setMany last-write-wins",
+             setMany(obj1, edits4),
+             "{\"a\":1,\"b\":100,\"c\":3}") != 0 { return 1 }
+
+    // Empty edits list returns the input unchanged.
+    let edits5: JsonEntry[] = []
+    if check("setMany empty edits",
+             setMany(obj1, edits5),
+             "{\"a\":1,\"b\":2,\"c\":3}") != 0 { return 1 }
+
+    // Wrong-kind input → silent return-unchanged.
+    if check("setMany wrong-kind",
+             setMany(JsonValue.Int(5), edits1),
+             "5") != 0 { return 1 }
+
+    // ---------- merge ----------
+
+    let mA = parseObj("{\"a\":1,\"b\":2}")
+    let mB = parseObj("{\"b\":99,\"c\":3}")
+
+    // Right-biased: b wins on collision, b's new keys appended.
+    if check("merge right-biased",
+             merge(mA, mB),
+             "{\"a\":1,\"b\":99,\"c\":3}") != 0 { return 1 }
+
+    // (non-obj, obj) → return b.
+    if check("merge non-obj a → b",
+             merge(JsonValue.Int(5), mB),
+             "{\"b\":99,\"c\":3}") != 0 { return 1 }
+
+    // (obj, non-obj) → return b.
+    if check("merge non-obj b → b",
+             merge(mA, JsonValue.Int(5)),
+             "5") != 0 { return 1 }
+
+    // (non-obj, non-obj) → return b.
+    if check("merge both non-obj",
+             merge(JsonValue.Int(1), JsonValue.Bool(true)),
+             "true") != 0 { return 1 }
+
+    // ---------- push ----------
+
+    let arr1 = parseObj("[1,2,3]")
+
+    if check("push happy",
+             push(arr1, JsonValue.Int(4)),
+             "[1,2,3,4]") != 0 { return 1 }
+
+    // Empty array.
+    if check("push empty arr",
+             push(parseObj("[]"), JsonValue.Str("first")),
+             "[\"first\"]") != 0 { return 1 }
+
+    // Wrong-kind: push on non-array → silent.
+    if check("push wrong-kind",
+             push(JsonValue.Int(5), JsonValue.Null()),
+             "5") != 0 { return 1 }
+
+    // ---------- removeKey ----------
+
+    let obj2 = parseObj("{\"a\":1,\"b\":2,\"c\":3}")
+
+    if check("removeKey happy",
+             removeKey(obj2, "b"),
+             "{\"a\":1,\"c\":3}") != 0 { return 1 }
+
+    // Missing key → silent return-unchanged.
+    if check("removeKey missing",
+             removeKey(obj2, "nope"),
+             "{\"a\":1,\"b\":2,\"c\":3}") != 0 { return 1 }
+
+    // Wrong-kind → silent.
+    if check("removeKey wrong-kind",
+             removeKey(JsonValue.Int(5), "a"),
+             "5") != 0 { return 1 }
+
+    // Remove last entry → empty object.
+    if check("removeKey last entry",
+             removeKey(parseObj("{\"only\":1}"), "only"),
+             "{}") != 0 { return 1 }
+
+    // ---------- removeAt ----------
+
+    let arr2 = parseObj("[10,20,30,40]")
+
+    if check("removeAt middle",
+             removeAt(arr2, 1),
+             "[10,30,40]") != 0 { return 1 }
+
+    if check("removeAt first",
+             removeAt(arr2, 0),
+             "[20,30,40]") != 0 { return 1 }
+
+    if check("removeAt last",
+             removeAt(arr2, 3),
+             "[10,20,30]") != 0 { return 1 }
+
+    // OOB → silent.
+    if check("removeAt OOB",
+             removeAt(arr2, 99),
+             "[10,20,30,40]") != 0 { return 1 }
+
+    // Wrong-kind → silent.
+    if check("removeAt wrong-kind",
+             removeAt(JsonValue.Int(5), 0),
+             "5") != 0 { return 1 }
+
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("edit-helpers", "json-v2 edit-helpers", t_run)
+    let set = new UnitSet("layer2/json_v2_edit_helpers", "json-v2 edit-helpers", [t1])
+    return set.run()
+}

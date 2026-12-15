@@ -1,0 +1,111 @@
+//@exit 42
+// Features: variant with payload ctors (Segment: Root/CurrentDir/ParentDir/
+// Named, and PatternSeg: Literal/Star/DoubleStar), match statement AND
+// match expression, is-checks, as! narrowing.
+// Theme: POSIX-style path segments. Checks lean on the algebraic property
+// that normalize() is idempotent (normalizing a normal path changes
+// nothing) and that joining an absolute path onto ANY base yields a
+// result independent of that base, cross-checked against a handful of
+// hand-verified concrete normalizations (the classic "/a/./b/../c/../../d"
+// -> "/d" collapse and its relatives) plus an independent tally
+// (PathStats, built on a match statement) of a batch of raw segments.
+from pathseg import Segment, PatternSeg, parsePath, isAbsolute, normalize, toStringPath, depth, joinPaths, segmentName, kindName, parsePattern, matchesRoute, PathStats
+
+fn main() -> int {
+    // ---- match expression: kindName covers every constructor -------------
+    let samples: Segment[] = [Segment.Root(), Segment.CurrentDir(), Segment.ParentDir(), Segment.Named("x")]
+    let expectedKinds: string[] = ["root", "current", "parent", "named"]
+    foreach i, s in samples {
+        if kindName(s) != expectedKinds[i] { return 1 }
+    }
+
+    // ---- isAbsolute basics --------------------------------------------
+    if !isAbsolute(parsePath("/a/b")) { return 2 }
+    if isAbsolute(parsePath("a/b")) { return 2 }
+    if isAbsolute(parsePath("")) { return 2 }
+    if !isAbsolute(parsePath("/")) { return 2 }
+
+    // ---- is-check + as! narrowing: segmentName only unwraps Named -----
+    if segmentName(Segment.Named("foo")) != "foo" { return 3 }
+    if segmentName(Segment.Root()) != null { return 3 }
+    if segmentName(Segment.ParentDir()) != null { return 3 }
+    if segmentName(Segment.CurrentDir()) != null { return 3 }
+
+    // ---- canonical paths round-trip through parse -> toString unchanged --
+    let canonical: string[] = ["/usr/local/bin", "a/b/c", "/", "."]
+    foreach p in canonical {
+        if toStringPath(parsePath(p)) != p { return 4 }
+    }
+
+    // ---- normalize() is idempotent, and preserves absolute-ness ----------
+    let messy: string[] = [
+        "/a/./b/../c/../../d", "a/../../b", "/usr/local/../bin",
+        "/../a", "x/y/../..", "./a/./b/."
+    ]
+    foreach p in messy {
+        let segs = parsePath(p)
+        let once = normalize(segs)
+        let twice = normalize(once)
+        if toStringPath(once) != toStringPath(twice) { return 5 }
+        if isAbsolute(once) != isAbsolute(segs) { return 5 }
+    }
+
+    // ---- concrete, hand-verified normalizations ---------------------------
+    if toStringPath(normalize(parsePath("/a/./b/../c/../../d"))) != "/d" { return 6 }
+    if toStringPath(normalize(parsePath("a/../../b"))) != "../b" { return 6 }
+    if toStringPath(normalize(parsePath("/usr/local/../bin"))) != "/usr/bin" { return 6 }
+    if toStringPath(normalize(parsePath("/../a"))) != "/a" { return 6 }
+    if toStringPath(normalize(parsePath("x/y/../.."))) != "." { return 6 }
+
+    // ---- depth counts only surviving Named segments after collapse -------
+    if depth(normalize(parsePath("/a/./b/../c/../../d"))) != 1u { return 7 }
+    if depth(normalize(parsePath("/usr/local/bin"))) != 3u { return 7 }
+    if depth(normalize(parsePath("a/../../b"))) != 1u { return 7 }
+    if depth(normalize(parsePath("x/y/../.."))) != 0u { return 7 }
+
+    // ---- joinPaths: relative rel resolves against base --------------------
+    if toStringPath(joinPaths(parsePath("/usr/local"), parsePath("../bin"))) != "/usr/bin" { return 8 }
+    // Algebraic invariant: an ABSOLUTE rel wins outright, independent of
+    // whatever base it's joined onto.
+    let absRel = parsePath("/x/y")
+    let bases: string[] = ["/a/b/c", "/totally/different/base", "relative/base/too"]
+    foreach b in bases {
+        if toStringPath(joinPaths(parsePath(b), absRel)) != "/x/y" { return 8 }
+    }
+
+    // ---- route matching: "*" one segment, "**" zero-or-more, short-circuit
+    let apiGlob = parsePattern("/api/**")
+    if !matchesRoute(apiGlob, parsePath("/api/users/42")) { return 9 }
+    if !matchesRoute(apiGlob, parsePath("/api")) { return 9 }
+    if matchesRoute(apiGlob, parsePath("/other/x")) { return 9 }
+
+    let editPattern = parsePattern("/api/*/edit")
+    if !matchesRoute(editPattern, parsePath("/api/users/edit")) { return 9 }
+    if matchesRoute(editPattern, parsePath("/api/users/42/edit")) { return 9 }
+    if matchesRoute(editPattern, parsePath("/api/posts/delete")) { return 9 }
+
+    // ---- PathStats (match-statement tally) cross-checked against an -----
+    // independently counted pass over the very same raw (un-normalized)
+    // segment batch, using is-checks in place of match.
+    let batch = parsePath("/a/./b/../c/../../d")
+    let stats = new PathStats()
+    foreach s in batch { stats.visit(s) }
+
+    let namedN = 0u
+    let parentN = 0u
+    let currentN = 0u
+    let rootN = 0u
+    foreach s in batch {
+        if s is Segment.Named { namedN = namedN + 1u }
+        if s is Segment.ParentDir { parentN = parentN + 1u }
+        if s is Segment.CurrentDir { currentN = currentN + 1u }
+        if s is Segment.Root { rootN = rootN + 1u }
+    }
+    if stats.namedCount != namedN { return 10 }
+    if stats.parentCount != parentN { return 10 }
+    if stats.currentCount != currentN { return 10 }
+    if (if stats.hasRoot => 1u else 0u) != rootN { return 10 }
+    if stats.total() != batch.length { return 10 }
+
+    return 42
+}

@@ -1,0 +1,181 @@
+// modifiers.tc — buff/debuff stacking engine for oop_041_buff_debuff_stacking.
+//
+// Four nominally-distinct classes (FlatBuff, FlatDebuff, PercentBuff,
+// PercentDebuff) each implement the structural `Modifier` interface, so
+// arbitrary combinations dispatch through a single Modifier[] array.
+// Two impl bundles are reused verbatim across all four classes:
+//   Stackable(stacks, maxStacks) — clamps repeat-application stack counts
+//   Sourced(source)              — tags where the modifier came from
+// Each class also keeps its own per-class `created` tally (proof
+// that stats objects are genuinely per-class, not shared).
+//
+// Stacking order is the actual game-logic content: flat modifiers apply to
+// the base value first (additive), then percent modifiers apply to the
+// running total (multiplicative-on-current), matching how most RPG stat
+// pipelines resolve additive-before-multiplicative stacking.
+
+type Modifier = interface {
+    fn apply(current: int) -> int
+    fn label() -> string
+    fn stackCount() -> uint
+}
+
+// Shared stacking mixin: a modifier starts at 1 stack (applied once on
+// creation) and can be reinforced up to `maxStacks` — further reinforcement
+// beyond the cap is a silent no-op, not an error.
+type Stackable = impl (stacks: uint, maxStacks: uint) {
+    mut fn addStack() -> void {
+        if this.stacks < this.maxStacks {
+            this.stacks = this.stacks + 1u
+        }
+    }
+
+    fn stackCount() -> uint = this.stacks
+}
+
+// Shared provenance mixin: which effect/spell/item granted this modifier.
+type Sourced = impl (source: string) {
+    fn describeSource() -> string = "from " + this.source
+}
+
+// -- flat (additive) buff --------------------------------------------------
+
+// The running numbers kept for FlatBuff as a whole: main creates one and hands it to every FlatBuff.
+type FlatBuffStats = class {
+    let created: uint = 0u
+}
+
+type FlatBuff = class Modifier {
+    let value: int
+    let stacks: uint
+    let maxStacks: uint
+    let source: string
+
+    impl Stackable(stacks, maxStacks)
+    impl Sourced(source)
+
+    mut fn init(mut flatBuffStats: FlatBuffStats, value: int, maxStacks: uint, source: string) {
+        this.value = value
+        this.stacks = 1u
+        this.maxStacks = maxStacks
+        this.source = source
+        flatBuffStats.created = flatBuffStats.created + 1u
+    }
+
+    fn apply(current: int) -> int = current + this.value * (this.stacks as int)
+
+    fn label() -> string = "+" + this.value + " flat x" + this.stacks + " (" + this.describeSource() + ")"
+}
+
+// -- flat (additive) debuff ------------------------------------------------
+
+// The running numbers kept for FlatDebuff as a whole: main creates one and hands it to every FlatDebuff.
+type FlatDebuffStats = class {
+    let created: uint = 0u
+}
+
+type FlatDebuff = class Modifier {
+    let value: int
+    let stacks: uint
+    let maxStacks: uint
+    let source: string
+
+    impl Stackable(stacks, maxStacks)
+    impl Sourced(source)
+
+    mut fn init(mut flatDebuffStats: FlatDebuffStats, value: int, maxStacks: uint, source: string) {
+        this.value = value
+        this.stacks = 1u
+        this.maxStacks = maxStacks
+        this.source = source
+        flatDebuffStats.created = flatDebuffStats.created + 1u
+    }
+
+    fn apply(current: int) -> int = current - this.value * (this.stacks as int)
+
+    fn label() -> string = "-" + this.value + " flat x" + this.stacks + " (" + this.describeSource() + ")"
+}
+
+// -- percent (multiplicative-on-current) buff ------------------------------
+
+// The running numbers kept for PercentBuff as a whole: main creates one and hands it to every PercentBuff.
+type PercentBuffStats = class {
+    let created: uint = 0u
+}
+
+type PercentBuff = class Modifier {
+    let percent: uint
+    let stacks: uint
+    let maxStacks: uint
+    let source: string
+
+    impl Stackable(stacks, maxStacks)
+    impl Sourced(source)
+
+    mut fn init(mut percentBuffStats: PercentBuffStats, percent: uint, maxStacks: uint, source: string) {
+        this.percent = percent
+        this.stacks = 1u
+        this.maxStacks = maxStacks
+        this.source = source
+        percentBuffStats.created = percentBuffStats.created + 1u
+    }
+
+    fn apply(current: int) -> int = current + (current * (this.percent as int) * (this.stacks as int)) / 100
+
+    fn label() -> string = "+" + this.percent + "% x" + this.stacks + " (" + this.describeSource() + ")"
+}
+
+// -- percent (multiplicative-on-current) debuff ----------------------------
+
+// The running numbers kept for PercentDebuff as a whole: main creates one and hands it to every PercentDebuff.
+type PercentDebuffStats = class {
+    let created: uint = 0u
+}
+
+type PercentDebuff = class Modifier {
+    let percent: uint
+    let stacks: uint
+    let maxStacks: uint
+    let source: string
+
+    impl Stackable(stacks, maxStacks)
+    impl Sourced(source)
+
+    mut fn init(mut percentDebuffStats: PercentDebuffStats, percent: uint, maxStacks: uint, source: string) {
+        this.percent = percent
+        this.stacks = 1u
+        this.maxStacks = maxStacks
+        this.source = source
+        percentDebuffStats.created = percentDebuffStats.created + 1u
+    }
+
+    fn apply(current: int) -> int = current - (current * (this.percent as int) * (this.stacks as int)) / 100
+
+    fn label() -> string = "-" + this.percent + "% x" + this.stacks + " (" + this.describeSource() + ")"
+}
+
+// -- engine: resolves a stat through an ordered stack of modifiers --------
+
+// Applies every modifier's own `apply` transform in array order, folding
+// left-to-right over the running total. Never lets the result go negative
+// (a stat floor, not a per-modifier clamp).
+fn computeStat(base: int, mods: Modifier[]) -> int {
+    let total = base
+    foreach m in mods {
+        total = m.apply(total)
+    }
+    if total < 0 {
+        total = 0
+    }
+    return total
+}
+
+// Sums stackCount() across every modifier — dispatched purely through the
+// Modifier interface, independent of which concrete class backs each entry.
+fn totalStacks(mods: Modifier[]) -> uint {
+    let sum = 0u
+    foreach m in mods {
+        sum = sum + m.stackCount()
+    }
+    return sum
+}

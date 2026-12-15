@@ -1,0 +1,155 @@
+// ode.tc — RK2 midpoint-method ODE integrators (scalar and vector/state
+// forms), plus the right-hand sides and closed-form solutions used to check
+// them. Reusable numerical kernels only; main.tc performs the checking.
+
+from std.math import exp, sin, cos, absF
+
+// --- model constants ---
+
+let const DECAY_K: f64 = 0.7          // exponential-decay rate
+let const DECOUPLED_K2: f64 = 1.3     // second, independent decay rate
+let const AFFINE_A: f64 = 1.5         // affine right-hand-side slope
+let const AFFINE_B: f64 = -0.5        // affine right-hand-side intercept
+let const OMEGA_SQ: f64 = 4.0         // harmonic-oscillator spring constant
+let const OMEGA: f64 = 2.0            // must satisfy OMEGA * OMEGA == OMEGA_SQ
+
+type OdeRunResult = struct {
+    finalState: f64[],
+    steps: uint,
+    stepSize: f32
+}
+
+// --- scalar RK2 midpoint stepper ---
+
+fn rk2StepScalar(f: fn(f64, f64) -> f64, t: f64, y: f64, dt: f64) -> f64 {
+    let k1 = f(t, y)
+    let ymid = y + (dt / 2.0) * k1
+    let k2 = f(t + dt / 2.0, ymid)
+    return y + dt * k2
+}
+
+fn runScalar(f: fn(f64, f64) -> f64, t0: f64, y0: f64, dt: f64, steps: uint) -> f64 {
+    let t = t0
+    let y = y0
+    foreach i: uint in 0u, steps {
+        y = rk2StepScalar(f, t, y, dt)
+        t = t + dt
+    }
+    return y
+}
+
+fn runScalarMeta(f: fn(f64, f64) -> f64, t0: f64, y0: f64, dt: f64, steps: uint) -> OdeRunResult {
+    let finalVal = runScalar(f, t0, y0, dt, steps)
+    let stepSize: f32 = dt as f32
+    return {finalState: [finalVal], steps: steps, stepSize: stepSize}
+}
+
+// --- vector (state-array) RK2 midpoint stepper ---
+
+fn rk2StepVector(f: fn(f64, const (f64[])) -> f64[], t: f64, y: const (f64[]), dt: f64) -> f64[] {
+    let k1 = f(t, y)
+    let n = y.length
+    let ymid: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        ymid[i] = y[i] + (dt / 2.0) * k1[i]
+    }
+    let k2 = f(t + dt / 2.0, ymid)
+    let out: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        out[i] = y[i] + dt * k2[i]
+    }
+    return out
+}
+
+fn runVector(f: fn(f64, const (f64[])) -> f64[], t0: f64, *y0: f64[], dt: f64, steps: uint) -> f64[] {
+    let t = t0
+    let y = y0
+    foreach i: uint in 0u, steps {
+        y = rk2StepVector(f, t, y, dt)
+        t = t + dt
+    }
+    return y
+}
+
+fn runVectorMeta(f: fn(f64, const (f64[])) -> f64[], t0: f64, *y0: f64[], dt: f64, steps: uint) -> OdeRunResult {
+    let finalState = runVector(f, t0, y0, dt, steps)
+    let stepSize: f32 = dt as f32
+    return {finalState: finalState, steps: steps, stepSize: stepSize}
+}
+
+// --- right-hand sides ---
+
+// f(t, y) = a*t + b — independent of y. The midpoint rule integrates any
+// right-hand side that is affine in t EXACTLY, for any step size: a
+// structural fact about 2-point midpoint quadrature, not a fitted constant.
+fn affineRHS(t: f64, y: f64) -> f64 = AFFINE_A * t + AFFINE_B
+
+fn affineExact(y0: f64, t0: f64, t: f64) -> f64 =
+    y0 + AFFINE_A / 2.0 * (t * t - t0 * t0) + AFFINE_B * (t - t0)
+
+// f(t, y) = -k*y — exponential decay.
+fn decayRHS(t: f64, y: f64) -> f64 = -DECAY_K * y
+fn decoupledDecayRHS(t: f64, y: f64) -> f64 = -DECOUPLED_K2 * y
+
+fn decayExact(y0: f64, t0: f64, t: f64) -> f64 = y0 * exp(-DECAY_K * (t - t0))
+
+// state = [pos, vel]; f = [vel, -omega^2 * pos] — undamped harmonic
+// oscillator (pos'' = -omega^2 * pos).
+fn shoRHS(t: f64, y: const (f64[])) -> f64[] {
+    let pos = y[0u]
+    let vel = y[1u]
+    return [vel, -OMEGA_SQ * pos]
+}
+
+fn shoEnergy(y: const (f64[])) -> f64 {
+    let pos = y[0u]
+    let vel = y[1u]
+    return 0.5 * vel * vel + 0.5 * OMEGA_SQ * pos * pos
+}
+
+fn shoExactPos(pos0: f64, vel0: f64, t: f64) -> f64 =
+    pos0 * cos(OMEGA * t) + (vel0 / OMEGA) * sin(OMEGA * t)
+
+// state = [y1, y2] with NO coupling between components — a linear system
+// that must separate exactly into two independent scalar problems.
+fn decoupledRHS(t: f64, y: const (f64[])) -> f64[] {
+    return [-DECAY_K * y[0u], -DECOUPLED_K2 * y[1u]]
+}
+
+// --- comparisons ---
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF(a - b) < eps
+
+fn errorMagnitude(approxVal: f64, exactVal: f64) -> f64 = absF(approxVal - exactVal)
+
+fn approxEqF32(a: f32, b: f32, eps: f32) -> bool {
+    let diff = a - b
+    let ad = if diff < 0.0f => -diff else diff
+    return ad < eps
+}
+
+fn arraysApproxEqual(a: f64[], b: f64[], eps: f64) -> bool {
+    if a.length != b.length { return false }
+    let ok = true
+    foreach idx, value in a {
+        if !approxEq(value, b[idx], eps) { ok = false }
+    }
+    return ok
+}
+
+// A ratio near 4 (but comfortably bounded, not pinned exactly) is the
+// structural signature of a second-order method: halving the step size
+// should shrink the error by roughly 2^2.
+fn looksLikeOrder2(ratio: f64) -> bool = ratio > 3.0 && ratio < 4.6
+
+// --- int/uint mixing: doubling refinement levels ---
+
+fn stepsForLevel(baseSteps: uint, level: int) -> uint {
+    let n = baseSteps
+    let i = 0
+    while i < level {
+        n = n * 2u
+        i = i + 1
+    }
+    return n
+}

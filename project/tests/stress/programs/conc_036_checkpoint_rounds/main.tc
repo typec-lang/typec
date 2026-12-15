@@ -1,0 +1,127 @@
+//@exit 42
+// Features: spawn/await (four workers advancing through checkpoint
+// rounds), channel send/recv with status (checkpoint submission + per-
+// worker commit channels), select (fan-in merge of two submit channels
+// each round) -- a deterministic multi-round checkpoint/commit protocol
+// whose log is cross-checked against a purely sequential oracle, including
+// a restore-then-replay invariant (checkpoint[mid] + remaining deltas ==
+// checkpoint[last]).
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from checklib import Checkpoint, CheckpointEntry, contribution, collectRound, worker
+
+fn main() -> int {
+    let const workerCount: uint = 4u
+    let const rounds: uint = 5u
+
+    // Sequential oracle: the same pure per-(worker,round) formula the
+    // workers use, folded into per-round sum/xor, a running cumulative
+    // prefix sum, and each worker's own running total -- entirely
+    // independent of any channel or scheduling behavior.
+    let oracleRoundVals: uint[][] = []
+    let oracleRoundSum: uint[] = []
+    let oracleRoundXor: uint[] = []
+    let oracleCum: uint[] = []
+    let oracleWorkerTotal: uint[] = []
+    foreach k: uint in 0u, workerCount { oracleWorkerTotal.push(0u) }
+
+    let runningCum: uint = 0u
+    foreach r: uint in 0u, rounds {
+        let vals: uint[] = []
+        let s: uint = 0u
+        let x: uint = 0u
+        foreach id: uint in 0u, workerCount {
+            let c: uint = contribution(id, r)
+            vals.push(c)
+            s = s + c
+            x = x ^ c
+            oracleWorkerTotal[id] = oracleWorkerTotal[id] + c
+        }
+        oracleRoundVals.push(vals)
+        oracleRoundSum.push(s)
+        oracleRoundXor.push(x)
+        runningCum = runningCum + s
+        oracleCum.push(runningCum)
+    }
+
+    let evenCh: channel<Checkpoint> = channel<Checkpoint>(workerCount)
+    let oddCh: channel<Checkpoint> = channel<Checkpoint>(workerCount)
+    let evenRx: receiver<Checkpoint> = evenCh.getReceiver()
+    let oddRx: receiver<Checkpoint> = oddCh.getReceiver()
+
+    let commit0: channel<uint> = channel<uint>(rounds)
+    let commit1: channel<uint> = channel<uint>(rounds)
+    let commit2: channel<uint> = channel<uint>(rounds)
+    let commit3: channel<uint> = channel<uint>(rounds)
+
+    let workers: process<uint>[] = []
+    workers.push(spawn worker(0u, rounds, evenCh.getSender(), oddCh.getSender(), commit0.getReceiver()))
+    workers.push(spawn worker(1u, rounds, evenCh.getSender(), oddCh.getSender(), commit1.getReceiver()))
+    workers.push(spawn worker(2u, rounds, evenCh.getSender(), oddCh.getSender(), commit2.getReceiver()))
+    workers.push(spawn worker(3u, rounds, evenCh.getSender(), oddCh.getSender(), commit3.getReceiver()))
+
+    let checkpointLog: CheckpointEntry[] = []
+    let cumSum: uint = 0u
+    foreach r: uint in 0u, rounds {
+        let (sum, xorChk, roundOk) = collectRound(workerCount, r, evenRx, oddRx, oracleRoundVals[r])
+        if !roundOk { return 1 }
+        if sum != oracleRoundSum[r] { return 2 }
+        if xorChk != oracleRoundXor[r] { return 3 }
+
+        cumSum = cumSum + sum
+        if cumSum != oracleCum[r] { return 4 }
+
+        checkpointLog.push({round: r, sum: sum, xorChk: xorChk, cum: cumSum})
+
+        if commit0.send(cumSum) != ChannelStatus.Ok { return 5 }
+        if commit1.send(cumSum) != ChannelStatus.Ok { return 5 }
+        if commit2.send(cumSum) != ChannelStatus.Ok { return 5 }
+        if commit3.send(cumSum) != ChannelStatus.Ok { return 5 }
+    }
+
+    let seenAwait: bool[] = []
+    foreach k: uint in 0u, workerCount { seenAwait.push(false) }
+
+    foreach id: uint in 0u, workerCount {
+        let (val, status) = workers[id].await()
+        if status != ProcessStatus.Ok { return 6 }
+        if seenAwait[id] { return 7 }
+        seenAwait[id] = true
+        let expected: uint = oracleWorkerTotal[id] + oracleCum[rounds - 1u]
+        if val != expected { return 8 }
+    }
+
+    // Checkpoint log structural invariants: correctly tagged rounds, and a
+    // running-sum (prefix) property -- each entry's cumulative field
+    // equals the previous entry's plus this round's delta.
+    foreach r: uint in 0u, rounds {
+        if checkpointLog[r].round != r { return 9 }
+    }
+    foreach r: uint in 1u, rounds {
+        if checkpointLog[r].cum != checkpointLog[r - 1u].cum + checkpointLog[r].sum { return 10 }
+    }
+
+    // Restore-then-replay invariant: resuming from a mid-log checkpoint and
+    // re-applying the remaining recorded deltas reconstructs the final
+    // cumulative checkpoint exactly.
+    let const mid: uint = rounds / 2u
+    let replayed: uint = checkpointLog[mid].cum
+    foreach r: uint in mid + 1u, rounds {
+        replayed = replayed + checkpointLog[r].sum
+    }
+    if replayed != checkpointLog[rounds - 1u].cum { return 11 }
+
+    let (_, drainEven) = evenCh.tryRecv()
+    if drainEven != ChannelStatus.Empty { return 12 }
+    let (_, drainOdd) = oddCh.tryRecv()
+    if drainOdd != ChannelStatus.Empty { return 13 }
+    let (_, dc0) = commit0.tryRecv()
+    if dc0 != ChannelStatus.Empty { return 14 }
+    let (_, dc1) = commit1.tryRecv()
+    if dc1 != ChannelStatus.Empty { return 14 }
+    let (_, dc2) = commit2.tryRecv()
+    if dc2 != ChannelStatus.Empty { return 14 }
+    let (_, dc3) = commit3.tryRecv()
+    if dc3 != ChannelStatus.Empty { return 14 }
+
+    return 42
+}

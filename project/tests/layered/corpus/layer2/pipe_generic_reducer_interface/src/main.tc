@@ -1,0 +1,79 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// A generic Reducer<T> interface declares seed()->T and combine(a:T,b:T)->T. Two
+// concrete impls pin T=uint (so the arithmetic in combine is legal on a concrete
+// type — a bare unconstrained `+` on T is rejected at validation): SumReducer and
+// MaxReducer. Worker processes each fold a slice of the input with the SAME reducer
+// (passed as the interface), returning a flat partial; the coordinator folds the
+// partials with the reducer again. Because both reducers are associative+commutative,
+// the final result is order-independent. Mix: interfaces (Reducer<T>) + generics +
+// implementations (two classes) + processes/channels (await) + closures (none).
+
+type Reducer<T> = interface {
+    fn seed() -> T
+    fn combine(a: T, b: T) -> T
+}
+
+type SumReducer = class Reducer<uint> {
+    mut fn init() {}
+    fn seed() -> uint { return 0u }
+    fn combine(a: uint, b: uint) -> uint { return a + b }
+}
+
+type MaxReducer = class Reducer<uint> {
+    mut fn init() {}
+    fn seed() -> uint { return 0u }
+    fn combine(a: uint, b: uint) -> uint {
+        if a > b { return a }
+        return b
+    }
+}
+
+fn foldSlice(r: Reducer<uint>, data: uint[], start: uint, end: uint) -> uint {
+    let acc: uint = r.seed()
+    let i: uint = start
+    while i < end {
+        acc = r.combine(acc, data[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+fn t_generic_reducer_interface(mut rn: TestUnit) {
+    let data: uint[] = [3u, 9u, 1u, 7u, 4u, 8u, 2u, 6u]
+    let n: uint = data.length
+
+    // SUM reduction across 2 workers
+    let sr: Reducer<uint> = new SumReducer()
+    let sp0 = spawn foldSlice(sr, data, 0u, 4u)
+    let sp1 = spawn foldSlice(sr, data, 4u, n)
+    let (sa, ss0) = sp0.await()
+    rn.assertEq(ss0 == ProcessStatus.Ok, true)
+    let (sb, ss1) = sp1.await()
+    rn.assertEq(ss1 == ProcessStatus.Ok, true)
+    if ss1 != ProcessStatus.Ok { throw "status not Ok" }
+    if ss0 != ProcessStatus.Ok { throw "status not Ok" }
+    let sumTotal: uint = sr.combine(sa, sb)
+    // 3+9+1+7+4+8+2+6 = 40
+    rn.assertEq(sumTotal, 40u)
+
+    // MAX reduction across 2 workers
+    let mr: Reducer<uint> = new MaxReducer()
+    let mp0 = spawn foldSlice(mr, data, 0u, 4u)
+    let mp1 = spawn foldSlice(mr, data, 4u, n)
+    let (ma, ms0) = mp0.await()
+    rn.assertEq(ms0 == ProcessStatus.Ok, true)
+    let (mb, ms1) = mp1.await()
+    rn.assertEq(ms1 == ProcessStatus.Ok, true)
+    if ms1 != ProcessStatus.Ok { throw "status not Ok" }
+    if ms0 != ProcessStatus.Ok { throw "status not Ok" }
+    let maxTotal: uint = mr.combine(ma, mb)
+    rn.assertEq(maxTotal, 9u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("generic-reducer-interface", "Reducer<T> iface folds partials (sum, max)", t_generic_reducer_interface)
+    let set = new UnitSet("layer2/pipe_generic_reducer_interface", "pipe generic reducer interface", [t1])
+    return set.run()
+}

@@ -1,0 +1,122 @@
+// pendulum.tc — small-angle pendulum library
+// Features: structural structs of floats, struct-returning fns, simulation loops
+// theta'' = -(g/L) * theta  (linearized), integrated with velocity Verlet.
+
+let const PI: f64 = 3.141592653589793
+
+type PendulumParams = struct {
+    g: f64,
+    armLen: f64
+}
+
+type PendulumState = struct {
+    theta: f64,
+    omega: f64,
+    t: f64
+}
+
+type Trig = struct {
+    s: f64,
+    c: f64
+}
+
+type SimResult = struct {
+    last: PendulumState,
+    maxAbsTheta: f64,
+    maxEnergyDrift: f64,
+    e0: f64
+}
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => -x else x
+
+// Newton-Raphson square root (no std math dependency)
+fn sqrtNewton(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let r = if x > 1.0 => x else 1.0
+    foreach i in 0, 200 {
+        let next = 0.5 * (r + x / r)
+        if fabs(next - r) <= 1e-15 * r {
+            r = next
+            break
+        }
+        r = next
+    }
+    return r
+}
+
+// sin+cos in one pass: halve the argument until small, run Taylor,
+// then rebuild with the double-angle identities.
+fn sinCos(x: f64) -> Trig {
+    let neg = x < 0.0
+    let y = fabs(x)
+    let halvings = 0
+    while y > 0.1 {
+        y = y / 2.0
+        halvings = halvings + 1
+    }
+    let y2 = y * y
+    let c = 1.0
+    let ct = 1.0
+    let s = y
+    let st = y
+    foreach k in 1, 10 {
+        let kf = k as f64
+        ct = -ct * y2 / ((2.0 * kf - 1.0) * (2.0 * kf))
+        c = c + ct
+        st = -st * y2 / ((2.0 * kf) * (2.0 * kf + 1.0))
+        s = s + st
+    }
+    foreach j in 0, halvings {
+        let s2 = 2.0 * s * c
+        let c2 = c * c - s * s
+        s = s2
+        c = c2
+    }
+    if neg { s = -s }
+    return {s: s, c: c}
+}
+
+fn angularFrequency(p: PendulumParams) -> f64 = sqrtNewton(p.g / p.armLen)
+
+fn period(p: PendulumParams) -> f64 = 2.0 * PI / angularFrequency(p)
+
+fn initialState(theta0: f64) -> PendulumState = {theta: theta0, omega: 0.0, t: 0.0}
+
+// Closed-form small-angle solution: theta(t) = theta0 cos(w t)
+fn analyticState(p: PendulumParams, theta0: f64, t: f64) -> PendulumState {
+    let w = angularFrequency(p)
+    let tr = sinCos(w * t)
+    return {theta: theta0 * tr.c, omega: -theta0 * w * tr.s, t: t}
+}
+
+// Specific energy of the linearized pendulum: E = w^2/2 + k th^2/2
+fn energy(st: PendulumState, p: PendulumParams) -> f64 {
+    let k = p.g / p.armLen
+    return 0.5 * st.omega * st.omega + 0.5 * k * st.theta * st.theta
+}
+
+// One velocity-Verlet step (2nd order, time-reversible)
+fn verletStep(st: PendulumState, p: PendulumParams, dt: f64) -> PendulumState {
+    let k = p.g / p.armLen
+    let omegaHalf = st.omega - 0.5 * k * st.theta * dt
+    let thetaNew = st.theta + omegaHalf * dt
+    let omegaNew = omegaHalf - 0.5 * k * thetaNew * dt
+    return {theta: thetaNew, omega: omegaNew, t: st.t + dt}
+}
+
+// Release from rest at theta0 and integrate `steps` steps of size dt,
+// tracking amplitude and worst energy drift along the way.
+fn simulate(p: PendulumParams, theta0: f64, dt: f64, steps: uint) -> SimResult {
+    let st = initialState(theta0)
+    let e0 = energy(st, p)
+    let maxTheta = fabs(st.theta)
+    let maxDrift = 0.0
+    foreach i: uint in 0u, steps, 1u {
+        st = verletStep(st, p, dt)
+        let a = fabs(st.theta)
+        if a > maxTheta { maxTheta = a }
+        let drift = fabs(energy(st, p) - e0)
+        if drift > maxDrift { maxDrift = drift }
+    }
+    return {last: st, maxAbsTheta: maxTheta, maxEnergyDrift: maxDrift, e0: e0}
+}

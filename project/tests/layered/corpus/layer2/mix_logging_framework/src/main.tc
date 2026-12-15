@@ -1,0 +1,163 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_logging_framework — log levels (enum) + sinks (Sink interface, two impls) +
+// formatters (closure) + an async sink worker process counting records by level.
+//
+// Records carry a Level (enum) + a message. A formatter closure renders a record
+// to a string. Sinks implement an interface: a CountingSink tallies records at or
+// above a threshold; a BufferSink stores formatted strings. A worker process
+// receives a fixed batch of level codes over a channel and tallies per-level
+// counts (single sender → deterministic). Asserts: per-sink counts, a formatted
+// string, and the worker's per-level histogram.
+
+type Level = enum {
+    Debug,
+    Info,
+    Warn,
+    Error
+}
+
+fn levelRank(l: Level) -> uint {
+    if l == Level.Debug { return 0u }
+    if l == Level.Info { return 1u }
+    if l == Level.Warn { return 2u }
+    return 3u
+}
+
+fn levelName(l: Level) -> string {
+    if l == Level.Debug { return "DEBUG" }
+    if l == Level.Info { return "INFO" }
+    if l == Level.Warn { return "WARN" }
+    return "ERROR"
+}
+
+type Record = struct {
+    level: Level,
+    msg: string
+}
+
+type Sink = interface {
+    mut fn write(level: Level, formatted: string) -> void
+    mut fn total() -> uint
+}
+
+// counts records whose rank >= threshold
+type CountingSink = class Sink {
+    let threshold: uint
+    let n: uint
+    mut fn init(threshold: uint) {
+        this.threshold = threshold
+        this.n = 0u
+    }
+    mut fn write(level: Level, formatted: string) -> void {
+        if levelRank(level) >= this.threshold {
+            this.n = this.n + 1u
+        }
+    }
+    fn total() -> uint = this.n
+}
+
+// stores formatted strings (records all levels)
+type BufferSink = class Sink {
+    let lines: string[]
+    mut fn init() {
+        this.lines = ["__seed__"]   // seed to dodge string[] push-contains bug
+    }
+    mut fn write(level: Level, formatted: string) -> void {
+        this.lines.push(formatted)
+    }
+    fn total() -> uint = this.lines.length - 1u   // exclude the seed
+    fn line(i: uint) -> string = this.lines[i + 1u]
+}
+
+// worker process: tally per-level counts from a level-code batch on a channel
+fn levelTally(ch: channel<uint>, codes: uint[]) -> void {
+    // pack four counts into one uint: d + i*100 + w*10000 + e*1000000
+    let d: uint = 0u
+    let inf: uint = 0u
+    let wn: uint = 0u
+    let er: uint = 0u
+    let k: uint = 0u
+    while k < codes.length {
+        let c = codes[k]
+        if c == 0u { d = d + 1u }
+        else if c == 1u { inf = inf + 1u }
+        else if c == 2u { wn = wn + 1u }
+        else { er = er + 1u }
+        k = k + 1u
+    }
+    ch.send(d + inf * 100u + wn * 10000u + er * 1000000u)
+}
+
+fn t_logging(mut rn: TestUnit) {
+    // formatter closure: "[LEVEL] msg"
+    let fmt = fn(r: Record) -> string { return "[" + levelName(r.level) + "] " + r.msg }
+
+    let recs: Record[] = []
+    recs.push({level: Level.Debug, msg: "boot"})
+    recs.push({level: Level.Info, msg: "ready"})
+    recs.push({level: Level.Warn, msg: "slow"})
+    recs.push({level: Level.Error, msg: "crash"})
+    recs.push({level: Level.Info, msg: "retry"})
+    recs.push({level: Level.Error, msg: "abort"})
+
+    // formatted-string check
+    rn.assertEq(fmt(recs[3u]), "[ERROR] crash")
+    rn.assertEq(fmt(recs[0u]), "[DEBUG] boot")
+
+    // sinks: warnSink counts Warn+Error (rank>=2); bufSink stores all
+    let warnSink = new CountingSink(2u)
+    let bufSink = new BufferSink()
+    let sinks: Sink[] = [warnSink, bufSink]
+
+    let i: uint = 0u
+    while i < recs.length {
+        let line = fmt(recs[i])
+        let s: uint = 0u
+        while s < sinks.length {
+            sinks[s].write(recs[i].level, line)
+            s = s + 1u
+        }
+        i = i + 1u
+    }
+
+    // warn-or-above: Warn(1) + Error(2) = 3 records
+    rn.assertEq(warnSink.total(), 3u)
+    // buffer stored all 6
+    rn.assertEq(bufSink.total(), 6u)
+    rn.assertEq(bufSink.line(0u), "[DEBUG] boot")
+    rn.assertEq(bufSink.line(5u), "[ERROR] abort")
+
+    // polymorphic interface dispatch on the sinks array
+    rn.assertEq(sinks[0u].total(), 3u)
+    rn.assertEq(sinks[1u].total(), 6u)
+
+    // worker tally: counts = Debug 1, Info 2, Warn 1, Error 2
+    let codes: uint[] = []
+    i = 0u
+    while i < recs.length {
+        codes.push(levelRank(recs[i].level))
+        i = i + 1u
+    }
+    let ch = channel<uint>(2)
+    spawn levelTally(ch, codes)
+    let (packed, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    // unpack
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    let d = packed % 100u
+    let inf = (packed / 100u) % 100u
+    let wn = (packed / 10000u) % 100u
+    let er = packed / 1000000u
+    rn.assertEq(d, 1u)
+    rn.assertEq(inf, 2u)
+    rn.assertEq(wn, 1u)
+    rn.assertEq(er, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-logging-framework", "enum levels+interface sinks+closure formatter+async tally process", t_logging)
+    let set = new UnitSet("layer2/mix_logging_framework", "logging framework kitchen sink", [t1])
+    return set.run()
+}

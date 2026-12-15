@@ -1,0 +1,103 @@
+// cyclotron.tc — charged-particle cyclotron motion library
+//
+// A charged particle (mass m, charge q) moving with velocity v in a uniform
+// magnetic field B = (0, 0, Bz) feels the Lorentz force F = q v x B, which
+// is always perpendicular to v (does no work) and bends the particle onto a
+// circle in the xy-plane:
+//   signed cyclotron angular frequency   omega_c = q*Bz / m
+//   cyclotron period                     T_c     = 2*pi / |omega_c|
+//   cyclotron (Larmor) radius            r_c     = m*v_perp / (|q|*Bz)
+// The radius depends on speed but the period does NOT (the "isochronous"
+// property that makes cyclotrons work: dv/dt = omega_c * (vy, -vx), a pure
+// rotation of the velocity vector at a speed-independent rate). A parallel
+// velocity component vz is untouched by B, giving helical motion.
+//
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import sqrt, sin, cos, PI
+
+type Vec2 = struct { x: f64, y: f64 }
+
+type Field = struct {
+    mass: f64,
+    charge: f64,
+    bz: f64
+}
+
+type State = struct {
+    pos: Vec2,
+    vel: Vec2,
+    z: f64,
+    vz: f64,
+    t: f64
+}
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn speed2(v: Vec2) -> f64 = sqrt(v.x * v.x + v.y * v.y)
+
+// signed cyclotron angular frequency
+fn omegaC(f: Field) -> f64 = f.charge * f.bz / f.mass
+
+fn cyclotronPeriod(f: Field) -> f64 = 2.0 * PI / fabs(omegaC(f))
+
+// Larmor / cyclotron radius for a particle of perpendicular speed vPerp
+fn cyclotronRadius(f: Field, vPerp: f64) -> f64 = f.mass * vPerp / (fabs(f.charge) * f.bz)
+
+// center of the circular orbit implied by the current position + velocity
+fn orbitCenter(f: Field, pos: Vec2, vel: Vec2) -> Vec2 {
+    let w = omegaC(f)
+    return { x: pos.x + vel.y / w, y: pos.y - vel.x / w }
+}
+
+// exact closed-form state at time t: the analytic solution of
+// dv/dt = omega_c * (vy, -vx), dp/dt = v, integrated from (pos0, vel0)
+fn exactState(f: Field, pos0: Vec2, vel0: Vec2, vz: f64, t: f64) -> State {
+    let w = omegaC(f)
+    let wt = w * t
+    let s = sin(wt)
+    let c = cos(wt)
+    let vx = vel0.x * c + vel0.y * s
+    let vy = vel0.y * c - vel0.x * s
+    let px = pos0.x + vel0.x * s / w + vel0.y * (1.0 - c) / w
+    let py = pos0.y + vel0.y * s / w - vel0.x * (1.0 - c) / w
+    return { pos: { x: px, y: py }, vel: { x: vx, y: vy }, z: vz * t, vz: vz, t: t }
+}
+
+// Lorentz-force acceleration in the xy-plane (z is force-free)
+fn accel(f: Field, vel: Vec2) -> Vec2 {
+    let w = omegaC(f)
+    return { x: w * vel.y, y: 0.0 - w * vel.x }
+}
+
+// one classical RK4 step for dv/dt = accel(v), dp/dt = v, dz/dt = vz
+fn rk4Step(f: Field, st: State, dt: f64) -> State {
+    let const v1 = st.vel
+    let a1 = accel(f, v1)
+
+    let v2: Vec2 = { x: v1.x + 0.5 * dt * a1.x, y: v1.y + 0.5 * dt * a1.y }
+    let a2 = accel(f, v2)
+
+    let v3: Vec2 = { x: v1.x + 0.5 * dt * a2.x, y: v1.y + 0.5 * dt * a2.y }
+    let a3 = accel(f, v3)
+
+    let v4: Vec2 = { x: v1.x + dt * a3.x, y: v1.y + dt * a3.y }
+    let a4 = accel(f, v4)
+
+    let dvx = (dt / 6.0) * (a1.x + 2.0 * a2.x + 2.0 * a3.x + a4.x)
+    let dvy = (dt / 6.0) * (a1.y + 2.0 * a2.y + 2.0 * a3.y + a4.y)
+    let dpx = (dt / 6.0) * (v1.x + 2.0 * v2.x + 2.0 * v3.x + v4.x)
+    let dpy = (dt / 6.0) * (v1.y + 2.0 * v2.y + 2.0 * v3.y + v4.y)
+
+    let nvel: Vec2 = { x: v1.x + dvx, y: v1.y + dvy }
+    let npos: Vec2 = { x: st.pos.x + dpx, y: st.pos.y + dpy }
+    return { pos: npos, vel: nvel, z: st.z + st.vz * dt, vz: st.vz, t: st.t + dt }
+}
+
+// integrate `steps` RK4 steps of size dt starting from `start`
+fn integrate(f: Field, mut *start: State, dt: f64, steps: uint) -> State {
+    let st = start
+    foreach i: uint in 0u, steps, 1u {
+        st = rk4Step(f, st, dt)
+    }
+    return st
+}

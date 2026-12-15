@@ -1,0 +1,97 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Arena allocator: allocate many objects from a bump arena, then reset() the whole
+// arena in O(1) (no per-object free). We allocate "handles" into a generic store
+// and track a high-water mark and an allocation count. reset() drops everything;
+// all objects are considered freed at once. Assert all freed after reset and that
+// the arena reuses offsets identically across two rounds (deterministic).
+// Mix: generics (Arena<T>), class, struct (Node), interface (Resettable), variant.
+
+type Node = struct {
+    tag: uint,
+    weight: uint
+}
+
+fn mkNode(tag: uint, weight: uint) -> Node {
+    let n: Node = {tag: tag, weight: weight}
+    return n
+}
+
+type Resettable = interface {
+    mut fn reset() -> void
+    mut fn liveObjects() -> uint
+}
+
+type Arena<T> = class Resettable {
+    let store: T[]
+    let offset: uint     // bump pointer (bytes)
+    let allocCount: uint
+    let high: uint       // high-water mark
+    mut fn init() {
+        this.store = []
+        this.offset = 0u
+        this.allocCount = 0u
+        this.high = 0u
+    }
+    // returns the byte offset assigned to this object
+    mut fn alloc(*value: T, size: uint) -> uint {
+        let off = this.offset
+        this.store.push(value)
+        this.offset = this.offset + size
+        this.allocCount = this.allocCount + 1u
+        if this.offset > this.high {
+            this.high = this.offset
+        }
+        return off
+    }
+    fn liveObjects() -> uint = this.allocCount
+    fn bytesUsed() -> uint = this.offset
+    fn highWater() -> uint = this.high
+    fn *get(i: uint) -> T = this.store[i]
+    mut fn reset() -> void {
+        // O(1) bulk free: drop the store and rewind. high-water persists.
+        this.store = []
+        this.offset = 0u
+        this.allocCount = 0u
+    }
+}
+
+fn t_arena(mut rn: TestUnit) {
+    let arena = new Arena<Node>()
+    // round 1: three allocs, sizes 16,8,32 -> offsets 0,16,24 ; used 56
+    let o0 = arena.alloc(mkNode(1u, 100u), 16u)
+    let o1 = arena.alloc(mkNode(2u, 200u), 8u)
+    let o2 = arena.alloc(mkNode(3u, 300u), 32u)
+    rn.assertEq(o0, 0u)
+    rn.assertEq(o1, 16u)
+    rn.assertEq(o2, 24u)
+    rn.assertEq(arena.liveObjects(), 3u)
+    rn.assertEq(arena.bytesUsed(), 56u)
+    rn.assertEq(arena.highWater(), 56u)
+    rn.assertEq(arena.get(1u).weight, 200u)
+
+    // interface dispatch through Resettable
+    let r: Resettable = arena
+    rn.assertEq(r.liveObjects(), 3u)
+
+    // reset frees everything at once
+    arena.reset()
+    rn.assertEq(arena.liveObjects(), 0u)
+    rn.assertEq(arena.bytesUsed(), 0u)
+    // high-water persists across reset
+    rn.assertEq(arena.highWater(), 56u)
+
+    // round 2: identical alloc sequence reuses the exact same offsets (deterministic)
+    let p0 = arena.alloc(mkNode(4u, 400u), 16u)
+    let p1 = arena.alloc(mkNode(5u, 500u), 8u)
+    rn.assertEq(p0, 0u)    // same offset as o0
+    rn.assertEq(p1, 16u)   // same offset as o1
+    rn.assertEq(arena.liveObjects(), 2u)
+    rn.assertEq(arena.get(0u).weight, 400u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-arena-reset", "arena bulk reset + reuse", t_arena)
+    let set = new UnitSet("layer2/sched_arena_reset", "Arena reset", [t1])
+    return set.run()
+}

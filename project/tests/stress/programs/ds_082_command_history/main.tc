@@ -1,0 +1,97 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives a capacity-4 command History through five pushes (forcing an
+// eviction of the earliest command), a full undo run that must exhaust
+// exactly at the eviction boundary, a partial redo, a push that discards
+// the stale redo tail, and a final undo that checks the resulting label.
+// Every expected state value is cross-checked against an independently
+// hand-computed shadow accumulator rather than a magic constant baked in
+// twice — the point is to verify the ring-buffer bookkeeping (head/size/
+// pos arithmetic) reproduces plain arithmetic exactly.
+
+from history import Command, InsertCmd, DeleteCmd, ReplaceCmd, History
+
+fn main() -> int {
+    let h = new History(4u)
+
+    // 1. fresh-history invariants: capacity honored, buffer really
+    //    preallocated to that length, nothing to undo/redo yet.
+    if h.getCapacity() != 4u { return 1 }
+    if h.getBufferLength() != h.getCapacity() { return 2 }
+    if h.canUndo() { return 3 }
+    if h.canRedo() { return 4 }
+
+    // 2. push 5 commands into a capacity-4 ring — the 5th push must evict
+    //    the 1st (InsertCmd(5)).
+    h.push(new InsertCmd(5))
+    h.push(new InsertCmd(3))
+    h.push(new DeleteCmd(2))
+    h.push(new ReplaceCmd(100))
+    h.push(new InsertCmd(10))
+
+    // Independent shadow of the same arithmetic (not read back from `h`).
+    let shadow = 0
+    shadow = shadow + 5     // InsertCmd(5)
+    shadow = shadow + 3     // InsertCmd(3)
+    shadow = shadow - 2     // DeleteCmd(2)
+    let savedBeforeReplace = shadow
+    shadow = 100            // ReplaceCmd(100)
+    shadow = shadow + 10    // InsertCmd(10)
+
+    if h.getState() != shadow { return 5 }
+    // ring capped at capacity even though 5 commands were pushed
+    if h.getCount() != h.getCapacity() { return 6 }
+
+    // 3. undo the 4 commands still resident in the ring, LIFO: I10, R100,
+    //    D2, I3 — checking state after each step against the shadow trace.
+    let u1 = h.undo()
+    if u1 == null { return 7 }
+    if h.getState() != shadow - 10 { return 8 }
+
+    let u2 = h.undo()
+    if u2 == null { return 9 }
+    if h.getState() != savedBeforeReplace { return 10 }
+
+    let u3 = h.undo()
+    if u3 == null { return 11 }
+    if h.getState() != 8 { return 12 }   // 5 + 3
+
+    let u4 = h.undo()
+    if u4 == null { return 13 }
+    if h.getState() != 5 { return 14 }   // 8 - 3
+
+    // 4. the 1st push (InsertCmd(5)) was evicted by the ring, so a 5th
+    //    undo must report "nothing to undo" and leave state untouched.
+    if h.canUndo() { return 15 }
+    let u5 = h.undo()
+    if u5 != null { return 16 }
+    if h.getState() != 5 { return 17 }
+
+    // 5. redo 2 steps: replays I3 then D2 forward again.
+    let r1 = h.redo()
+    if r1 == null { return 18 }
+    if h.getState() != 8 { return 19 }
+
+    let r2 = h.redo()
+    if r2 == null { return 20 }
+    if h.getState() != 6 { return 21 }   // 8 - 2
+    if !h.canRedo() { return 22 }        // R100, I10 still pending as redo tail
+
+    // 6. pushing a fresh command now must discard that stale redo tail.
+    h.push(new DeleteCmd(1))
+    if h.canRedo() { return 23 }
+    if h.getState() != 5 { return 24 }   // 6 - 1
+    if h.getCount() != 3u { return 25 }  // I3, D2, D1 — the tail (R100, I10) is gone
+
+    // 7. one more undo, checking both the state rollback and the label of
+    //    the command that came back.
+    let u6 = h.undo()
+    if u6 == null { return 26 }
+    let cmd6 = u6!
+    if cmd6.label() != "delete(1)" { return 27 }
+    if h.getState() != 6 { return 28 }
+    if !h.canRedo() { return 29 }
+
+    return 42
+}

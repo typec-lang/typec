@@ -1,0 +1,79 @@
+//@exit 42
+// Features: generic class Arena<T> (generational slot arena: bump-allocate
+// + LIFO free-list reuse + stale-handle rejection), explicit instantiation
+// (`new Arena<int>(...)`) and inferred instantiation from the `fill: T`
+// constructor arg (`new Arena(...)`); standalone generic functions
+// allocBatch<T>/freeBatch<T> called both explicitly and inferred; and a
+// union-constrained generic function weighOf<T: int | uint>. Checks are
+// algebraic invariants over the arena's own bookkeeping and closed-form
+// sums, plus an ABA regression: a stale handle to a slot that has since
+// been reused must never validate again.
+from arena import Arena, allocBatch, freeBatch, weighOf
+
+fn main() -> int {
+    let capacity = 5u
+    let a = new Arena<int>(capacity, 0)
+    if a.liveCount != 0u || a.allocCount != 0u || a.highWater != 0u { return 1 }
+
+    // fresh capacity handed out in index order, all at generation 0
+    let values1 = [10, 20, 30]
+    let (idx1, gen1) = allocBatch(a, values1)
+    if idx1.length != 3u { return 2 }
+    foreach i, ix in idx1 {
+        if ix != i { return 3 }
+    }
+    foreach g in gen1 {
+        if g != 0u { return 4 }
+    }
+    if a.liveCount != 3u || a.allocCount != 3u || a.highWater != 3u { return 5 }
+
+    foreach i, ix in idx1 {
+        let (v, ok) = a.get(ix, gen1[i])
+        if !ok || v != values1[i] { return 6 }
+    }
+
+    // explicit freeBatch<int> frees only the middle slot
+    let freedNow = freeBatch<int>(a, [idx1[1u]], [gen1[1u]])
+    if freedNow != 1u { return 7 }
+    if a.liveCount != 2u || a.freedCount != 1u { return 8 }
+    let (_, staleOk) = a.get(idx1[1u], gen1[1u])
+    if staleOk { return 9 }
+
+    // ABA guard: alloc() reuses the freed slot LIFO with a bumped
+    // generation; the OLD handle must stay invalid on the reused index
+    let (reIdx, reGen, reOk) = a.alloc(99)
+    if !reOk || reIdx != idx1[1u] { return 10 }
+    if reGen != gen1[1u] + 1u { return 11 }
+    let (_, oldStillStale) = a.get(idx1[1u], gen1[1u])
+    if oldStillStale { return 12 }
+    let (freshVal, freshOk) = a.get(reIdx, reGen)
+    if !freshOk || freshVal != 99 { return 13 }
+
+    // bump-fill remaining capacity, then confirm true exhaustion
+    let values2 = [40, 50]
+    let (idx2, _) = allocBatch(a, values2)
+    if idx2.length != 2u { return 14 }
+    if a.highWater != capacity { return 15 }
+    let (ovIdx, ovGen, overflowOk) = a.alloc(1000)
+    if overflowOk || ovIdx != 0u || ovGen != 0u { return 16 }
+
+    // weighOf<T: int | uint>, explicit and inferred, checked against the
+    // closed form 2x+1 per item, derived independently here
+    let liveValues = [values1[0u], 99, values1[2u], values2[0u], values2[1u]]
+    let sumV = liveValues[0u] + liveValues[1u] + liveValues[2u] + liveValues[3u] + liveValues[4u]
+    let n = liveValues.length as int
+    if weighOf<int>(liveValues) != 2 * sumV + n { return 17 }
+
+    let uintBatch: uint[] = [2u, 4u, 6u]
+    let uSum = uintBatch[0u] + uintBatch[1u] + uintBatch[2u]
+    if weighOf(uintBatch) != (uSum as int) * 2 + (uintBatch.length as int) { return 18 }
+
+    if a.allocCount != 6u || a.freedCount != 1u { return 19 }
+
+    // second monomorphization, inferred T=uint from `fill`
+    let b = new Arena(2u, 0u)
+    let (bIdx, bGen, bOk) = b.alloc(7u)
+    if !bOk || bIdx != 0u || bGen != 0u || b.liveCount != 1u { return 20 }
+
+    return 42
+}

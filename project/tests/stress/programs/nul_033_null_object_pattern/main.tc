@@ -1,0 +1,106 @@
+//@exit 42
+// Theme: null_object_pattern — a sensor-alerting pipeline where a missing
+// AlertChannel config (or a config with some fields left unset) is
+// normalized, at one boundary (resolve()), against a canonical "null
+// object" default rather than forcing every call site to null-check the
+// configuration itself. main.tc cross-checks that boundary against a raw
+// ?. optional-chain read that deliberately bypasses it, proving the two
+// strategies diverge exactly where you'd expect.
+// Features: nullable BASIC types int?/f64?/bool?, ?? defaulting, ! denull,
+// ?. optional-chain member access through a nullable struct field, and
+// explicit null checks with BOTH branches doing real, distinct work.
+from alertlib import Sensor, AlertChannel, AlertLevel, resolve, effectivePriority, isMuted, classify, summarize, Summary
+
+fn main() -> int {
+    // A: never configured at all (reading AND chan both absent).
+    let sensorA = new Sensor(1, null, null)
+    // B: no chan, but a perfectly normal reading — pure null-object path.
+    let sensorB = new Sensor(2, 50.0, null)
+    // C: chan object exists but every field inside is unset.
+    let sensorC = new Sensor(3, 80.0, {priority: null, threshold: null, muted: null})
+    // D: fully explicit chan.
+    let sensorD = new Sensor(4, 200.0, {priority: 5, threshold: 100.0, muted: false})
+    // E: explicit thresholds, but muted left as "inherit" — heuristic mutes it.
+    let sensorE = new Sensor(5, -10.0, {priority: 2, threshold: 50.0, muted: null})
+    // F: explicit mute wins outright, even with a perfectly sane reading.
+    let sensorF = new Sensor(6, 30.0, {priority: 4, threshold: 20.0, muted: true})
+    // G: unset priority again, but on the CRIT path this time.
+    let sensorG = new Sensor(7, 10.0, {priority: null, threshold: 5.0, muted: false})
+
+    let sensors: Sensor[] = [sensorA, sensorB, sensorC, sensorD, sensorE, sensorF, sensorG]
+    let summary: Summary = summarize(sensors)
+
+    if summary.okCount != 1u { return 1 }
+    if summary.warnCount != 1u { return 2 }
+    if summary.critCount != 2u { return 3 }
+    if summary.mutedCount != 2u { return 4 }
+    if summary.noDataCount != 1u { return 5 }
+    if summary.priorityWeightedAlerts != 7 { return 6 }
+
+    // structural invariant: every sensor lands in exactly one bucket
+    let total = summary.okCount + summary.warnCount + summary.critCount + summary.mutedCount + summary.noDataCount
+    if total != sensors.length { return 7 }
+
+    // ---- raw ?. chain (no null-object substitution) ---------------------
+    if effectivePriority(sensorA) != -1 { return 8 }  // chan entirely absent
+    if effectivePriority(sensorC) != -1 { return 9 }  // chan present, field unset
+    if effectivePriority(sensorG) != -1 { return 10 } // same, on the other threshold path
+    if effectivePriority(sensorD) != 5 { return 11 }  // chan present, field explicit
+
+    // ---- resolve() DOES substitute the null-object default for that same
+    // unset field — the two strategies must diverge on sensor C ----------
+    let resolvedC = resolve(sensorC.chan)
+    if resolvedC.priority == null {
+        return 12
+    } else {
+        if resolvedC.priority! != 3 { return 12 }
+    }
+    if resolvedC.priority! == effectivePriority(sensorC) { return 13 }
+
+    // ---- explicit null checks, BOTH branches doing real work ------------
+    if sensorA.reading == null {
+        if classify(sensorA) != AlertLevel.NoData { return 14 }
+    } else {
+        // sensorA was built with a null reading — reaching here is itself
+        // a bug (a stale/mutated field), not just a failed assertion.
+        return 14
+    }
+    if sensorD.reading == null {
+        return 15
+    } else {
+        if classify(sensorD) != AlertLevel.Crit { return 15 }
+    }
+
+    // ---- isMuted: inherited tristate vs. explicit override --------------
+    if isMuted(sensorA, null) != true { return 16 }   // no sample at all -> muted
+    if isMuted(sensorE, false) != false { return 17 } // explicit false beats the negative-reading heuristic
+    if isMuted(sensorB, true) != true { return 18 }   // explicit true overrides a perfectly sane reading
+
+    // ---- resolve() is idempotent: re-resolving an already-fully-resolved
+    // chan changes nothing (no field was ever null to begin with) -----
+    let resolvedD = resolve(sensorD.chan)
+    let resolvedD2 = resolve({priority: resolvedD.priority, threshold: resolvedD.threshold, muted: resolvedD.muted})
+    if resolvedD.priority == null || resolvedD2.priority == null {
+        return 19
+    } else {
+        if resolvedD.priority! != resolvedD2.priority! { return 19 }
+    }
+    if resolvedD.threshold == null || resolvedD2.threshold == null {
+        return 20
+    } else {
+        if resolvedD.threshold! != resolvedD2.threshold! { return 20 }
+    }
+    if resolvedD.muted == null || resolvedD2.muted == null {
+        return 21
+    } else {
+        if resolvedD.muted! != resolvedD2.muted! { return 21 }
+    }
+
+    // ---- plain ?? defaulting straight on the nullable reading field -----
+    let rA = sensorA.reading ?? -1.0
+    if rA != -1.0 { return 22 }
+    let rB = sensorB.reading ?? -1.0
+    if rB != 50.0 { return 23 }
+
+    return 42
+}

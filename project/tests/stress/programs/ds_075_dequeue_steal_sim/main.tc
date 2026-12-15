@@ -1,0 +1,145 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: empty-deque nullable-return invariants.
+// Phase 2: a hand-traced pushBottom/popBottom/steal sequence on a capacity-2
+// WorkStealDeque, forcing two ring-buffer growths (2->4->8) and a top-index
+// wraparound, checked against exact expected snapshots and popped values.
+// Phase 3: a 4-worker steal simulation. Idle workers steal the oldest task
+// from a rotating victim order; every popBottom/steal is cross-checked
+// against an independent array "mirror" built only from built-in array
+// primitives (push/pop/remove) — never from the deque under test — plus a
+// conservation invariant: every task ID is processed exactly once.
+from wsdeque import Stealable, WorkStealDeque
+
+local fn arraysEqual(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Routes steal() through the structural interface, forcing dispatch via
+// Stealable rather than the concrete WorkStealDeque type.
+local fn stealVia(mut s: Stealable) -> int? {
+    return s.steal()
+}
+
+fn main() -> int {
+    // ---- Phase 1: empty-deque invariants ----
+    let dq = new WorkStealDeque(2u)
+    if !dq.isEmpty() { return 1 }
+    if dq.size() != 0u { return 2 }
+    if dq.popBottom() != null { return 3 }
+    if stealVia(dq) != null { return 4 }
+
+    // ---- Phase 2: hand-traced growth + wraparound + steal sequence ----
+    dq.pushBottom(10)
+    dq.pushBottom(20)
+    dq.pushBottom(30)          // triggers grow 2->4 (count==cap before insert)
+    let exp1: int[] = [10, 20, 30]
+    if !arraysEqual(dq.toArray(), exp1) { return 5 }
+
+    let s1 = stealVia(dq)      // removes top (oldest = 10)
+    if s1 == null { return 6 }
+    if s1! != 10 { return 7 }
+
+    dq.pushBottom(40)
+    dq.pushBottom(50)
+    dq.pushBottom(60)          // triggers grow 4->8, unwrapping through idx 0
+    let b1 = dq.popBottom()    // newest first (LIFO)
+    if b1 == null { return 8 }
+    if b1! != 60 { return 9 }
+    let exp2: int[] = [20, 30, 40, 50]
+    if !arraysEqual(dq.toArray(), exp2) { return 10 }
+    if dq.capacity() != 8u { return 11 }
+
+    let drained: int[] = []
+    while !dq.isEmpty() {
+        let v = dq.popBottom()
+        if v == null { return 12 }
+        drained.push(v!)
+    }
+    let exp3: int[] = [50, 40, 30, 20]
+    if !arraysEqual(drained, exp3) { return 13 }
+    if dq.steal() != null { return 14 }
+
+    // ---- Phase 3: multi-worker steal simulation ----
+    let numWorkers = 4u
+    let perWorker = 5u
+    let total = numWorkers * perWorker
+
+    let deques: WorkStealDeque[] = []
+    let mirrors: int[][] = []
+    foreach w: uint in 0u, numWorkers {
+        deques.push(new WorkStealDeque(2u))
+        mirrors.push([])
+    }
+
+    let nextID = 0
+    foreach w: uint in 0u, numWorkers {
+        foreach k: uint in 0u, perWorker {
+            deques[w].pushBottom(nextID)
+            mirrors[w].push(nextID)
+            nextID = nextID + 1
+        }
+    }
+    foreach w: uint in 0u, numWorkers {
+        if !arraysEqual(deques[w].toArray(), mirrors[w]) { return 15 }
+    }
+
+    let processed: bool[] = new bool[](total, false)
+    foreach i: uint in 0u, total { processed[i] = false }
+
+    let remaining = total
+    let sumDone = 0
+    let ticks = 0u
+    while remaining > 0u {
+        ticks = ticks + 1u
+        if ticks > 50u { return 16 }
+        foreach w: uint in 0u, numWorkers {
+            if !deques[w].isEmpty() {
+                let v = deques[w].popBottom()
+                let mv = mirrors[w].pop()
+                if v == null { return 17 }
+                if v! != mv { return 18 }
+                let tid = v! as uint
+                if processed[tid] { return 19 }
+                processed[tid] = true
+                sumDone = sumDone + v!
+                remaining = remaining - 1u
+                if !arraysEqual(deques[w].toArray(), mirrors[w]) { return 20 }
+            } else {
+                let attempt = 0u
+                while attempt < numWorkers - 1u {
+                    let victim = (w + 1u + attempt) % numWorkers
+                    if !deques[victim].isEmpty() {
+                        let v = stealVia(deques[victim])
+                        let mv = mirrors[victim].remove(0u)
+                        if v == null { return 21 }
+                        if v! != mv { return 22 }
+                        let tid = v! as uint
+                        if processed[tid] { return 23 }
+                        processed[tid] = true
+                        sumDone = sumDone + v!
+                        remaining = remaining - 1u
+                        if !arraysEqual(deques[victim].toArray(), mirrors[victim]) { return 24 }
+                        break
+                    }
+                    attempt = attempt + 1u
+                }
+            }
+        }
+    }
+
+    let n = total as int
+    if sumDone != n * (n - 1) / 2 { return 25 }
+    foreach w: uint in 0u, numWorkers {
+        if !deques[w].isEmpty() { return 26 }
+        if deques[w].capacity() != 8u { return 27 }
+        if deques[w].steal() != null { return 28 }
+    }
+
+    return 42
+}

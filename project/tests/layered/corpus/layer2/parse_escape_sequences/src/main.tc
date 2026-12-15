@@ -1,0 +1,129 @@
+from std.testing.test import TestUnit, UnitSet
+
+// An escape-sequence unescaper that handles \n \t \r \\ \" \0 and reports BOTH the
+// decoded string AND a count of escape sequences consumed. A Lexer class scans a
+// buffer that may hold several adjacent quoted literals and returns each decoded
+// payload. We assert decoded char-codes (length-in-codepoints) and escape tallies,
+// which are deterministic and hand-derivable.
+// Mix: variant (Decode result), struct (Unescaped), class (Lexer), is/as!, closures,
+// recursion-free scan.
+
+type Unescaped = struct {
+    text: string,
+    escapes: uint
+}
+
+type Decode = variant {
+    Ok(u: Unescaped, consumed: uint),
+    Err(reason: string)
+}
+
+fn escapeChar(e: uint) -> string {
+    if e == 110u { return "\n" }      // \n
+    if e == 116u { return "\t" }      // \t
+    if e == 114u { return "\r" }      // \r
+    if e == 92u  { return "\\" }      // \\
+    if e == 34u  { return "\"" }      // \"
+    if e == 48u  { return "\u{0}" }  // \0 (NUL)
+    return ""                          // unknown -> drop
+}
+
+type Lexer = class {
+    let src: string
+    let pos: uint
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+    }
+    mut fn skipSpace() -> void {
+        let n = this.src.length()
+        while this.pos < n && this.src.charCodeAt(this.pos) == 32u {
+            this.pos = this.pos + 1u
+        }
+    }
+    mut fn atEnd() -> bool {
+        this.skipSpace()
+        return this.pos >= this.src.length()
+    }
+    // decode one quoted literal starting at the current position
+    mut fn next() -> Decode {
+        this.skipSpace()
+        let n = this.src.length()
+        if this.pos >= n || this.src.charCodeAt(this.pos) != 34u {
+            return Decode.Err("no open quote")
+        }
+        let acc = ""
+        let escapes = 0u
+        let i = this.pos + 1u
+        while i < n {
+            let c = this.src.charCodeAt(i)
+            if c == 34u {
+                let result: Unescaped = { text: acc, escapes: escapes }
+                this.pos = i + 1u
+                return Decode.Ok(result, i + 1u)
+            }
+            if c == 92u {  // backslash
+                i = i + 1u
+                if i >= n {
+                    return Decode.Err("dangling escape")
+                }
+                let piece = escapeChar(this.src.charCodeAt(i))
+                acc = acc + piece
+                escapes = escapes + 1u
+            } else {
+                acc = acc + this.src.substring(i, i + 1u)
+            }
+            i = i + 1u
+        }
+        return Decode.Err("unterminated")
+    }
+}
+
+fn t_escapes(mut rn: TestUnit) {
+    // single literal: "a\tb\"c\\d" -> a TAB b " c \ d  (7 codepoints, 3 escapes)
+    let lx = new Lexer("\"a\\tb\\\"c\\\\d\"")
+    let d = lx.next()
+    rn.assertEq<bool>(d is Decode.Ok, true)
+    let ok = (d as? Decode.Ok)!
+    rn.assertEq<uint>(ok.u.text.length(), 7u)
+    rn.assertEq<uint>(ok.u.escapes, 3u)
+    // verify the embedded TAB and quote by char code
+    rn.assertEq<uint>(ok.u.text.charCodeAt(1u), 9u)   // \t
+    rn.assertEq<uint>(ok.u.text.charCodeAt(3u), 34u)  // \"
+    rn.assertEq<uint>(ok.u.text.charCodeAt(5u), 92u)  // \\
+
+    // newline + carriage-return + nul escapes
+    let lx2 = new Lexer("\"x\\ny\\rz\\0\"")
+    let d2 = lx2.next()
+    let ok2 = (d2 as? Decode.Ok)!
+    // x \n y \r z \0 = 6 codepoints, 3 escapes
+    rn.assertEq<uint>(ok2.u.text.length(), 6u)
+    rn.assertEq<uint>(ok2.u.escapes, 3u)
+    rn.assertEq<uint>(ok2.u.text.charCodeAt(1u), 10u)  // \n
+    rn.assertEq<uint>(ok2.u.text.charCodeAt(3u), 13u)  // \r
+    rn.assertEq<uint>(ok2.u.text.charCodeAt(5u), 0u)   // \0
+
+    // two adjacent literals from one buffer
+    let lx3 = new Lexer("\"foo\" \"b\\tar\"")
+    let a = lx3.next()
+    let aok = (a as? Decode.Ok)!
+    rn.assertEq<string>(aok.u.text, "foo")
+    rn.assertEq<uint>(aok.u.escapes, 0u)
+    rn.assertEq<bool>(lx3.atEnd(), false)
+    let b = lx3.next()
+    let bok = (b as? Decode.Ok)!
+    // b \t a r = 4 codepoints, 1 escape
+    rn.assertEq<uint>(bok.u.text.length(), 4u)
+    rn.assertEq<uint>(bok.u.escapes, 1u)
+    rn.assertEq<bool>(lx3.atEnd(), true)
+
+    // unterminated -> Err
+    let lx4 = new Lexer("\"oops")
+    rn.assertEq<bool>(lx4.next() is Decode.Err, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_escape_sequences", "unescape \\n \\t \\r \\\\ \\\" \\0 + count", t_escapes)
+    let set = new UnitSet("layer2/parse_escape_sequences", "escape sequences", [t1])
+    return set.run()
+}

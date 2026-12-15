@@ -1,0 +1,120 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_audio_mixer_mock — tracks (class wrapping f64 sample arrays) + a mix
+// closure (per-sample combine) + effects (variant Gain/Clip/Invert) + two
+// parallel track-processing processes computing per-track peak amplitudes.
+//
+// Each track holds f64 samples and a gain. An effect (variant) transforms a
+// sample. Mixing sums the (effected) samples across tracks at each index via an
+// injected closure, then we read the mixed buffer. Two worker processes each
+// compute the peak (max abs) of one track's effected samples (flat scalar-ish:
+// returned as the integer floor of peak*1000). Asserts: a mixed sample (_pre),
+// effect outputs, and the two peaks.
+
+type Effect = variant {
+    Gain(factor: f64),
+    Clip(limit: f64),
+    Invert()
+}
+
+fn applyEffect(sample: f64, e: Effect) -> f64 {
+    if e is Effect.Gain {
+        return sample * (e as? Effect.Gain)!.factor
+    }
+    if e is Effect.Clip {
+        let lim = (e as? Effect.Clip)!.limit
+        if sample > lim { return lim }
+        if sample < -lim { return -lim }
+        return sample
+    }
+    return -sample   // Invert
+}
+
+type Track = class {
+    let samples: f64[]
+    let effect: Effect
+    mut fn init(*samples: f64[], *effect: Effect) {
+        this.samples = samples
+        this.effect = effect
+    }
+    fn length() -> uint = this.samples.length
+    mut fn effected(i: uint) -> f64 = applyEffect(this.samples[i], this.effect)
+    fn samplesCopy() -> f64[] {
+        let out: f64[] = []
+        let i: uint = 0u
+        while i < this.samples.length {
+            out.push(applyEffect(this.samples[i], this.effect))
+            i = i + 1u
+        }
+        return out
+    }
+}
+
+// worker process: peak (max abs) of given samples, returned as floor(peak*1000)
+fn peakWorker(samples: f64[]) -> uint {
+    let peak: f64 = 0.0
+    let i: uint = 0u
+    while i < samples.length {
+        let a = if samples[i] < 0.0 => -samples[i] else samples[i]
+        if a > peak { peak = a }
+        i = i + 1u
+    }
+    return (peak * 1000.0) as uint
+}
+
+fn t_mixer(mut rn: TestUnit) {
+    // track A: samples [0.5, -0.5, 0.25], Gain x2
+    let aSamples: f64[] = [0.5, -0.5, 0.25]
+    let trackA = new Track(aSamples, Effect.Gain(2.0))
+    // track B: samples [0.8, 0.3, -0.9], Clip at 0.5
+    let bSamples: f64[] = [0.8, 0.3, -0.9]
+    let trackB = new Track(bSamples, Effect.Clip(0.5))
+
+    // effect outputs:
+    //   A effected: [1.0, -1.0, 0.5]
+    //   B effected: [0.5, 0.3, -0.5]
+    rn.assertEq(trackA.effected(0u), 1.0)
+    rn.assertEq(trackA.effected(1u), -1.0)
+    rn.assertEq(trackB.effected(0u), 0.5)   // clipped from 0.8
+    rn.assertEq(trackB.effected(2u), -0.5)  // clipped from -0.9
+    rn.assertEq(trackB.effected(1u), 0.3)   // unchanged
+
+    // mix closure: sum of two samples
+    let mixFn = fn(x: f64, y: f64) -> f64 { return x + y }
+
+    // mixed buffer = A.effected + B.effected per index
+    //   idx0: 1.0 + 0.5 = 1.5
+    //   idx1: -1.0 + 0.3 = -0.7
+    //   idx2: 0.5 + (-0.5) = 0.0
+    let mixed: f64[] = []
+    let i: uint = 0u
+    while i < trackA.length() {
+        mixed.push(mixFn(trackA.effected(i), trackB.effected(i)))
+        i = i + 1u
+    }
+    rn.assertEq(mixed[0u], 1.5)
+    rn.assertF64EqPre(mixed[1u], -0.7, 1e-9)
+    rn.assertEq(mixed[2u], 0.0)
+
+    // parallel peak processes
+    let aEff = trackA.samplesCopy()   // [1.0, -1.0, 0.5]
+    let bEff = trackB.samplesCopy()   // [0.5, 0.3, -0.5]
+    let pa = spawn peakWorker(aEff)
+    let pb = spawn peakWorker(bEff)
+    let (peakA, sa) = pa.await()
+    let (peakB, sb) = pb.await()
+    rn.assertEq(sa == ProcessStatus.Ok, true)
+    rn.assertEq(sb == ProcessStatus.Ok, true)
+    // peak A = 1.0 -> 1000 ; peak B = 0.5 -> 500
+    if sa != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(peakA, 1000u)
+    if sb != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(peakB, 500u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-audio-mixer-mock", "track classes+mix closure+variant effects+parallel peak processes", t_mixer)
+    let set = new UnitSet("layer2/mix_audio_mixer_mock", "audio mixer mock kitchen sink", [t1])
+    return set.run()
+}

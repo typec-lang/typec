@@ -1,0 +1,90 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A batching stage process accumulates incoming items into batches of size K;
+// each time a batch fills it flushes (emits the batch's sum) on the output
+// channel and resets. On channel close it flushes any partial remainder too.
+// A single producer feeds a deterministic stream, so flush count and the flushed
+// sums are fully determined. Mix: processes/channels + classes (Batcher) +
+// arrays + closures (none) + structs (none).
+
+type Batcher = class {
+    let buf: uint[]
+    let k: uint
+    mut fn init(k: uint) {
+        this.buf = []
+        this.k = k
+    }
+    mut fn push(v: uint) -> bool {
+        this.buf.push(v)
+        return this.buf.length >= this.k
+    }
+    mut fn drainSum() -> uint {
+        let s: uint = 0u
+        foreach x in this.buf {
+            s = s + x
+        }
+        this.buf = []
+        return s
+    }
+    mut fn count() -> uint {
+        return this.buf.length
+    }
+}
+
+fn batchStage(inp: channel<uint>, out: channel<uint>, k: uint) -> void {
+    let b = new Batcher(k)
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            if b.push(v) {
+                out.send(b.drainSum())
+            }
+        }
+    }
+    if b.count() > 0u {
+        out.send(b.drainSum())   // flush partial remainder
+    }
+    out.close()
+}
+
+fn t_batch_then_flush(mut rn: TestUnit) {
+    let inp = channel<uint>(16)
+    let out = channel<uint>(16)
+    spawn batchStage(inp, out, 3u)
+
+    // feed 1..10 (10 items, batches of 3 => 3 full batches + 1 partial = 4 flushes)
+    let i: uint = 1u
+    while i <= 10u {
+        inp.send(i)
+        i = i + 1u
+    }
+    inp.close()
+
+    let flushes: uint = 0u
+    let total: uint = 0u
+    let done: bool = false
+    while !done {
+        let (s, st) = out.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            flushes = flushes + 1u
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + s
+        }
+    }
+    rn.assertEq(flushes, 4u)
+    // total of all flushed sums == sum 1..10 == 55
+    rn.assertEq(total, 55u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("batch-then-flush", "accumulate batches of K then flush", t_batch_then_flush)
+    let set = new UnitSet("layer2/pipe_batch_then_flush", "pipe batch then flush", [t1])
+    return set.run()
+}

@@ -1,0 +1,111 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Spawn + despawn 1000 entities repeatedly to churn the GC: each "spawn" allocates a
+// fresh Entity class instance (heap object) plus a Position struct array, and each
+// "despawn" drops it (swap-remove from the live array). After the burst the live
+// array is emptied entirely; we assert final live count == 0 and that the running
+// allocation counter matches the hand-computed total. Mix: classes (Entity, World),
+// generics (a Pool<T> recycling ids), variants (Component kinds attached to entities),
+// closures (the despawn predicate), recursion-free heavy allocation for GC pressure.
+
+type Component = variant {
+    Pos(x: int, y: int),
+    Vel(dx: int, dy: int)
+}
+
+type Entity = class {
+    let id: uint
+    let comps: Component[]
+    mut fn init(id: uint) {
+        this.id = id
+        this.comps = []
+        this.comps.push(Component.Pos(id as int, (id as int) * 2))
+        this.comps.push(Component.Vel(1, -1))
+    }
+    mut fn posX() -> int {
+        let c = this.comps[0u]
+        if c is Component.Pos {
+            let p = (c as? Component.Pos)!
+            return p.x
+        }
+        return -1
+    }
+}
+
+type Pool<T> = class {
+    let free: uint[]
+    let nextId: uint
+    mut fn none() -> T? = null
+    mut fn init() {
+        this.free = []
+        this.nextId = 0u
+    }
+    mut fn alloc() -> uint {
+        if this.free.length > 0u {
+            return this.free.pop()
+        }
+        let id = this.nextId
+        this.nextId += 1u
+        return id
+    }
+    mut fn release(id: uint) -> void {
+        this.free.push(id)
+    }
+}
+
+type World = class {
+    let live: Entity[]
+    let pool: Pool<uint>
+    let totalSpawned: uint
+    mut fn init() {
+        this.live = []
+        this.pool = new Pool<uint>()
+        this.totalSpawned = 0u
+    }
+    mut fn spawnOne() -> uint {
+        let id = this.pool.alloc()
+        this.live.push(new Entity(id))
+        this.totalSpawned += 1u
+        return id
+    }
+    mut fn despawnAll() -> void {
+        // recycle ids then drop the heap objects
+        for let i: uint = 0; i < this.live.length; i += 1 {
+            this.pool.release(this.live[i].id)
+        }
+        this.live = []
+    }
+}
+
+fn t_burst(mut rn: TestUnit) {
+    let w = new World()
+
+    // 10 bursts of 100 spawns each = 1000 short-lived entities, despawned per burst
+    let burst: uint = 0u
+    while burst < 10u {
+        let k: uint = 0u
+        while k < 100u {
+            w.spawnOne()
+            k += 1u
+        }
+        // mid-burst sanity: a live entity reports a sensible component
+        rn.assertEq(w.live.length, 100u)
+        let sample = w.live[0u]
+        rn.assertEq(sample.posX() >= 0, true)
+        w.despawnAll()
+        rn.assertEq(w.live.length, 0u)
+        burst += 1u
+    }
+
+    // after the storm: nothing live, exactly 1000 spawned, ids fully recycled
+    rn.assertEq(w.live.length, 0u)
+    rn.assertEq(w.totalSpawned, 1000u)
+    // pool recycled all ids from the last burst (100 freed and never re-claimed)
+    rn.assertEq(w.pool.free.length, 100u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_spawn_burst_gc_pressure", "1000-entity spawn/despawn GC churn", t_burst)
+    let set = new UnitSet("layer2/ecs_spawn_burst_gc_pressure", "ECS spawn burst GC pressure", [t1])
+    return set.run()
+}

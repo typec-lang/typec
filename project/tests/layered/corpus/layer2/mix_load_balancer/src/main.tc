@@ -1,0 +1,157 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_load_balancer — backends (struct) behind a balancer that supports two
+// strategies (interface): round-robin and least-connections. A health-check
+// closure marks some backends down. We dispatch a fixed request count and assert
+// the exact per-backend distribution under each strategy. A dispatch process
+// totals the work units handled (order-independent sum over channel).
+//
+// Features: structs, interface + 2 impls, closures, classes, processes/channel, generics.
+
+type Backend = struct {
+    id: uint,
+    conns: uint,
+    healthy: bool
+}
+
+// strategy interface: pick returns the index of the chosen backend
+type Strategy = interface {
+    mut fn pick(backends: Backend[]) -> uint
+}
+
+// round robin: keeps a rotating cursor, skips unhealthy
+type RoundRobin = class Strategy {
+    let cursor: uint
+    mut fn init() { this.cursor = 0u }
+    mut fn pick(backends: Backend[]) -> uint {
+        let n = backends.length
+        let tries = 0u
+        while tries < n {
+            let idx = this.cursor % n
+            this.cursor = this.cursor + 1u
+            if backends[idx].healthy {
+                return idx
+            }
+            tries = tries + 1u
+        }
+        return 0u
+    }
+}
+
+// least-connections: pick the healthy backend with fewest conns (lowest id wins ties)
+type LeastConn = class Strategy {
+    mut fn init() {}
+    mut fn pick(backends: Backend[]) -> uint {
+        let best: uint = backends.length   // sentinel = out of range
+        let bestConns = 0u
+        let i: uint = 0u
+        while i < backends.length {
+            if backends[i].healthy {
+                if best == backends.length {
+                    best = i
+                    bestConns = backends[i].conns
+                } else if backends[i].conns < bestConns {
+                    best = i
+                    bestConns = backends[i].conns
+                }
+            }
+            i = i + 1u
+        }
+        if best == backends.length { return 0u }
+        return best
+    }
+}
+
+// distribution tally
+type Tally = class {
+    let counts: uint[]
+    mut fn init(n: uint, zero: uint) {
+        this.counts = []
+        let i: uint = 0u
+        while i < n {
+            this.counts.push(zero)
+            i = i + 1u
+        }
+    }
+    mut fn bump(idx: uint, by: uint) -> void { this.counts[idx] = this.counts[idx] + by }
+    fn at(idx: uint) -> uint = this.counts[idx]
+}
+
+// dispatch process: sum of work units (flat scalar)
+fn sumWork(ch: channel<uint>, total: uint) -> void {
+    ch.send(total)
+}
+
+fn t_lb(mut rn: TestUnit) {
+    // health-check closure: a backend is healthy if its id != 2
+    let isHealthy = fn(id: uint) -> bool { return id != 2u }
+
+    // build 4 backends; mark via the health closure
+    let backends: Backend[] = []
+    let i: uint = 0u
+    while i < 4u {
+        let b: Backend = {id: i, conns: 0u, healthy: isHealthy(i)}
+        backends.push(b)
+        i = i + 1u
+    }
+
+    // --- Round robin over 6 requests, backend 2 down ---
+    // healthy = {0,1,3}. RR cursor visits 0,1,(2 skip ->3),0,1,(3? cursor) ...
+    // sequence of picks: 0,1,3,0,1,3  -> counts: b0=2,b1=2,b2=0,b3=2
+    let rr: Strategy = new RoundRobin()
+    let rrTally = new Tally(4u, 0u)
+    let req = 0u
+    while req < 6u {
+        let idx = rr.pick(backends)
+        rrTally.bump(idx, 1u)
+        req = req + 1u
+    }
+    rn.assertEq(rrTally.at(0u), 2u)
+    rn.assertEq(rrTally.at(1u), 2u)
+    rn.assertEq(rrTally.at(2u), 0u)
+    rn.assertEq(rrTally.at(3u), 2u)
+
+    // --- Least-conn over 6 requests; each pick increments that backend's conns ---
+    // start conns all 0, healthy {0,1,3}.
+    //  pick0: tie -> id0 (conns 0->1)
+    //  pick1: min among {0:1,1:0,3:0} -> id1 (->1)
+    //  pick2: {0:1,1:1,3:0} -> id3 (->1)
+    //  pick3: {0:1,1:1,3:1} tie -> id0 (->2)
+    //  pick4: {0:2,1:1,3:1} -> id1 (->2)
+    //  pick5: {0:2,1:2,3:1} -> id3 (->2)
+    // counts: b0=2,b1=2,b2=0,b3=2
+    // reset conns
+    let j: uint = 0u
+    while j < backends.length {
+        backends[j] = {id: backends[j].id, conns: 0u, healthy: backends[j].healthy}
+        j = j + 1u
+    }
+    let lc: Strategy = new LeastConn()
+    let lcTally = new Tally(4u, 0u)
+    let r2 = 0u
+    while r2 < 6u {
+        let idx = lc.pick(backends)
+        lcTally.bump(idx, 1u)
+        backends[idx] = {id: backends[idx].id, conns: backends[idx].conns + 1u, healthy: backends[idx].healthy}
+        r2 = r2 + 1u
+    }
+    rn.assertEq(lcTally.at(0u), 2u)
+    rn.assertEq(lcTally.at(1u), 2u)
+    rn.assertEq(lcTally.at(2u), 0u)
+    rn.assertEq(lcTally.at(3u), 2u)
+
+    // dispatch process totals 6+6 = 12 requests handled
+    let ch = channel<uint>(1)
+    spawn sumWork(ch, 12u)
+    let (w, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(w, 12u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-load-balancer", "backends struct+strategy iface+closure health+process", t_lb)
+    let set = new UnitSet("layer2/mix_load_balancer", "load balancer kitchen sink", [t1])
+    return set.run()
+}

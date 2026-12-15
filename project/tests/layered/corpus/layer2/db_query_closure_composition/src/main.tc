@@ -1,0 +1,93 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_query_closure_composition — compose multiple WHERE predicates (closures) with
+// AND into one combined predicate, then run it over a table. Features: struct (Row),
+// class (Table), closures (predicates + a composed AND-of-list closure that captures
+// the predicate array), recursion-free scan, deterministic result counts.
+
+type Row = struct {
+    id: uint,
+    age: uint,
+    score: uint
+}
+
+fn mkRow(id: uint, age: uint, score: uint) -> Row {
+    return {id: id, age: age, score: score}
+}
+
+type Table = class {
+    let rows: Row[]
+    mut fn init() {
+        this.rows = []
+    }
+    mut fn add(mut *r: Row) -> void {
+        this.rows.push(r)
+    }
+    fn *selectWhere(pred: fn(const Row) -> bool) -> Row[] {
+        let out: Row[] = []
+        foreach r in this.rows {
+            if pred(r) {
+                out.push(r)
+            }
+        }
+        return out
+    }
+}
+
+// AND-compose an array of predicates into one closure
+fn andAll(*preds: (fn(const Row) -> bool)[]) -> fn(const Row) -> bool {
+    return fn(r: const Row) -> bool {
+        foreach p in preds {
+            if !p(r) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+fn t_compose(mut rn: TestUnit) {
+    let t = new Table()
+    t.add(mkRow(1u, 25u, 90u))
+    t.add(mkRow(2u, 17u, 95u))
+    t.add(mkRow(3u, 40u, 60u))
+    t.add(mkRow(4u, 30u, 85u))
+    t.add(mkRow(5u, 22u, 88u))
+
+    let adult = fn(r: const Row) -> bool { return r.age >= 18u }
+    let highScore = fn(r: const Row) -> bool { return r.score >= 85u }
+    let young = fn(r: const Row) -> bool { return r.age < 35u }
+
+    // single predicate: adults -> ids 1,3,4,5 (age>=18) = 4
+    let a = t.selectWhere(adult)
+    rn.assertEq(a.length, 4u)
+
+    // AND(adult, highScore): age>=18 AND score>=85
+    // id1(25,90) yes, id2(17,95) no(age), id3(40,60) no(score),
+    // id4(30,85) yes, id5(22,88) yes -> 3
+    let preds2: (fn(const Row) -> bool)[] = [adult, highScore]
+    let combined2 = andAll(preds2)
+    let r2 = t.selectWhere(combined2)
+    rn.assertEq(r2.length, 3u)
+    rn.assertEq(r2[0].id, 1u)
+    rn.assertEq(r2[1].id, 4u)
+    rn.assertEq(r2[2].id, 5u)
+
+    // AND(adult, highScore, young): also age<35 -> drops id... none over 35 here
+    // among {1(25),4(30),5(22)} all <35 -> still 3
+    let preds3: (fn(const Row) -> bool)[] = [adult, highScore, young]
+    let combined3 = andAll(preds3)
+    let r3 = t.selectWhere(combined3)
+    rn.assertEq(r3.length, 3u)
+
+    // empty predicate list -> AND of nothing is vacuously true -> all 5
+    let none: (fn(const Row) -> bool)[] = []
+    let r0 = t.selectWhere(andAll(none))
+    rn.assertEq(r0.length, 5u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-query-closure-composition", "compose WHERE closures with AND", t_compose)
+    let set = new UnitSet("layer2/db_query_closure_composition", "Query closure composition", [t1])
+    return set.run()
+}

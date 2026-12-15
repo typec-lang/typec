@@ -1,0 +1,186 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json, JsonValue, JsonEntry, JsonObjectIterator, JsonArrayIterator
+
+// json-v2 smoke: iteration via entries()/values() + foreach.
+//
+// Exercises:
+//   - foreach k, v in json.entries()! { ... }    (object iteration)
+//   - foreach i, v in json.values()!  { ... }    (array iteration)
+//   - JsonObjectIterator/JsonArrayIterator implementing the iterator
+//     protocol (getIterator/hasNext/next)
+//   - Anchoring: iter holds `parent: Json` — the doc must stay
+//     alive across the foreach body even if the source Json reference
+//     went out of scope. Test holds the iter past the immediate parse
+//     to exercise this.
+//   - Full Object materialization in toValue() (no longer placeholder)
+
+fn dump_value(v: JsonValue) -> string {
+    match v {
+        JsonValue.Null { return "null" }
+        JsonValue.Bool(b) {
+            if b { return "true" }
+            return "false"
+        }
+        JsonValue.Int(i) { return "i:" + i }
+        JsonValue.Uint(u) { return "u:" + u }
+        JsonValue.Float(f) { return "f:" + f }
+        JsonValue.Str(s) { return "\"" + s + "\"" }
+        JsonValue.Array(arr) {
+            let out = "["
+            foreach i: int in 0, arr.length as int, 1 {
+                if i > 0 { out = out + "," }
+                out = out + dump_value(arr[i as uint])
+            }
+            return out + "]"
+        }
+        JsonValue.Object(entries) {
+            let out = "{"
+            foreach i: int in 0, entries.length as int, 1 {
+                if i > 0 { out = out + "," }
+                let e = entries[i as uint]
+                out = out + "\"" + e.key + "\":" + dump_value(e.value)
+            }
+            return out + "}"
+        }
+    }
+}
+
+fn test_object_entries(j: Json) -> uint {
+    // Walk top-level object keys via foreach.
+    let it = j.entries()
+    if it == null {
+        println("FAIL: entries() returned null on object")
+        return 1
+    }
+    let n: uint = 0
+    foreach k, v in it! {
+        // Render key + value kind so output is deterministic and we
+        // exercise that v is a usable Json — not just an opaque cursor.
+        let kindStr = ""
+        if v.isString() { kindStr = "str" }
+        else if v.isNumber() { kindStr = "num" }
+        else if v.isArray() { kindStr = "arr" }
+        else if v.isObject() { kindStr = "obj" }
+        else if v.isBool() { kindStr = "bool" }
+        else if v.isNull() { kindStr = "null" }
+        else { kindStr = "?" }
+        println("entry[" + n + "]: key=" + k + " kind=" + kindStr)
+        n = n + 1
+    }
+    println("object.count=" + n)
+    return 0
+}
+
+fn test_array_values(j: Json) -> uint {
+    // Walk array via foreach.
+    let arr = j.get("nums")
+    if arr == null {
+        println("FAIL: get(nums)=null")
+        return 1
+    }
+    let it = arr.values()
+    if it == null {
+        println("FAIL: values() returned null on array")
+        return 1
+    }
+    let sum: int = 0
+    let count: uint = 0
+    foreach i, v in it! {
+        let x = v.asInt()
+        if x == null {
+            println("FAIL: nums[" + i + "] not int")
+            return 1
+        }
+        sum = sum + x
+        count = count + 1
+    }
+    println("array.count=" + count + " sum=" + sum)
+    return 0
+}
+
+fn build_iter() -> JsonObjectIterator? {
+    // Helper that parses + entries() inline; the source Json reference
+    // (the `j` binding from the match arm) goes out of scope when this
+    // function returns. The returned iter must keep the doc alive via
+    // its private `parent: Json` field. This exercises anchoring.
+    match parse("{\"a\":1,\"b\":2,\"c\":3}") {
+        ParseResult.Ok(j) { return j.entries() }
+        ParseResult.Err(e) { return null }
+        ParseResult.OutOfMemory { return null }
+    }
+}
+
+fn test_anchoring_after_drop() -> uint {
+    let it = build_iter()
+    if it == null {
+        println("FAIL: anchoring entries() returned null")
+        return 1
+    }
+    let acount: uint = 0
+    foreach k, v in it! {
+        let n = v.asInt()
+        if n != null {
+            acount = acount + 1
+        }
+    }
+    println("anchoring.count=" + acount)
+    return 0
+}
+
+fn test_object_to_value() -> uint {
+    // Full Object materialization — was a placeholder earlier.
+    let payload = "{\"name\":\"neo\",\"age\":42}"
+    match parse(payload) {
+        ParseResult.Ok(j) {
+            let v = j.toValue()
+            println("obj.toValue=" + dump_value(v))
+            return 0
+        }
+        ParseResult.Err(e) {
+            println("FAIL: obj.toValue parse")
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL: obj.toValue OOM")
+            return 1
+        }
+    }
+}
+
+fn run() -> uint {
+    let payload = "{\"name\":\"neo\",\"flag\":true,\"nums\":[10,20,30,40],\"nest\":{\"x\":1}}"
+    match parse(payload) {
+        ParseResult.Ok(j) {
+            let r1 = test_object_entries(j)
+            if r1 != 0 { return r1 }
+            let r2 = test_array_values(j)
+            if r2 != 0 { return r2 }
+        }
+        ParseResult.Err(e) {
+            println("FAIL: parse: " + e.message)
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL: OOM")
+            return 1
+        }
+    }
+    let r3 = test_anchoring_after_drop()
+    if r3 != 0 { return r3 }
+    let r4 = test_object_to_value()
+    if r4 != 0 { return r4 }
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("iteration-foreach", "json-v2 iteration-foreach", t_run)
+    let set = new UnitSet("layer2/json_v2_iteration_foreach", "json-v2 iteration-foreach", [t1])
+    return set.run()
+}

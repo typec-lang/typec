@@ -1,0 +1,241 @@
+//@exit 42
+// ffi_012_binary_file_roundtrip — round-trips a genuinely BINARY container
+// (magic + LE uint64 record count header, fixed-width 18-byte records with
+// a sign-magnitude encoded signed field) through the filesystem: build the
+// buffer in memory, write it out through the raw File API in two separate
+// writes (exercising cursor advancement), read it back byte-for-byte,
+// decode every record and structurally compare against the deterministic
+// generator, then independently re-decode two individual records via
+// File.seek (SEEK_SET / SEEK_END) to confirm random access agrees with the
+// whole-buffer parse. Brackets the I/O with std.time.monotonic() and
+// sanity-checks std.os.cwd() up front. Cleans up unconditionally.
+//
+// Features: std.fs.fs (File: open/read/write/seek/close, exists/isFile/
+// stat/remove, RDONLY/WRONLY/CREATE/TRUNCATE, SEEK_SET/SEEK_END, readBytes),
+// std.os (os.cwd), std.time (time.monotonic), byte-level bit-shift encode/
+// decode, sign-magnitude signed integer packing, Result/Status pattern
+// matching, sibling library import, deterministic generation (no wall
+// clock, no unseeded randomness).
+
+from binpack import Record, HEADER_SIZE, RECORD_SIZE, decodeRecord, recordsEqual,
+    buildFile, verifyMagic, parseRecordCount, parseRecords, recordOffset,
+    genRecord, genRecords, checksum
+from std.common import Result, Status
+from std.fs.fs import fs, open, RDONLY, WRONLY, CREATE, TRUNCATE, SEEK_SET, SEEK_END, readBytes
+from std.os import os
+from std.time import time
+
+fn main() -> int {
+    let path = "./ffi012_data.bin"
+    let failCode = 0
+
+    // 1. Clean slate: nothing this program creates may pre-exist.
+    if fs.exists(path) {
+        failCode = 1
+    }
+
+    // 2. std.os sanity up front: cwd must resolve to something stable before
+    // the relative path above is used against it.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 2
+        }
+    }
+
+    let n: uint = 25u
+    let records = genRecords(n)
+    let buffer = buildFile(records)
+    let expectedSize = HEADER_SIZE + n * RECORD_SIZE
+
+    let tBefore = time.monotonic()
+
+    // 3. Write the binary container via the raw File API in two writes
+    // (header, then body) — the body write must land after the header
+    // write purely from cursor advancement, with no explicit seek.
+    if failCode == 0 {
+        match open(path, WRONLY | CREATE | TRUNCATE) {
+            Result.Ok(handle) {
+                let headerSlice = buffer.slice(0u, HEADER_SIZE)
+                let bodySlice = buffer.slice(HEADER_SIZE, buffer.length)
+                let wroteHeader = handle.write(headerSlice, headerSlice.length)
+                let wroteBody = handle.write(bodySlice, bodySlice.length)
+                handle.close()
+                let headerOk = match wroteHeader {
+                    Result.Ok(k) => k == headerSlice.length,
+                    Result.Err(_) => false
+                }
+                let bodyOk = match wroteBody {
+                    Result.Ok(k) => k == bodySlice.length,
+                    Result.Err(_) => false
+                }
+                if !headerOk || !bodyOk {
+                    failCode = 3
+                }
+            }
+            Result.Err(_) {
+                failCode = 3
+            }
+        }
+    }
+
+    // 4. File must exist with exactly the expected size.
+    if failCode == 0 {
+        let statOk = match fs.stat(path) {
+            Result.Ok(info) => info.size == expectedSize && !info.isDir,
+            Result.Err(_) => false
+        }
+        if !fs.exists(path) || !fs.isFile(path) || !statOk {
+            failCode = 4
+        }
+    }
+
+    // 5. Full-buffer read-back must be byte-for-byte identical to what was
+    // written — the real roundtrip ground truth, not a size/hash proxy.
+    let readBack: byte[] = new byte[](0u, 0)
+    if failCode == 0 {
+        match readBytes(path) {
+            Result.Ok(data) {
+                readBack = data
+            }
+            Result.Err(_) {
+                failCode = 5
+            }
+        }
+        if failCode == 0 {
+            if readBack.length != buffer.length {
+                failCode = 5
+            } else {
+                let i: uint = 0u
+                while i < buffer.length {
+                    if readBack[i] != buffer[i] {
+                        failCode = 5
+                        break
+                    }
+                    i = i + 1u
+                }
+            }
+        }
+    }
+
+    // 6. Header must decode back to the right magic + record count.
+    if failCode == 0 {
+        if !verifyMagic(readBack) || parseRecordCount(readBack) != n {
+            failCode = 6
+        }
+    }
+
+    // 7. Every record must decode back exactly as generated.
+    let decoded: Record[] = []
+    if failCode == 0 {
+        decoded = parseRecords(readBack)
+        if decoded.length != n {
+            failCode = 7
+        } else {
+            let i: uint = 0u
+            while i < n {
+                if !recordsEqual(decoded[i], records[i]) {
+                    failCode = 7
+                    break
+                }
+                i = i + 1u
+            }
+        }
+    }
+
+    // 8. Structural cross-check: checksum over the decoded records must
+    // equal the checksum computed at generation time (pure function, so two
+    // independently-obtained record arrays must fold identically).
+    if failCode == 0 && checksum(decoded) != checksum(records) {
+        failCode = 8
+    }
+
+    // 9. Seek to a middle record with a fresh handle (SEEK_SET) and decode
+    // just that frame — must match the generator directly, independent of
+    // the full-buffer parse above.
+    if failCode == 0 {
+        let mid = n / 2u
+        match open(path, RDONLY) {
+            Result.Ok(handle) {
+                match handle.seek((recordOffset(mid)) as int, SEEK_SET) {
+                    Result.Ok(pos) {
+                        if pos != recordOffset(mid) {
+                            failCode = 9
+                        } else {
+                            let frame: byte[] = new byte[](RECORD_SIZE, 0)
+                            match handle.read(frame, RECORD_SIZE) {
+                                Result.Ok(got) {
+                                    if got != RECORD_SIZE || !recordsEqual(decodeRecord(frame, 0u), genRecord(mid)) {
+                                        failCode = 9
+                                    }
+                                }
+                                Result.Err(_) { failCode = 9 }
+                            }
+                        }
+                    }
+                    Result.Err(_) { failCode = 9 }
+                }
+                handle.close()
+            }
+            Result.Err(_) { failCode = 9 }
+        }
+    }
+
+    // 10. Seek from SEEK_END with a negative offset to land on the last
+    // record — a size-relative arithmetic path, independent of the
+    // index-based offset math used above — and confirm it agrees too.
+    if failCode == 0 {
+        match open(path, RDONLY) {
+            Result.Ok(handle) {
+                match handle.seek(-(RECORD_SIZE as int), SEEK_END) {
+                    Result.Ok(pos) {
+                        if pos != recordOffset(n - 1u) {
+                            failCode = 10
+                        } else {
+                            let frame: byte[] = new byte[](RECORD_SIZE, 0)
+                            match handle.read(frame, RECORD_SIZE) {
+                                Result.Ok(got) {
+                                    if got != RECORD_SIZE || !recordsEqual(decodeRecord(frame, 0u), genRecord(n - 1u)) {
+                                        failCode = 10
+                                    }
+                                }
+                                Result.Err(_) { failCode = 10 }
+                            }
+                        }
+                    }
+                    Result.Err(_) { failCode = 10 }
+                }
+                handle.close()
+            }
+            Result.Err(_) { failCode = 10 }
+        }
+    }
+
+    // 11. std.time sanity: monotonic clock must never run backwards across
+    // the whole file I/O section.
+    let tAfter = time.monotonic()
+    if failCode == 0 && tAfter.nanos < tBefore.nanos {
+        failCode = 11
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    if fs.exists(path) {
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 12
+    }
+    if failCode == 0 && fs.exists(path) {
+        failCode = 13
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

@@ -1,0 +1,151 @@
+//@exit 42
+// Features: union-constrained generic functions (clamp, clampArray,
+// countOutOfRange, reflect, meanAsF64 -- all `T: int | uint | f64`) with
+// BOTH explicit (`clamp<int>(...)`) and inferred (`clamp(...)`) type-
+// argument instantiation, a union-constrained generic class
+// (Bounded<T: int | uint | f64>) built both via direct explicit
+// `new Bounded<int>(...)` and via the generic factory `boundedFromArray`
+// (explicit and inferred), and per-type overload dispatch (ltVal/addVal/
+// subVal/toF64Val) reached only through the union-constrained T. Domain:
+// three independent clamp-and-bounce ledgers -- signed score deltas,
+// unsigned inventory counts, f64 sensor readings -- each cross-checked
+// against a hand-written reference algorithm that never calls the
+// library, so every check is a structural/algebraic invariant rather than
+// a hardcoded magic value.
+from clamplib import clamp, clampArray, countOutOfRange, reflect, meanAsF64, Bounded, boundedFromArray
+
+// Reference reflect formulas, written independently of clamplib's
+// ltVal/addVal/subVal dispatch path, one per numeric domain.
+local fn refReflectInt(x: int, lo: int, hi: int) -> int {
+    let r: int = if x < lo => (2 * lo - x) else if x > hi => (2 * hi - x) else x
+    if r < lo { r = lo }
+    if r > hi { r = hi }
+    return r
+}
+
+local fn refReflectUint(x: uint, lo: uint, hi: uint) -> uint {
+    let xi = x as int
+    let loi = lo as int
+    let hii = hi as int
+    let r: int = if xi < loi => (2 * loi - xi) else if xi > hii => (2 * hii - xi) else xi
+    if r < loi { r = loi }
+    if r > hii { r = hii }
+    return r as uint
+}
+
+local fn refReflectF64(x: f64, lo: f64, hi: f64) -> f64 {
+    let r: f64 = if x < lo => (2.0 * lo - x) else if x > hi => (2.0 * hi - x) else x
+    if r < lo { r = lo }
+    if r > hi { r = hi }
+    return r
+}
+
+fn main() -> int {
+    // ---- Section 1: int score deltas, allowed range [-10, 10] ----
+    let loI: int = -10
+    let hiI: int = 10
+    let deltas: int[] = [-15, -3, 0, 7, 12, -8, 20, 5, -10, 10]
+
+    let clampedI = clampArray<int>(deltas, loI, hiI)   // explicit instantiation
+    if clampedI.length != deltas.length { return 1 }
+    let i: uint = 0u
+    while i < deltas.length {
+        let expect = if deltas[i] < loI => loI else if deltas[i] > hiI => hiI else deltas[i]
+        if clampedI[i] != expect { return 2 }
+        i = i + 1u
+    }
+
+    let outI = countOutOfRange(deltas, loI, hiI)   // inferred instantiation
+    let refOutI: uint = 0u
+    foreach d in deltas {
+        if d < loI || d > hiI { refOutI = refOutI + 1u }
+    }
+    if outI != refOutI { return 3 }
+
+    foreach d in deltas {
+        if reflect<int>(d, loI, hiI) != refReflectInt(d, loI, hiI) { return 4 }   // explicit
+    }
+
+    // ---- Direct explicit generic class instantiation ----
+    let manualBounded = new Bounded<int>(loI, hiI)
+    foreach d in deltas {
+        manualBounded.push(d)
+    }
+    if manualBounded.count() != deltas.length { return 5 }
+    if manualBounded.clampedTotal() != outI { return 6 }
+    let j: uint = 0u
+    while j < deltas.length {
+        if manualBounded.values()[j] != clampedI[j] { return 7 }
+        j = j + 1u
+    }
+    if manualBounded.low() != loI || manualBounded.high() != hiI { return 8 }
+    if manualBounded.meanValue() != meanAsF64(clampedI) { return 9 }   // inferred meanAsF64
+    if manualBounded.meanValue() < (loI as f64) || manualBounded.meanValue() > (hiI as f64) { return 10 }
+
+    // ---- Section 2: uint inventory counts, capacity window [5, 50] ----
+    let loU: uint = 5u
+    let hiU: uint = 50u
+    let counts: uint[] = [3u, 10u, 60u, 50u, 2u, 45u, 55u, 5u, 0u, 100u]
+
+    let countLedger = boundedFromArray<uint>(loU, hiU, counts)   // explicit factory
+    if countLedger.count() != counts.length { return 11 }
+
+    let refOutU: uint = 0u
+    foreach c in counts {
+        if c < loU || c > hiU { refOutU = refOutU + 1u }
+    }
+    if countLedger.clampedTotal() != refOutU { return 12 }
+    if countOutOfRange<uint>(counts, loU, hiU) != refOutU { return 13 }   // explicit
+
+    let clampedU = clampArray(counts, loU, hiU)   // inferred instantiation
+    let k: uint = 0u
+    while k < counts.length {
+        if clampedU[k] != countLedger.values()[k] { return 14 }
+        if clampedU[k] < loU || clampedU[k] > hiU { return 15 }
+        k = k + 1u
+    }
+
+    foreach c in counts {
+        if reflect(c, loU, hiU) != refReflectUint(c, loU, hiU) { return 16 }   // inferred
+    }
+
+    if countLedger.meanValue() < (loU as f64) || countLedger.meanValue() > (hiU as f64) { return 17 }
+
+    // ---- Section 3: f64 sensor readings, valid window [15.0, 30.0] ----
+    let loF: f64 = 15.0
+    let hiF: f64 = 30.0
+    let readings: f64[] = [10.0, 22.5, 35.0, 15.0, 29.9, 5.0, 31.2, 18.4]
+
+    let readingLedger = boundedFromArray(loF, hiF, readings)   // inferred factory
+    if readingLedger.count() != readings.length { return 18 }
+
+    let refOutF: uint = 0u
+    foreach r in readings {
+        if r < loF || r > hiF { refOutF = refOutF + 1u }
+    }
+    if readingLedger.clampedTotal() != refOutF { return 19 }
+    if countOutOfRange(readings, loF, hiF) != refOutF { return 20 }   // inferred
+
+    let clampedF = clampArray(readings, loF, hiF)
+    let m: uint = 0u
+    while m < readings.length {
+        if clampedF[m] != readingLedger.values()[m] { return 21 }
+        if clampedF[m] < loF || clampedF[m] > hiF { return 22 }
+        m = m + 1u
+    }
+
+    foreach r in readings {
+        if reflect<f64>(r, loF, hiF) != refReflectF64(r, loF, hiF) { return 23 }   // explicit
+    }
+
+    if readingLedger.meanValue() < loF || readingLedger.meanValue() > hiF { return 24 }
+    if readingLedger.meanValue() != meanAsF64<f64>(clampedF) { return 25 }   // explicit
+
+    // ---- Cross-domain invariant: reflecting an in-range value is the
+    // identity (a value already inside [lo, hi] never moves) ----
+    if reflect(0, loI, hiI) != 0 { return 26 }
+    if reflect(45u, loU, hiU) != 45u { return 27 }
+    if reflect(22.5, loF, hiF) != 22.5 { return 28 }
+
+    return 42
+}

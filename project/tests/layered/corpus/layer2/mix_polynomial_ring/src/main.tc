@@ -1,0 +1,210 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_polynomial_ring — polynomial arithmetic over the field GF(5). A Poly is a
+// CLASS holding coefficients (coeffs[i] = coefficient of x^i, all in GF(5)) with
+// overloaded `+` and `*` operators. The polynomial GCD is computed by the RECURSIVE
+// Euclidean algorithm (using polynomial long division over GF(5), where every
+// nonzero leading coefficient is invertible). A generic helper folds coefficients.
+// A process re-derives the gcd degree (order-independent scalar). Asserts the
+// monic gcd of two hand-chosen polynomials.
+//
+// Features: class + operator overloads (+,*), recursion (gcd + modpow), generics
+// (foldCoeffs<T>), closures, processes/channel, GF(5) field identities.
+
+let const P: uint = 5u
+
+fn addm(a: uint, b: uint) -> uint = (a + b) % P
+fn mulm(a: uint, b: uint) -> uint = (a * b) % P
+fn subm(a: uint, b: uint) -> uint = (a + P - (b % P)) % P
+
+// recursive modular exponentiation for inverse via Fermat (a^(p-2))
+fn modpow(base: uint, exp: uint) -> uint {
+    if exp == 0u { return 1u % P }
+    let half = modpow(base, exp / 2u)
+    let sq = (half * half) % P
+    if exp % 2u == 1u { return (sq * (base % P)) % P }
+    return sq
+}
+fn invm(a: uint) -> uint = modpow(a % P, P - 2u)
+
+type Poly = class {
+    let coeffs: uint[]   // coeffs[i] in [0,P)
+    mut fn init(coeffs: uint[]) {
+        this.coeffs = coeffs.slice(0u, coeffs.length)
+        this.normalize()
+    }
+    // drop trailing zero coefficients (keep at least [0])
+    mut fn normalize() -> void {
+        while this.coeffs.length > 1u && this.coeffs[this.coeffs.length - 1u] == 0u {
+            this.coeffs.pop()
+        }
+    }
+    mut fn degree() -> int {
+        if this.coeffs.length == 1u && this.coeffs[0u] == 0u { return -1 }   // zero poly
+        return (this.coeffs.length - 1u) as int
+    }
+    fn lead() -> uint = this.coeffs[this.coeffs.length - 1u]
+    fn isZero() -> bool = this.coeffs.length == 1u && this.coeffs[0u] == 0u
+
+    fn +(o: Poly) -> Poly {
+        let n = if this.coeffs.length > o.coeffs.length => this.coeffs.length else o.coeffs.length
+        let out: uint[] = []
+        let i: uint = 0u
+        while i < n {
+            let av = if i < this.coeffs.length => this.coeffs[i] else 0u
+            let bv = if i < o.coeffs.length => o.coeffs[i] else 0u
+            out.push(addm(av, bv))
+            i = i + 1u
+        }
+        return new Poly(out)
+    }
+
+    fn *(o: Poly) -> Poly {
+        let out: uint[] = []
+        let total = this.coeffs.length + o.coeffs.length - 1u
+        let k: uint = 0u
+        while k < total {
+            out.push(0u)
+            k = k + 1u
+        }
+        let i: uint = 0u
+        while i < this.coeffs.length {
+            let j: uint = 0u
+            while j < o.coeffs.length {
+                out[i + j] = addm(out[i + j], mulm(this.coeffs[i], o.coeffs[j]))
+                j = j + 1u
+            }
+            i = i + 1u
+        }
+        return new Poly(out)
+    }
+
+    // scale by a field constant
+    fn scale(c: uint) -> Poly {
+        let out: uint[] = []
+        let i: uint = 0u
+        while i < this.coeffs.length {
+            out.push(mulm(this.coeffs[i], c))
+            i = i + 1u
+        }
+        return new Poly(out)
+    }
+
+    // make monic (leading coeff = 1)
+    fn *monic() -> Poly {
+        if this.isZero() { return this }
+        return this.scale(invm(this.lead()))
+    }
+}
+
+// polynomial remainder a mod b (b nonzero), over GF(5). Iterative long division.
+fn polyMod(a: Poly, b: Poly) -> Poly {
+    let r: uint[] = []
+    let i: uint = 0u
+    while i < a.coeffs.length {
+        r.push(a.coeffs[i])
+        i = i + 1u
+    }
+    let bdeg = b.degree() as uint
+    let blead = b.lead()
+    let blinv = invm(blead)
+    // reduce while deg(r) >= deg(b)
+    while true {
+        // trim trailing zeros of r
+        while r.length > 1u && r[r.length - 1u] == 0u { r.pop() }
+        let rdeg = (r.length - 1u) as int
+        let isZeroR = r.length == 1u && r[0u] == 0u
+        if isZeroR || rdeg < (bdeg as int) { break }
+        let shift = (rdeg as uint) - bdeg
+        let factor = mulm(r[r.length - 1u], blinv)
+        // r = r - factor * x^shift * b
+        let j: uint = 0u
+        while j < b.coeffs.length {
+            r[shift + j] = subm(r[shift + j], mulm(factor, b.coeffs[j]))
+            j = j + 1u
+        }
+    }
+    while r.length > 1u && r[r.length - 1u] == 0u { r.pop() }
+    return new Poly(r)
+}
+
+// recursive Euclidean polynomial gcd, returned monic
+fn polyGcd(*a: Poly, *b: Poly) -> Poly {
+    if b.isZero() { return a.monic() }
+    let r = polyMod(a, b)
+    return polyGcd(b, r)
+}
+
+// generic coefficient fold
+fn foldCoeffs<T>(arr: T[], mut *seed: T, combine: fn(T, T) -> T) -> T {
+    let acc = seed
+    let i: uint = 0u
+    while i < arr.length {
+        acc = combine(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// process: recompute the gcd degree of two polynomials (flat scalar)
+fn gcdDegreeWorker(ch: channel<uint>, ac: uint[], bc: uint[]) -> void {
+    let a = new Poly(ac)
+    let b = new Poly(bc)
+    let g = polyGcd(a, b)
+    // send degree+1 so a zero/constant gcd (degree 0) is still distinguishable as 1
+    ch.send((g.degree() as uint) + 1u)
+}
+
+fn t_poly(mut rn: TestUnit) {
+    // Let f = (x+1)(x+2) = x^2 + 3x + 2  ; over GF(5): coeffs [2,3,1]
+    //     g = (x+1)(x+3) = x^2 + 4x + 3  ; coeffs [3,4,1]
+    // gcd should be (x+1) -> monic [1,1].
+    let xp1 = new Poly([1u, 1u])   // x + 1
+    let xp2 = new Poly([2u, 1u])   // x + 2
+    let xp3 = new Poly([3u, 1u])   // x + 3
+
+    let f = xp1 * xp2
+    let g = xp1 * xp3
+
+    // verify f = x^2 + 3x + 2
+    rn.assertEq(f.coeffs.length, 3u)
+    rn.assertEq(f.coeffs[0u], 2u)
+    rn.assertEq(f.coeffs[1u], 3u)
+    rn.assertEq(f.coeffs[2u], 1u)
+
+    // verify g = x^2 + 4x + 3
+    rn.assertEq(g.coeffs[0u], 3u)
+    rn.assertEq(g.coeffs[1u], 4u)
+    rn.assertEq(g.coeffs[2u], 1u)
+
+    // (x+1)+(x+2) = 2x + 3 -> coeffs [3,2]
+    let s = xp1 + xp2
+    rn.assertEq(s.coeffs[0u], 3u)
+    rn.assertEq(s.coeffs[1u], 2u)
+
+    // gcd(f,g) = monic (x+1) -> [1,1]
+    let gcd = polyGcd(f, g)
+    rn.assertEq(gcd.degree(), 1)
+    rn.assertEq(gcd.coeffs[0u], 1u)
+    rn.assertEq(gcd.coeffs[1u], 1u)
+
+    // generic fold: sum the coefficients of f (2+3+1=6 -> 6 mod 5 = 1)
+    let addClosure = fn(x: uint, y: uint) -> uint { return addm(x, y) }
+    let coeffSum = foldCoeffs<uint>(f.coeffs, 0u, addClosure)
+    rn.assertEq(coeffSum, 1u)
+
+    // process: recompute gcd degree -> 1, so it sends 2
+    let ch = channel<uint>(1)
+    spawn gcdDegreeWorker(ch, f.coeffs, g.coeffs)
+    let (degp1, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(degp1, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-polynomial-ring", "Poly class+operator overloads+recursive gcd over GF(5)+generic fold+process", t_poly)
+    let set = new UnitSet("layer2/mix_polynomial_ring", "polynomial ring kitchen sink", [t1])
+    return set.run()
+}

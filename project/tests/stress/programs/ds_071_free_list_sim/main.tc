@@ -1,0 +1,71 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives an 8-slot FreeListPool (array-based free-list allocator with
+// generation-tagged handles) through allocate-to-exhaustion, LIFO reuse,
+// and stale/double-free rejection — all routed through the structural
+// `Pool` interface. Checks are algebraic (sum of issued slot indices,
+// bookkeeping identities) rather than hardcoded traces where possible.
+from freelist import Pool, Block, FreeListPool
+
+fn main() -> int {
+    let pool = new FreeListPool(8u, 64u)
+    let asPool: Pool = pool
+
+    // 1. Allocate exactly `capacity` blocks — none may come back null.
+    let blocks: Block[] = []
+    foreach i: uint in 0u, 8u {
+        let got = asPool.alloc()
+        if got == null { return 1 }
+        blocks.push(got!)
+    }
+    if blocks.length != 8u { return 1 }
+
+    // 2. Algebraic invariant: 8 issued slot indices must be a permutation
+    //    of 0..7, so their sum is 8*7/2 = 28 regardless of issue order.
+    let sum = 0u
+    foreach b in blocks {
+        sum = sum + b.index
+    }
+    if sum != 28u { return 2 }
+
+    // 3. Bookkeeping must agree with the allocations just performed.
+    if asPool.allocatedCount() != 8u { return 3 }
+    if asPool.freeCount() != 0u { return 3 }
+
+    // 4. Pool is now exhausted — next alloc must yield null, not garbage.
+    let overflow = asPool.alloc()
+    if overflow != null { return 4 }
+
+    // 5. Free the most-recently-issued block — must succeed.
+    let lastBlock = blocks[7]
+    if !asPool.free(lastBlock) { return 5 }
+
+    // 6. Bookkeeping reflects the single free.
+    if asPool.freeCount() != 1u { return 6 }
+    if asPool.allocatedCount() != 7u { return 6 }
+
+    // 7. LIFO reuse: the very next alloc must reissue that same slot index.
+    let reissued = asPool.alloc()
+    if reissued == null { return 7 }
+    let newBlock = reissued!
+    if newBlock.index != lastBlock.index { return 7 }
+
+    // 8. The OLD handle to that slot is now stale (its generation is
+    //    behind the slot's current one) — freeing it again must be
+    //    rejected, never silently accepted as if it were the new handle.
+    if asPool.free(lastBlock) { return 8 }
+
+    // 9. The fresh handle is valid and frees cleanly.
+    if !asPool.free(newBlock) { return 9 }
+
+    // 10. Freeing the same fresh handle a second time must be rejected.
+    if asPool.free(newBlock) { return 10 }
+
+    // 11/12. Final state: 7 slots allocated, 1 free (identical to step 6,
+    // reached via a different path — confirms alloc/free are inverses).
+    if asPool.allocatedCount() != 7u { return 11 }
+    if asPool.freeCount() != 1u { return 12 }
+
+    return 42
+}

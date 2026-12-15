@@ -1,0 +1,173 @@
+// Spec 3.7, "Pure receivers and interfaces": "Calls through that interface rely on its declared
+// contract, even if known implementations happen not to mutate. [...] A receiver that is not
+// declared `pure` and a parameter declared `mut` may be written by the call even when no known
+// implementation writes them; what the declaration protects is not written. An interface with no
+// implementation in the program is no exception". Spec 3.7.2: "Covering the implementations settles
+// what a contract leaves open. It does not replace a declared permission".
+type St = struct { n: int }
+
+// One implementation, and it writes nothing: the declaration still decides.
+type Sink = interface {
+    mut fn absorb(o: St) -> void
+    fn peek(o: St) -> int
+    mut fn take(h: Hd) -> void
+    fn look(h: Hd) -> int
+}
+type Bag = class Sink {
+    mut fn init() {}
+    mut fn absorb(o: St) -> void {}
+    fn peek(o: St) -> int = o.n
+    mut fn take(h: Hd) -> void {}
+    fn look(h: Hd) -> int = 0
+}
+type Hd = class {
+    let s: Sink
+    let st: St
+    mut fn init(mut *s: Sink, mut *st: St) { this.s = s  this.st = st }
+}
+
+// The receiver is an unmarked parameter.
+fn onUnmarked(s: Sink, p: St) { s.absorb(p) }                       // @Error(TCE30002)
+fn onUnmarkedPure(s: Sink, p: St) -> int = s.peek(p)                /// @NoError
+
+// The receiver and the unmarked argument are reached through one object.
+fn sameHolder(mut h: Hd) { h.s.absorb(h.st) }                       // @NoWarn(TCW30802)
+fn sameHolderPure(mut h: Hd) -> int = h.s.peek(h.st)                /// @NoError
+fn freshArgument(mut h: Hd) { h.s.absorb({n: 1}) }                  /// @NoError
+
+// The unmarked argument reaches the receiver.
+fn argumentHoldsReceiver(mut h: Hd) { h.s.take(h) }                 // @NoWarn(TCW30802)
+fn argumentHoldsReceiverPure(mut h: Hd) -> int = h.s.look(h)        /// @NoError
+
+// Two parameters: the need goes to the caller.
+fn twoParameters(mut s: Sink, p: St) { s.absorb(p) }                /// @NoError
+fn callerSame(mut h: Hd) { twoParameters(h.s, h.st) }               // @NoWarn(TCW30802)
+fn callerApart(mut h: Hd) { twoParameters(h.s, {n: 2}) }            /// @NoError
+
+// A `mut` parameter may be written, an unmarked one may not, whatever the implementation does.
+type Mover = interface {
+    fn move(mut to: St[], from: St[]) -> void
+    fn copy(to: St[], from: St[]) -> void
+}
+type Lazy = class Mover {
+    mut fn init() {}
+    fn move(mut to: St[], from: St[]) -> void {}
+    fn copy(to: St[], from: St[]) -> void {}
+}
+fn moveSame(m: Mover, mut xs: St[]) { m.move(xs, xs) }              // @NoWarn(TCW30802)
+fn moveApart(m: Mover, mut xs: St[]) { m.move(xs, [{n: 3}]) }       /// @NoError
+fn copySame(m: Mover, mut xs: St[]) { m.copy(xs, xs) }              /// @NoError
+
+// An interface alone does not establish a write through a caller alias.
+type Filler = interface { fn fill(mut xs: St[]) -> void }
+type Keeper = class Filler {
+    let items: St[]
+    mut fn init() { this.items = [] }
+    fn fill(mut xs: St[]) -> void { xs.push({n: 4}) }
+}
+fn fillOwn(mut k: Keeper) { let f: Filler = k  f.fill(k.items) }   // @NoWarn(TCW30802)
+fn fillOther(mut k: Keeper) { let f: Filler = k  f.fill([]) }       /// @NoError
+
+// No implementation in the program: an empty set is no evidence.
+type Quiet = interface { mut fn tick(o: St) -> void  fn read(o: St) -> int  fn fillIn(mut xs: St[]) -> void }
+type Qh = class {
+    let q: Quiet
+    let st: St
+    let xs: St[]
+    mut fn init(mut *q: Quiet, mut *st: St) { this.q = q  this.st = st  this.xs = [] }
+}
+fn quietSame(mut h: Qh) { h.q.tick(h.st) }                          // @NoWarn(TCW30802)
+fn quietSamePure(mut h: Qh) -> int = h.q.read(h.st)                 /// @NoError
+fn quietFillOwn(mut h: Qh) { h.q.fillIn(h.xs) }                     // @NoError // a need of the pure method, checked at each call; no call gives overlapping data
+fn quietFillOther(mut h: Qh) { h.q.fillIn([]) }                     /// @NoError
+fn quietParameters(mut q: Quiet, p: St) { q.tick(p) }               /// @NoError
+fn quietCaller(mut h: Qh) { quietParameters(h.q, h.st) }            // @NoWarn(TCW30802)
+
+// Which references a call keeps is open in the declaration: the classes that answer settle it
+// when they are all known, and the declaration lets it keep any argument when none is.
+type Counts = interface { mut fn add(xs: St[]) -> void }
+type Counter = class Counts {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn add(xs: St[]) -> void { this.n = this.n + 1 }
+}
+type Holds = interface { mut fn hold(*xs: St[]) -> void }
+type Holder = class Holds {
+    let kept: St[][]
+    mut fn init() { this.kept = [] }
+    mut fn hold(*xs: St[]) -> void { this.kept.push(xs) }
+}
+type Opens = interface { mut fn put(xs: St[]) -> void }
+fn countTwice(mut c: Counts) {
+    let xs: St[] = [{n: 0}]
+    c.add(xs)
+    c.add(xs)                                                       /// @NoError
+}
+fn holdTwice(mut c: Holds) {
+    let xs: St[] = [{n: 0}]
+    c.hold(xs)
+    c.hold(xs)                                                      // @NoWarn(TCW30802)
+}
+fn openTwice(mut c: Opens) {
+    let xs: St[] = [{n: 0}]
+    c.put(xs)
+    c.put(xs)                                                       // @NoWarn(TCW30802)
+}
+fn openTwoArrays(mut c: Opens) {
+    let xs: St[] = [{n: 0}]
+    let ys: St[] = [{n: 0}]
+    c.put(xs)
+    c.put(ys)                                                       /// @NoError
+}
+
+// Where a result comes from is open in the declaration too: it may be anything the receiver or the
+// arguments reach, with one class that gives back its argument and with none.
+type Pass = interface { mut fn pass(*x: St) -> St }
+type Ident = class Pass { mut fn init() {}  fn pass(*x: St) -> St = x }
+type Gives = interface { mut fn give(*x: St) -> St }
+fn passWrite(mut q: Pass, p: St) {
+    let r = q.pass(p)
+    r.n = 1                                                         /// @Error(TCE30002) // the only class that answers 'pass' gives back its argument: a direct write
+}
+fn passFresh(mut q: Pass) {
+    let r = q.pass({n: 0})
+    r.n = 1                                                         /// @NoError
+}
+fn giveWrite(mut g: Gives, *p: St) {
+    let r = g.give(p)
+    r.n = 1                                                         /// @Error(TCE30002)
+}
+fn giveFresh(mut g: Gives) {
+    let r = g.give({n: 0})
+    r.n = 1                                                         /// @NoError
+}
+
+// Every class that answers gives back a value it made: so does the call (3.7.1, "When every
+// possible target of a call is statically identified, the result keeps the restrictions of every
+// reference that any target may return"). One class that gives back what its receiver holds, or
+// a made value holding the argument, keeps the origins.
+type Fresh = interface { mut fn make() -> St }
+type Fr = class Fresh { mut fn init() {}  fn make() -> St = {n: 1} }
+type Mixed = interface { mut fn *get() -> St }
+type M1 = class Mixed { mut fn init() {}  fn get() -> St = {n: 1} }
+type M2 = class Mixed { let k: St  mut fn init(mut *k: St) { this.k = k }  fn *get() -> St = this.k }
+type Wraps = interface { mut fn wrap(*x: St) -> St[] }
+type Wr = class Wraps { mut fn init() {}  fn wrap(*x: St) -> St[] = [x] }
+type Makes = interface { fn maker(mut *x: St) -> fn() -> void }
+type Mk = class Makes { mut fn init() {}  fn maker(mut *x: St) -> fn() -> void = fn() { x.n = 1 } }   /// @Error(TCE30002) // closure capture write
+fn freshWrite(mut q: Fresh, p: St) {
+    let r = q.make()
+    r.n = 1                                                         /// @NoError
+}
+fn mixedWrite(mut q: Mixed, p: St) {
+    let r = q.get()
+    r.n = 1                                                         // @NoWarn(TCW30802)
+}
+fn wrapWrite(mut w: Wraps, p: St) {
+    let r = w.wrap(p)
+    r.push({n: 2})                                                  /// @NoError
+    r[0u].n = 1                                                     /// @Error(TCE30002)
+}
+fn madeRunsOnOwn(m: Makes, mut s: St) { m.maker(s)() }              /// @NoError
+fn madeRunsOnProtected(m: Makes, p: St) { m.maker(p)() }            // @Error(TCE30002)
+fn main() -> int = 0

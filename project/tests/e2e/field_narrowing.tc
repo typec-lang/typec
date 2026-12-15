@@ -1,0 +1,78 @@
+// Regression guard: `this.<field>` is flow-narrowed like a local — and a CALL invalidates
+// that narrowing, because the callee can write the field.
+//
+// Narrowing used to be consulted only for plain identifiers, so `if this.s != null {
+// this.s.length() }` reported TCE070 and had to be written around. That was safe purely by
+// accident: because fields were never narrowed, they could never be *wrongly* narrowed.
+// Wiring the narrowing in without the invalidation crashed —
+//   if this.s != null { this.clear(); this.s.length() }   // clear() sets this.s = null
+// so both halves are load-bearing and both are tested here.
+//@exit 42
+type Holder = class {
+    let s: string?
+    let n: int?
+    mut fn init(v: string?) {
+        this.s = v
+        this.n = 5
+    }
+    mut fn clear() -> void { this.s = null }
+
+    // narrowed, no call in between
+    mut fn len() -> int {
+        if this.s != null { return this.s.length() as int }
+        return -1
+    }
+
+    // narrowing must survive straight-line statements that do not call anything
+    mut fn lenAfterLocalWork() -> int {
+        if this.s != null {
+            let bump = 1
+            let total = bump + 1
+            return this.s.length() as int + total
+        }
+        return -1
+    }
+
+    // two independent fields narrowed in one condition. NOTE the ordering: any CALL
+    // invalidates every field narrowing (the callee could write them), so `this.n` is
+    // read BEFORE `this.s.length()`. That conservatism is deliberate — see afterCall.
+    mut fn both() -> int {
+        if this.s != null && this.n != null {
+            let k = this.n
+            return this.s.length() as int + k
+        }
+        return -1
+    }
+
+    // the else-branch knows nothing
+    mut fn elseBranch() -> int {
+        if this.s != null { return 0 }
+        return 7
+    }
+
+    // a call re-widens the field: after clear() the narrowing is gone, so testing it
+    // again is both legal and necessary. Without the invalidation this crashed.
+    mut fn afterCall() -> int {
+        if this.s != null {
+            this.clear()
+            if this.s == null { return 1 }
+            return 2
+        }
+        return -1
+    }
+}
+
+fn main() -> int {
+    let h = new Holder("hello")
+    if h.len() != 5 { return 1 }
+    if h.lenAfterLocalWork() != 7 { return 2 }
+    if h.both() != 10 { return 3 }
+    if h.elseBranch() != 0 { return 4 }
+    if h.afterCall() != 1 { return 5 }
+
+    let e = new Holder(null)
+    if e.len() != -1 { return 6 }
+    if e.both() != -1 { return 7 }
+    if e.elseBranch() != 7 { return 8 }
+    return 42
+}

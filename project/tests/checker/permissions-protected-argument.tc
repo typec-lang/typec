@@ -1,0 +1,194 @@
+// Spec 3.7: during a call nothing may write what an unmarked parameter's argument reaches, and
+// that includes writes through other parameters, callbacks and helper calls. A callback's captures
+// are part of its graph. A call through a function value keeps the same needs as a direct call.
+type St = struct { n: int }
+type Box = struct { inner: St }
+type Holder = struct { get: fn() -> St }
+type Src = interface {
+    mut fn reducer() -> fn(*St) -> St
+    mut fn next() -> St
+}
+
+fn set(mut a: St, b: St) { a.n = b.n }
+fn wrap(f: fn(St) -> void, x: St) { f(x) }
+fn each(f: fn() -> int, mut c: St) { c.n = f() }
+fn eachMut(mut f: fn() -> int, mut c: St) { c.n = f() }
+fn outer(f: fn() -> int, mut c: St) { each(f, c) }
+fn passOn(mut g: fn(St) -> void, y: St) { wrap(g, y) }
+fn noop(x: St) {}
+
+// A function used as a value: its arguments are checked like those of a direct call.
+fn directCall(mut p: St) {
+    set(p, p)                                       // @Warn(TCW30802)
+}
+fn namedFunctionValue(mut p: St) {
+    let g = set
+    g(p, p)                                         // @Warn(TCW30802)
+}
+fn namedFunctionValueApart(mut p: St) {
+    let q: St = {n: 0}
+    let g = set
+    g(p, q)
+}
+fn namedFunctionInAnArray(mut p: St) {
+    let fs = [set]
+    fs[0](p, p)                                     // @NoWarn(TCW30802)
+}
+fn lambdaWithBoth(mut p: St) {
+    let l = fn(mut a: St, b: St) { a.n = b.n }
+    l(p, p)                                         // @Warn(TCW30802)
+    let q: St = {n: 0}
+    l(p, q)
+}
+fn unmarkedFunctionParameter(f: fn(mut St, St) -> void, mut p: St) {
+    f(p, p)                                         // @NoWarn(TCW30802)
+}
+fn mutFunctionParameter(mut f: fn(mut St, St) -> void, mut p: St) {
+    f(p, p)                                         // @NoWarn(TCW30802)
+}
+fn twoParameters(mut f: fn(mut St, St) -> void, mut p: St, mut q: St) { f(p, q) }
+fn twoParametersCallers() {
+    let s: St = {n: 0}
+    let t: St = {n: 0}
+    twoParameters(set, s, t)
+    twoParameters(set, s, s)                        // @Warn(TCW30802) // established by analysed code the old analysis did not follow
+}
+
+// A callback given through an unmarked parameter: what it captures is protected during the call.
+fn callbackReadsTheWrittenArgument(mut p: St) {
+    each(fn() -> int = p.n, p)                      // @Warn(TCW30802)
+}
+fn callbackReadsAnother(mut p: St) {
+    let q: St = {n: 0}
+    each(fn() -> int = q.n, p)
+}
+fn callbackThroughMut(mut p: St) {
+    eachMut(fn() -> int = p.n, p)
+}
+fn callbackCapturesAHolder(mut p: St) {
+    let b: Box = {inner: p}
+    each(fn() -> int = b.inner.n, p)                // @Warn(TCW30802)
+}
+fn callbackThroughAWrapper(mut p: St) {
+    outer(fn() -> int = p.n, p)                     // @Warn(TCW30802)
+    let q: St = {n: 0}
+    outer(fn() -> int = q.n, p)
+}
+fn callbackCallsAnother(mut p: St) {
+    let inner = fn() -> int = p.n
+    let reads = fn() -> int = inner()
+    each(reads, p)                                  // @Warn(TCW30802)
+}
+fn callbackOfALambda(mut p: St) {
+    let l = fn(f: fn() -> int, mut c: St) { c.n = f() }
+    l(fn() -> int = p.n, p)                         // @Warn(TCW30802)
+    let q: St = {n: 0}
+    l(fn() -> int = q.n, p)
+}
+fn lambdaWritesWhatItsCallbackCaptures(mut p: St) {
+    let act = fn(g: fn() -> int) { p.n = g() }   /// @Error(TCE30002) // closure capture write
+    act(fn() -> int = p.n)                          // @Warn(TCW30802)
+    let q: St = {n: 0}
+    act(fn() -> int = q.n)
+}
+
+type Counter = class {
+    let v: int
+    let cb: fn(St) -> void
+    mut fn init(mut *cb: fn(St) -> void) { this.v = 0  this.cb = cb }
+    mut fn update(f: fn(int) -> int) { this.v = f(this.v) }
+    mut fn updateMut(mut f: fn(int) -> int) { this.v = f(this.v) }
+    fn get() -> int = this.v
+    mut fn forwards(mut p: St) {
+        let l = fn(x: St) { this.cb(x) }
+        wrap(l, p)
+    }
+    mut fn givesItsOwn(mut p: St) { wrap(this.cb, p) }
+}
+fn callbackCapturesTheReceiver() {
+    let c = new Counter(noop)
+    c.update(fn(v: int) -> int = v + c.get())       // @Warn(TCW30802)
+    c.updateMut(fn(v: int) -> int = v + c.get())
+    c.update(fn(v: int) -> int = v + 1)
+}
+
+// A function value that writes, given on as a callback through an unmarked parameter.
+fn forwardingLambda(mut p: St) {
+    let c = new Counter(fn(x: St) { p.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.forwards(p)                                   // @Warn(TCW30802)
+}
+fn forwardingLambdaWritesAnother(mut p: St) {
+    let q: St = {n: 0}
+    let c = new Counter(fn(x: St) { q.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.forwards(p)                                   // @NoWarn(TCW30802) // not established: the receiver holds the callback (it is no argument of this call), and it writes `q`, not the argument
+}
+fn forwardingLambdaWritesNothing(mut p: St) {
+    let c = new Counter(noop)
+    c.forwards(p)
+    c.givesItsOwn(p)
+}
+fn ownFunctionGivenOn(mut p: St) {
+    let c = new Counter(fn(x: St) { p.n = 1 })   /// @Error(TCE30002) // closure capture write
+    c.givesItsOwn(p)                                // @Warn(TCW30802)
+}
+fn mutFunctionGivenOn(mut p: St) {
+    let q: St = {n: 0}
+    /// @Error(TCE30002) // closure capture write
+    passOn(fn(x: St) { q.n = 1 }, p)                // @Warn(TCW30802)
+    passOn(noop, p)
+}
+
+// A helper that writes an object of unknown origin: the caller's protected parameter may reach it.
+fn writesGivenBack(mut h: Holder) { let r = h.get()  r.n = 1 }
+fn directWrite(p: St, mut h: Holder) {
+    let r = h.get()
+    r.n = 1                                         // @NoWarn(TCW30802)
+}
+fn helperWrite(p: St, mut h: Holder) {
+    writesGivenBack(h)                              // @NoWarn(TCW30802)
+}
+fn helperWriteOtherClass(xs: int[], mut h: Holder) {
+    writesGivenBack(h)
+}
+fn helperWriteMut(mut p: St, mut h: Holder) {
+    writesGivenBack(h)
+}
+fn helperAsAValue(p: St, mut h: Holder) {
+    let g = writesGivenBack
+    g(h)                                            // @NoWarn(TCW30802)
+}
+
+// A function called with the data of the object that holds it: one of unknown origin is no proof.
+type Store = class {
+    let s: St
+    let r: fn(*St) -> St
+    let items: St[]
+    mut fn init(mut *r: fn(*St) -> St) { this.s = {n: 0}  this.r = r  this.items = [] }
+    mut fn add(mut *x: St) { this.items.push(x) }
+    mut fn *tick() { this.s = this.r(this.s) }
+    mut fn *tickAll() { wrapAll(this.r, this.items) }
+}
+fn wrapAll(f: fn(*St) -> St, *xs: St[]) { foreach x in xs { f(x) } } /// @NoError
+fn reducerOfUnknownOrigin(mut src: Src) {
+    let st = new Store(src.reducer())
+    st.tick()                                       // @NoWarn(TCW30802)
+}
+fn reducerThatWritesNothing() {
+    let st = new Store(fn(s: St) -> St = {n: s.n + 1})
+    st.tick()
+    st.tick()
+}
+fn dataOfUnknownOrigin(mut src: Src) {
+    let st = new Store(fn(s: St) -> St = {n: s.n + 1})
+    st.add(src.next())
+    st.tick()
+    st.tickAll()
+}
+fn writingReducerGivenOn(mut src: Src) {
+    let seen: St = {n: 0}
+    let st = new Store(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    st.add(src.next())
+    st.tickAll()                                    // @Warn(TCW30802)
+}
+
+fn main() -> int = 0

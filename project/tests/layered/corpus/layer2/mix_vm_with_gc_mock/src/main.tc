@@ -1,0 +1,196 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_vm_with_gc_mock — a tiny stack bytecode VM (class) + heap objects (variant:
+// Cell scalar / Pair with two child indices) + a recursive mark-sweep collector +
+// a worker process tallying live-object sizes.
+//
+// The VM runs PUSH/CONS/ADD opcodes (enum) building a stack of heap-object
+// indices. CONS allocates a Pair pointing at the top two stack entries. After
+// the program, the stack entries are the GC roots; mark-sweep recursively marks
+// reachable objects and reclaims the rest. A worker process sums the payloads of
+// the surviving Cells. Asserts: reclaimed count + live count + survivor payload sum.
+
+type HObj = variant {
+    Cell(payload: uint),
+    Pair(a: uint, b: uint)   // a, b are heap indices
+}
+
+type Opcode = enum {
+    Push,
+    Cons,
+    Add
+}
+
+type Instr = struct {
+    op: Opcode,
+    arg: uint
+}
+
+type Heap = class {
+    let objs: HObj[]
+    let marked: bool[]
+    mut fn init() {
+        this.objs = []
+        this.marked = []
+    }
+    mut fn alloc(*o: HObj) -> uint {
+        this.objs.push(o)
+        this.marked.push(false)
+        return this.objs.length - 1u
+    }
+    fn size() -> uint = this.objs.length
+    fn *get(idx: uint) -> HObj = this.objs[idx]
+    mut fn clearMarks() -> void {
+        let i: uint = 0u
+        while i < this.marked.length {
+            this.marked[i] = false
+            i = i + 1u
+        }
+    }
+    // recursive mark from a root index
+    mut fn mark(idx: uint) -> void {
+        if this.marked[idx] { return }
+        this.marked[idx] = true
+        let o = this.objs[idx]
+        if o is HObj.Pair {
+            let p = (o as? HObj.Pair)!
+            this.mark(p.a)
+            this.mark(p.b)
+        }
+    }
+    // count reachable objects (after marking)
+    mut fn liveCount() -> uint {
+        let c: uint = 0u
+        let i: uint = 0u
+        while i < this.marked.length {
+            if this.marked[i] { c = c + 1u }
+            i = i + 1u
+        }
+        return c
+    }
+}
+
+type VM = class {
+    let heap: Heap
+    let stack: uint[]
+    mut fn init() {
+        this.heap = new Heap()
+        this.stack = []
+    }
+    mut fn run(prog: Instr[]) -> void {
+        let pc: uint = 0u
+        while pc < prog.length {
+            let ins = prog[pc]
+            if ins.op == Opcode.Push {
+                let idx = this.heap.alloc(HObj.Cell(ins.arg))
+                this.stack.push(idx)
+            } else if ins.op == Opcode.Cons {
+                let b = this.stack.pop()
+                let a = this.stack.pop()
+                let idx = this.heap.alloc(HObj.Pair(a, b))
+                this.stack.push(idx)
+            } else {
+                // Add: pop two Cells, push a Cell of their sum
+                let bi = this.stack.pop()
+                let ai = this.stack.pop()
+                let av = (this.heap.get(ai) as? HObj.Cell)!.payload
+                let bv = (this.heap.get(bi) as? HObj.Cell)!.payload
+                let idx = this.heap.alloc(HObj.Cell(av + bv))
+                this.stack.push(idx)
+            }
+            pc = pc + 1u
+        }
+    }
+    // mark-sweep: roots = current stack entries
+    mut fn collect() -> uint {
+        this.heap.clearMarks()
+        let i: uint = 0u
+        while i < this.stack.length {
+            this.heap.mark(this.stack[i])
+            i = i + 1u
+        }
+        let live = this.heap.liveCount()
+        let total = this.heap.size()
+        return total - live   // reclaimed count
+    }
+    fn *heapRef() -> Heap = this.heap
+    fn *stackRef() -> uint[] = this.stack
+}
+
+// helper to build an Instr (typed-return, avoids anon-struct-in-array inference bug)
+fn mk(op: Opcode, arg: uint) -> Instr = {op: op, arg: arg}
+
+// worker process: sum payloads of marked Cells (flat arrays)
+fn sumLiveCells(payloads: uint[], isCell: bool[], marked: bool[]) -> uint {
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < payloads.length {
+        if isCell[i] && marked[i] {
+            s = s + payloads[i]
+        }
+        i = i + 1u
+    }
+    return s
+}
+
+fn t_vmgc(mut rn: TestUnit) {
+    let vm = new VM()
+    // program:
+    //   PUSH 10  -> cell0(10), stack[0]
+    //   PUSH 20  -> cell1(20), stack[0,1]
+    //   ADD      -> pop 1,0; cell2(30), stack[2]
+    //   PUSH 5   -> cell3(5),  stack[2,3]
+    //   PUSH 7   -> cell4(7),  stack[2,3,4]
+    //   CONS     -> pop 4,3; pair5(3,4), stack[2,5]
+    let prog: Instr[] = []
+    prog.push(mk(Opcode.Push, 10u))
+    prog.push(mk(Opcode.Push, 20u))
+    prog.push(mk(Opcode.Add, 0u))
+    prog.push(mk(Opcode.Push, 5u))
+    prog.push(mk(Opcode.Push, 7u))
+    prog.push(mk(Opcode.Cons, 0u))
+
+    vm.run(prog)
+    // heap has 6 objects: cell0,cell1,cell2,cell3,cell4,pair5
+    rn.assertEq(vm.heapRef().size(), 6u)
+    // stack = [2, 5]  (cell2 and pair5)
+    rn.assertEq(vm.stackRef().length, 2u)
+
+    // collect: roots = {2, 5}. pair5 -> {3,4}. so live = {2,3,4,5} = 4 objects.
+    // cell0 and cell1 (consumed by ADD) are garbage -> reclaim 2.
+    let reclaimed = vm.collect()
+    rn.assertEq(reclaimed, 2u)
+    rn.assertEq(vm.heapRef().liveCount(), 4u)
+
+    // worker sums payloads of surviving Cells: cell2(30)+cell3(5)+cell4(7)=42
+    // (pair5 is not a Cell). Flatten heap state.
+    let heap = vm.heapRef()
+    let payloads: uint[] = []
+    let isCell: bool[] = []
+    let marked: bool[] = []
+    let i: uint = 0u
+    while i < heap.size() {
+        let o = heap.get(i)
+        if o is HObj.Cell {
+            payloads.push((o as? HObj.Cell)!.payload)
+            isCell.push(true)
+        } else {
+            payloads.push(0u)
+            isCell.push(false)
+        }
+        marked.push(heap.marked[i])
+        i = i + 1u
+    }
+    let p = spawn sumLiveCells(payloads, isCell, marked)
+    let (sum, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sum, 42u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-vm-with-gc-mock", "bytecode VM class+variant heap+recursive mark-sweep+worker process", t_vmgc)
+    let set = new UnitSet("layer2/mix_vm_with_gc_mock", "vm with gc mock kitchen sink", [t1])
+    return set.run()
+}

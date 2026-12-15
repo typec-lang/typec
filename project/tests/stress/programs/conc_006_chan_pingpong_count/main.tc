@@ -1,0 +1,72 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status (explicit-status
+// send/recv on the lockstep ping-pong exchange plus a post-close drain
+// probe), select (Player B's ball-vs-stop-signal dispatch), a deterministic
+// two-process ball bounce checked against a purely sequential oracle.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from pplib import Ball, foldOracle, playerA, playerB
+
+fn main() -> int {
+    let const seed: uint = 7u
+    let const rounds: uint = 12u
+
+    // Independent, purely sequential ground truth -- no concurrency at all.
+    let (expectedFinal, expectedSumA, expectedSumB) = foldOracle(seed, rounds)
+
+    let chAB: channel<Ball> = channel<Ball>(1u)
+    let chBA: channel<Ball> = channel<Ball>(1u)
+    let ctrl: channel<bool> = channel<bool>(1u)
+
+    let pA = spawn playerA(seed, rounds, chAB.getSender(), chBA.getReceiver(), ctrl.getSender())
+    let pB = spawn playerB(rounds, chAB.getReceiver(), chBA.getSender(), ctrl.getReceiver())
+
+    let (resultA, statusA) = pA.await()
+    let (resultB, statusB) = pB.await()
+
+    // Check 1: both processes completed cleanly.
+    if statusA != ProcessStatus.Ok || statusB != ProcessStatus.Ok {
+        return 1
+    }
+
+    // Check 2: no channel op on either side reported a non-Ok status.
+    if resultA.opFailures != 0u || resultB.opFailures != 0u {
+        return 2
+    }
+
+    // Check 3: both players observed exactly `rounds` hits -- the ball
+    // crossed the net exactly 2 * rounds times total.
+    if resultA.hits != rounds || resultB.hits != rounds {
+        return 3
+    }
+
+    // Check 4: both sides agree on the ball's final value, and it matches
+    // the sequential oracle exactly.
+    if resultA.finalValue != expectedFinal || resultB.finalValue != expectedFinal {
+        return 4
+    }
+
+    // Check 5: Player A's running checksum matches its half of the oracle.
+    if resultA.checksum != expectedSumA {
+        return 5
+    }
+
+    // Check 6: Player B's running checksum matches its half of the oracle.
+    if resultB.checksum != expectedSumB {
+        return 6
+    }
+
+    // Check 7: both players observed the stop handshake.
+    if !resultA.gotStop || !resultB.gotStop {
+        return 7
+    }
+
+    // Check 8: explicit recv-with-status post-close probe on the control
+    // channel -- once closed and drained, further recv reports Closed.
+    ctrl.close()
+    let (drainVal, drainStatus) = ctrl.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 8
+    }
+
+    return 42
+}

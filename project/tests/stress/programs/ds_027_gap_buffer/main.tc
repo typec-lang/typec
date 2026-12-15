@@ -1,0 +1,135 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: empty-buffer nullable-return invariants, including the
+// zero-capacity-defaults-to-one-slot rule and a rejected out-of-range
+// moveTo that must leave state untouched.
+// Phase 2: a hand-traced sequence of inserts/moveTo/deleteForward/
+// deleteBack on a capacity-4 gap buffer, forcing exactly one capacity
+// doubling (4->8), checked against exact expected left-to-right content
+// snapshots (built from `b"..."` byte-literals, never magic ints).
+// Phase 3: a fixed-seed LCG drives 300 randomized insert/deleteBack/
+// deleteForward/moveTo operations against an independent array "mirror"
+// built only from built-in array primitives (insert/remove) — never from
+// the gap buffer under test — cross-checking length, cursor and full
+// contents after every single operation.
+// Phase 4: capacity/length/cursor aggregate invariants on the fuzzed buffer.
+from gapbuffer import GapBuffer, ArrayGapBuffer
+
+local fn bytesEqual(a: byte[], b: byte[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Routes insert through the structural interface, forcing dispatch via
+// GapBuffer rather than the concrete ArrayGapBuffer type.
+local fn insertVia(mut g: GapBuffer, b: byte) -> void {
+    g.insert(b)
+}
+
+fn main() -> int {
+    // ---- Phase 1: empty-buffer invariants ----
+    let e0 = new ArrayGapBuffer(0u)
+    if e0.capacity() != 1u { return 1 }
+    if e0.length() != 0u { return 2 }
+    if e0.cursor() != 0u { return 3 }
+    if e0.deleteBack() != null { return 4 }
+    if e0.deleteForward() != null { return 5 }
+    if e0.moveTo(1u) { return 6 }
+    if e0.cursor() != 0u { return 7 }
+    if !e0.moveTo(0u) { return 8 }
+
+    // ---- Phase 2: hand-traced insert/move/delete + one growth ----
+    let gb = new ArrayGapBuffer(4u)
+    if gb.capacity() != 4u { return 9 }
+
+    let initial: byte[] = b"abc"
+    foreach c in initial {
+        insertVia(gb, c)
+    }
+    if !bytesEqual(gb.toBytes(), b"abc") { return 10 }
+    if gb.length() != 3u { return 11 }
+    if gb.capacity() != 4u { return 12 }
+
+    if !gb.moveTo(1u) { return 13 }
+    if gb.cursor() != 1u { return 14 }
+
+    let chX: byte = b"X"[0u]
+    gb.insert(chX)
+    if !bytesEqual(gb.toBytes(), b"aXbc") { return 15 }
+    if gb.capacity() != 4u { return 16 }
+
+    let chY: byte = b"Y"[0u]
+    gb.insert(chY)
+    if !bytesEqual(gb.toBytes(), b"aXYbc") { return 17 }
+    if gb.capacity() != 8u { return 18 }
+
+    let df = gb.deleteForward()
+    if df == null { return 19 }
+    if df! != b"b"[0u] { return 20 }
+    if !bytesEqual(gb.toBytes(), b"aXYc") { return 21 }
+
+    let db = gb.deleteBack()
+    if db == null { return 22 }
+    if db! != b"Y"[0u] { return 23 }
+    if !bytesEqual(gb.toBytes(), b"aXc") { return 24 }
+    if gb.length() != 3u { return 25 }
+    if gb.cursor() != 2u { return 26 }
+
+    // ---- Phase 3: LCG-driven randomized cross-check against an array mirror ----
+    let d2 = new ArrayGapBuffer(1u)
+    let mirror: byte[] = []
+    let mirrorCursor = 0u
+    let seed = 1234567u
+    let step = 0u
+    while step < 300u {
+        seed = (seed * 1103515245u + 12345u) % 2147483648u
+        let op = seed % 4u
+        if op == 0u {
+            let raw = (seed / 4u) % 256u
+            let v = raw as byte
+            insertVia(d2, v)
+            mirror.insert(mirrorCursor, v)
+            mirrorCursor = mirrorCursor + 1u
+        } else if op == 1u {
+            let got = d2.deleteBack()
+            if mirrorCursor == 0u {
+                if got != null { return 27 }
+            } else {
+                if got == null { return 28 }
+                let want = mirror[mirrorCursor - 1u]
+                if got! != want { return 29 }
+                mirror.remove(mirrorCursor - 1u)
+                mirrorCursor = mirrorCursor - 1u
+            }
+        } else if op == 2u {
+            let got = d2.deleteForward()
+            if mirrorCursor == mirror.length {
+                if got != null { return 30 }
+            } else {
+                if got == null { return 31 }
+                let want = mirror[mirrorCursor]
+                if got! != want { return 32 }
+                mirror.remove(mirrorCursor)
+            }
+        } else {
+            let target = if mirror.length == 0u => 0u else seed % (mirror.length + 1u)
+            if !d2.moveTo(target) { return 33 }
+            mirrorCursor = target
+        }
+        if d2.length() != mirror.length { return 34 }
+        if d2.cursor() != mirrorCursor { return 35 }
+        if !bytesEqual(d2.toBytes(), mirror) { return 36 }
+        step = step + 1u
+    }
+
+    // ---- Phase 4: capacity/length/cursor aggregate invariants ----
+    if d2.capacity() < d2.length() { return 37 }
+    if d2.cursor() > d2.length() { return 38 }
+    if mirror.length != d2.length() { return 39 }
+
+    return 42
+}

@@ -1,0 +1,130 @@
+// eventbus.tc — Bus<T>: a minimal generic pub/sub event bus. Subscriber<T>
+// carries its own accept predicate and mailbox, so Bus<T>.publish() needs no
+// closures and no mutable globals: every observer's state lives on its own
+// Subscriber<T> instance, mutated through plain (non-pure) methods.
+// sumReceived/maxReceived are union-constrained (T: int | uint) reductions
+// over a subscriber's mailbox, dispatched through overloaded per-type helpers
+// since a raw operator can't apply to a union-constrained T directly.
+// mergeInboxes<T> is unconstrained (purely structural array work), so it
+// works over any T at all, including string.
+
+type Subscriber<T> = class {
+    let label: string
+    let accept: fn(const T) -> bool
+    let mailbox: T[]
+    let delivered: uint
+    let skipped: uint
+
+    mut fn init(label: string, *accept: fn(const T) -> bool) {
+        this.label = label
+        this.accept = accept
+        this.mailbox = []
+        this.delivered = 0u
+        this.skipped = 0u
+    }
+
+    // Called by Bus<T>.publish for every subscriber, on every event.
+    mut fn receive(*v: T) -> void {
+        if this.accept(v) {
+            this.mailbox.push(v)
+            this.delivered = this.delivered + 1u
+        } else {
+            this.skipped = this.skipped + 1u
+        }
+    }
+
+    fn count() -> uint = this.mailbox.length
+}
+
+type Bus<T> = class {
+    let subs: Subscriber<T>[]
+    let published: uint
+
+    mut fn init() {
+        this.subs = []
+        this.published = 0u
+    }
+
+    mut fn subscribe(*s: Subscriber<T>) -> uint {
+        this.subs.push(s)
+        return this.subs.length - 1u
+    }
+
+    mut fn unsubscribe(idx: uint) -> bool {
+        if idx >= this.subs.length {
+            return false
+        }
+        this.subs.remove(idx)
+        return true
+    }
+
+    // Delivers v to every currently-subscribed Subscriber<T>; returns how
+    // many of them accepted it.
+    mut fn publish(mut *v: T) -> uint {
+        this.published = this.published + 1u
+        let accepted: uint = 0u
+        foreach s in this.subs {
+            let before = s.delivered
+            s.receive(v)
+            if s.delivered != before {
+                accepted = accepted + 1u
+            }
+        }
+        return accepted
+    }
+
+    fn subscriberCount() -> uint = this.subs.length
+    fn eventCount() -> uint = this.published
+}
+
+// Explicit-instantiation-friendly factory (no value arg to infer T from).
+fn newBus<T>() -> Bus<T> = new Bus<T>()
+
+// Publishes every element of `events` in order; returns total acceptances
+// across all currently-subscribed subscribers over the whole batch. T is
+// inferred from `bus` (and cross-checked against `events`'s own element
+// type) at every call site — never given explicitly.
+fn publishAll<T>(mut bus: Bus<T>, *events: T[]) -> uint {
+    let total: uint = 0u
+    foreach v in events {
+        total = total + bus.publish(v)
+    }
+    return total
+}
+
+// Structural (unconstrained) merge — never inspects T's value, so it works
+// for any element type, numeric or not.
+fn mergeInboxes<T>(*a: Subscriber<T>, *b: Subscriber<T>) -> T[] = [...a.mailbox, ...b.mailbox]
+
+// ---- union-constrained numeric reduction over a subscriber's mailbox ----
+// A raw `+`/`>` on a union-constrained T is not allowed, so these route
+// through overloaded per-type helpers instead.
+
+local fn addVal(a: int, b: int) -> int = a + b
+local fn addVal(a: uint, b: uint) -> uint = a + b
+
+local fn greaterVal(a: int, b: int) -> bool = a > b
+local fn greaterVal(a: uint, b: uint) -> bool = a > b
+
+// Assumes a non-empty mailbox.
+fn sumReceived<T: int | uint>(*s: Subscriber<T>) -> T {
+    let acc: T = s.mailbox[0u]
+    let i: uint = 1u
+    while i < s.mailbox.length {
+        acc = addVal(acc, s.mailbox[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+fn maxReceived<T: int | uint>(*s: Subscriber<T>) -> T {
+    let best: T = s.mailbox[0u]
+    let i: uint = 1u
+    while i < s.mailbox.length {
+        if greaterVal(s.mailbox[i], best) {
+            best = s.mailbox[i]
+        }
+        i = i + 1u
+    }
+    return best
+}

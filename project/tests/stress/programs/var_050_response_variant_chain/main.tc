@@ -1,0 +1,128 @@
+//@exit 42
+// Features: variant with payload ctors (Response: Continue/Complete/Error),
+// match expression (classify), match statement (tally), is-checks (runChain,
+// runWithRetry, isSuccess, totalCompletedBody, sumErrorCodes), as! narrowing
+// (runChain, runWithRetry, totalCompletedBody, sumErrorCodes, plus direct
+// use here on handler boundary probes).
+// Theme: a request-processing pipeline modeled as a chain of Response
+// variants. Six scenarios probe every terminal shape the chain can reach
+// (immediate success, two flavors of immediate non-retryable error, success
+// after one retry, success after two retries, and exhaustion of the retry
+// budget); checks verify results against the pipeline's own arithmetic
+// invariants rather than an arbitrary transcript.
+from respchain import Response, authHandler, rateLimitHandler, transformHandler, finalizeHandler, runChain, runWithRetry, classify, isSuccess, tally, totalCompletedBody, sumErrorCodes
+
+fn main() -> int {
+    // --- boundary checks on individual handlers ---
+    let a0 = authHandler(0)
+    if !(a0 is Response.Error) { return 1 }
+    let a1 = authHandler(1)
+    if !(a1 is Response.Continue) { return 2 }
+
+    let rl3000 = rateLimitHandler(3000)
+    if !(rl3000 is Response.Continue) { return 3 }
+    let c3000 = (rl3000 as? Response.Continue)!
+    if c3000.payload != 6000 { return 4 }
+    let rl3001 = rateLimitHandler(3001)
+    if !(rl3001 is Response.Error) { return 5 }
+
+    let t4900 = transformHandler(4900)
+    if !(t4900 is Response.Continue) { return 6 }
+    let ct4900 = (t4900 as? Response.Continue)!
+    if ct4900.payload != 5000 { return 7 }
+    let t4901 = transformHandler(4901)
+    if !(t4901 is Response.Error) { return 8 }
+
+    let fin = finalizeHandler(77)
+    if !(fin is Response.Complete) { return 9 }
+    let cfin = (fin as? Response.Complete)!
+    if cfin.status != 200u || cfin.body != 77 { return 10 }
+
+    // --- six scenarios through the full retry-wrapped chain ---
+    // 10           -> immediate success
+    // -3           -> immediate error, unauthorized (no retry: not a 429)
+    // 3200         -> rate-limited once, then succeeds
+    // 2800         -> immediate error, internal overflow (no retry: not a 429)
+    // 6100         -> rate-limited twice, then succeeds
+    // 100000       -> rate-limited on every attempt, budget exhausted
+    let initials: int[] = [10, -3, 3200, 2800, 6100, 100000]
+    let expectedAttempts: uint[] = [1u, 1u, 2u, 1u, 3u, 3u]
+    let expectedClass: uint[] = [1u, 2u, 1u, 2u, 1u, 2u]
+    let responses: Response[] = []
+    let attempts: uint[] = []
+    foreach v in initials {
+        let (r, n) = runWithRetry(v, 3u)
+        responses.push(r)
+        attempts.push(n)
+    }
+
+    let i: uint = 0u
+    while i < attempts.length {
+        if attempts[i] != expectedAttempts[i] { return 11 }
+        i = i + 1u
+    }
+
+    i = 0u
+    while i < responses.length {
+        if classify(responses[i]) != expectedClass[i] { return 12 }
+        i = i + 1u
+    }
+
+    // isSuccess must agree with classify's own success code on every scenario
+    i = 0u
+    while i < responses.length {
+        let viaClass = classify(responses[i]) == 1u
+        if isSuccess(responses[i]) != viaClass { return 13 }
+        i = i + 1u
+    }
+
+    // match-statement tally: the chain never itself yields Continue, and
+    // every scenario lands in exactly one of Complete/Error
+    let (contN, compN, errN) = tally(responses)
+    if contN != 0u { return 14 }
+    if compN + errN != responses.length { return 15 }
+    if compN != 3u || errN != 3u { return 16 }
+
+    // is-check + as! narrowing: completed bodies sum to the pipeline's own
+    // arithmetic result for each success — 10 -> 10*2+100=120; 3200, halved
+    // once to 1600 -> 1600*2+100=3300; 6100, halved twice to 1525 ->
+    // 1525*2+100=3150
+    if totalCompletedBody(responses) != 120 + 3300 + 3150 { return 17 }
+
+    // is-check + as! narrowing: error codes sum to the specific rejections
+    // hit (401 unauthorized, 500 internal error, 429 exhausted retry budget)
+    if sumErrorCodes(responses) != 401u + 500u + 429u { return 18 }
+
+    // structural invariant: every Complete response's body sits within the
+    // chain's own declared bounds (over 100 from the +100 enrichment, at
+    // most 5000 from the overflow ceiling) and always reports status 200
+    i = 0u
+    while i < responses.length {
+        if isSuccess(responses[i]) {
+            let c = (responses[i] as? Response.Complete)!
+            if c.body <= 100 || c.body > 5000 { return 19 }
+            if c.status != 200u { return 20 }
+        }
+        i = i + 1u
+    }
+
+    // structural invariant: every Error response's code is one of the three
+    // the pipeline is capable of producing
+    i = 0u
+    while i < responses.length {
+        if !isSuccess(responses[i]) {
+            let e = (responses[i] as? Response.Error)!
+            if e.code != 401u && e.code != 429u && e.code != 500u { return 21 }
+        }
+        i = i + 1u
+    }
+
+    // direct spot-check on the bare chain (no retry wrapper) for the
+    // simplest scenario, cross-checked against the batch result above
+    let direct = runChain(10)
+    if !(direct is Response.Complete) { return 22 }
+    let cdirect = (direct as? Response.Complete)!
+    if cdirect.body != 120 { return 23 }
+
+    return 42
+}

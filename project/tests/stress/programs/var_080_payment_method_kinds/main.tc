@@ -1,0 +1,125 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+// Theme: payment method kinds. Builds valid and deliberately-invalid
+// Cash/Card/Wallet/BankTransfer instances (bad ones downgrade to Invalid
+// rather than throwing), narrows Card/Wallet instances with `as!` to charge
+// and top up, cross-checks expiry boundaries, then runs a mixed batch
+// through Ledger (match statement) re-deriving every tally from scratch
+// via independent is-checks / match expressions — checking algebraic
+// invariants (partitions, recomputed sums) rather than hard-coded totals.
+from paymethod import PaymentMethod, makeCash, makeCard, makeWallet,
+    makeBankTransfer, isElectronic, isCredit, processingFeeCents,
+    spendableCents, isExpired, describe, chargeCard, topUpWallet, Ledger
+
+fn main() -> int {
+    let cash = makeCash()
+    let card1 = makeCard("4242", 9u, 2027u, 500000)
+    let wallet1 = makeWallet("Acme Pay", 20000)
+    let bank1 = makeBankTransfer("DE89370400440532013000", 150)
+
+    if !(cash is PaymentMethod.Cash) { return 1 }
+    if !(card1 is PaymentMethod.Card) { return 2 }
+    if !(wallet1 is PaymentMethod.Wallet) { return 3 }
+    if !(bank1 is PaymentMethod.BankTransfer) { return 4 }
+
+    // each bad instance fails exactly one validation rule and downgrades
+    // to Invalid instead of throwing
+    let badCard1 = makeCard("12", 9u, 2027u, 500000)      // bad last4
+    let badCard2 = makeCard("4242", 13u, 2027u, 500000)   // bad month
+    let badCard3 = makeCard("4242", 9u, 2027u, 0)         // bad limit
+    let badWallet = makeWallet("", 1000)                   // no provider
+    let badBank = makeBankTransfer("DE89", 150)            // short iban
+
+    if !(badCard1 is PaymentMethod.Invalid) { return 5 }
+    if !(badCard2 is PaymentMethod.Invalid) { return 6 }
+    if !(badCard3 is PaymentMethod.Invalid) { return 7 }
+    if !(badWallet is PaymentMethod.Invalid) { return 8 }
+    if !(badBank is PaymentMethod.Invalid) { return 9 }
+
+    // ---- is-checks ----
+    if isElectronic(cash) || isElectronic(card1) { return 10 }
+    if !isElectronic(wallet1) || !isElectronic(bank1) { return 11 }
+    if !isCredit(card1) || isCredit(cash) { return 12 }
+
+    // ---- as! narrowing via chargeCard: accept, then decline over limit ----
+    if spendableCents(card1) != 500000 { return 13 }
+
+    let (card1b, ok1) = chargeCard(card1, 100000)
+    if !ok1 { return 14 }
+    if spendableCents(card1b) != 400000 { return 15 }
+
+    // main-level as! narrowing: bind first, then read the payload field
+    // back and cross-check it against the original.
+    if !(card1b is PaymentMethod.Card) { return 16 }
+    let card1bNarrowed = (card1b as? PaymentMethod.Card)!
+    if card1bNarrowed.last4 != "4242" { return 17 }
+
+    let (card1c, ok2) = chargeCard(card1b, 999999)
+    if ok2 || spendableCents(card1c) != 400000 { return 18 }
+
+    // chargeCard on a non-Card always declines, unchanged
+    let (walletAfterCharge, ok3) = chargeCard(wallet1, 100)
+    if ok3 || !(walletAfterCharge is PaymentMethod.Wallet) { return 19 }
+
+    // ---- as! narrowing via topUpWallet ----
+    let wallet1b = topUpWallet(wallet1, 5000)
+    if spendableCents(wallet1b) != 25000 { return 20 }
+
+    let cashAfter = topUpWallet(cash, 5000)
+    if !(cashAfter is PaymentMethod.Cash) { return 21 }
+
+    // ---- expiry boundaries (match expression) ----
+    let cardExpired = makeCard("1111", 5u, 2020u, 100000)
+    let cardExpiringNow = makeCard("2222", 7u, 2026u, 100000)
+    let cardExpiredLastMonth = makeCard("3333", 6u, 2026u, 100000)
+
+    if !isExpired(cardExpired, 2026u, 7u) { return 22 }
+    if isExpired(card1, 2026u, 7u) || isExpired(cash, 2026u, 7u) || isExpired(bank1, 2026u, 7u) { return 23 }
+    if isExpired(cardExpiringNow, 2026u, 7u) { return 24 }
+    if !isExpired(cardExpiredLastMonth, 2026u, 7u) { return 25 }
+
+    // ---- describe() (match expression) sanity checks ----
+    if !describe(card1).contains("CARD") || !describe(wallet1).contains("WALLET") || !describe(bank1).contains("BANK") { return 26 }
+    if !describe(badCard2).contains("INVALID") { return 27 }
+
+    // ---- batch: tally via match STATEMENT (Ledger.record), then
+    // re-derive every count independently ----
+    let batch: PaymentMethod[] = [
+        cash, card1, wallet1, bank1,
+        badCard1, badCard2, badCard3, badWallet, badBank,
+        cardExpired, cardExpiringNow, cardExpiredLastMonth
+    ]
+
+    let ledger = new Ledger()
+    foreach pm in batch {
+        ledger.record(pm)
+    }
+
+    // Invariant 1: per-kind counts partition the batch exactly.
+    let sum = ledger.cashCount + ledger.cardCount + ledger.walletCount + ledger.bankCount + ledger.invalidCount
+    if sum != ledger.total() || ledger.total() != batch.length { return 28 }
+
+    // Invariant 2: invalid count re-derived from scratch via `is`.
+    let invalidAgain = 0u
+    foreach pm in batch {
+        if pm is PaymentMethod.Invalid { invalidAgain = invalidAgain + 1u }
+    }
+    if invalidAgain != ledger.invalidCount { return 29 }
+
+    // Invariant 3: electronic-method count re-derived via isElectronic().
+    let electronicAgain = 0u
+    foreach pm in batch {
+        if isElectronic(pm) { electronicAgain = electronicAgain + 1u }
+    }
+    if electronicAgain != ledger.electronicCount { return 30 }
+
+    // Invariant 4: total fees re-derived via processingFeeCents().
+    let feesAgain = 0
+    foreach pm in batch {
+        feesAgain = feesAgain + processingFeeCents(pm)
+    }
+    if feesAgain != ledger.totalFeesCents { return 31 }
+
+    return 42
+}

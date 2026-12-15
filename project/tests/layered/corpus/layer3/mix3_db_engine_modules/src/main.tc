@@ -1,0 +1,70 @@
+from std.testing.test import TestUnit, UnitSet
+from table import Table, Row, mkRow
+from dbindex import Index, buildAgeIndex
+from query import QueryResult, where, sumColumn, countRows, activeOrErr
+
+// mix3_db_engine_modules — a tiny in-memory DB engine split across 4 files:
+//   table.tc (Row struct + Table class)
+//   dbindex.tc (secondary Index class: uint key -> row-id lists)
+//   query.tc (closure-based WHERE/SUM/COUNT + Result-style variant)
+//   main.tc  (load rows, build index, run queries; hand-derived asserts)
+// Features: structs, classes, generics-free containers, variants + match,
+// closures (predicates/projections), nested arrays, cross-file linking.
+
+fn loadTable() -> Table {
+    let t = new Table()
+    t.insert(mkRow(1u, 30u, "alice", true))
+    t.insert(mkRow(2u, 25u, "bob", false))
+    t.insert(mkRow(3u, 30u, "carol", true))
+    t.insert(mkRow(4u, 40u, "dave", true))
+    t.insert(mkRow(5u, 25u, "eve", true))
+    return t
+}
+
+fn t_index(mut rn: TestUnit) {
+    let t = loadTable()
+    let idx = buildAgeIndex(t)
+    rn.assertEq<uint>(idx.distinctKeys(), 3u)   // ages 30, 25, 40
+    let at30 = idx.lookup(30u)
+    rn.assertEq<uint>(at30.length, 2u)
+    rn.assertEq<uint>(at30[0u], 1u)
+    rn.assertEq<uint>(at30[1u], 3u)
+    rn.assertEq<uint>(idx.lookup(40u).length, 1u)
+    rn.assertEq<uint>(idx.lookup(99u).length, 0u)   // missing key
+}
+
+fn t_where_and_sum(mut rn: TestUnit) {
+    let t = loadTable()
+    // active rows: 1,3,4,5 => 4 of them
+    let active = where(t, fn(r: const Row) -> bool = r.active)
+    rn.assertEq<uint>(countRows(active), 4u)
+    // sum of ages of active rows = 30+30+40+25 = 125
+    rn.assertEq<uint>(sumColumn(active, fn(r: const Row) -> uint = r.age), 125u)
+
+    // age == 30 => rows 1,3
+    let age30 = where(t, fn(r: const Row) -> bool = r.age == 30u)
+    rn.assertEq<uint>(countRows(age30), 2u)
+}
+
+fn t_result_variant(mut rn: TestUnit) {
+    let t = loadTable()
+    let qr = activeOrErr(t)
+    rn.assertEq(qr is QueryResult.Rows, true)
+    let rows = (qr as? QueryResult.Rows)!
+    rn.assertEq<uint>(rows.rows.length, 4u)
+
+    // empty table => Err arm
+    let empty = new Table()
+    let qe = activeOrErr(empty)
+    rn.assertEq(qe is QueryResult.Err, true)
+    let err = (qe as? QueryResult.Err)!
+    rn.assertEq<string>(err.message, "empty table")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("index", "secondary age index lookups", t_index)
+    let t2 = new TestUnit("where-sum", "closure WHERE + SUM/COUNT", t_where_and_sum)
+    let t3 = new TestUnit("result-variant", "Result-style query variant", t_result_variant)
+    let set = new UnitSet("layer3/mix3_db_engine_modules", "cross-file DB engine", [t1, t2, t3])
+    return set.run()
+}

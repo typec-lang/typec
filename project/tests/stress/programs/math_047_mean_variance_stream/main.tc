@@ -1,0 +1,100 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants.
+// Checks are algebraic (no hardcoded expected numbers): closed-form
+// mean/variance of an arithmetic sequence; one-pass Welford vs two-pass
+// batch agreement; sample-vs-population Bessel relation; stddev^2==variance
+// and agreement with std.math.sqrt; index-sum + above/below-mean partition
+// (int/uint mixing); Chan's parallel merge-variance identity across several
+// split points incl. empty chunks; f32 streaming mean vs f64 closed form.
+from mystats import Stats, newStats, observe, sampleVariance, populationVariance
+from mystats import stddevPop, merge, batchMean, batchPopulationVariance, approxEq
+from mystats import StatsF32, newStatsF32, observeF32
+from std.math import sqrt
+
+fn main() -> int {
+    let const n: uint = 30u
+    let const ni: int = n as int
+    let const a: f64 = 2.0
+    let const d: f64 = 0.75
+
+    // xs[i] = a + d*i, an arithmetic sequence.
+    let xs: f64[] = []
+    foreach i: uint in 0u, n {
+        xs.push(a + d * (i as f64))
+    }
+    if xs.length != n { return 1 }
+
+    // mean = a + d*(n-1)/2 ; population var = d^2*(n^2-1)/12
+    let meanCF: f64 = a + d * ((ni - 1) as f64) / 2.0
+    let varCF: f64 = d * d * (((ni * ni - 1) as f64) / 12.0)
+
+    let fullStats: Stats = newStats()
+    foreach x in xs {
+        observe(fullStats, x)
+    }
+    if !approxEq(fullStats.mean, meanCF, 1e-9) { return 2 }
+    if !approxEq(populationVariance(fullStats), varCF, 1e-7) { return 3 }
+
+    // Streaming must agree with an independent two-pass batch pass.
+    let bMean: f64 = batchMean(xs)
+    if !approxEq(bMean, fullStats.mean, 1e-9) { return 4 }
+    if !approxEq(batchPopulationVariance(xs, bMean), populationVariance(fullStats), 1e-9) { return 5 }
+
+    // Same M2, so sampleVariance*(n-1) == populationVariance*n exactly.
+    let sVar: f64 = sampleVariance(fullStats)
+    let pVar: f64 = populationVariance(fullStats)
+    if !approxEq(sVar * ((n - 1u) as f64), pVar * (n as f64), 1e-9) { return 6 }
+
+    let sd: f64 = stddevPop(fullStats)
+    if !approxEq(sd * sd, pVar, 1e-9) { return 7 }
+    if !approxEq(sd, sqrt(pVar), 1e-12) { return 7 }
+
+    // int/uint mixing: index-sum closed form + above/below-mean partition.
+    let sumIdx: int = 0
+    let aboveCount: int = 0
+    let belowOrEqCount: int = 0
+    foreach i: uint in 0u, n {
+        sumIdx = sumIdx + (i as int)
+        if xs[i] > fullStats.mean {
+            aboveCount = aboveCount + 1
+        } else {
+            belowOrEqCount = belowOrEqCount + 1
+        }
+    }
+    let expectedSumIdx: int = (ni * (ni - 1)) / 2
+    if sumIdx != expectedSumIdx { return 8 }
+    if aboveCount + belowOrEqCount != ni { return 9 }
+
+    // Splitting at ANY k and merging the two streamed halves must reproduce
+    // the full stream's stats exactly, including the empty halves k=0, k=n.
+    let splits: uint[] = [0u, 1u, 5u, 12u, 29u, n]
+    foreach k in splits {
+        let left: Stats = newStats()
+        let right: Stats = newStats()
+        foreach i: uint in 0u, k {
+            observe(left, xs[i])
+        }
+        foreach i: uint in k, n {
+            observe(right, xs[i])
+        }
+        let merged: Stats = merge(left, right)
+        if merged.count != n { return 10 }
+        if !approxEq(merged.mean, fullStats.mean, 1e-9) { return 10 }
+        if !approxEq(populationVariance(merged), pVar, 1e-7) { return 11 }
+    }
+
+    // Merging two empty accumulators is the zero-guard edge case.
+    let emptyMerge: Stats = merge(newStats(), newStats())
+    if emptyMerge.count != 0u { return 12 }
+    if !approxEq(emptyMerge.mean, 0.0, 1e-12) { return 12 }
+
+    // f32 mirror of the same sequence must agree with the f64 closed form.
+    let statsF32: StatsF32 = newStatsF32()
+    foreach x in xs {
+        observeF32(statsF32, x as f32)
+    }
+    if !approxEq(statsF32.mean as f64, meanCF, 1e-3) { return 13 }
+
+    return 42
+}

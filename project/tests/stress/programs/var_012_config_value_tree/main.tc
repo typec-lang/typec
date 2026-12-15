@@ -1,0 +1,143 @@
+//@exit 42
+// Features: variants w/ payload ctors (ConfigValue), match statement,
+// match expression, is-checks, as! narrowing, sibling import.
+// Theme: a small layered config tree. Builds a "defaults" layer and a
+// "patch" (override) layer, deep-merges them, then cross-checks the merge
+// two independent ways (recursive match-expression walk vs. a
+// match-statement-driven tally class), exercises dotted-path resolution
+// with is-checks/as! narrowing, and verifies merge algebra (identity,
+// idempotence, full replace for non-sections).
+from configtree import ConfigValue, ConfigEntry, ConfigStats, typeName, countNodes, resolvePath, equals, mergeLayers
+
+fn main() -> int {
+    // ---- build the defaults layer -----------------------------------
+    let defaults: ConfigValue = ConfigValue.CSection([
+        {key: "server", value: ConfigValue.CSection([
+            {key: "host", value: ConfigValue.CStr("localhost")},
+            {key: "port", value: ConfigValue.CInt(8080)},
+            {key: "tls", value: ConfigValue.CSection([
+                {key: "enabled", value: ConfigValue.CBool(false)},
+                {key: "cert", value: ConfigValue.CNull()}
+            ])}
+        ])},
+        {key: "logging", value: ConfigValue.CSection([
+            {key: "level", value: ConfigValue.CStr("info")},
+            {key: "verbose", value: ConfigValue.CBool(false)}
+        ])},
+        {key: "limits", value: ConfigValue.CSection([
+            {key: "maxConnections", value: ConfigValue.CInt(100)},
+            {key: "timeout", value: ConfigValue.CFloat(30.5)}
+        ])},
+        {key: "features", value: ConfigValue.CList([ConfigValue.CStr("auth"), ConfigValue.CStr("cache"), ConfigValue.CStr("metrics")])}
+    ])
+
+    // ---- build the patch (override) layer ----------------------------
+    let patch: ConfigValue = ConfigValue.CSection([
+        {key: "server", value: ConfigValue.CSection([
+            {key: "port", value: ConfigValue.CInt(9090)},
+            {key: "tls", value: ConfigValue.CSection([
+                {key: "enabled", value: ConfigValue.CBool(true)}
+            ])}
+        ])},
+        {key: "logging", value: ConfigValue.CSection([
+            {key: "level", value: ConfigValue.CStr("debug")}
+        ])},
+        {key: "features", value: ConfigValue.CList([ConfigValue.CStr("auth"), ConfigValue.CStr("cache"), ConfigValue.CStr("metrics"), ConfigValue.CStr("tracing")])}
+    ])
+
+    let merged = mergeLayers(defaults, patch)
+
+    if typeName(merged) != "section" { return 1 }
+
+    // ---- cross-check node counts two independent ways -----------------
+    let baseStats = new ConfigStats()
+    baseStats.visit(defaults)
+    if baseStats.total() != countNodes(defaults) { return 2 }
+
+    let mergedStats = new ConfigStats()
+    mergedStats.visit(merged)
+    if mergedStats.total() != countNodes(merged) { return 3 }
+
+    // ---- dotted-path resolution: patch wins ------------------------
+    let portVal = resolvePath(merged, "server.port")
+    if portVal == null { return 4 }
+    if !(portVal! is ConfigValue.CInt) { return 4 }
+    if (portVal! as? ConfigValue.CInt)!.value != 9090 { return 4 }
+
+    // ---- dotted-path resolution: base passes through untouched sibling
+    let hostVal = resolvePath(merged, "server.host")
+    if hostVal == null { return 5 }
+    if !(hostVal! is ConfigValue.CStr) { return 5 }
+    if (hostVal! as? ConfigValue.CStr)!.value != "localhost" { return 5 }
+
+    // ---- deep-nested patch wins -------------------------------------
+    let tlsEnabled = resolvePath(merged, "server.tls.enabled")
+    if tlsEnabled == null { return 6 }
+    if !(tlsEnabled! is ConfigValue.CBool) { return 6 }
+    if !(tlsEnabled! as? ConfigValue.CBool)!.value { return 6 }
+
+    // ---- deep-nested base passthrough (sibling of an overridden key) --
+    let tlsCert = resolvePath(merged, "server.tls.cert")
+    if tlsCert == null { return 7 }
+    if !(tlsCert! is ConfigValue.CNull) { return 7 }
+
+    let levelVal = resolvePath(merged, "logging.level")
+    if levelVal == null { return 8 }
+    if (levelVal! as? ConfigValue.CStr)!.value != "debug" { return 8 }
+
+    let verboseVal = resolvePath(merged, "logging.verbose")
+    if verboseVal == null { return 9 }
+    if (verboseVal! as? ConfigValue.CBool)!.value { return 9 }
+
+    // ---- untouched whole subtree passes through ------------------------
+    let timeoutVal = resolvePath(merged, "limits.timeout")
+    if timeoutVal == null { return 10 }
+    if (timeoutVal! as? ConfigValue.CFloat)!.value != 30.5 { return 10 }
+
+    // ---- list values are replaced wholesale, not merged element-wise --
+    let featuresVal = resolvePath(merged, "features")
+    if featuresVal == null { return 11 }
+    if !(featuresVal! is ConfigValue.CList) { return 11 }
+    let featureItems = (featuresVal! as? ConfigValue.CList)!.items
+    if featureItems.length != 4u { return 11 }
+    if !(featureItems[3u] is ConfigValue.CStr) { return 11 }
+    if (featureItems[3u] as? ConfigValue.CStr)!.value != "tracing" { return 11 }
+
+    // ---- missing paths ---------------------------------------------------
+    if resolvePath(merged, "server.unknown.deep") != null { return 12 }
+    if resolvePath(merged, "nope") != null { return 13 }
+
+    // ---- merge algebra: identity (empty patch changes nothing) ---------
+    let unchanged = mergeLayers(defaults, ConfigValue.CSection([]))
+    if !equals(unchanged, defaults) { return 14 }
+
+    // ---- merge algebra: idempotent self-merge ---------------------------
+    if !equals(mergeLayers(defaults, defaults), defaults) { return 15 }
+
+    // ---- merge algebra: the real patch actually changed something ------
+    if equals(merged, defaults) { return 16 }
+
+    // ---- merge algebra: non-section values are a full replace ----------
+    let replaced = mergeLayers(ConfigValue.CInt(5), ConfigValue.CStr("x"))
+    if !equals(replaced, ConfigValue.CStr("x")) { return 17 }
+
+    // ---- typeName covers every constructor -----------------------------
+    let samples: ConfigValue[] = [
+        ConfigValue.CNull(), ConfigValue.CBool(true), ConfigValue.CInt(1),
+        ConfigValue.CFloat(1.0), ConfigValue.CStr("s"),
+        ConfigValue.CList([]), ConfigValue.CSection([])
+    ]
+    let expectedNames: string[] = ["null", "bool", "int", "float", "string", "list", "section"]
+    foreach i, sample in samples {
+        if typeName(sample) != expectedNames[i] { return 18 }
+    }
+
+    // ---- direct is-check + as! narrowing on a resolved section ---------
+    let tlsVal = resolvePath(merged, "server.tls")
+    if tlsVal == null { return 19 }
+    if !(tlsVal! is ConfigValue.CSection) { return 19 }
+    let tlsSection = (tlsVal! as? ConfigValue.CSection)!
+    if tlsSection.entries.length != 2u { return 19 }
+
+    return 42
+}

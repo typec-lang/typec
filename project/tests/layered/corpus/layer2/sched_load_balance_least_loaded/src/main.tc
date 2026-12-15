@@ -1,0 +1,102 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Least-loaded load balancer. Tasks (each with a weight) arrive in order and are
+// assigned to the worker with the currently smallest accumulated load; ties break to
+// the lowest index. We track per-worker loads and the assignment vector. Workload
+// 5,2,4,3,6,1,7,2,3 across 3 workers -> final loads [11,12,10] (hand-derived).
+// Mix: class (Balancer), struct (Task), closure (weight extractor), interface
+// (Dispatcher), deterministic.
+
+type Task = struct {
+    id: uint,
+    weight: uint
+}
+
+fn mkTask(id: uint, weight: uint) -> Task {
+    let t: Task = {id: id, weight: weight}
+    return t
+}
+
+type Dispatcher = interface {
+    mut fn dispatch(t: Task) -> uint   // returns chosen worker index
+    mut fn loadOf(w: uint) -> uint
+}
+
+type Balancer = class Dispatcher {
+    let loads: uint[]
+    let assignment: uint[]   // worker chosen per dispatched task, in order
+    let weightOf: fn(Task) -> uint
+    mut fn init(workers: uint, *weightOf: fn(Task) -> uint) {
+        this.loads = []
+        this.assignment = []
+        this.weightOf = weightOf
+        let i: uint = 0u
+        while i < workers {
+            this.loads.push(0u)
+            i = i + 1u
+        }
+    }
+    mut fn leastLoaded() -> uint {
+        let mi: uint = 0u
+        let k: uint = 1u
+        while k < this.loads.length {
+            if this.loads[k] < this.loads[mi] {
+                mi = k
+            }
+            k = k + 1u
+        }
+        return mi
+    }
+    mut fn dispatch(t: Task) -> uint {
+        let w = this.leastLoaded()
+        let cost = this.weightOf(t)
+        this.loads[w] = this.loads[w] + cost
+        this.assignment.push(w)
+        return w
+    }
+    fn loadOf(w: uint) -> uint = this.loads[w]
+    fn assignedAt(i: uint) -> uint = this.assignment[i]
+    mut fn totalLoad() -> uint {
+        let s: uint = 0u
+        let i: uint = 0u
+        while i < this.loads.length {
+            s = s + this.loads[i]
+            i = i + 1u
+        }
+        return s
+    }
+}
+
+fn t_balance(mut rn: TestUnit) {
+    let wf = fn(t: Task) -> uint { return t.weight }
+    let b = new Balancer(3u, wf)
+
+    let weights: uint[] = [5u, 2u, 4u, 3u, 6u, 1u, 7u, 2u, 3u]
+    let i: uint = 0u
+    while i < weights.length {
+        b.dispatch(mkTask(i, weights[i]))
+        i = i + 1u
+    }
+
+    // hand-derived final loads: worker0=11, worker1=12, worker2=10
+    rn.assertEq(b.loadOf(0u), 11u)
+    rn.assertEq(b.loadOf(1u), 12u)
+    rn.assertEq(b.loadOf(2u), 10u)
+    // conservation: total assigned == sum of weights = 33
+    rn.assertEq(b.totalLoad(), 33u)
+
+    // assignment of first task -> worker 0 (all start at 0, tie -> lowest index)
+    rn.assertEq(b.assignedAt(0u), 0u)
+    // task index 6 (weight 7) went to worker 1 (the least loaded at that point)
+    rn.assertEq(b.assignedAt(6u), 1u)
+
+    // interface dispatch
+    let d: Dispatcher = b
+    rn.assertEq(d.loadOf(1u), 12u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-load-balance-least-loaded", "least-loaded assignment", t_balance)
+    let set = new UnitSet("layer2/sched_load_balance_least_loaded", "Least-loaded balancer", [t1])
+    return set.run()
+}

@@ -1,0 +1,116 @@
+// balancer.tc — round-robin load balancing library for oop_080_load_balancer_rr.
+//
+// `Backend` is the structural interface every server dispatches through.
+// `LoadOps` is a reusable impl bundle (load, capacity) shared by every
+// concrete Backend implementor, tracking overload state independent of the
+// host class. `Server` is the sole concrete backend; `RoundRobinBalancer`
+// walks a Backend-typed array, skipping unhealthy entries, and never needs
+// to know the concrete class behind each handle.
+
+type Backend = interface {
+    fn isHealthy() -> bool
+    fn getId() -> uint
+    mut fn handle(req: uint) -> uint
+}
+
+// Reusable overload-tracking mixin: any host with (load: int, capacity: int)
+// fields gets addLoad/isOverloaded for free.
+type LoadOps = impl (load: int, capacity: int) {
+    mut fn addLoad(amount: int) -> void {
+        this.load = this.load + amount
+    }
+
+    fn isOverloaded() -> bool = this.load >= this.capacity
+}
+
+// The running numbers kept for Server as a whole: main creates one and hands it to every Server.
+type ServerStats = class {
+    let totalCreated: uint = 0u
+    let totalHandled: uint = 0u
+}
+
+type Server = class Backend {
+    let id: uint
+    let capacity: int
+    let load: int
+    let healthy: bool
+    let serverStats: ServerStats
+
+    impl LoadOps(load, capacity)
+
+    mut fn init(mut *serverStats: ServerStats, id: uint, capacity: int, healthy: bool) {
+        this.serverStats = serverStats
+        this.id = id
+        this.capacity = capacity
+        this.load = 0
+        this.healthy = healthy
+        serverStats.totalCreated = serverStats.totalCreated + 1u
+    }
+
+    fn isHealthy() -> bool = this.healthy
+    fn getId() -> uint = this.id
+
+    // Encodes (this server's id, the request number) into one response so
+    // callers can verify routing correctness without any extra state.
+    mut fn handle(req: uint) -> uint {
+        this.addLoad(1)
+        this.serverStats.totalHandled = this.serverStats.totalHandled + 1u
+        return this.id * 1000u + req
+    }
+
+    fn getLoadValue() -> int = this.load
+}
+
+// The running numbers kept for RoundRobinBalancer as a whole: main creates one and hands it to every RoundRobinBalancer.
+type RoundRobinBalancerStats = class {
+    let totalBalancers: uint = 0u
+}
+
+type RoundRobinBalancer = class {
+    let backends: Backend[]
+    let cursor: uint
+    let dispatched: uint[]
+
+    mut fn init(mut roundRobinBalancerStats: RoundRobinBalancerStats, *backends: Backend[]) {
+        this.backends = backends
+        this.cursor = 0u
+        let counts: uint[] = []
+        foreach b in backends {
+            counts.push(0u)
+        }
+        this.dispatched = counts
+        roundRobinBalancerStats.totalBalancers = roundRobinBalancerStats.totalBalancers + 1u
+    }
+
+    // Returns the index of the next healthy backend at/after cursor,
+    // wrapping around at most once; returns backends.length if none of the
+    // backends are currently healthy.
+    mut fn nextIndex() -> uint {
+        let n: uint = this.backends.length
+        let tries: uint = 0u
+        while tries < n {
+            let idx: uint = this.cursor
+            this.cursor = (this.cursor + 1u) % n
+            tries = tries + 1u
+            if this.backends[idx].isHealthy() {
+                return idx
+            }
+        }
+        return n
+    }
+
+    mut fn dispatch(req: uint) -> uint {
+        let n: uint = this.backends.length
+        let idx: uint = this.nextIndex()
+        if idx == n {
+            return 0u
+        }
+        let resp: uint = this.backends[idx].handle(req)
+        this.dispatched[idx] = this.dispatched[idx] + 1u
+        return resp
+    }
+
+    fn getDispatchCount(idx: uint) -> uint = this.dispatched[idx]
+
+    fn backendCount() -> uint = this.backends.length
+}

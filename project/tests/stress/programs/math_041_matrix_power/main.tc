@@ -1,0 +1,127 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+// structural invariants over magic constants. Domain: math -- general 3x3
+// matrix power via exponentiation-by-squaring, validated against algebraic
+// laws (identity, semigroup, power-of-power, determinant multiplicativity,
+// an independent diagonal-eigenvalue power, Frobenius-norm homogeneity)
+// instead of any hardcoded expected matrix.
+from std.math import sqrt, pow
+from matpow import fabs, absF32, signPow, identity, diag, mat_mul, mat_pow,
+    mat_trace, mat_det3, mat_scale, mat_equal, frob_norm_f32
+
+fn main() -> int {
+    let const n: uint = 3u
+    let const eps: f64 = 1e-6
+
+    // Symmetric tridiagonal, det = 2*(4-1) - 1*(2-0) + 0 = 4.0. Well
+    // conditioned, so repeated powers stay numerically comfortable.
+    let a: f64[] = [
+        2.0, 1.0, 0.0,
+        1.0, 2.0, 1.0,
+        0.0, 1.0, 2.0
+    ]
+
+    // 1. a^0 must be the identity.
+    if !mat_equal(mat_pow(a, n, 0u), identity(n), n, eps) { return 1 }
+
+    // 2. a^1 must be a itself.
+    if !mat_equal(mat_pow(a, n, 1u), a, n, eps) { return 2 }
+
+    // 3. semigroup law: a^(m+k) == a^m * a^k, for every m, k in [0, 5).
+    foreach m: uint in 0u, 5u {
+        foreach k: uint in 0u, 5u {
+            let lhs = mat_pow(a, n, m + k)
+            let rhs = mat_mul(mat_pow(a, n, m), mat_pow(a, n, k), n)
+            if !mat_equal(lhs, rhs, n, eps) { return 3 }
+        }
+    }
+
+    // 4. power-of-power law: (a^p)^q == a^(p*q), for p, q in [1, 4).
+    foreach p: uint in 1u, 4u {
+        foreach q: uint in 1u, 4u {
+            let lhs2 = mat_pow(mat_pow(a, n, p), n, q)
+            let rhs2 = mat_pow(a, n, p * q)
+            if !mat_equal(lhs2, rhs2, n, eps) { return 4 }
+        }
+    }
+
+    // 5. determinant multiplicativity: det(a^k) == det(a)^k, checked via
+    //    std.math's pow -- a code path independent of mat_pow itself.
+    let d = mat_det3(a)
+    foreach k: uint in 0u, 8u {
+        let detPow = mat_det3(mat_pow(a, n, k))
+        let expected = pow(d, k as f64)
+        if fabs(detPow - expected) > eps * (1.0 + fabs(expected)) { return 5 }
+    }
+
+    // 6. diagonal matrices raised to a power stay diagonal, with each
+    //    diagonal entry equal to vals[i]^k -- verified via std.math's pow,
+    //    a code path entirely independent of mat_pow's repeated squaring.
+    let dvals: f64[] = [2.0, -1.5, 4.0]
+    let dmat = diag(dvals, n)
+    foreach k: uint in 0u, 10u {
+        let dk = mat_pow(dmat, n, k)
+        foreach i: uint in 0u, n {
+            let expectedDiag = pow(dvals[i], k as f64)
+            if fabs(dk[i * n + i] - expectedDiag) > eps * (1.0 + fabs(expectedDiag)) {
+                return 6
+            }
+            foreach j: uint in 0u, n {
+                if j != i {
+                    if fabs(dk[i * n + j]) > eps { return 6 }
+                }
+            }
+        }
+    }
+
+    // 7. det(dmat) = 2 * -1.5 * 4 = -12 (negative), so det(dmat^k) must
+    //    alternate sign exactly like the int-typed signPow(k) = (-1)^k.
+    foreach k: uint in 0u, 8u {
+        let detDk = mat_det3(mat_pow(dmat, n, k))
+        if signPow(k) == 1 {
+            if detDk <= 0.0 { return 7 }
+        } else {
+            if detDk >= 0.0 { return 7 }
+        }
+    }
+
+    // 8. mat_trace cross-check: trace(dmat^k), computed via mat_trace's own
+    //    summation loop, must match the diagonal entries read directly.
+    foreach k: uint in 0u, 6u {
+        let dk2 = mat_pow(dmat, n, k)
+        let traceViaFn = mat_trace(dk2, n)
+        let traceManual = dk2[0u] + dk2[1u * n + 1u] + dk2[2u * n + 2u]
+        if fabs(traceViaFn - traceManual) > eps { return 8 }
+    }
+
+    // 9. Frobenius norm of the identity is sqrt(n): n ones on the diagonal,
+    //    zeros elsewhere, sum of squares == n.
+    let idNorm = frob_norm_f32(identity(n), n)
+    let expectedIdNorm = sqrt(n as f64) as f32
+    if absF32(idNorm - expectedIdNorm) > 0.001f { return 9 }
+
+    // 10. Frobenius norm is absolutely homogeneous: ||f*a|| == |f| * ||a||,
+    //     checked in f32 arithmetic over a small array of scale factors.
+    let normA = frob_norm_f32(a, n)
+    let factors: f64[] = [2.0, 0.5, 3.0, -1.5]
+    foreach f in factors {
+        let scaled = mat_scale(a, n, f)
+        let lhsNorm = frob_norm_f32(scaled, n)
+        let rhsNorm = absF32(f as f32) * normA
+        if absF32(lhsNorm - rhsNorm) > 0.01f { return 10 }
+    }
+
+    // 11. int/uint mixing sanity: exactly half of the uint-typed range
+    //     [0, 10u) yields an even signPow(k); tally in an int accumulator
+    //     and compare against a uint-derived expectation cast to int.
+    let evenCount: int = 0
+    foreach k: uint in 0u, 10u {
+        if signPow(k) == 1 {
+            evenCount = evenCount + 1
+        }
+    }
+    let halfLen: uint = 10u / 2u
+    if evenCount != halfLen as int { return 11 }
+
+    return 42
+}

@@ -1,0 +1,94 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_index_compound_key — a map indexed by a COMPOUND key (a, b) encoded into a
+// string so it can be used in a flat string-keyed store. Features: struct (CKey +
+// Entry), class (CompoundIndex), generic value type V, closure (the key encoder),
+// BNT (get -> V? via nullable), recursion-free, deterministic lookups + collision-
+// safety check (distinct compound keys must not alias).
+
+type CKey = struct {
+    a: uint,
+    b: uint
+}
+
+fn mkKey(a: uint, b: uint) -> CKey {
+    return {a: a, b: b}
+}
+
+type CompoundIndex<V> = class {
+    let encKeys: string[]
+    let vals: V[]
+    let encode: fn(CKey) -> string
+    mut fn init(*encode: fn(CKey) -> string) {
+        this.encKeys = []
+        this.vals = []
+        this.encode = encode
+    }
+    mut fn idxOf(s: string) -> int {
+        for let i: uint = 0u; i < this.encKeys.length; i += 1 {
+            if this.encKeys[i] == s { return i as int }
+        }
+        return -1
+    }
+    mut fn put(k: CKey, *v: V) -> void {
+        let s = this.encode(k)
+        let i = this.idxOf(s)
+        if i >= 0 {
+            this.vals[i as uint] = v
+        } else {
+            this.encKeys.push(s)
+            this.vals.push(v)
+        }
+    }
+    fn *get(k: CKey) -> V? {
+        let s = this.encode(k)
+        let i = this.idxOf(s)
+        if i < 0 { return null }
+        return this.vals[i as uint]
+    }
+    mut fn size() -> uint {
+        return this.encKeys.length
+    }
+}
+
+fn t_compound(mut rn: TestUnit) {
+    // encode (a,b) unambiguously with a separator so (1,23) != (12,3)
+    let enc = fn(k: CKey) -> string { return "" + k.a + ":" + k.b }
+
+    let ix = new CompoundIndex<int>(enc)
+    ix.put(mkKey(1u, 2u), 1002)
+    ix.put(mkKey(3u, 4u), 3004)
+    ix.put(mkKey(1u, 23u), 1230)
+    ix.put(mkKey(12u, 3u), 1230000)
+
+    rn.assertEq(ix.size(), 4u)
+
+    // exact compound lookups (BNT)
+    let g1 = ix.get(mkKey(1u, 2u))
+    rn.assertEq(g1 != null, true)
+    rn.assertEq(g1!, 1002)
+
+    let g2 = ix.get(mkKey(3u, 4u))
+    rn.assertEq(g2!, 3004)
+
+    // collision-safety: (1,23) and (12,3) are distinct keys, distinct values
+    let g3 = ix.get(mkKey(1u, 23u))
+    let g4 = ix.get(mkKey(12u, 3u))
+    rn.assertEq(g3!, 1230)
+    rn.assertEq(g4!, 1230000)
+    rn.assertNeq(g3!, g4!)
+
+    // partial-key miss: (1,99) absent
+    rn.assertEq(ix.get(mkKey(1u, 99u)) == null, true)
+
+    // overwrite existing compound key
+    ix.put(mkKey(1u, 2u), 9999)
+    rn.assertEq(ix.get(mkKey(1u, 2u))!, 9999)
+    rn.assertEq(ix.size(), 4u)   // not duplicated
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-index-compound-key", "compound (a,b) key via string encode", t_compound)
+    let set = new UnitSet("layer2/db_index_compound_key", "Index compound key", [t1])
+    return set.run()
+}

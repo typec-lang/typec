@@ -1,0 +1,104 @@
+// mylib.tc — rope-lite: an immutable binary-tree rope over string chunks.
+//
+// A rope represents one logical string as a tree of small chunks so that
+// concatenation never re-copies existing data (only a new internal node is
+// allocated). This lite version supports:
+//   - length()      : total codepoint count, O(1) at each internal node
+//                      (cached leftLen), so overall O(depth)
+//   - leafCount()    : number of leaf chunks, used to size the flatten buffer
+//   - charAt(idx)    : O(depth) single-codepoint lookup, nullable on OOB
+//   - collectInto()  : writes leaf chunks (in order) into a preallocated
+//                      buffer, returning the next free offset
+//   - buildRope()    : builds a balanced rope from a flat chunk array
+//   - flatten()      : rebuilds the single joined string via a buffer sized
+//                      with `new string[](n)` (exact leaf count, no growth)
+
+type RopeNode = interface {
+    fn length() -> uint
+    fn leafCount() -> uint
+    mut fn charAt(idx: uint) -> string?
+    mut fn collectInto(mut buf: string[], offset: uint) -> uint
+}
+
+type Leaf = class RopeNode {
+    let data: string
+
+    mut fn init(data: string) {
+        this.data = data
+    }
+
+    fn length() -> uint = this.data.length()
+
+    fn leafCount() -> uint = 1u
+
+    mut fn charAt(idx: uint) -> string? {
+        if idx >= this.data.length() {
+            return null
+        }
+        return this.data.substring(idx, idx + 1u)
+    }
+
+    fn collectInto(mut buf: string[], offset: uint) -> uint {
+        buf[offset] = this.data
+        return offset + 1u
+    }
+}
+
+type Concat = class RopeNode {
+    let left: RopeNode
+    let right: RopeNode
+    let leftLen: uint
+
+    mut fn init(*left: RopeNode, *right: RopeNode) {
+        this.left = left
+        this.right = right
+        this.leftLen = left.length()
+    }
+
+    fn length() -> uint = this.leftLen + this.right.length()
+
+    fn leafCount() -> uint = this.left.leafCount() + this.right.leafCount()
+
+    mut fn charAt(idx: uint) -> string? {
+        if idx < this.leftLen {
+            return this.left.charAt(idx)
+        }
+        return this.right.charAt(idx - this.leftLen)
+    }
+
+    mut fn collectInto(mut buf: string[], offset: uint) -> uint {
+        let mid = this.left.collectInto(buf, offset)
+        return this.right.collectInto(buf, mid)
+    }
+}
+
+// Builds a balanced rope from a flat array of chunk strings.
+// Empty input has no chunk to root a leaf on, so it yields null
+// (nullable return) rather than an empty leaf.
+fn buildRope(chunks: string[]) -> RopeNode? {
+    let n = chunks.length
+    if n == 0u {
+        return null
+    }
+    if n == 1u {
+        return new Leaf(chunks[0u])
+    }
+    let mid = n / 2u
+    let leftChunks = chunks.slice(0u, mid)
+    let rightChunks = chunks.slice(mid, n)
+    let leftNode = buildRope(leftChunks)
+    let rightNode = buildRope(rightChunks)
+    // n >= 2 => mid >= 1 and n - mid >= 1, so both halves are non-empty and
+    // both recursive calls are guaranteed non-null; denull to build Concat.
+    return new Concat(leftNode!, rightNode!)
+}
+
+// Rebuilds the single joined string represented by a rope. The backing
+// buffer is preallocated to the exact leaf count (no push/grow), then
+// filled in leaf order by collectInto, then joined once.
+fn flatten(mut node: RopeNode) -> string {
+    let n = node.leafCount()
+    let buf: string[] = new string[](n, "")
+    node.collectInto(buf, 0u)
+    return "".join(buf)
+}

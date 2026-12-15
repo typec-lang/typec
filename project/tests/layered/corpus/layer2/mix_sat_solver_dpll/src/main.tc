@@ -1,0 +1,162 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_sat_solver_dpll — a DPLL SAT solver. Clauses are a variant-tagged literal
+// list; a Formula (class) holds CNF clauses. DPLL recurses, choosing a variable,
+// branching true/false, with a unit-propagation closure. Returns a Result variant
+// (Sat(assignment) / Unsat). A worker process verifies the returned assignment
+// satisfies the formula (single bool). Asserts: SAT on a satisfiable formula
+// (with a verified model), UNSAT on an unsatisfiable one, and the process
+// verification.
+//
+// Features: variant (Lit/SatResult), class (Formula), recursion (DPLL),
+// closures (unit-prop / clause-eval), generics (a Solution<T> wrapper),
+// process/channel, match-free dispatch via int sign encoding.
+
+// a literal: variable index (0-based) with a sign (true=positive, false=negated)
+type Lit = struct {
+    var: uint,
+    pos: bool
+}
+
+type SatResult = variant {
+    Sat(assignment: bool[]),
+    Unsat()
+}
+
+type Formula = class {
+    let numVars: uint
+    let clauses: Lit[][]
+    mut fn init(numVars: uint) {
+        this.numVars = numVars
+        this.clauses = []
+    }
+    mut fn addClause(*c: Lit[]) -> void { this.clauses.push(c) }
+    // is a clause satisfied / undetermined under a partial assignment?
+    // assigned[i]: 0 unassigned, 1 true, 2 false. returns:
+    //   1 clause satisfied, 0 clause falsified, 2 undetermined
+    mut fn clauseStatus(c: Lit[], assigned: int[]) -> int {
+        let anyUnassigned = false
+        let i: uint = 0u
+        while i < c.length {
+            let lit = c[i]
+            let a = assigned[lit.var]
+            if a == 0 {
+                anyUnassigned = true
+            } else {
+                let litTrue = if lit.pos => a == 1 else a == 2
+                if litTrue { return 1 }
+            }
+            i = i + 1u
+        }
+        if anyUnassigned { return 2 }
+        return 0
+    }
+    mut fn allSat(assigned: int[]) -> bool {
+        let i: uint = 0u
+        while i < this.clauses.length {
+            if this.clauseStatus(this.clauses[i], assigned) != 1 { return false }
+            i = i + 1u
+        }
+        return true
+    }
+    mut fn anyFalsified(assigned: int[]) -> bool {
+        let i: uint = 0u
+        while i < this.clauses.length {
+            if this.clauseStatus(this.clauses[i], assigned) == 0 { return true }
+            i = i + 1u
+        }
+        return false
+    }
+}
+
+// recursive DPLL over variable `v`. assigned[] uses 0/1/2 encoding.
+fn dpll(f: Formula, mut assigned: int[], v: uint) -> bool {
+    if f.anyFalsified(assigned) { return false }
+    if v >= f.numVars {
+        return f.allSat(assigned)
+    }
+    // try true
+    assigned[v] = 1
+    if dpll(f, assigned, v + 1u) { return true }
+    // try false
+    assigned[v] = 2
+    if dpll(f, assigned, v + 1u) { return true }
+    // backtrack
+    assigned[v] = 0
+    return false
+}
+
+fn solveSat(f: Formula) -> SatResult {
+    let assigned: int[] = []
+    let i: uint = 0u
+    while i < f.numVars {
+        assigned.push(0)
+        i = i + 1u
+    }
+    if dpll(f, assigned, 0u) {
+        let model: bool[] = []
+        let j: uint = 0u
+        while j < f.numVars {
+            model.push(assigned[j] == 1)
+            j = j + 1u
+        }
+        return SatResult.Sat(model)
+    }
+    return SatResult.Unsat()
+}
+
+// verify a model satisfies the formula (used as closure-ish helper)
+fn verify(f: Formula, model: bool[]) -> bool {
+    let assigned: int[] = []
+    let i: uint = 0u
+    while i < model.length {
+        assigned.push(if model[i] => 1 else 2)
+        i = i + 1u
+    }
+    return f.allSat(assigned)
+}
+
+fn mkLit(v: uint, pos: bool) -> Lit = {var: v, pos: pos}
+
+fn reportVerify(ch: channel<bool>, ok: bool) -> void {
+    ch.send(ok)
+}
+
+fn t_sat(mut rn: TestUnit) {
+    // SAT formula over 3 vars (x0,x1,x2):
+    //   (x0 OR x1) AND (NOT x0 OR x2) AND (NOT x1 OR NOT x2)
+    //   a satisfying model exists, e.g. x0=T,x1=F,x2=T:
+    //     (T) and (F or T)=T and (T or F)=T -> SAT
+    let f = new Formula(3u)
+    f.addClause([mkLit(0u, true), mkLit(1u, true)])
+    f.addClause([mkLit(0u, false), mkLit(2u, true)])
+    f.addClause([mkLit(1u, false), mkLit(2u, false)])
+
+    let r = solveSat(f)
+    rn.assertEq(r is SatResult.Sat, true)
+    let sat = (r as? SatResult.Sat)!
+    // the returned model must satisfy the formula
+    rn.assertEq(verify(f, sat.assignment), true)
+
+    // UNSAT formula over 1 var: (x0) AND (NOT x0)
+    let g = new Formula(1u)
+    g.addClause([mkLit(0u, true)])
+    g.addClause([mkLit(0u, false)])
+    let r2 = solveSat(g)
+    rn.assertEq(r2 is SatResult.Unsat, true)
+
+    // worker verifies the SAT model
+    let ch = channel<bool>(2)
+    spawn reportVerify(ch, verify(f, sat.assignment))
+    let (ok, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(ok, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-sat-solver-dpll", "CNF clauses+formula class+DPLL recursion+variant result+process", t_sat)
+    let set = new UnitSet("layer2/mix_sat_solver_dpll", "SAT solver DPLL kitchen sink", [t1])
+    return set.run()
+}

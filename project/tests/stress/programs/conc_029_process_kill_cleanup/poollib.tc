@@ -1,0 +1,87 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One progress report a good worker streams back while it folds its shard:
+// which chunk (seq) and that chunk's checksum.
+type ChunkReport = struct {
+    workerId: uint,
+    seq: uint,
+    checksum: uint
+}
+
+// What a good worker hands back through await() once it finishes its shard.
+type GoodResult = struct {
+    workerId: uint,
+    total: uint,
+    chunksSent: uint
+}
+
+// Deterministic per-index mixing function (Knuth multiplicative hashing +
+// xor-shift fold). No randomness, no time-of-day -- same input always
+// produces the same output.
+fn mixValue(x: uint) -> uint {
+    let a: uint = x * 2654435761u
+    let b: uint = a ^ (a >> 15u)
+    return b & 0xFFFFFu
+}
+
+// Fold a half-open index range [start, start + count) into one checksum by
+// summing mixValue() over every index. Addition over uint is commutative and
+// associative, so the fold's result never depends on how the range is
+// chopped into chunks and streamed back piecewise.
+fn foldRange(start: uint, count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + mixValue(start + i)
+    }
+    return acc
+}
+
+// A well-behaved pool worker. Streams `numChunks` progress reports over
+// `out` (send status checked every time) while folding its assigned shard
+// [start, start + shardSize), then returns its total normally.
+fn goodWorker(id: uint, start: uint, shardSize: uint, numChunks: uint, out: sender<ChunkReport>) -> GoodResult {
+    let base: uint = shardSize / numChunks
+    let extra: uint = shardSize % numChunks
+    let cursor: uint = start
+    let total: uint = 0u
+    let sent: uint = 0u
+
+    foreach c: uint in 0u, numChunks {
+        let thisCount: uint = if c < extra => base + 1u else base
+        let partial: uint = foldRange(cursor, thisCount)
+        total = total + partial
+
+        let st: ChannelStatus = out.send({workerId: id, seq: c, checksum: partial})
+        if st == ChannelStatus.Ok {
+            sent = sent + 1u
+        }
+
+        cursor = cursor + thisCount
+    }
+
+    return {workerId: id, total: total, chunksSent: sent}
+}
+
+// A runaway pool job: waits forever for a go-ahead on its private gate that
+// the pool manager deliberately never sends. Models work that has to be
+// reclaimed by an operator kill rather than one that ever finishes on its
+// own; the return value is never meaningfully reached.
+fn stuckWorker(gate: receiver<uint>) -> uint {
+    let (signal, okst13) = gate.recv()
+    if okst13 != ChannelStatus.Ok { throw "status not Ok" }
+    return signal
+}
+
+// True if any two entries of `arr` are equal. Used to check that a batch of
+// pids captured while every member of the batch is still alive really are
+// pairwise distinct (pids of processes that were already reclaimed before
+// the batch was spawned are fair game for recycling, so this is only ever
+// asked of pids captured within one still-alive cohort).
+fn hasDuplicate(arr: uint[]) -> bool {
+    foreach i: uint in 0u, arr.length {
+        foreach j: uint in i + 1u, arr.length {
+            if arr[i] == arr[j] { return true }
+        }
+    }
+    return false
+}

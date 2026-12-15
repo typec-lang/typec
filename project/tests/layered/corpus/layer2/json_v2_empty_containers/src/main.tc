@@ -1,0 +1,289 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json, JsonValue, stringify
+from std._ffi.json import stdjson
+
+// Witness: empty-container aliasing.
+
+fn low_level() -> uint {
+    let h = stdjson.parse("[[],42]")
+    if h == null {
+        println("FAIL: parse null")
+        return 1u
+    }
+    let doc = h!
+
+    // pool: 0 = outer array, 1 = inner empty array, 2 = 42
+    if stdjson.kind(doc, 0u) != 6 {
+        println("FAIL: slot 0 not array")
+        return 1u
+    }
+    if stdjson.kind(doc, 1u) != 6 {
+        println("FAIL: slot 1 not array")
+        return 1u
+    }
+    if stdjson.kind(doc, 2u) != 2 {
+        println("FAIL: slot 2 not uint")
+        return 1u
+    }
+
+    // the outer array reports two elements starting at slot 1
+    let (ofirst, ocount, oflat, ook) = stdjson.iter_begin(doc, 0u)
+    if !ook {
+        println("FAIL: outer iter_begin not ok")
+        return 1u
+    }
+    if ocount != 2u {
+        println("FAIL: outer count " + ocount)
+        return 1u
+    }
+    if ofirst != 1u {
+        println("FAIL: outer first " + ofirst)
+        return 1u
+    }
+    if !oflat {
+        println("FAIL: [[],42] not reported flat")
+        return 1u
+    }
+
+    // the inner empty array reports zero elements — and `first` must NOT be
+    // consulted, because it would name slot 2 (the 42)
+    let (_ifirst, icount, _iflat, iok) = stdjson.iter_begin(doc, 1u)
+    if !iok {
+        println("FAIL: inner iter_begin not ok")
+        return 1u
+    }
+    if icount != 0u {
+        println("FAIL: empty array reported count " + icount)
+        return 1u
+    }
+    let (isz, iszok) = stdjson.node_size(doc, 1u)
+    if !iszok || (isz != 0) {
+        println("FAIL: empty array node_size")
+        return 1u
+    }
+    return 0u
+}
+
+fn count_values(j: Json) -> int {
+    let it = j.values()
+    if it == null { return -1 }
+    let n: int = 0
+    foreach _i, _v in it! {
+        n = n + 1
+    }
+    return n
+}
+
+fn count_entries(j: Json) -> int {
+    let it = j.entries()
+    if it == null { return -1 }
+    let n: int = 0
+    foreach _k, _v in it! {
+        n = n + 1
+    }
+    return n
+}
+
+fn public_empty_object() -> uint {
+    match parse("{}") {
+        ParseResult.Ok(j) {
+            if j.size() != 0 {
+                println("FAIL: {} size " + j.size())
+                return 1u
+            }
+            if count_entries(j) != 0 {
+                println("FAIL: {} entries yielded " + count_entries(j))
+                return 1u
+            }
+            // entries() on {} must be a live, immediately exhausted iterator
+            let it = j.entries()
+            if it == null {
+                println("FAIL: {}.entries() null")
+                return 1u
+            }
+            if it!.hasNext() {
+                println("FAIL: {}.entries() hasNext true")
+                return 1u
+            }
+            return 0u
+        }
+        ParseResult.Err(e) { println("FAIL: {} parse: " + e.message) return 1u }
+        ParseResult.OutOfMemory { println("FAIL: {} OOM") return 1u }
+    }
+}
+
+fn public_empty_array() -> uint {
+    match parse("[]") {
+        ParseResult.Ok(j) {
+            if j.size() != 0 {
+                println("FAIL: [] size " + j.size())
+                return 1u
+            }
+            if count_values(j) != 0 {
+                println("FAIL: [] values yielded " + count_values(j))
+                return 1u
+            }
+            let it = j.values()
+            if it == null {
+                println("FAIL: [].values() null")
+                return 1u
+            }
+            if it!.hasNext() {
+                println("FAIL: [].values() hasNext true")
+                return 1u
+            }
+            return 0u
+        }
+        ParseResult.Err(e) { println("FAIL: [] parse: " + e.message) return 1u }
+        ParseResult.OutOfMemory { println("FAIL: [] OOM") return 1u }
+    }
+}
+
+fn public_aliasing_trap() -> uint {
+    match parse("[[],42]") {
+        ParseResult.Ok(j) {
+            if j.size() != 2 {
+                println("FAIL: outer size " + j.size())
+                return 1u
+            }
+            let inner = j.at(0)
+            if inner == null {
+                println("FAIL: at(0) null")
+                return 1u
+            }
+            if !inner!.isArray() {
+                println("FAIL: at(0) not array")
+                return 1u
+            }
+            if inner!.size() != 0 {
+                println("FAIL: inner size " + inner!.size())
+                return 1u
+            }
+            // THE trap: iterating the empty inner array must yield NOTHING.
+            // A broken short-circuit yields 1 element whose value is 42.
+            let got = count_values(inner!)
+            if got != 0 {
+                println("FAIL: empty inner array yielded " + got + " element(s)")
+                return 1u
+            }
+            // the 42 is still reachable where it belongs
+            let second = j.at(1)
+            if second == null {
+                println("FAIL: at(1) null")
+                return 1u
+            }
+            let sv = second!.asUint()
+            if sv == null {
+                println("FAIL: at(1) not uint")
+                return 1u
+            }
+            if sv != 42u {
+                println("FAIL: at(1) value " + sv)
+                return 1u
+            }
+            // and the outer walk sees exactly [empty array, 42]
+            let it = j.values()
+            if it == null {
+                println("FAIL: outer values() null")
+                return 1u
+            }
+            let n: uint = 0u
+            let sawEmptyArray = false
+            let sawFortyTwo = false
+            foreach i, v in it! {
+                if i == 0u {
+                    if v.isArray() && (v.size() == 0) { sawEmptyArray = true }
+                }
+                if i == 1u {
+                    let x = v.asUint()
+                    if x != null {
+                        if x == 42u { sawFortyTwo = true }
+                    }
+                }
+                n = n + 1u
+            }
+            if n != 2u {
+                println("FAIL: outer walk yielded " + n)
+                return 1u
+            }
+            if !sawEmptyArray || !sawFortyTwo {
+                println("FAIL: outer walk contents")
+                return 1u
+            }
+            // toValue must recurse into the empty array without absorbing 42
+            let text = stringify(j.toValue())
+            if text != "[[],42]" {
+                println("FAIL: toValue/stringify = " + text)
+                return 1u
+            }
+            return 0u
+        }
+        ParseResult.Err(e) { println("FAIL: trap parse: " + e.message) return 1u }
+        ParseResult.OutOfMemory { println("FAIL: trap OOM") return 1u }
+    }
+}
+
+fn public_nested_empties() -> uint {
+    // the mirror case for objects: {} as a member, followed by a sibling
+    match parse("{\"o\":{},\"n\":7}") {
+        ParseResult.Ok(j) {
+            let o = j.get("o")
+            if o == null {
+                println("FAIL: get(o) null")
+                return 1u
+            }
+            if o!.size() != 0 {
+                println("FAIL: nested {} size")
+                return 1u
+            }
+            let got = count_entries(o!)
+            if got != 0 {
+                println("FAIL: nested {} yielded " + got + " entry(ies)")
+                return 1u
+            }
+            let n = j.get("n")
+            if n == null {
+                println("FAIL: get(n) null")
+                return 1u
+            }
+            let nv = n!.asUint()
+            if nv == null {
+                println("FAIL: n not uint")
+                return 1u
+            }
+            if nv != 7u {
+                println("FAIL: n value")
+                return 1u
+            }
+            return 0u
+        }
+        ParseResult.Err(e) { println("FAIL: nested parse: " + e.message) return 1u }
+        ParseResult.OutOfMemory { println("FAIL: nested OOM") return 1u }
+    }
+}
+
+fn run() -> uint {
+    let r1 = low_level()
+    if r1 != 0u { return r1 }
+    let r2 = public_empty_object()
+    if r2 != 0u { return r2 }
+    let r3 = public_empty_array()
+    if r3 != 0u { return r3 }
+    let r4 = public_aliasing_trap()
+    if r4 != 0u { return r4 }
+    let r5 = public_nested_empties()
+    if r5 != 0u { return r5 }
+    println("OK")
+    return 0u
+}
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("empty-containers", "json-v2 empty-containers", t_run)
+    let set = new UnitSet("layer2/json_v2_empty_containers", "json-v2 empty-containers", [t1])
+    return set.run()
+}

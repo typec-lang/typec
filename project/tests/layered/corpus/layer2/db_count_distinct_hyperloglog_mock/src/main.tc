@@ -1,0 +1,89 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_count_distinct_hyperloglog_mock — a COUNT(DISTINCT) cardinality estimator
+// mocked as an exact distinct-count via a generic Set<T> (a real HLL would
+// approximate; here we assert the exact cardinality so it stays deterministic).
+// Features: generics (Set<T>), class, variant (Estimate carrying exact vs the
+// "register" mock), closure (a derived key fn), recursion-free.
+
+type SetT<T> = class {
+    let items: T[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn has(x: T) -> bool {
+        foreach it in this.items {
+            if it == x { return true }
+        }
+        return false
+    }
+    mut fn add(*x: T) -> void {
+        if !this.has(x) {
+            this.items.push(x)
+        }
+    }
+    mut fn cardinality() -> uint {
+        return this.items.length
+    }
+}
+
+// the estimator returns a variant: Exact(count) for the mock (a true HLL would
+// also have an Approx arm).
+type Estimate = variant {
+    Exact(count: uint),
+    Approx(count: uint, error: uint)
+}
+
+type HLLMock = class {
+    let seen: SetT<uint>
+    mut fn init() {
+        this.seen = new SetT<uint>()
+    }
+    mut fn observe(h: uint) -> void {
+        this.seen.add(h)
+    }
+    fn estimate() -> Estimate {
+        return Estimate.Exact(this.seen.cardinality())
+    }
+}
+
+fn t_hll(mut rn: TestUnit) {
+    let hll = new HLLMock()
+    // stream of hashed values with duplicates; distinct = {7,3,9,1,5} = 5
+    let stream: uint[] = [7u, 3u, 7u, 9u, 3u, 1u, 7u, 5u, 9u, 1u, 5u, 3u]
+    foreach v in stream {
+        hll.observe(v)
+    }
+
+    let e = hll.estimate()
+    rn.assertEq(e is Estimate.Exact, true)
+    if e is Estimate.Exact {
+        let ex = (e as? Estimate.Exact)!
+        rn.assertEq(ex.count, 5u)
+    }
+
+    // distinct-count of strings derived via a closure key over uints
+    let keyFn = fn(n: uint) -> uint { return n % 4u }
+    let buckets = new SetT<uint>()
+    foreach v in stream {
+        buckets.add(keyFn(v))
+    }
+    // v%4 over distinct {7,3,9,1,5}: 3,3,1,1,1 -> distinct residues {3,1} = 2
+    rn.assertEq(buckets.cardinality(), 2u)
+    rn.assertEq(buckets.has(3u), true)
+    rn.assertEq(buckets.has(1u), true)
+    rn.assertEq(buckets.has(0u), false)
+
+    // empty stream -> cardinality 0
+    let empty = new HLLMock()
+    let e2 = empty.estimate()
+    if e2 is Estimate.Exact {
+        rn.assertEq((e2 as? Estimate.Exact)!.count, 0u)
+    }
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-count-distinct-hyperloglog-mock", "exact distinct via set (HLL mock)", t_hll)
+    let set = new UnitSet("layer2/db_count_distinct_hyperloglog_mock", "Count distinct HLL mock", [t1])
+    return set.run()
+}

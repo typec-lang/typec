@@ -1,0 +1,117 @@
+//@exit 42
+// Theme: 2nd-order Runge-Kutta (explicit midpoint method) ODE integration.
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants (midpoint-rule
+//           exactness on affine right-hand sides, 2nd-order convergence
+//           order on both a scalar decay ODE and a vector harmonic
+//           oscillator, energy-drift shrinkage under refinement,
+//           separability of a decoupled linear system, self-consistency of
+//           the physical constants themselves, and f32-metadata agreement).
+from ode import affineRHS, affineExact, decayRHS, decayExact, shoRHS,
+    shoEnergy, shoExactPos, decoupledRHS, decoupledDecayRHS, runScalar,
+    runScalarMeta, runVector, runVectorMeta, stepsForLevel, approxEq,
+    approxEqF32, arraysApproxEqual, looksLikeOrder2, errorMagnitude,
+    OMEGA, OMEGA_SQ
+
+fn main() -> int {
+    let t = 2.0
+    let baseN = 8u
+
+    // check 1: the constants themselves must be self-consistent — OMEGA is
+    // not an independent magic number, it must actually be sqrt(OMEGA_SQ).
+    if !approxEq(OMEGA * OMEGA, OMEGA_SQ, 1e-12) { return 1 }
+
+    // check 2: the midpoint rule is EXACT for a right-hand side that is
+    // affine in t, for every step count — a structural property of the
+    // method itself, not a fitted tolerance.
+    let y0Affine = 10.0
+    foreach n: uint in 1u, 9u {
+        let dt = t / (n as f64)
+        let approxVal = runScalar(affineRHS, 0.0, y0Affine, dt, n)
+        let exactVal = affineExact(y0Affine, 0.0, t)
+        if !approxEq(approxVal, exactVal, 1e-9) { return 2 }
+    }
+
+    // check 3 & 4: exponential-decay ODE — 2nd-order convergence. Doubling
+    // the step count (int/uint mixing via stepsForLevel) must shrink the
+    // global error monotonically, and by ~4x once in the asymptotic regime.
+    let y0Decay = 5.0
+    let decayErrs: f64[] = new f64[](4u, 0.0)
+    foreach level in 0, 4 {
+        let n = stepsForLevel(baseN, level)
+        let dt = t / (n as f64)
+        let approxVal = runScalar(decayRHS, 0.0, y0Decay, dt, n)
+        let exactVal = decayExact(y0Decay, 0.0, t)
+        decayErrs[level as uint] = errorMagnitude(approxVal, exactVal)
+    }
+    foreach i: uint in 0u, 3u {
+        if decayErrs[i + 1u] >= decayErrs[i] { return 3 }
+    }
+    if !looksLikeOrder2(decayErrs[2u] / decayErrs[3u]) { return 4 }
+
+    // check 5 & 6: same convergence-order property, but for a VECTOR state
+    // (harmonic oscillator position) — the array/system path must obey the
+    // same structural law as the scalar path.
+    let posErrs: f64[] = new f64[](4u, 0.0)
+    foreach level in 0, 4 {
+        let n = stepsForLevel(baseN, level)
+        let dt = t / (n as f64)
+        let finalState = runVector(shoRHS, 0.0, [1.0, 0.0], dt, n)
+        let exactPos = shoExactPos(1.0, 0.0, t)
+        posErrs[level as uint] = errorMagnitude(finalState[0u], exactPos)
+    }
+    foreach i: uint in 0u, 3u {
+        if posErrs[i + 1u] >= posErrs[i] { return 5 }
+    }
+    if !looksLikeOrder2(posErrs[2u] / posErrs[3u]) { return 6 }
+
+    // check 7: energy of the (undamped) oscillator must drift monotonically
+    // less as the grid refines, and stay small at the finest resolution —
+    // a structural invariant of the physics, not a magic tolerance pulled
+    // from thin air (E0 is derived from the same shoEnergy the checks use).
+    let e0 = shoEnergy([1.0, 0.0])
+    let energyDrift: f64[] = new f64[](4u, 0.0)
+    foreach level in 0, 4 {
+        let n = stepsForLevel(baseN, level)
+        let dt = t / (n as f64)
+        let finalState = runVector(shoRHS, 0.0, [1.0, 0.0], dt, n)
+        energyDrift[level as uint] = errorMagnitude(shoEnergy(finalState), e0)
+    }
+    foreach i: uint in 0u, 3u {
+        if energyDrift[i + 1u] >= energyDrift[i] { return 7 }
+    }
+    if energyDrift[3u] >= 0.001 { return 7 }
+
+    // check 8: separability — a 2-component DECOUPLED linear system run
+    // through the vector stepper must exactly reproduce two independent
+    // scalar integrations run at matching rates (no cross-talk).
+    let steps8 = 10u
+    let dt8 = t / (steps8 as f64)
+    let vecResult = runVector(decoupledRHS, 0.0, [3.0, 4.0], dt8, steps8)
+    let scalar1 = runScalar(decayRHS, 0.0, 3.0, dt8, steps8)
+    let scalar2 = runScalar(decoupledDecayRHS, 0.0, 4.0, dt8, steps8)
+    if !arraysApproxEqual(vecResult, [scalar1, scalar2], 1e-9) { return 8 }
+
+    // check 9: int/uint mixing self-consistency — the doubling-refinement
+    // helper must agree with an independently derived uint expression.
+    let lvl3 = stepsForLevel(baseN, 3)
+    let expectedLvl3 = baseN * 2u * 2u * 2u
+    if lvl3 != expectedLvl3 { return 9 }
+
+    // check 10: the f32-metadata scalar wrapper must agree with the plain
+    // f64 computation, and its f32 step width with an independent cast.
+    let metaScalar = runScalarMeta(decayRHS, 0.0, y0Decay, dt8, steps8)
+    let plainScalar = runScalar(decayRHS, 0.0, y0Decay, dt8, steps8)
+    if metaScalar.steps != steps8 { return 10 }
+    if !approxEq(metaScalar.finalState[0u], plainScalar, 1e-12) { return 10 }
+    let expectedStepF32: f32 = dt8 as f32
+    if !approxEqF32(metaScalar.stepSize, expectedStepF32, 0.0000001f) { return 10 }
+
+    // check 11: same agreement, for the vector wrapper.
+    let metaVector = runVectorMeta(shoRHS, 0.0, [1.0, 0.0], dt8, steps8)
+    let plainVector = runVector(shoRHS, 0.0, [1.0, 0.0], dt8, steps8)
+    if !arraysApproxEqual(metaVector.finalState, plainVector, 1e-12) { return 11 }
+    if !approxEqF32(metaVector.stepSize, expectedStepF32, 0.0000001f) { return 11 }
+
+    return 42
+}

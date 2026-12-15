@@ -1,0 +1,320 @@
+// Spec 3.5.1, 3.5.4: a path fact ends at what may change it, and only there. Calls answer through
+// their effect summary, writes through their alias class: the field name, and two holder types
+// that can be one object. Unknown code ends every path fact; a local is never affected.
+type Tag = variant { On(label: string), Off() }
+type Text = struct { text: string?, count: int }
+type Other = class {
+    let text: string?
+    mut fn init() { this.text = null }
+    mut fn touch() -> void { this.text = null }
+}
+type Box = class {
+    let text: string?
+    let inner: Text
+    let tag: Tag
+    let count: int
+    mut fn init(inner: Text) { this.text = "a" this.inner = inner this.tag = Tag.Off() this.count = 0 }
+    mut fn clear() -> void { this.text = null }
+    mut fn bump() -> void { this.count += 1 }
+    fn size() -> int = this.count
+    mut fn replace(mut next: Text) -> void { this.inner = next }
+    mut fn viaOther(mut o: Box) -> void { o.clear() }
+    mut fn +(n: int) -> int { return this.count + n }
+    mut fn [](i: int) -> int { return i }
+}
+type Counter = class { let n: int?  mut fn init() { this.n = 1 } }
+type Tally = class { let n: int?  mut fn init() { this.n = 1 } }
+type Sink = interface { mut fn drop(mut b: Box) -> void }
+
+fn quiet() -> void {}
+fn counts(mut b: Box) -> void { b.bump() }
+fn deep(mut b: Box) -> void { helper(b) }
+fn helper(mut b: Box) -> void { b.clear() }
+fn runner(f: fn() -> void) -> void { f() }
+
+// ---- calls: the summary decides
+
+fn callQuiet(b: Box) -> uint {
+    if b.text != null {
+        quiet()
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callDisjointField(mut b: Box) -> uint {
+    if b.text != null {
+        b.bump()
+        counts(b)
+        let n = b.size()
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callWritesField(mut b: Box) -> uint {
+    if b.text != null {
+        b.clear()
+        /// @Error(TCE09014)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callWritesThroughCallee(mut b: Box) -> uint {
+    if b.text != null {
+        deep(b)
+        /// @Error(TCE09014)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callWritesThroughParameter(mut b: Box, mut c: Box) -> uint {
+    if b.text != null {
+        c.viaOther(b)
+        /// @Error(TCE09014)
+        return b.text.length()
+    }
+    return 0u
+}
+
+// Same field name, a type that cannot be the same object.
+fn callOtherClass(b: Box, mut o: Other) -> uint {
+    if b.text != null {
+        o.touch()
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callWritesPrefix(mut b: Box, mut t: Text) -> uint {
+    if b.inner.text != null {
+        b.replace(t)
+        /// @Error(TCE09014)
+        return b.inner.text.length()
+    }
+    return 0u
+}
+
+fn callInterface(mut b: Box, mut s: Sink) -> uint {
+    if b.text != null {
+        s.drop(b)
+        /// @Error(TCE09014)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callFunctionValue(b: Box, f: fn() -> void) -> uint {
+    if b.text != null {
+        f()
+        /// @Error(TCE09014)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callPassesCallback(b: Box) -> uint {
+    if b.text != null {
+        runner(quiet)
+        /// @Error(TCE09014)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callBuiltin(b: Box, s: string, mut values: int[]) -> uint {
+    if b.text != null {
+        let n = s.length()
+        values.push(1)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callTag(mut b: Box) -> string {
+    if b.tag is Tag.On {
+        b.bump()
+        return b.tag.label
+    }
+    return ""
+}
+
+// A pure user operator is not a write.
+fn operatorQuiet(b: Box) -> uint {
+    if b.text != null {
+        let n = b + 1
+        let m = b[0]
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn callInLoop(mut b: Box, n: int) -> int {
+    let i = 0
+    if b.text != null {
+        while i < n {
+            /// @Error(TCE30001)
+            let saved: string = b.text
+            b.clear()
+            i += 1
+        }
+    }
+    return i
+}
+
+type Walker = class {
+    let box: Box
+    let done: bool
+    mut fn init(mut box: Box) { this.box = box this.done = false }
+    mut fn hasNext() -> bool { return !this.done }
+    mut fn next() -> (int, int) { this.done = true this.box.clear() return (1, 2) }
+}
+
+fn foreachCallsIterator(mut b: Box, mut w: Walker) -> uint {
+    if b.text != null {
+        foreach x, y in w {}
+        /// @Error(TCE09014)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn foreachOverArray(b: Box, values: int[]) -> uint {
+    if b.text != null {
+        foreach v in values {}
+        return b.text.length()
+    }
+    return 0u
+}
+
+// ---- writes: the alias class decides
+
+fn writeAlias(a: Box, mut b: Box) -> uint {
+    if a.text != null {
+        b.text = null
+        /// @Error(TCE09014)
+        return a.text.length()
+    }
+    return 0u
+}
+
+fn writeDisjointField(a: Box, mut b: Box) -> uint {
+    if a.text != null {
+        b.count = 1
+        return a.text.length()
+    }
+    return 0u
+}
+
+fn writeOtherClass(a: Box, mut o: Other) -> uint {
+    if a.text != null {
+        o.text = null
+        return a.text.length()
+    }
+    return 0u
+}
+
+// A struct is held by shape: another struct with these fields can be the same object.
+fn writeShapedStruct(a: Text, mut b: { text: string? }) -> uint {
+    if a.text != null {
+        b.text = null
+        /// @Error(TCE09014)
+        return a.text.length()
+    }
+    return 0u
+}
+
+fn writeUntrackedReceiver(a: Box, mut xs: Box[], i: int) -> uint {
+    if a.text != null {
+        xs[i as uint].text = null
+        /// @Error(TCE09014)
+        return a.text.length()
+    }
+    return 0u
+}
+
+fn writePrefixAlias(a: Box, mut b: Box, mut t: Text) -> uint {
+    if a.inner.text != null {
+        b.inner = t
+        /// @Error(TCE09014)
+        return a.inner.text.length()
+    }
+    return 0u
+}
+
+fn writeIncrementAlias(a: Counter, mut b: Counter) -> int {
+    if a.n != null && b.n != null {
+        b.n++
+        /// @Error(TCE09021)
+        return a.n + 1
+    }
+    return 0
+}
+
+fn writeIncrementOtherClass(a: Counter, mut o: Tally) -> int {
+    if a.n != null && o.n != null {
+        o.n++
+        return a.n + 1
+    }
+    return 0
+}
+
+fn rebindRoot(a: Box, b: Box) -> uint {
+    let r = a
+    if r.text != null {
+        r = b
+        /// @Error(TCE09014)
+        return r.text.length()
+    }
+    return 0u
+}
+
+fn rebindRootDeep(a: Box, b: Box) -> uint {
+    let r = a
+    if r.inner.text != null {
+        r = b
+        /// @Error(TCE09014)
+        return r.inner.text.length()
+    }
+    return 0u
+}
+
+// Plain locals answer to nothing but their own assignments.
+fn localSurvives(mut b: Box) -> uint {
+    let s = b.text
+    if s != null {
+        b.clear()
+        b.text = null
+        return s.length()
+    }
+    return 0u
+}
+
+// A body with a real error still gets the summaries, and keeps its real error.
+fn realErrorStays(b: Box) -> int {
+    if b.text != null {
+        quiet()
+        let n = b.text.length()
+    }
+    /// @Error(TCE09014)
+    return b.text.length() as int
+}
+
+// A callee only proved after it is checked again.
+fn provedLater(b: Box) -> uint {
+    if b.text != null {
+        needsProof(b)
+        return b.text.length()
+    }
+    return 0u
+}
+
+fn needsProof(b: Box) -> uint {
+    if b.text != null {
+        quiet()
+        return b.text.length()
+    }
+    return 0u
+}

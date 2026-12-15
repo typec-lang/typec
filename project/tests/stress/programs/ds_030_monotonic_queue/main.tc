@@ -1,0 +1,200 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: empty MonotonicQueue nullable-return invariants.
+// Phase 2: hand-traced pushBack sequence checked against an exact expected
+// monotonic-invariant trace (front value / back value / size after each
+// push), then a drain that confirms FIFO index order among survivors.
+// Phase 3: the queue driven purely through the structural MonoQueue
+// interface (dispatch check).
+// Phase 4: slidingWindowMin cross-checked against an independent
+// brute-force O(n*w) reference, several arrays and window sizes including
+// edge cases w==1, w==arr.length, w==0, w>arr.length.
+// Phase 5: shortestSubarraySumAtLeastK (LeetCode-862-style, arrays WITH
+// negative numbers, where a plain two-pointer window fails) cross-checked
+// against an independent brute-force O(n^2) reference, plus an algebraic
+// invariant that a threshold equal to the whole array's sum always yields
+// a length within bounds.
+from monoqueue import MonoQueue, MonotonicQueue, slidingWindowMin, shortestSubarraySumAtLeastK
+
+local fn arraysEqual(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Independent O(n*w) reference — never touches MonotonicQueue or
+// slidingWindowMin, so agreement is a real structural cross-check.
+local fn bruteSlidingMin(arr: int[], w: uint) -> int[] {
+    let n = arr.length
+    let result: int[] = new int[](n - w + 1u, 0)
+    let start = 0u
+    while start + w <= n {
+        let m = arr[start]
+        let j = start + 1u
+        while j < start + w {
+            if arr[j] < m { m = arr[j] }
+            j = j + 1u
+        }
+        result[start] = m
+        start = start + 1u
+    }
+    return result
+}
+
+// Independent O(n^2) reference for shortestSubarraySumAtLeastK — a plain
+// nested loop over every start/end pair, never touches MonotonicQueue.
+local fn bruteShortestSubarray(arr: int[], k: int) -> int {
+    let n = arr.length
+    let best: uint = n + 1u
+    let start = 0u
+    while start < n {
+        let sum = 0
+        let end = start
+        while end < n {
+            sum = sum + arr[end]
+            if sum >= k {
+                let len = end - start + 1u
+                if len < best { best = len }
+                break
+            }
+            end = end + 1u
+        }
+        start = start + 1u
+    }
+    return if best > n => -1 else best as int
+}
+
+// Routes a push and a peek through the structural interface, forcing
+// dispatch via MonoQueue rather than the concrete MonotonicQueue type.
+local fn pushViaInterface(mut q: MonoQueue, idx: uint, val: int) -> int? {
+    q.pushBack(idx, val)
+    return q.peekFrontVal()
+}
+
+fn main() -> int {
+    // ---- Phase 1: empty-queue invariants ----
+    let q1 = new MonotonicQueue(4u)
+    if !q1.isEmpty() { return 1 }
+    if q1.size() != 0u { return 2 }
+    if q1.peekFrontIdx() != null { return 3 }
+    if q1.peekFrontVal() != null { return 4 }
+    if q1.peekBackVal() != null { return 5 }
+    if q1.popFront() != null { return 6 }
+
+    // ---- Phase 2: hand-traced push sequence, exact monotonic trace ----
+    // Values pushed in order 5,3,8,3,1,9,2 at indices 0..6. Expected
+    // (front value, back value, size) snapshot after each push:
+    //   push(0,5): (5,5,1)
+    //   push(1,3): back 5 evicted (>=3)             -> (3,3,1)
+    //   push(2,8): 3<8 kept                          -> (3,8,2)
+    //   push(3,3): back 8 evicted, back 3 evicted    -> (3,3,1)
+    //   push(4,1): back 3 evicted                    -> (1,1,1)
+    //   push(5,9): 1<9 kept                          -> (1,9,2)
+    //   push(6,2): back 9 evicted, 1<2 kept          -> (1,2,2)
+    let q2 = new MonotonicQueue(8u)
+    let vals: int[] = [5, 3, 8, 3, 1, 9, 2]
+    let expFront: int[] = [5, 3, 3, 3, 1, 1, 1]
+    let expBack: int[] = [5, 3, 8, 3, 1, 9, 2]
+    let expSize: uint[] = [1u, 1u, 2u, 1u, 1u, 2u, 2u]
+    let t = 0u
+    while t < vals.length {
+        if !q2.pushBack(t, vals[t]) { return 7 }
+        let fv = q2.peekFrontVal()
+        let bv = q2.peekBackVal()
+        if fv == null || bv == null { return 8 }
+        if fv! != expFront[t] { return 9 }
+        if bv! != expBack[t] { return 10 }
+        if q2.size() != expSize[t] { return 11 }
+        t = t + 1u
+    }
+
+    // Drain and check the FIFO index order among survivors: index 4
+    // (value 1) and index 6 (value 2) are the only two entries left.
+    let firstIdx = q2.popFront()
+    if firstIdx == null || firstIdx! != 4u { return 12 }
+    let secondIdx = q2.popFront()
+    if secondIdx == null || secondIdx! != 6u { return 13 }
+    if !q2.isEmpty() { return 14 }
+    if q2.popFront() != null { return 15 }
+
+    // ---- Phase 3: structural interface dispatch ----
+    let q3 = new MonotonicQueue(4u)
+    let d1 = pushViaInterface(q3, 0u, 10)
+    if d1 == null || d1! != 10 { return 16 }
+    let d2 = pushViaInterface(q3, 1u, 4)     // 10 evicted, front becomes 4
+    if d2 == null || d2! != 4 { return 17 }
+    let d3 = pushViaInterface(q3, 2u, 7)     // 4 kept, back becomes 7
+    if d3 == null || d3! != 4 { return 18 }
+
+    // ---- Phase 4: slidingWindowMin, cross-checked against brute force ----
+    let arr1: int[] = [1, 3, -1, -3, 5, 3, 6, 7]
+    let got1 = slidingWindowMin(arr1, 3u)
+    let expect1: int[] = [-1, -3, -3, -3, 3, 3]
+    if !arraysEqual(got1, expect1) { return 19 }
+    if !arraysEqual(got1, bruteSlidingMin(arr1, 3u)) { return 20 }
+
+    // w == 1: every element is its own window minimum.
+    let got2 = slidingWindowMin(arr1, 1u)
+    if !arraysEqual(got2, arr1) { return 21 }
+
+    // w == arr.length: a single window covering the whole array.
+    let got3 = slidingWindowMin(arr1, arr1.length)
+    if got3.length != 1u { return 22 }
+    if got3[0] != bruteSlidingMin(arr1, arr1.length)[0] { return 23 }
+
+    // Degenerate windows produce an empty result, not a trap.
+    if slidingWindowMin(arr1, 0u).length != 0u { return 24 }
+    if slidingWindowMin(arr1, arr1.length + 1u).length != 0u { return 25 }
+
+    // A larger deterministic (formula-generated, non-random) array,
+    // several window sizes, full cross-check against brute force.
+    let arr2: int[] = new int[](20u, 0)
+    let k = 0u
+    while k < 20u {
+        arr2[k] = (((k * 37u + 5u) % 41u) as int) - 20
+        k = k + 1u
+    }
+    if !arraysEqual(slidingWindowMin(arr2, 4u), bruteSlidingMin(arr2, 4u)) { return 26 }
+    if !arraysEqual(slidingWindowMin(arr2, 7u), bruteSlidingMin(arr2, 7u)) { return 27 }
+
+    // Algebraic invariant: output length is always n - w + 1.
+    if slidingWindowMin(arr2, 4u).length != arr2.length - 4u + 1u { return 28 }
+
+    // ---- Phase 5: shortestSubarraySumAtLeastK, negatives included ----
+    let s1: int[] = [2, -1, 2]
+    if shortestSubarraySumAtLeastK(s1, 3) != 3 { return 29 }
+    if shortestSubarraySumAtLeastK(s1, 3) != bruteShortestSubarray(s1, 3) { return 30 }
+
+    let s2: int[] = [1, 2]
+    if shortestSubarraySumAtLeastK(s2, 4) != -1 { return 31 }
+    if shortestSubarraySumAtLeastK(s2, 4) != bruteShortestSubarray(s2, 4) { return 32 }
+
+    let s3: int[] = [1]
+    if shortestSubarraySumAtLeastK(s3, 1) != 1 { return 33 }
+
+    // A deterministic array with negatives (formula-generated), several k
+    // thresholds, full cross-check against brute force.
+    let s4: int[] = new int[](15u, 0)
+    let m = 0u
+    while m < 15u {
+        s4[m] = (((m * 13u + 3u) % 17u) as int) - 8
+        m = m + 1u
+    }
+    if shortestSubarraySumAtLeastK(s4, 10) != bruteShortestSubarray(s4, 10) { return 34 }
+    if shortestSubarraySumAtLeastK(s4, 25) != bruteShortestSubarray(s4, 25) { return 35 }
+    if shortestSubarraySumAtLeastK(s4, 1) != bruteShortestSubarray(s4, 1) { return 36 }
+
+    // Algebraic invariant: a threshold equal to the whole array's own sum
+    // is always satisfiable (the whole array is a valid candidate), so
+    // the answer can never be -1 and its length can never exceed n.
+    let total = 0
+    foreach v in s4 { total = total + v }
+    let ans = shortestSubarraySumAtLeastK(s4, total)
+    if ans == -1 || (ans as uint) > s4.length { return 37 }
+    if ans != bruteShortestSubarray(s4, total) { return 38 }
+
+    return 42
+}

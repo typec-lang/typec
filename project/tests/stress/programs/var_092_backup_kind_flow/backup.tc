@@ -1,0 +1,152 @@
+// backup.tc — modeling a backup chain: a sequence of jobs where each
+// Incremental/Differential backup depends (by index) on an earlier job,
+// and a Full backup is a standalone anchor. Skipped jobs carry no data
+// and must never be depended upon.
+//
+// This models a real backup-scheduler invariant: to restore any job you
+// walk its dependency chain backward until you hit an anchor (Full), and
+// every dependency must point strictly backward at a non-skipped job.
+
+type BackupKind = variant {
+    Full(sizeBytes: uint),
+    Incremental(sizeBytes: uint, baseIndex: uint),
+    Differential(sizeBytes: uint, baseIndex: uint),
+    Skipped(reason: string)
+}
+
+type BackupJob = class {
+    let id: uint
+    let kind: BackupKind
+
+    mut fn init(id: uint, *kind: BackupKind) {
+        this.id = id
+        this.kind = kind
+    }
+}
+
+type ChainStats = struct {
+    fullCount: uint,
+    incrCount: uint,
+    diffCount: uint,
+    skipCount: uint
+}
+
+// Sentinel meaning "this kind carries no base index" (chains in this
+// program never grow past a handful of entries, so this is unambiguous).
+let const NO_BASE: uint = 9999u
+
+// match EXPRESSION: label for a kind.
+fn kindName(kind: BackupKind) -> string {
+    return match kind {
+        BackupKind.Full(sizeBytes) => "Full",
+        BackupKind.Incremental(sizeBytes, baseIndex) => "Incremental",
+        BackupKind.Differential(sizeBytes, baseIndex) => "Differential",
+        BackupKind.Skipped(reason) => "Skipped"
+    }
+}
+
+// match EXPRESSION: bytes this job itself contributes (0 if skipped).
+fn effectiveBytes(kind: BackupKind) -> uint {
+    return match kind {
+        BackupKind.Full(sizeBytes) => sizeBytes,
+        BackupKind.Incremental(sizeBytes, baseIndex) => sizeBytes,
+        BackupKind.Differential(sizeBytes, baseIndex) => sizeBytes,
+        BackupKind.Skipped(reason) => 0u
+    }
+}
+
+// is-check: a Full backup is a standalone anchor (no dependency).
+fn isAnchor(kind: BackupKind) -> bool = kind is BackupKind.Full
+
+// is-check + as! narrowing (bound to a let before field access, never inline).
+fn baseOf(kind: BackupKind) -> uint {
+    if kind is BackupKind.Incremental {
+        let inc = (kind as? BackupKind.Incremental)!
+        return inc.baseIndex
+    }
+    if kind is BackupKind.Differential {
+        let diff = (kind as? BackupKind.Differential)!
+        return diff.baseIndex
+    }
+    return NO_BASE
+}
+
+// match STATEMENT: tally each kind by walking the chain once.
+fn countKinds(jobs: BackupJob[]) -> ChainStats {
+    let fullCount: uint = 0u
+    let incrCount: uint = 0u
+    let diffCount: uint = 0u
+    let skipCount: uint = 0u
+
+    foreach job in jobs {
+        match job.kind {
+            BackupKind.Full(sizeBytes) {
+                fullCount = fullCount + 1u
+            }
+            BackupKind.Incremental(sizeBytes, baseIndex) {
+                incrCount = incrCount + 1u
+            }
+            BackupKind.Differential(sizeBytes, baseIndex) {
+                diffCount = diffCount + 1u
+            }
+            BackupKind.Skipped(reason) {
+                skipCount = skipCount + 1u
+            }
+        }
+    }
+
+    return {fullCount, incrCount, diffCount, skipCount}
+}
+
+// Sum of every job's own contribution (an independent path to the same
+// total that main.tc cross-checks against countKinds' per-kind counts).
+fn chainTotalBytes(jobs: BackupJob[]) -> uint {
+    let total: uint = 0u
+    foreach job in jobs {
+        total = total + effectiveBytes(job.kind)
+    }
+    return total
+}
+
+// A chain is valid iff every Incremental/Differential points strictly
+// backward (base < i) at a job that is itself not Skipped.
+fn validateChain(jobs: BackupJob[]) -> bool {
+    for let i: uint = 0u; i < jobs.length; i = i + 1u {
+        let job = jobs[i]
+        if job.kind is BackupKind.Incremental || job.kind is BackupKind.Differential {
+            let base = baseOf(job.kind)
+            if base >= i {
+                return false
+            }
+            let baseJob = jobs[base]
+            if baseJob.kind is BackupKind.Skipped {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// To restore job `targetIdx`, walk backward through Incremental/Differential
+// links, summing bytes, until an anchor (Full) is reached.
+fn restoreSetSize(jobs: BackupJob[], targetIdx: uint) -> uint {
+    let total: uint = 0u
+    let current: uint = targetIdx
+
+    while true {
+        let job = jobs[current]
+        total = total + effectiveBytes(job.kind)
+
+        if job.kind is BackupKind.Full {
+            break
+        }
+        if job.kind is BackupKind.Skipped {
+            break
+        }
+
+        let base = baseOf(job.kind)
+        current = base
+    }
+
+    return total
+}

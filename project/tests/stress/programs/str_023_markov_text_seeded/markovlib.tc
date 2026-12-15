@@ -1,0 +1,211 @@
+// markovlib.tc — builds a word-level Markov chain from a token corpus,
+// walks it with a seeded deterministic PRNG (splitmix64), and provides
+// summary serialize/parse + sentence-formatting helpers.
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+
+type Chain = struct {
+    vocab: string[],
+    edges: string[][]
+}
+
+// Split text on single spaces, lowercase each piece, and drop empty
+// pieces (so runs of extra spaces don't produce empty tokens).
+fn tokenize(text: string) -> string[] {
+    let raw = text.split(" ")
+    let out: string[] = []
+    foreach t in raw {
+        let lowered = t.toLowerCase()
+        if lowered.length() > 0u {
+            out.push(lowered)
+        }
+    }
+    return out
+}
+
+// Build a first-order Markov chain over `tokens`: every token that has a
+// successor becomes a vocab entry whose edges array lists every token
+// observed immediately after it (with duplicates, so more frequent
+// transitions are proportionally more likely once fed to a PRNG). The
+// final token, which has no successor, is still added with an empty
+// edges array so lookups against it never go out of bounds.
+fn buildChain(tokens: string[]) -> Chain {
+    let vocab: string[] = []
+    let edges: string[][] = []
+    let i: uint = 0u
+    while i + 1u < tokens.length {
+        let cur = tokens[i]
+        let nxt = tokens[i + 1u]
+        let idx = vocab.indexOf(cur)
+        if idx >= vocab.length {
+            vocab.push(cur)
+            edges.push([nxt])
+        } else {
+            edges[idx].push(nxt)
+        }
+        i = i + 1u
+    }
+    let lastTok = tokens[tokens.length - 1u]
+    if vocab.indexOf(lastTok) >= vocab.length {
+        vocab.push(lastTok)
+        edges.push([])
+    }
+    return {vocab, edges}
+}
+
+// Number of outgoing edges recorded for `word` (0u if `word` never
+// appears, or is the corpus's dead-end final word).
+fn outDegree(chain: Chain, word: string) -> uint {
+    let idx = chain.vocab.indexOf(word)
+    if idx >= chain.vocab.length {
+        return 0u
+    }
+    return chain.edges[idx].length
+}
+
+// How many times `to` was observed directly following `from`.
+fn edgeCount(chain: Chain, from: string, to: string) -> uint {
+    let idx = chain.vocab.indexOf(from)
+    if idx >= chain.vocab.length {
+        return 0u
+    }
+    let n: uint = 0u
+    foreach w in chain.edges[idx] {
+        if w == to {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Sum of every vocab entry's outgoing edge count -- equals
+// tokens.length - 1 for the token list the chain was built from.
+fn totalEdges(chain: Chain) -> uint {
+    let sum: uint = 0u
+    foreach e in chain.edges {
+        sum = sum + e.length
+    }
+    return sum
+}
+
+// Deterministic splitmix64 step: given a state word, returns
+// (scrambled output, next state). The same input state always produces
+// the same pair -- no hidden global, no wall-clock, no unseeded entropy.
+fn rngNext(state: uint) -> (uint, uint) {
+    let s = state + 0x9e3779b97f4a7c15u
+    let z = s
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9u
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebu
+    z = z ^ (z >> 31u)
+    return (z, s)
+}
+
+// Uniform-ish value in [0, n) plus the advanced state. `n` must be > 0.
+fn rngRange(state: uint, n: uint) -> (uint, uint) {
+    let (raw, next) = rngNext(state)
+    return (raw % n, next)
+}
+
+// Walk the chain for `count` words starting at `chain.vocab[startIdx]`,
+// picking among each node's outgoing edges with the seeded PRNG. A dead
+// end (zero out-degree) restarts the walk from startIdx without
+// consuming an output slot -- startIdx must have out-degree > 0, which
+// buildChain guarantees for any word that recurs earlier in the source
+// corpus.
+fn generate(chain: Chain, startIdx: uint, seed: uint, count: uint) -> (string[], uint) {
+    let out: string[] = []
+    out.push(chain.vocab[startIdx])
+    let curIdx = startIdx
+    let state = seed
+    let i: uint = 1u
+    while i < count {
+        let n = chain.edges[curIdx].length
+        if n == 0u {
+            curIdx = startIdx
+        } else {
+            let (r, next) = rngRange(state, n)
+            state = next
+            let word = chain.edges[curIdx][r]
+            out.push(word)
+            curIdx = chain.vocab.indexOf(word)
+            i = i + 1u
+        }
+    }
+    return (out, state)
+}
+
+// Glue every word together with `sep` between consecutive entries.
+fn joinWords(words: string[], sep: string) -> string {
+    let out = ""
+    let i: uint = 0u
+    while i < words.length {
+        if i == 0u {
+            out = words[i]
+        } else {
+            out = out.cat(sep).cat(words[i])
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+// Uppercase only the first character ("" stays "").
+fn capitalizeFirst(s: string) -> string {
+    if s.length() == 0u {
+        return s
+    }
+    return s.charAt(0u).toUpperCase().cat(s.substring(1u, s.length()))
+}
+
+// Join with single spaces, capitalize the first letter, and append a
+// single trailing period.
+fn toSentence(words: string[]) -> string {
+    return capitalizeFirst(joinWords(words, " ")).cat(".")
+}
+
+// Serialize every vocab word's out-degree as "word:degree,word:degree,.."
+// in vocab order.
+fn formatEdgeSummary(chain: Chain) -> string {
+    let out = ""
+    let i: uint = 0u
+    while i < chain.vocab.length {
+        let entry = chain.vocab[i] + ":" + chain.edges[i].length
+        if i == 0u {
+            out = entry
+        } else {
+            out = out.cat(",").cat(entry)
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+// Parse a formatEdgeSummary() string back into (entry count, sum of
+// degrees).
+fn parseEdgeSummary(summary: string) -> (uint, uint) {
+    if summary.length() == 0u {
+        return (0u, 0u)
+    }
+    let entries = summary.split(",")
+    let total: uint = 0u
+    foreach e in entries {
+        let sep = e.indexOf(":")
+        let degreePart = e.substring(sep + 1u, e.length())
+        total = total + (degreePart.toInt() as uint)
+    }
+    return (entries.length, total)
+}
+
+// Element-wise equality of two string arrays.
+fn wordArraysEqual(a: string[], b: string[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}

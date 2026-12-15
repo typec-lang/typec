@@ -1,0 +1,115 @@
+//@exit 42
+// phys_016_kepler_third_law — Kepler's Third Law (T^2 ~ a^3) checked across
+// three orbits that share the same central mass but different tangential
+// speeds at a common radius (sub-circular, circular, super-circular), so
+// they have genuinely different semi-major axes and eccentricities. The
+// closed-form relation is cross-checked against a real velocity-Verlet
+// integration of the super-circular orbit over exactly one predicted
+// period, plus a Kepler's-second-law (equal areas in equal times) check
+// sampled near periapsis and near apoapsis of that same simulated orbit.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from kepler import Vec2, State, OrbitParams, absf, sqrtApprox, vLen, step, specificEnergy, angularMomentum, classify
+
+fn main() -> int {
+    let const mu = 4.0
+    let const r0 = 1.0
+
+    let vCirc = sqrtApprox(mu / r0)
+
+    // Three states sharing r0 as one extremum (periapsis or apoapsis) of
+    // their orbit, but with different tangential speeds -> different
+    // semi-major axes spanning sub-circular / circular / super-circular.
+    let sA: State = {pos: {x: r0, y: 0.0}, vel: {x: 0.0, y: vCirc}}
+    let sB: State = {pos: {x: r0, y: 0.0}, vel: {x: 0.0, y: 0.6 * vCirc}}
+    let sC: State = {pos: {x: r0, y: 0.0}, vel: {x: 0.0, y: 1.2 * vCirc}}
+
+    let paramsA: OrbitParams = classify(sA, mu)
+    let paramsB: OrbitParams = classify(sB, mu)
+    let paramsC: OrbitParams = classify(sC, mu)
+
+    // check 1-4: the three orbits are genuinely distinct in shape, else
+    // the third-law check below would be vacuous
+    if absf(paramsA.semiMajor - paramsB.semiMajor) < 1e-3 { return 1 }
+    if absf(paramsA.semiMajor - paramsC.semiMajor) < 1e-3 { return 2 }
+    if paramsB.semiMajor >= paramsA.semiMajor { return 3 }
+    if paramsC.semiMajor <= paramsA.semiMajor { return 4 }
+
+    // check 5-7: Kepler's third law — T^2 / a^3 is the SAME constant
+    // (4*pi^2 / mu) for all three orbits, independent of eccentricity
+    let kA = (paramsA.period * paramsA.period) / (paramsA.semiMajor * paramsA.semiMajor * paramsA.semiMajor)
+    let kB = (paramsB.period * paramsB.period) / (paramsB.semiMajor * paramsB.semiMajor * paramsB.semiMajor)
+    let kC = (paramsC.period * paramsC.period) / (paramsC.semiMajor * paramsC.semiMajor * paramsC.semiMajor)
+    let const TWO_PI = 6.283185307179586
+    let kExpected = (TWO_PI * TWO_PI) / mu
+    if absf(kA - kExpected) > 1e-9 { return 5 }
+    if absf(kB - kExpected) > 1e-9 { return 6 }
+    if absf(kC - kExpected) > 1e-9 { return 7 }
+
+    // check 8-12: the two non-circular orbits are genuinely eccentric
+    // ellipses (0 < e < 1), the circular one is (numerically) e ~ 0
+    if paramsB.eccentricity <= 0.0 { return 8 }
+    if paramsB.eccentricity >= 1.0 { return 9 }
+    if paramsC.eccentricity <= 0.0 { return 10 }
+    if paramsC.eccentricity >= 1.0 { return 11 }
+    if paramsA.eccentricity > 1e-6 { return 12 }
+
+    // --- simulate orbit C for exactly one analytically-predicted period
+    // and check the trajectory truly returns to its start: this ties the
+    // period formula above to real dynamics, not just algebra ---
+    let stepsC = 4000u
+    let dtC = paramsC.period / (stepsC as f64)
+    let e0C = specificEnergy(sC, mu)
+    let l0C = angularMomentum(sC)
+
+    let sim = sC
+    let minR = vLen(sim.pos)
+    let maxR = vLen(sim.pos)
+    let areaEarly = 0.0
+    let areaLate = 0.0
+    foreach k: uint in 0u, stepsC {
+        let prev = sim
+        sim = step(sim, mu, dtC)
+        let r = vLen(sim.pos)
+        if r < minR { minR = r }
+        if r > maxR { maxR = r }
+        // Kepler's second law: the radius vector sweeps equal area in
+        // equal time. Sample the triangle swept over one dt near
+        // periapsis (start of the loop) and near apoapsis (half a
+        // period later — exactly the midpoint in time, by symmetry of
+        // a Keplerian ellipse about its major axis).
+        if k == 2u {
+            areaEarly = absf(prev.pos.x * sim.pos.y - prev.pos.y * sim.pos.x) / 2.0
+        }
+        if k == stepsC / 2u {
+            areaLate = absf(prev.pos.x * sim.pos.y - prev.pos.y * sim.pos.x) / 2.0
+        }
+    }
+    let e1C = specificEnergy(sim, mu)
+    let l1C = angularMomentum(sim)
+
+    // check 13/14: energy + angular momentum conserved across the whole
+    // integrated period (sanity on the integrator itself)
+    if absf(e1C - e0C) > 1e-4 { return 13 }
+    if absf(l1C - l0C) > 1e-5 { return 14 }
+    // check 15-18: after exactly one predicted period the state returns
+    // to its start
+    if absf(sim.pos.x - r0) > 5e-3 { return 15 }
+    if absf(sim.pos.y) > 5e-3 { return 16 }
+    if absf(sim.vel.x) > 5e-3 { return 17 }
+    if absf(sim.vel.y - 1.2 * vCirc) > 5e-3 { return 18 }
+    // check 19/20: simulated periapsis/apoapsis extremes bracket the
+    // closed-form rp = a(1-e), ra = a(1+e)
+    let rp = paramsC.semiMajor * (1.0 - paramsC.eccentricity)
+    let ra = paramsC.semiMajor * (1.0 + paramsC.eccentricity)
+    if absf(minR - rp) > 1e-2 { return 19 }
+    if absf(maxR - ra) > 1e-2 { return 20 }
+    // check 21/22: Kepler's second law — the area swept per step near
+    // periapsis and near apoapsis both match the closed-form prediction
+    // arealRate * dt, even though the geometric step sizes are wildly
+    // different (fast near periapsis, slow near apoapsis)
+    let predicted = paramsC.arealRate * dtC
+    if absf(areaEarly - predicted) > predicted * 0.05 { return 21 }
+    if absf(areaLate - predicted) > predicted * 0.05 { return 22 }
+
+    return 42
+}

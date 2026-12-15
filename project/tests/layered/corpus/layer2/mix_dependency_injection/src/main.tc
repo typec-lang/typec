@@ -1,0 +1,158 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_dependency_injection — a tiny DI container. Services implement a `Service`
+// interface (compute(x)->uint). A generic registry maps a string key to a closure
+// FACTORY (fn() -> Service); resolving a key calls the factory and (for singletons)
+// caches the instance. A lifecycle process tallies how many times factories ran
+// (order-independent count). Asserts resolved service behavior + singleton reuse.
+//
+// Features: interface + multiple impls, generic container class, closure factories,
+// processes/channel, variant lifecycle result, recursion (none), parallel-array map.
+
+type Service = interface {
+    mut fn compute(x: uint) -> uint
+    mut fn name() -> string
+}
+
+// concrete services
+type Doubler = class Service {
+    mut fn init() {}
+    mut fn compute(x: uint) -> uint = x * 2u
+    fn name() -> string = "doubler"
+}
+
+type Adder = class Service {
+    let delta: uint
+    mut fn init(delta: uint) { this.delta = delta }
+    mut fn compute(x: uint) -> uint = x + this.delta
+    fn name() -> string = "adder"
+}
+
+type Squarer = class Service {
+    mut fn init() {}
+    mut fn compute(x: uint) -> uint = x * x
+    fn name() -> string = "squarer"
+}
+
+// resolution outcome
+type Resolved = variant {
+    Hit(svc: Service),
+    Miss()
+}
+
+// generic registry: keys -> factories, with a singleton cache.
+type Container = class {
+    let keys: string[]
+    let factories: (fn() -> Service)[]
+    let singleton: bool[]
+    let cacheKeys: string[]
+    let cacheSvcs: Service[]
+    let buildCount: uint
+    mut fn init() {
+        this.keys = []
+        this.factories = []
+        this.singleton = []
+        this.cacheKeys = []
+        this.cacheSvcs = []
+        this.buildCount = 0u
+    }
+    mut fn register(key: string, *factory: fn() -> Service, asSingleton: bool) -> void {
+        this.keys.push(key)
+        this.factories.push(factory)
+        this.singleton.push(asSingleton)
+    }
+    mut fn keyIndex(key: string) -> int {
+        let i: uint = 0u
+        while i < this.keys.length {
+            if this.keys[i] == key { return i as int }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn cacheIndex(key: string) -> int {
+        let i: uint = 0u
+        while i < this.cacheKeys.length {
+            if this.cacheKeys[i] == key { return i as int }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn *resolve(key: string) -> Resolved {
+        let ki = this.keyIndex(key)
+        if ki < 0 { return Resolved.Miss() }
+        let kidx = ki as uint
+        if this.singleton[kidx] {
+            let ci = this.cacheIndex(key)
+            if ci >= 0 {
+                return Resolved.Hit(this.cacheSvcs[ci as uint])
+            }
+        }
+        // build a fresh instance via the factory closure
+        let factory = this.factories[kidx]
+        let svc = factory()
+        this.buildCount = this.buildCount + 1u
+        if this.singleton[kidx] {
+            this.cacheKeys.push(key)
+            this.cacheSvcs.push(svc)
+        }
+        return Resolved.Hit(svc)
+    }
+}
+
+// lifecycle process: echo the recorded build count (flat scalar)
+fn reportBuilds(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_di(mut rn: TestUnit) {
+    let c = new Container()
+
+    // closure factories returning Service instances
+    c.register("dbl", fn() -> Service { return new Doubler() }, true)
+    c.register("add7", fn() -> Service { return new Adder(7u) }, false)
+    c.register("sq", fn() -> Service { return new Squarer() }, true)
+
+    // resolve dbl (singleton): compute(21) = 42
+    let r1 = c.resolve("dbl")
+    rn.assertEq(r1 is Resolved.Hit, true)
+    let s1 = (r1 as? Resolved.Hit)!.svc
+    rn.assertEq(s1.compute(21u), 42u)
+    rn.assertEq(s1.name() == "doubler", true)
+
+    // resolve dbl again -> cache hit, buildCount must NOT increase past 1 for dbl
+    let r1b = c.resolve("dbl")
+    rn.assertEq(r1b is Resolved.Hit, true)
+    rn.assertEq((r1b as? Resolved.Hit)!.svc.compute(10u), 20u)
+
+    // resolve add7 (non-singleton) twice -> two builds
+    let r2 = c.resolve("add7")
+    let r2b = c.resolve("add7")
+    rn.assertEq((r2 as? Resolved.Hit)!.svc.compute(3u), 10u)
+    rn.assertEq((r2b as? Resolved.Hit)!.svc.compute(100u), 107u)
+
+    // resolve sq (singleton): compute(9) = 81
+    let r3 = c.resolve("sq")
+    rn.assertEq((r3 as? Resolved.Hit)!.svc.compute(9u), 81u)
+
+    // miss
+    let miss = c.resolve("nope")
+    rn.assertEq(miss is Resolved.Miss, true)
+
+    // build count: dbl(1) + add7(1) + add7(1) + sq(1) = 4
+    // (the second dbl resolve was a cache hit, no build)
+    rn.assertEq(c.buildCount, 4u)
+
+    let ch = channel<uint>(1)
+    spawn reportBuilds(ch, c.buildCount)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-dependency-injection", "service interface+generic container+closure factories+lifecycle process", t_di)
+    let set = new UnitSet("layer2/mix_dependency_injection", "dependency injection kitchen sink", [t1])
+    return set.run()
+}

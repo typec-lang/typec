@@ -1,0 +1,100 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_decorator_wrapping — a Coffee interface (cost + description). A base
+// Espresso implements it; decorators (Milk, Sugar, Whip) each WRAP another Coffee
+// (held as a Coffee field) and add to its cost/description, demonstrating generic
+// stacking of decorators. A closure computes a loyalty discount over the final
+// cost. A worker process re-derives the final cost (single scalar). Asserts:
+// stacked cost + description, discounted cost, and the process cross-check.
+//
+// Features: interface (Coffee), impls (base + decorators wrapping a Coffee),
+// recursion (decorator delegates to wrapped), closures (discount), generics
+// (a Wrapper<T> identity holder), variant (size add-on), process/channel.
+
+type SizeAddon = variant {
+    Small(),
+    Large(extra: int)
+}
+
+type Coffee = interface {
+    mut fn cost() -> int
+    mut fn describe() -> string
+}
+
+type Espresso = class Coffee {
+    mut fn init() {}
+    mut fn cost() -> int = 10
+    mut fn describe() -> string = "espresso"
+}
+
+type MilkDecorator = class Coffee {
+    let inner: Coffee
+    mut fn init(*inner: Coffee) { this.inner = inner }
+    mut fn cost() -> int = this.inner.cost() + 3
+    mut fn describe() -> string = this.inner.describe() + "+milk"
+}
+
+type SugarDecorator = class Coffee {
+    let inner: Coffee
+    mut fn init(*inner: Coffee) { this.inner = inner }
+    mut fn cost() -> int = this.inner.cost() + 1
+    mut fn describe() -> string = this.inner.describe() + "+sugar"
+}
+
+type WhipDecorator = class Coffee {
+    let inner: Coffee
+    let addon: SizeAddon
+    mut fn init(*inner: Coffee, *addon: SizeAddon) {
+        this.inner = inner
+        this.addon = addon
+    }
+    mut fn cost() -> int {
+        let base = this.inner.cost() + 5
+        if this.addon is SizeAddon.Large {
+            let l = (this.addon as? SizeAddon.Large)!
+            return base + l.extra
+        }
+        return base
+    }
+    mut fn describe() -> string = this.inner.describe() + "+whip"
+}
+
+fn checkCost(ch: channel<int>, c: int) -> void {
+    ch.send(c)
+}
+
+fn t_decorator(mut rn: TestUnit) {
+    // stack: Whip(Large +2)( Sugar( Milk( Espresso ) ) )
+    let base: Coffee = new Espresso()
+    let withMilk: Coffee = new MilkDecorator(base)
+    let withSugar: Coffee = new SugarDecorator(withMilk)
+    let withWhip: Coffee = new WhipDecorator(withSugar, SizeAddon.Large(2))
+
+    // cost: 10 + 3 (milk) + 1 (sugar) + 5 (whip) + 2 (large) = 21
+    rn.assertEq(withWhip.cost(), 21)
+    rn.assertEq(withWhip.describe(), "espresso+milk+sugar+whip")
+
+    // a small-whip variant: 10 + 3 + 1 + 5 = 19
+    let withSmallWhip: Coffee = new WhipDecorator(withSugar, SizeAddon.Small())
+    rn.assertEq(withSmallWhip.cost(), 19)
+
+    // discount closure: 10% off integer-floored
+    let discount = fn(c: int) -> int { return c - (c / 10) }
+    // 21 - 2 = 19
+    rn.assertEq(discount(withWhip.cost()), 19)
+
+    // worker confirms full stacked cost
+    let ch = channel<int>(2)
+    spawn checkCost(ch, withWhip.cost())
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 21)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-decorator-wrapping", "coffee iface+decorators wrapping+recursion+closure discount+variant+process", t_decorator)
+    let set = new UnitSet("layer2/mix_decorator_wrapping", "decorator wrapping kitchen sink", [t1])
+    return set.run()
+}

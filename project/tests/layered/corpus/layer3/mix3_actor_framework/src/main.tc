@@ -1,0 +1,59 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+from actor import Actor, Message
+from mailbox import Mailbox
+from scheduler import drain, Counter, countIncs
+
+// mix3_actor_framework — an actor framework split across 4 files:
+//   actor.tc     (Message variant + Actor interface)
+//   mailbox.tc   (FIFO Mailbox class)
+//   scheduler.tc (drain() + Counter actor impl + a worker process fn)
+//   main.tc      (drive in-process actor + spawn workers; order-independent tallies)
+// Features: variants + match, interfaces + impls, classes, processes/channels,
+// closures-free reduction, cross-file linking. Concurrency asserts the SUM
+// (interleaving-independent). Verified 3x.
+
+fn t_actor_drain(mut rn: TestUnit) {
+    let c = new Counter()
+    let box = new Mailbox()
+    box.post(Message.Inc(5u))
+    box.post(Message.Inc(3u))
+    box.post(Message.Dec(2u))
+    box.post(Message.Reset())
+    box.post(Message.Inc(10u))
+    rn.assertEq<uint>(box.pending(), 5u)
+
+    let delivered = drain(c, box)
+    // value: 0 ->5 ->8 ->6 ->0 ->10
+    rn.assertEq<uint>(delivered, 5u)
+    rn.assertEq<uint>(c.state(), 10u)
+    rn.assertEq<uint>(box.pending(), 0u)
+}
+
+fn t_parallel_tally(mut rn: TestUnit) {
+    // split [0,30) across two worker processes; each counts i%3==0.
+    // total multiples of 3 in [0,30): 0,3,...,27 => 10. Sum is order-independent.
+    let ch = channel<uint>(4)
+    spawn workerReport(ch, 0u, 15u)
+    spawn workerReport(ch, 15u, 30u)
+
+    let (a, sa) = ch.recv()
+    let (b, sb) = ch.recv()
+    rn.assertEq(sa == ChannelStatus.Ok, true)
+    rn.assertEq(sb == ChannelStatus.Ok, true)
+    if sb != ChannelStatus.Ok { throw "status not Ok" }
+    if sa != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(a + b, 10u)
+}
+
+// process body: compute partial tally and report it on the channel
+fn workerReport(ch: channel<uint>, lo: uint, hi: uint) -> void {
+    ch.send(countIncs(lo, hi))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("actor-drain", "mailbox drain into counter actor", t_actor_drain)
+    let t2 = new TestUnit("parallel-tally", "two workers reduce to order-independent sum", t_parallel_tally)
+    let set = new UnitSet("layer3/mix3_actor_framework", "cross-file actor framework", [t1, t2])
+    return set.run()
+}

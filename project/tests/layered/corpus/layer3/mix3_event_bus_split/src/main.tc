@@ -1,0 +1,75 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+from events import Event, Kind
+from handlers import Handler, ClickAggregator, KeyLogger
+from bus import EventBus, countKind
+
+// mix3_event_bus_split — an event bus split across 4 files:
+//   events.tc   (Event variant + Kind enum + kindOf via match)
+//   handlers.tc (Handler interface + ClickAggregator/KeyLogger impls)
+//   bus.tc      (EventBus class broadcasting to handlers + a worker process fn)
+//   main.tc     (publish a fixed stream; assert tallies; parallel kind-count)
+// Features: variants + match + narrowing, enums, interfaces + impls, classes,
+// processes/channels, cross-file linking. Concurrency asserts an order-
+// independent sum (clicks across slices). Verified 3x.
+
+fn makeEvents() -> Event[] {
+    let es: Event[] = [
+        Event.Click(3u, 4u),
+        Event.KeyPress(65u),
+        Event.Click(10u, 20u),
+        Event.Resize(800u, 600u),
+        Event.KeyPress(13u),
+        Event.Quit(),
+        Event.Click(1u, 1u)
+    ]
+    return es
+}
+
+fn t_bus_tallies(mut rn: TestUnit) {
+    let bus = new EventBus()
+    let agg = new ClickAggregator()
+    let keys = new KeyLogger()
+    bus.subscribe(agg)
+    bus.subscribe(keys)
+
+    bus.publishAll(makeEvents())
+
+    // per-kind counts on the bus
+    rn.assertEq<uint>(bus.clicks(), 3u)
+    rn.assertEq<uint>(bus.keys(), 2u)
+    rn.assertEq<uint>(bus.resizes(), 1u)
+    rn.assertEq<uint>(bus.quits(), 1u)
+
+    // handler accumulations
+    rn.assertEq<uint>(agg.total(), 39u)    // (3+4)+(10+20)+(1+1)
+    rn.assertEq<uint>(agg.clicks(), 3u)
+    rn.assertEq<uint>(keys.total(), 78u)   // 65 + 13
+}
+
+fn t_parallel_count(mut rn: TestUnit) {
+    let es = makeEvents()   // length 7
+    let ch = channel<uint>(4)
+    spawn reportClicks(ch, es, 0u, 3u)   // 2 clicks
+    spawn reportClicks(ch, es, 3u, 7u)   // 1 click
+
+    let (a, sa) = ch.recv()
+    let (b, sb) = ch.recv()
+    rn.assertEq(sa == ChannelStatus.Ok, true)
+    rn.assertEq(sb == ChannelStatus.Ok, true)
+    if sb != ChannelStatus.Ok { throw "status not Ok" }
+    if sa != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(a + b, 3u)        // total clicks, order-independent
+}
+
+// process body: count Click events in a slice and report on the channel
+fn reportClicks(ch: channel<uint>, es: Event[], lo: uint, hi: uint) -> void {
+    ch.send(countKind(es, lo, hi, Kind.KClick))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("bus-tallies", "broadcast + per-handler accumulation", t_bus_tallies)
+    let t2 = new TestUnit("parallel-count", "two workers count clicks (order-independent)", t_parallel_count)
+    let set = new UnitSet("layer3/mix3_event_bus_split", "cross-file event bus", [t1, t2])
+    return set.run()
+}

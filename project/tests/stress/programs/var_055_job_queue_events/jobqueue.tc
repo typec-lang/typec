@@ -1,0 +1,265 @@
+// jobqueue.tc — a deterministic job-queue event-log processor.
+//
+// JobEvent is a closed variant family describing everything that can happen
+// to a job in a background worker pool. JobQueue.apply() replays events one
+// at a time (statement-form match) onto a roster of Job objects, updating
+// per-job lifecycle state and queue-wide counters. Classification helpers
+// (match-expression form, is-checks, and as! narrowing) let main.tc audit
+// both individual jobs and the raw event log after a fixed, hand-authored
+// sequence has been replayed.
+
+type JobEvent = variant {
+    Enqueued(jobId: uint, priority: uint),
+    Started(jobId: uint, worker: uint),
+    Completed(jobId: uint, durationMs: uint),
+    Failed(jobId: uint, reason: string),
+    Retried(jobId: uint, attempt: uint),
+    Cancelled(jobId: uint)
+}
+
+type JobState = enum as byte {
+    Idle,
+    Active,
+    Done,
+    Errored,
+    Cancelled
+}
+
+// Human label for a job's lifecycle state (match expression).
+fn stateName(state: JobState) -> string {
+    return match state {
+        JobState.Idle => "idle",
+        JobState.Active => "active",
+        JobState.Done => "done",
+        JobState.Errored => "errored",
+        JobState.Cancelled => "cancelled"
+    }
+}
+
+// Classifies a raw event into a short tag (match expression) — drives the
+// per-kind histogram in main.tc.
+fn eventTag(evt: JobEvent) -> string {
+    return match evt {
+        JobEvent.Enqueued(_, _) => "enqueued",
+        JobEvent.Started(_, _) => "started",
+        JobEvent.Completed(_, _) => "completed",
+        JobEvent.Failed(_, _) => "failed",
+        JobEvent.Retried(_, _) => "retried",
+        JobEvent.Cancelled(_) => "cancelled"
+    }
+}
+
+// True for events that end a job's story one way or another (is-checks).
+fn isTerminalEvent(evt: JobEvent) -> bool = evt is JobEvent.Completed || evt is JobEvent.Cancelled
+
+// Every event shape carries a jobId, but at a different payload position,
+// so pulling it out generically needs is-check + as! narrowing per shape
+// (each cast result is bound to a let first, never read inline).
+fn eventJobId(evt: JobEvent) -> uint {
+    if evt is JobEvent.Enqueued {
+        let e = (evt as? JobEvent.Enqueued)!
+        return e.jobId
+    }
+    if evt is JobEvent.Started {
+        let e = (evt as? JobEvent.Started)!
+        return e.jobId
+    }
+    if evt is JobEvent.Completed {
+        let e = (evt as? JobEvent.Completed)!
+        return e.jobId
+    }
+    if evt is JobEvent.Failed {
+        let e = (evt as? JobEvent.Failed)!
+        return e.jobId
+    }
+    if evt is JobEvent.Retried {
+        let e = (evt as? JobEvent.Retried)!
+        return e.jobId
+    }
+    let e = (evt as? JobEvent.Cancelled)!
+    return e.jobId
+}
+
+type Job = class {
+    let id: uint
+    let priority: uint
+    let state: JobState
+    let attempts: uint
+    let totalDurationMs: uint
+    let lastReason: string
+
+    mut fn init(id: uint, priority: uint) {
+        this.id = id
+        this.priority = priority
+        this.state = JobState.Idle
+        this.attempts = 0u
+        this.totalDurationMs = 0u
+        this.lastReason = ""
+    }
+}
+
+type JobQueue = class {
+    let jobs: Job[]
+    let log: JobEvent[]
+    let completedCount: uint
+    let cancelledCount: uint
+    let failureCount: uint
+    let retryCount: uint
+
+    mut fn init() {
+        this.jobs = []
+        this.log = []
+        this.completedCount = 0u
+        this.cancelledCount = 0u
+        this.failureCount = 0u
+        this.retryCount = 0u
+    }
+
+    fn *findJob(jobId: uint) -> Job? {
+        foreach j in this.jobs {
+            if j.id == jobId {
+                return j
+            }
+        }
+        return null
+    }
+
+    fn *getJob(jobId: uint) -> Job {
+        let found = this.findJob(jobId)
+        return found!
+    }
+
+    fn jobCount() -> uint = this.jobs.length
+    fn eventCount() -> uint = this.log.length
+
+    // Replays one event onto the roster (statement-form match: no value is
+    // produced, every arm mutates queue-wide counters and/or a job record).
+    mut fn apply(*evt: JobEvent) -> void {
+        this.log.push(evt)
+        match evt {
+            JobEvent.Enqueued(jobId, priority) {
+                this.jobs.push(new Job(jobId, priority))
+            }
+            JobEvent.Started(jobId, worker) {
+                let found = this.findJob(jobId)
+                if found is null {
+                    return
+                }
+                let job = found!
+                job.state = JobState.Active
+                job.attempts = job.attempts + 1u
+            }
+            JobEvent.Completed(jobId, durationMs) {
+                let found = this.findJob(jobId)
+                if found is null {
+                    return
+                }
+                let job = found!
+                job.state = JobState.Done
+                job.totalDurationMs = job.totalDurationMs + durationMs
+                this.completedCount = this.completedCount + 1u
+            }
+            JobEvent.Failed(jobId, reason) {
+                let found = this.findJob(jobId)
+                if found is null {
+                    return
+                }
+                let job = found!
+                job.state = JobState.Errored
+                job.lastReason = reason
+                this.failureCount = this.failureCount + 1u
+            }
+            JobEvent.Retried(jobId, attempt) {
+                let found = this.findJob(jobId)
+                if found is null {
+                    return
+                }
+                let job = found!
+                job.state = JobState.Idle
+                this.retryCount = this.retryCount + 1u
+            }
+            JobEvent.Cancelled(jobId) {
+                let found = this.findJob(jobId)
+                if found is null {
+                    return
+                }
+                let job = found!
+                job.state = JobState.Cancelled
+                this.cancelledCount = this.cancelledCount + 1u
+            }
+        }
+    }
+
+    // Sums totalDurationMs across jobs currently Done.
+    mut fn sumDoneDurations() -> uint {
+        let total = 0u
+        foreach j in this.jobs {
+            if j.state == JobState.Done {
+                total = total + j.totalDurationMs
+            }
+        }
+        return total
+    }
+
+    // Sums the attempts counter across every job on the roster — this must
+    // always equal the number of Started events replayed (each Started
+    // bumps exactly one job's attempts by one).
+    mut fn sumAttempts() -> uint {
+        let total = 0u
+        foreach j in this.jobs {
+            total = total + j.attempts
+        }
+        return total
+    }
+
+    // Counts log entries whose eventTag() matches `tag`.
+    mut fn countEventsByTag(tag: string) -> uint {
+        let count = 0u
+        foreach evt in this.log {
+            if eventTag(evt) == tag {
+                count = count + 1u
+            }
+        }
+        return count
+    }
+
+    // Sums the jobId payload across the whole log via eventJobId() — an
+    // aggregate cross-check that the is-check/as! extraction is consistent
+    // with the per-kind histogram.
+    mut fn sumEventJobIds() -> uint {
+        let total = 0u
+        foreach evt in this.log {
+            total = total + eventJobId(evt)
+        }
+        return total
+    }
+}
+
+// Builds the fixed, deterministic demo event log shared by all checks in
+// main.tc: four jobs enqueued, one sails through cleanly, one fails once
+// then succeeds, one fails twice before succeeding, and one is cancelled
+// while still idle.
+fn buildDemoLog() -> JobEvent[] {
+    return [
+        JobEvent.Enqueued(1u, 5u),
+        JobEvent.Enqueued(2u, 3u),
+        JobEvent.Enqueued(3u, 8u),
+        JobEvent.Enqueued(4u, 1u),
+        JobEvent.Started(1u, 10u),
+        JobEvent.Failed(1u, "timeout"),
+        JobEvent.Retried(1u, 1u),
+        JobEvent.Started(1u, 10u),
+        JobEvent.Completed(1u, 50u),
+        JobEvent.Started(2u, 11u),
+        JobEvent.Completed(2u, 30u),
+        JobEvent.Started(3u, 12u),
+        JobEvent.Failed(3u, "oom"),
+        JobEvent.Retried(3u, 1u),
+        JobEvent.Started(3u, 13u),
+        JobEvent.Failed(3u, "oom"),
+        JobEvent.Retried(3u, 2u),
+        JobEvent.Started(3u, 13u),
+        JobEvent.Completed(3u, 20u),
+        JobEvent.Cancelled(4u)
+    ]
+}

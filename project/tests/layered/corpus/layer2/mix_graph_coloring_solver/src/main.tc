@@ -1,0 +1,160 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_graph_coloring_solver — solves graph k-coloring via backtracking
+// (recursion). The graph (generic adjacency via a class) holds edges; a closure
+// constraint checks color legality (no adjacent same color). The solver returns a
+// Result variant (Solved(colors) / Infeasible). A worker process re-counts the
+// distinct colors used in the returned assignment (order-independent). Asserts:
+// solvable with k colors (chromatic number), an Infeasible Err when k is too
+// small, and the process color-count cross-check.
+//
+// Features: generic graph class, recursion (backtracking), variant (Result),
+// closures (legality constraint), process/channel, BNT-free, match via is/as!.
+
+type ColorResult = variant {
+    Solved(colors: int[]),
+    Infeasible()
+}
+
+type Graph = class {
+    let n: uint
+    let adj: bool[][]   // adjacency matrix
+    mut fn init(n: uint) {
+        this.n = n
+        this.adj = []
+        let i: uint = 0u
+        while i < n {
+            let row: bool[] = []
+            let j: uint = 0u
+            while j < n {
+                row.push(false)
+                j = j + 1u
+            }
+            this.adj.push(row)
+            i = i + 1u
+        }
+    }
+    mut fn addEdge(u: uint, v: uint) -> void {
+        this.adj[u][v] = true
+        this.adj[v][u] = true
+    }
+    fn neighbors(u: uint, v: uint) -> bool = this.adj[u][v]
+}
+
+// can we color vertex v with color c, given colors[] so far and a legality closure?
+fn canColor(g: Graph, colors: int[], v: uint, c: int, legal: fn(int, int) -> bool) -> bool {
+    let u: uint = 0u
+    while u < g.n {
+        if g.neighbors(v, u) && colors[u] >= 0 {
+            if !legal(colors[u], c) {
+                return false
+            }
+        }
+        u = u + 1u
+    }
+    return true
+}
+
+// recursive backtracking coloring; returns true if colors[] fully assigned
+fn colorVertex(g: Graph, mut colors: int[], v: uint, k: int, legal: fn(int, int) -> bool) -> bool {
+    if v >= g.n { return true }
+    let c = 0
+    while c < k {
+        if canColor(g, colors, v, c, legal) {
+            colors[v] = c
+            if colorVertex(g, colors, v + 1u, k, legal) {
+                return true
+            }
+            colors[v] = -1
+        }
+        c = c + 1
+    }
+    return false
+}
+
+fn solve(g: Graph, k: int, legal: fn(int, int) -> bool) -> ColorResult {
+    let colors: int[] = []
+    let i: uint = 0u
+    while i < g.n {
+        colors.push(-1)
+        i = i + 1u
+    }
+    if colorVertex(g, colors, 0u, k, legal) {
+        return ColorResult.Solved(colors)
+    }
+    return ColorResult.Infeasible()
+}
+
+fn countDistinct(colors: int[]) -> int {
+    let seen: int[] = []
+    let i: uint = 0u
+    while i < colors.length {
+        let c = colors[i]
+        let found = false
+        let j: uint = 0u
+        while j < seen.length {
+            if seen[j] == c { found = true }
+            j = j + 1u
+        }
+        if !found { seen.push(c) }
+        i = i + 1u
+    }
+    return seen.length as int
+}
+
+fn reportColors(ch: channel<int>, n: int) -> void {
+    ch.send(n)
+}
+
+fn t_coloring(mut rn: TestUnit) {
+    // graph: a triangle (0-1-2) plus vertex 3 attached to 0.
+    //   triangle requires 3 colors; vertex 3 can reuse a color.
+    //   chromatic number = 3.
+    let g = new Graph(4u)
+    g.addEdge(0u, 1u)
+    g.addEdge(1u, 2u)
+    g.addEdge(0u, 2u)
+    g.addEdge(0u, 3u)
+
+    // legality: adjacent colors must differ
+    let legal = fn(a: int, b: int) -> bool { return a != b }
+
+    // k=3 -> solvable
+    let r3 = solve(g, 3, legal)
+    rn.assertEq(r3 is ColorResult.Solved, true)
+    let sol = (r3 as? ColorResult.Solved)!
+    // verify the solution is legal: no adjacent same color
+    let legalAll = true
+    let u: uint = 0u
+    while u < g.n {
+        let w: uint = 0u
+        while w < g.n {
+            if g.neighbors(u, w) && sol.colors[u] == sol.colors[w] {
+                rn.assertEq(true, false)   // would flag illegality
+            }
+            w = w + 1u
+        }
+        u = u + 1u
+    }
+    // distinct colors used must be exactly 3 (triangle forces 3)
+    rn.assertEq(countDistinct(sol.colors), 3)
+
+    // k=2 -> infeasible (triangle needs 3)
+    let r2 = solve(g, 2, legal)
+    rn.assertEq(r2 is ColorResult.Infeasible, true)
+
+    // worker confirms distinct color count of the k=3 solution
+    let ch = channel<int>(2)
+    spawn reportColors(ch, countDistinct(sol.colors))
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 3)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-graph-coloring-solver", "generic graph+backtracking recursion+variant result+closure constraint+process", t_coloring)
+    let set = new UnitSet("layer2/mix_graph_coloring_solver", "graph coloring solver kitchen sink", [t1])
+    return set.run()
+}

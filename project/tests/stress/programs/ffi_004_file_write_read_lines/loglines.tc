@@ -1,0 +1,119 @@
+// loglines.tc — deterministic log-line records for ffi_004_file_write_read_lines.
+// A line encodes {seq, level, elapsedMs, message} as "seq|level|ms|message".
+// Two independent readers must agree: std.fs.readText()+split("\n") and a
+// manual '\n'-byte scan over std.fs.readBytes().
+
+from std.time import Duration, fromMillis, millis
+
+type LogLine = struct {
+    seq: uint,
+    level: string,
+    elapsedMs: uint,
+    message: string
+}
+
+local fn levelFor(i: uint) -> string {
+    return match i % 3u {
+        0u => "INFO",
+        1u => "WARN",
+        _ => "ERROR"
+    }
+}
+
+// Deterministic: seq drives the level rotation and a fixed-step elapsed
+// duration built through std.time (never wall-clock).
+fn genLine(i: uint) -> LogLine {
+    let step: Duration = fromMillis((i + 1u) * 15u)
+    return {seq: i, level: levelFor(i), elapsedMs: millis(step), message: "evt-" + i}
+}
+
+fn genBatch(n: uint) -> LogLine[] {
+    let out: LogLine[] = []
+    foreach i: uint in 0u, n {
+        out.push(genLine(i))
+    }
+    return out
+}
+
+fn encodeLine(l: LogLine) -> string = "" + l.seq + "|" + l.level + "|" + l.elapsedMs + "|" + l.message
+
+fn decodeLine(s: string) -> LogLine? {
+    let parts = s.split("|")
+    if parts.length != 4u {
+        return null
+    }
+    let lvl = parts[1u]
+    if !parts[0u].isNumeric() || !parts[2u].isNumeric() || (lvl != "INFO" && lvl != "WARN" && lvl != "ERROR") {
+        return null
+    }
+    return {seq: parts[0u].toInt() as uint, level: lvl, elapsedMs: parts[2u].toInt() as uint, message: parts[3u]}
+}
+
+fn lineEqual(a: LogLine, b: LogLine) -> bool {
+    return a.seq == b.seq && a.level == b.level && a.elapsedMs == b.elapsedMs && a.message == b.message
+}
+
+// Decode a list of raw lines, silently dropping blanks (split() on a
+// trailing "\n" yields one).
+fn decodeLines(strs: string[]) -> LogLine[] {
+    let out: LogLine[] = []
+    foreach s in strs {
+        if s.length() > 0u {
+            let l = decodeLine(s)
+            if l != null {
+                out.push(l!)
+            }
+        }
+    }
+    return out
+}
+
+fn linesEqualArr(a: LogLine[], b: LogLine[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach idx, l in a {
+        if !lineEqual(l, b[idx]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Manual '\n'-byte scan — an independent line splitter cross-checked
+// against string.split("\n") in main.
+fn scanLines(data: byte[]) -> string[] {
+    let nl = 10 as byte
+    let out: string[] = []
+    let start: uint = 0u
+    let i: uint = 0u
+    while i < data.length {
+        if data[i] == nl {
+            out.push(string(data.slice(start, i)))
+            start = i + 1u
+        }
+        i = i + 1u
+    }
+    if start < data.length {
+        out.push(string(data.slice(start, data.length)))
+    }
+    return out
+}
+
+fn sumElapsed(lines: LogLine[]) -> uint {
+    let total = 0u
+    foreach l in lines {
+        total = total + l.elapsedMs
+    }
+    return total
+}
+
+fn countLevel(lines: LogLine[], level: string) -> uint {
+    let n = 0u
+    foreach l in lines {
+        if l.level == level {
+            n = n + 1u
+        }
+    }
+    return n
+}

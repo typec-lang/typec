@@ -1,0 +1,172 @@
+// mylib.tc — CommandQueue<T>: a priority-ordered queue of generic commands.
+// Commands carry a numeric `priority: int` and an arbitrary `payload: T`;
+// `enqueue` performs a stable descending-priority insertion (ties keep
+// insertion/FIFO order) so the queue is always sorted highest-priority
+// first without a separate sort pass. On top of the generic class sit
+// generic FUNCTIONS for batch loading, draining, non-destructive merging,
+// predicate-based cancellation, and structural snapshot checks — plus a
+// union-constrained (`T: int | uint`) numeric-reduction pair (totalScore /
+// peakScore) dispatched through overloaded per-type helpers, since a raw
+// operator cannot apply directly to a union-constrained type parameter.
+//
+// Every CommandQueue method is self-contained (no method calls another
+// method of the same generic class through `this.` — only field access and
+// built-in array operations) so monomorphization never needs to lower a
+// same-class instance-method call.
+
+type Command<T> = struct {
+    id: uint,
+    priority: int,
+    payload: T
+}
+
+type CommandQueue<T> = class {
+    let items: Command<T>[]
+
+    mut fn init() {
+        this.items = []
+    }
+
+    fn size() -> uint = this.items.length
+    fn isEmpty() -> bool = this.items.length == 0u
+
+    // Stable insertion in descending-priority order: scan back from the
+    // tail while the predecessor's priority is strictly lower than the
+    // incoming command's, then insert. Equal priorities never move past
+    // each other, so FIFO order is preserved among ties.
+    mut fn enqueue(mut *cmd: Command<T>) -> void {
+        let pos = this.items.length
+        while pos > 0u && this.items[pos - 1u].priority < cmd.priority {
+            pos = pos - 1u
+        }
+        this.items.insert(pos, cmd)
+    }
+
+    mut fn *dequeueHighest() -> Command<T> = this.items.remove(0u)
+
+    fn *peekHighest() -> Command<T> = this.items[0u]
+
+    // Removes the (at most one) command with a matching id. True if found.
+    mut fn cancel(id: uint) -> bool {
+        let i: uint = 0u
+        while i < this.items.length {
+            if this.items[i].id == id {
+                this.items.remove(i)
+                return true
+            }
+            i = i + 1u
+        }
+        return false
+    }
+
+    // Non-destructive snapshot: an independent array, safe to mutate.
+    fn *snapshot() -> Command<T>[] = this.items.slice(0u, this.items.length)
+}
+
+// Explicit-instantiation-friendly factory (no value arg to infer T from).
+fn newCommandQueue<T>() -> CommandQueue<T> = new CommandQueue<T>()
+
+fn enqueueBatch<T>(mut q: CommandQueue<T>, *batch: Command<T>[]) -> void {
+    foreach cmd in batch {
+        q.enqueue(cmd)
+    }
+}
+
+// Dequeues everything into an array, highest-priority-first (destructive).
+fn drainInPriorityOrder<T>(mut *q: CommandQueue<T>) -> Command<T>[] {
+    let out: Command<T>[] = []
+    while !q.isEmpty() {
+        out.push(q.dequeueHighest())
+    }
+    return out
+}
+
+// Non-destructive concatenation of two queues' contents into a freshly
+// re-sorted queue; leaves both inputs untouched.
+fn mergeQueues<T>(*a: CommandQueue<T>, *b: CommandQueue<T>) -> CommandQueue<T> {
+    let out = newCommandQueue<T>()
+    enqueueBatch(out, a.snapshot())
+    enqueueBatch(out, b.snapshot())
+    return out
+}
+
+// Cancels every command whose payload satisfies `pred`; returns the count
+// actually removed. Collects matching ids from a snapshot first so removal
+// never mutates the array it is iterating.
+fn cancelMatching<T>(mut q: CommandQueue<T>, pred: fn(T) -> bool) -> uint {
+    let matchIds: uint[] = []
+    foreach cmd in q.snapshot() {
+        if pred(cmd.payload) {
+            matchIds.push(cmd.id)
+        }
+    }
+    let removed: uint = 0u
+    foreach id in matchIds {
+        if q.cancel(id) {
+            removed = removed + 1u
+        }
+    }
+    return removed
+}
+
+// ---- structural helpers (unconstrained generic; never touch T's value) ----
+
+// True iff `arr` is sorted by descending priority (a queue snapshot must
+// always satisfy this).
+fn isDescByPriority<T>(arr: Command<T>[]) -> bool {
+    let i: uint = 1u
+    while i < arr.length {
+        if arr[i].priority > arr[i - 1u].priority {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+fn containsId<T>(arr: Command<T>[], id: uint) -> bool {
+    foreach cmd in arr {
+        if cmd.id == id {
+            return true
+        }
+    }
+    return false
+}
+
+fn sumPriorities<T>(arr: Command<T>[]) -> int {
+    let total = 0
+    foreach cmd in arr {
+        total = total + cmd.priority
+    }
+    return total
+}
+
+// ---- union-constrained numeric reduction (per-type overload dispatch) ----
+
+local fn addScore(a: int, b: int) -> int = a + b
+local fn addScore(a: uint, b: uint) -> uint = a + b
+
+local fn greaterScore(a: int, b: int) -> bool = a > b
+local fn greaterScore(a: uint, b: uint) -> bool = a > b
+
+fn totalScore<T: int | uint>(*scores: T[]) -> T {
+    let acc: T = scores[0u]
+    let i: uint = 1u
+    while i < scores.length {
+        acc = addScore(acc, scores[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+fn peakScore<T: int | uint>(*scores: T[]) -> T {
+    let best: T = scores[0u]
+    let i: uint = 1u
+    while i < scores.length {
+        if greaterScore(scores[i], best) {
+            best = scores[i]
+        }
+        i = i + 1u
+    }
+    return best
+}

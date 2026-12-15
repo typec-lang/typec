@@ -1,0 +1,146 @@
+// triflags.tc — a tri-state feature-flag registry, used for layered
+// configuration: a `base` registry (ops defaults) and an `overlay`
+// registry (per-environment overrides) with the SAME flag universe are
+// merged flag-by-flag under "last non-Unset wins" semantics.
+//
+// TriState forms a monoid under mergeState: Unset is the identity element
+// (on both sides) and mergeState is associative and idempotent — these
+// are the algebraic invariants main.tc verifies exhaustively, rather than
+// trusting a handful of hand-picked example values.
+
+type TriState = enum as byte {
+    Unset = 0,
+    Off = 1,
+    On = 2
+}
+
+type TriFlagSet = interface {
+    mut fn setFlag(name: string, value: bool) -> bool
+    mut fn clearFlag(name: string) -> bool
+    fn state(name: string) -> TriState
+    fn isKnown(name: string) -> bool
+}
+
+type FlagRegistry = class TriFlagSet {
+    let const names: string[]
+    let states: TriState[]
+
+    mut fn init(*names: string[]) {
+        this.names = names
+        let n = names.length
+        this.states = new TriState[](n, TriState.Unset)
+        foreach i: uint in 0u, n {
+            this.states[i] = TriState.Unset
+        }
+    }
+
+    // Linear search by name; null means "not part of this registry's
+    // flag universe" (distinct from a known flag left Unset).
+    fn findIndex(name: string) -> uint? {
+        foreach i: uint in 0u, this.names.length {
+            if this.names[i] == name {
+                return i
+            }
+        }
+        return null
+    }
+
+    mut fn setFlag(name: string, value: bool) -> bool {
+        let idx = this.findIndex(name)
+        if idx == null {
+            return false
+        }
+        let i = idx!
+        this.states[i] = if value => TriState.On else TriState.Off
+        return true
+    }
+
+    mut fn clearFlag(name: string) -> bool {
+        let idx = this.findIndex(name)
+        if idx == null {
+            return false
+        }
+        this.states[idx!] = TriState.Unset
+        return true
+    }
+
+    fn state(name: string) -> TriState {
+        let idx = this.findIndex(name)
+        if idx == null {
+            return TriState.Unset
+        }
+        return this.states[idx!]
+    }
+
+    fn isKnown(name: string) -> bool = this.findIndex(name) != null
+
+    fn flagCount() -> uint = this.names.length
+
+    fn stateAt(i: uint) -> TriState = this.states[i]
+
+    mut fn setStateAt(i: uint, s: TriState) -> void {
+        this.states[i] = s
+    }
+}
+
+// The merge algebra: overlay wins whenever it is not Unset, otherwise the
+// base value survives. Unset is the two-sided identity element.
+fn mergeState(base: TriState, overlay: TriState) -> TriState {
+    if overlay == TriState.Unset {
+        return base
+    }
+    return overlay
+}
+
+// Builds a brand-new registry that is the pointwise merge of `base` and
+// `overlay` over their (shared) flag universe.
+fn mergeRegistries(mut *base: FlagRegistry, overlay: FlagRegistry) -> FlagRegistry {
+    let merged = new FlagRegistry(base.names)
+    let n = base.flagCount()
+    foreach i: uint in 0u, n {
+        merged.setStateAt(i, mergeState(base.stateAt(i), overlay.stateAt(i)))
+    }
+    return merged
+}
+
+// Resolves a single named flag to a concrete bool, applying `fallback`
+// only when the flag's tri-state is Unset.
+fn resolvedValue(reg: FlagRegistry, name: string, fallback: bool) -> bool {
+    let s = reg.state(name)
+    return match s {
+        TriState.On => true,
+        TriState.Off => false,
+        TriState.Unset => fallback
+    }
+}
+
+// Resolves every flag in the registry to a bool array, in declaration
+// order. Written as its own direct scan over `states` (NOT by calling
+// resolvedValue per element) so main.tc can cross-check the two
+// independently-written code paths against each other instead of
+// trusting a hardcoded expected array.
+fn resolveAll(reg: FlagRegistry, fallback: bool) -> bool[] {
+    let n = reg.flagCount()
+    let result = new bool[](n, false)
+    foreach i: uint in 0u, n {
+        let s = reg.stateAt(i)
+        result[i] = match s {
+            TriState.On => true,
+            TriState.Off => false,
+            TriState.Unset => fallback
+        }
+    }
+    return result
+}
+
+fn boolArraysEqual(a: bool[], b: bool[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}

@@ -1,0 +1,71 @@
+// Regression guard: a nullable ENUM is a BNT and carries a null bit.
+//
+// An enum encodes to a plain u64 (tc_codegen_irtype: "enums encode to integers"), so `Color?` is a
+// nullable SCALAR — null≠0 needs the BNT null bit, exactly like `uint?`. But `sem_scalar_nullable`
+// (codegen) and `is_bnt` (checker) both listed only int/uint/byte/f32/f64/bool, so a nullable enum
+// was treated as a nullable POINTER: no bit was allocated, and null became the all-zero value —
+// which is precisely the encoding of the FIRST enum case:
+//
+//     let c: Color? = Color.Red     // Red is index 0
+//     if c == null { … }            // TAKEN — wrong
+//
+// Only index 0 collided, so `Color.Green` and `Color.Blue` were accidentally fine and the bug hid
+// behind any test that happened not to use the first case. It reached every position a `Color?`
+// can occupy: local, parameter, return, array element, struct field, `??`, `match`.
+//
+// The reference gets this right and says so in the same words it uses for `uint?` ("Channel element
+// type cannot be a nullable basic type 'Color?'"), and its visitInstanceCheckExpression records
+// that nullable basics "since 2026-07-22 include ENUMS" — so this was typec's alone, and the two
+// predicates must now stay in step. STRING enums stay OUT of the family: they lower to a string
+// pointer, so `Tag?` is an ordinary reference nullable.
+//
+// This is a codegen issue related to
+// NBT bits.
+//@exit 42
+type Color = enum { Red, Green, Blue }        // Red = 0: the case that collided with null
+type Box = struct { c: Color? }
+
+fn takes(c: Color?) -> int { return if c == null => 1 else 0 }
+fn gives() -> Color? { return Color.Red }
+fn givesNull() -> Color? { return null }
+
+fn main() -> int {
+    // the first case must not read as null …
+    let red: Color? = Color.Red
+    if red == null { return 1 }
+    if red! != Color.Red { return 2 }          // …and must keep its VALUE
+
+    // …while a real null still does
+    let none: Color? = null
+    if none != null { return 3 }
+
+    // later cases were always fine — they must stay fine
+    let green: Color? = Color.Green
+    if green == null { return 4 }
+    if green! != Color.Green { return 5 }
+
+    if takes(Color.Red) != 0 { return 6 }      // parameter
+    if takes(null) != 1 { return 7 }
+    if gives() == null { return 8 }            // return
+    if givesNull() != null { return 9 }
+
+    let arr: Color?[] = [Color.Red, null, Color.Blue]
+    if arr[0] == null { return 10 }
+    if arr[1] != null { return 11 }
+    if arr[2] == null { return 12 }
+
+    let b: Box = {c: Color.Red}                // struct field
+    if b.c == null { return 13 }
+    let bn: Box = {c: null}
+    if bn.c != null { return 14 }
+
+    if (red ?? Color.Blue) != Color.Red { return 15 }     // ?? keeps the present value
+    if (none ?? Color.Blue) != Color.Blue { return 16 }   // …and falls back on null
+
+    let m = match red { null => 0, Color.Red => 1, _ => 2 }
+    if m != 1 { return 17 }
+    let mn = match none { null => 0, Color.Red => 1, _ => 2 }
+    if mn != 0 { return 18 }
+
+    return 42
+}

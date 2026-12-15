@@ -1,0 +1,84 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A bump allocator over a fixed-size byte arena. alloc(n) returns a Result variant:
+//   Ok(offset)  on success (and advances the bump pointer)
+//   Err(code)   on failure: 1 = out of memory, 2 = zero-size request
+// We perform a sequence of allocations that eventually exhausts the arena and assert
+// the Err arm is taken with the right code, plus the successful offsets. Mix: variant
+// (AllocResult Ok/Err), class (BumpAllocator), enum-free error codes, is/as! narrowing,
+// deterministic offsets.
+
+type AllocResult = variant {
+    Ok(offset: uint),
+    Err(code: uint)
+}
+
+type BumpAllocator = class {
+    let capacity: uint
+    let used: uint
+    let allocCount: uint
+    let failCount: uint
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.used = 0u
+        this.allocCount = 0u
+        this.failCount = 0u
+    }
+    mut fn alloc(n: uint) -> AllocResult {
+        if n == 0u {
+            this.failCount = this.failCount + 1u
+            return AllocResult.Err(2u)
+        }
+        if this.used + n > this.capacity {
+            this.failCount = this.failCount + 1u
+            return AllocResult.Err(1u)
+        }
+        let off = this.used
+        this.used = this.used + n
+        this.allocCount = this.allocCount + 1u
+        return AllocResult.Ok(off)
+    }
+    fn freeBytes() -> uint = this.capacity - this.used
+}
+
+fn t_alloc_fail(mut rn: TestUnit) {
+    let a = new BumpAllocator(100u)
+
+    // a1: 30 -> Ok @ 0
+    let r1 = a.alloc(30u)
+    rn.assertEq(r1 is AllocResult.Ok, true)
+    let o1 = (r1 as? AllocResult.Ok)!
+    rn.assertEq(o1.offset, 0u)
+
+    // a2: 40 -> Ok @ 30
+    let r2 = a.alloc(40u)
+    let o2 = (r2 as? AllocResult.Ok)!
+    rn.assertEq(o2.offset, 30u)
+
+    // a3: 0  -> Err code 2 (zero-size)
+    let r3 = a.alloc(0u)
+    rn.assertEq(r3 is AllocResult.Err, true)
+    let e3 = (r3 as? AllocResult.Err)!
+    rn.assertEq(e3.code, 2u)
+
+    // a4: 25 -> Ok @ 70 (used now 95)
+    let r4 = a.alloc(25u)
+    let o4 = (r4 as? AllocResult.Ok)!
+    rn.assertEq(o4.offset, 70u)
+
+    // a5: 10 -> Err code 1 (OOM: 95+10 > 100)
+    let r5 = a.alloc(10u)
+    rn.assertEq(r5 is AllocResult.Err, true)
+    let e5 = (r5 as? AllocResult.Err)!
+    rn.assertEq(e5.code, 1u)
+
+    rn.assertEq(a.allocCount, 3u)
+    rn.assertEq(a.failCount, 2u)
+    rn.assertEq(a.freeBytes(), 5u)  // 100 - 95
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-alloc-fail-result", "alloc failure returns Result Err", t_alloc_fail)
+    let set = new UnitSet("layer2/sched_alloc_fail_result", "Alloc fail Result", [t1])
+    return set.run()
+}

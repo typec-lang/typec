@@ -1,0 +1,159 @@
+// mylib.tc -- a small LEFT-JOIN engine over nullable foreign keys.
+//
+// Orders carry an optional customerKey: int? (a walk-in order has no
+// customer at all -- NULL). SQL semantics apply: NULL never matches
+// anything, including another NULL, so a null key and a non-null key
+// with no matching row are both "unmatched", but for different reasons
+// -- both paths are handled explicitly below. Amounts (f64?) and vip
+// flags (bool?) are nullable too, exercising ??, !, and ?. chains
+// through nested optional structs.
+
+type Meta = struct {
+    tag: string,
+    priority: int?
+}
+
+type Profile = struct {
+    region: string,
+    score: f64?
+}
+
+type Order = struct {
+    id: int,
+    customerKey: int?,
+    amount: f64?,
+    meta: Meta?
+}
+
+type Customer = struct {
+    key: int,
+    name: string,
+    vip: bool?,
+    profile: Profile?
+}
+
+type JoinedRow = struct {
+    orderId: int,
+    matched: bool,
+    amount: f64?,
+    customerName: string,
+    vip: bool?,
+    priority: int?,
+    score: f64?
+}
+
+// Linear scan for the customer with the given key. Returns the slot
+// INDEX rather than the Customer itself, so a miss is a clean `null`
+// on a primitive rather than a nullable struct return.
+fn findCustomerIndex(key: int, customers: Customer[]) -> uint? {
+    foreach idx, c in customers {
+        if c.key == key {
+            return idx
+        }
+    }
+    return null
+}
+
+// LEFT JOIN one order against the customer table.
+//
+// NOTE: every returned JoinedRow is built into a NAMED local first, then
+// returned by name -- returning a freshly-written struct LITERAL directly
+// (`return {...}`) silently drops null out of its nullable-primitive
+// fields on this compiler.
+// Binding to a local first is a confirmed workaround.
+fn joinOrder(order: Order, customers: Customer[]) -> JoinedRow {
+    let priority: int? = order.meta?.priority
+
+    if order.customerKey == null {
+        // No key at all -- walk-in order, never even attempts a lookup.
+        let row: JoinedRow = {orderId: order.id, matched: false, amount: order.amount,
+            customerName: "(no key)", vip: null, priority: priority, score: null}
+        return row
+    }
+
+    let key = order.customerKey!
+    let idx = findCustomerIndex(key, customers)
+    if idx == null {
+        // Non-null key, but no row carries it -- an orphan foreign key.
+        let row: JoinedRow = {orderId: order.id, matched: false, amount: order.amount,
+            customerName: "(unknown)", vip: null, priority: priority, score: null}
+        return row
+    }
+
+    let c = customers[idx!]
+    let row: JoinedRow = {orderId: order.id, matched: true, amount: order.amount,
+        customerName: c.name, vip: c.vip, priority: priority, score: c.profile?.score}
+    return row
+}
+
+fn joinAll(orders: Order[], customers: Customer[]) -> JoinedRow[] {
+    let out: JoinedRow[] = []
+    foreach o in orders {
+        out.push(joinOrder(o, customers))
+    }
+    return out
+}
+
+// Sum of amounts across MATCHED rows only; a matched row with a null
+// amount contributes 0.0 (via ??) but still counted as matched.
+fn sumMatchedAmount(rows: JoinedRow[]) -> f64 {
+    let total = 0.0
+    foreach r in rows {
+        if r.matched {
+            total = total + (r.amount ?? 0.0)
+        }
+    }
+    return total
+}
+
+fn countMatched(rows: JoinedRow[]) -> uint {
+    let n = 0u
+    foreach r in rows {
+        if r.matched {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Matched rows whose customer is a KNOWN vip (tristate: true/false/null,
+// only `true` counts -- null and false are both non-vip here).
+fn countVip(rows: JoinedRow[]) -> uint {
+    let n = 0u
+    foreach r in rows {
+        if r.matched && r.vip != null && r.vip! {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Null checks on BOTH branches: an unmatched row still reports a real
+// reason string, a matched row reports its vip tier.
+fn describeOutcome(row: JoinedRow) -> string {
+    if !row.matched {
+        return "unmatched:" + row.customerName
+    }
+    if row.vip != null && row.vip! {
+        return "matched-vip:" + row.customerName
+    }
+    return "matched:" + row.customerName
+}
+
+// Average amount over ALL orders, skipping null amounts (they count
+// toward neither the sum nor the divisor). Null result means every
+// order was amount-less.
+fn averageAmount(orders: Order[]) -> f64? {
+    let total = 0.0
+    let n = 0u
+    foreach o in orders {
+        if o.amount != null {
+            total = total + o.amount!
+            n = n + 1u
+        }
+    }
+    if n == 0u {
+        return null
+    }
+    return total / (n as f64)
+}

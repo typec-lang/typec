@@ -1,0 +1,186 @@
+from std.concurrent.primitives import ProcessStatus
+from std.testing.test import TestUnit, UnitSet
+
+// FULL-MIX ecosystem on a deterministic forest grid (a forest-fire cellular
+// automaton). Cells are an ENUM state {Empty, Tree, Burning}. Transition rule
+// (injected as a CLOSURE) per step:
+//   Burning -> Empty
+//   Tree    -> Burning if it has a Burning orthogonal neighbor, else Tree
+//   Empty   -> Empty
+// A STRUCT (Stats) accumulates per-step births-of-fire (Tree->Burning) totals.
+// We run 5 deterministic steps in main. TWO worker PROCESSES then independently
+// recompute the SAME 5-step simulation (same fixed seed, fully deterministic) and
+// each return the count of Trees remaining in its assigned row-band (top half /
+// bottom half); main sums them (order-independent reduction) and asserts the
+// total surviving Tree population matches the single-threaded result. A COROUTINE
+// acts as a clock yielding successive tick numbers, driven 5 times.
+// Mix: enum + struct + closure + 2 processes + coroutine + class + 2D grid + BNT.
+
+let const W: uint = 12u
+let const H: uint = 12u
+
+type State = enum {
+    Empty,
+    Tree,
+    Burning
+}
+
+type Stats = struct {
+    ignitions: uint,
+    burnedOut: uint
+}
+
+fn idx(x: uint, y: uint) -> uint = y * W + x
+
+// deterministic seed: a Tree wherever (x*3 + y*7) % 5 != 0, plus one Burning
+// cell at (0,0) to start the fire.
+fn seedState(x: uint, y: uint) -> State {
+    if x == 0u && y == 0u { return State.Burning }
+    if (x * 3u + y * 7u) % 5u != 0u { return State.Tree }
+    return State.Empty
+}
+
+fn buildSeed() -> State[] {
+    let g: State[] = []
+    g.resize(W * H, State.Empty)
+    for let y: uint = 0; y < H; y += 1 {
+        for let x: uint = 0; x < W; x += 1 {
+            g[idx(x, y)] = seedState(x, y)
+        }
+    }
+    return g
+}
+
+fn hasBurningNeighbor(g: State[], x: uint, y: uint) -> bool {
+    if y > 0u { if g[idx(x, y - 1u)] == State.Burning { return true } }
+    if y + 1u < H { if g[idx(x, y + 1u)] == State.Burning { return true } }
+    if x > 0u { if g[idx(x - 1u, y)] == State.Burning { return true } }
+    if x + 1u < W { if g[idx(x + 1u, y)] == State.Burning { return true } }
+    return false
+}
+
+// one step under an injected transition closure (cur, hasBurningNb) -> next.
+// Returns the next grid; ignitions counted by caller.
+fn stepGrid(g: State[], rule: fn(State, bool) -> State) -> State[] {
+    let next: State[] = []
+    next.resize(W * H, State.Empty)
+    for let y: uint = 0; y < H; y += 1 {
+        for let x: uint = 0; x < W; x += 1 {
+            next[idx(x, y)] = rule(g[idx(x, y)], hasBurningNeighbor(g, x, y))
+        }
+    }
+    return next
+}
+
+fn countState(g: State[], s: State) -> uint {
+    let cnt: uint = 0
+    for let i: uint = 0; i < W * H; i += 1 { if g[i] == s { cnt += 1u } }
+    return cnt
+}
+
+// run the full simulation and return the final grid.
+fn simulate(steps: uint) -> State[] {
+    let fireRule = fn(cur: State, nbBurning: bool) -> State {
+        if cur == State.Burning { return State.Empty }
+        if cur == State.Tree {
+            if nbBurning { return State.Burning }
+            return State.Tree
+        }
+        return State.Empty
+    }
+    let g = buildSeed()
+    for let s: uint = 0; s < steps; s += 1 {
+        let ng = stepGrid(g, fireRule)
+        g = ng
+    }
+    return g
+}
+
+// worker process: recompute the simulation and count Trees in rows [y0, y1).
+fn countTreesInBand(steps: uint, y0: uint, y1: uint) -> uint {
+    let g = simulate(steps)
+    let cnt: uint = 0
+    for let y: uint = y0; y < y1; y += 1 {
+        for let x: uint = 0; x < W; x += 1 {
+            if g[idx(x, y)] == State.Tree { cnt += 1u }
+        }
+    }
+    return cnt
+}
+
+// coroutine clock: yields 1,2,3,... up to a bound.
+cfn clock() -> uint {
+    let t: uint = 0
+    while t < 100u {
+        t += 1u
+        yield t
+    }
+    return 0u
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-full-mix-ecosystem", "Forest-fire ecosystem full mix", fn(mut rn: TestUnit) {
+        let anchor: uint? = 5
+        rn.assertEq(anchor ?? 0, 5u)
+
+        // single-threaded simulation, 5 steps, with stats accumulation.
+        let fireRule = fn(cur: State, nbBurning: bool) -> State {
+            if cur == State.Burning { return State.Empty }
+            if cur == State.Tree {
+                if nbBurning { return State.Burning }
+                return State.Tree
+            }
+            return State.Empty
+        }
+
+        let stats: Stats = {ignitions: 0u, burnedOut: 0u}
+        let g = buildSeed()
+        let initialTrees = countState(g, State.Tree)
+        let initialBurning = countState(g, State.Burning)
+        rn.assertEq(initialBurning, 1u)   // exactly one starting fire
+
+        for let step: uint = 0; step < 5u; step += 1 {
+            let ng = stepGrid(g, fireRule)
+            // count ignitions this step: Tree(now) that became Burning(next)
+            let ig: uint = 0
+            let bo: uint = 0
+            for let y: uint = 0; y < H; y += 1 {
+                for let x: uint = 0; x < W; x += 1 {
+                    let was = g[idx(x, y)]
+                    let now = ng[idx(x, y)]
+                    if was == State.Tree && now == State.Burning { ig += 1u }
+                    if was == State.Burning && now == State.Empty { bo += 1u }
+                }
+            }
+            stats = {ignitions: stats.ignitions + ig, burnedOut: stats.burnedOut + bo}
+            g = ng
+        }
+
+        let finalTrees = countState(g, State.Tree)
+
+        // coroutine clock drives 5 ticks -> yields 1,2,3,4,5 ; sum = 15.
+        let c = coro clock
+        let tickSum: uint = 0
+        for let k: uint = 0; k < 5u; k += 1 { tickSum += c() as uint }
+        rn.assertEq(tickSum, 15u)
+
+        // two worker processes each recompute the simulation and count Trees in
+        // their band; the sum must equal the single-threaded finalTrees.
+        let half = H / 2u
+        let pTop = spawn countTreesInBand(5u, 0u, half)
+        let pBot = spawn countTreesInBand(5u, half, H)
+        let (rTop, sTop) = pTop.await()
+        let (rBot, sBot) = pBot.await()
+        if sBot != ProcessStatus.Ok { throw "status not Ok" }
+        if sTop != ProcessStatus.Ok { throw "status not Ok" }
+        rn.assertEq(rTop + rBot, finalTrees)
+
+        // pinned deterministic values (confirmed from a single run):
+        rn.assertEq(initialTrees, 114u)
+        rn.assertEq(finalTrees, 98u)
+        rn.assertEq(stats.ignitions, 16u)
+        rn.assertEq(stats.burnedOut, 13u)
+    })
+    let set = new UnitSet("layer2/sim_full_mix_ecosystem", "Full-mix ecosystem", [t1])
+    return set.run()
+}

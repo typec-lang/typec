@@ -1,0 +1,60 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select (fan-in merge
+// stage of a 3-stage channel pipeline: two producers -> merge+transform -> reduce)
+from std.concurrent.primitives import ProcessStatus
+from pipeline import genValue, transformValue, foldValues, producer, mergeStage, reduceStage
+
+fn main() -> int {
+    let const countA: uint = 7u
+    let const countB: uint = 5u
+    let const total: uint = countA + countB
+
+    let chA = channel<uint>(countA)
+    let chB = channel<uint>(countB)
+    let chOut = channel<uint>(total)
+
+    let pA = spawn producer(1u, countA, chA.getSender())
+    let pB = spawn producer(2u, countB, chB.getSender())
+    let pM = spawn mergeStage(chA.getReceiver(), chB.getReceiver(), countA, countB, chOut.getSender())
+
+    // Reduce stage runs synchronously in main, draining the merged+transformed stream.
+    let (sum, recvOk) = reduceStage(chOut, total)
+
+    let (okA, stA) = pA.await()
+    let (okB, stB) = pB.await()
+    let (okM, stM) = pM.await()
+
+    // Check 1: every process in the pipeline completed cleanly.
+    if stA != ProcessStatus.Ok || stB != ProcessStatus.Ok || stM != ProcessStatus.Ok {
+        return 1
+    }
+
+    // Check 2: every channel op along the pipeline reported ChannelStatus.Ok.
+    if !okA || !okB || !okM || !recvOk {
+        return 2
+    }
+
+    // Check 3: the pipeline's checksum matches an independently computed,
+    // purely sequential ground truth over the same sources.
+    let groundTruthAB = foldValues(2u, countB, foldValues(1u, countA, 0u))
+    if sum != groundTruthAB {
+        return 3
+    }
+
+    // Check 4: structural invariant — folding the two sources in the opposite
+    // order must yield the same checksum (the merge/reduce is a commutative,
+    // associative sum over a multiset, so arrival interleaving cannot matter).
+    let groundTruthBA = foldValues(1u, countA, foldValues(2u, countB, 0u))
+    if groundTruthAB != groundTruthBA {
+        return 4
+    }
+
+    // Check 5: sanity bound on the transform's range, tying genValue/transformValue
+    // back to the constants the pipeline actually relies on.
+    let sample = transformValue(genValue(1u, 0u))
+    if sample >= 97u {
+        return 5
+    }
+
+    return 42
+}

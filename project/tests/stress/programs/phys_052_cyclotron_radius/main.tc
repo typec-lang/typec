@@ -1,0 +1,113 @@
+//@exit 42
+// phys_052_cyclotron_radius — charged-particle cyclotron motion: Larmor
+// radius, cyclotron frequency/period, helical drift, and an RK4 simulation
+// loop checked against the exact analytic trajectory.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from cyclotron import Vec2, Field, State
+from cyclotron import fabs, speed2, omegaC, cyclotronPeriod, cyclotronRadius
+from cyclotron import orbitCenter, exactState, integrate
+
+fn main() -> int {
+    let const f: Field = { mass: 2.0, charge: 1.0, bz: 0.8 }
+    let const pos0: Vec2 = { x: 0.0, y: 0.0 }
+    let const vel0: Vec2 = { x: 2.4, y: -1.8 }   // speed 3.0 (a 0.6/0.8/1.0 triangle scaled)
+    let const vPerp = speed2(vel0)
+    let const w = omegaC(f)
+    let const tPeriod = cyclotronPeriod(f)
+    let const rC = cyclotronRadius(f, vPerp)
+
+    // 1: period/frequency relation -- T_c * |omega_c| == 2*pi
+    if fabs(tPeriod * fabs(w) - 2.0 * 3.141592653589793) > 1e-9 { return 1 }
+
+    // 2: speed conservation along the exact trajectory -- the magnetic
+    // force does no work, so |v(t)| stays constant for every t
+    let sampleTimes: f64[] = [0.0, 0.11, 0.37, 0.9, 1.5, tPeriod * 0.5, tPeriod * 0.9]
+    foreach t in sampleTimes {
+        let s = exactState(f, pos0, vel0, 0.0, t)
+        if fabs(speed2(s.vel) - vPerp) > 1e-9 { return 2 }
+    }
+
+    // 3: geometric radius invariant -- every trajectory point sits exactly
+    // r_c away from the orbit center, and that center is the same point no
+    // matter which (pos, vel) sample it's recomputed from
+    let center0 = orbitCenter(f, pos0, vel0)
+    foreach t in sampleTimes {
+        let s = exactState(f, pos0, vel0, 0.0, t)
+        let off: Vec2 = { x: s.pos.x - center0.x, y: s.pos.y - center0.y }
+        if fabs(speed2(off) - rC) > 1e-9 { return 3 }
+        let centerT = orbitCenter(f, s.pos, s.vel)
+        if fabs(centerT.x - center0.x) > 1e-9 { return 3 }
+        if fabs(centerT.y - center0.y) > 1e-9 { return 3 }
+    }
+
+    // 4: periodicity -- exactly one cyclotron period returns pos/vel to start
+    let sFull = exactState(f, pos0, vel0, 0.0, tPeriod)
+    if fabs(sFull.pos.x - pos0.x) > 1e-6 { return 4 }
+    if fabs(sFull.pos.y - pos0.y) > 1e-6 { return 4 }
+    if fabs(sFull.vel.x - vel0.x) > 1e-6 { return 4 }
+    if fabs(sFull.vel.y - vel0.y) > 1e-6 { return 4 }
+
+    // 5: Larmor radius scales LINEARLY with speed (mass, charge, field fixed)
+    let rDouble = cyclotronRadius(f, vPerp * 2.0)
+    if fabs(rDouble - 2.0 * rC) > 1e-9 { return 5 }
+
+    // 6: Larmor radius scales LINEARLY with mass (speed, charge, field fixed)
+    let fHeavy: Field = { mass: f.mass * 3.0, charge: f.charge, bz: f.bz }
+    let rHeavy = cyclotronRadius(fHeavy, vPerp)
+    if fabs(rHeavy - 3.0 * rC) > 1e-9 { return 6 }
+
+    // 7: Larmor radius scales INVERSELY with field strength
+    let fStrong: Field = { mass: f.mass, charge: f.charge, bz: f.bz * 4.0 }
+    let rStrong = cyclotronRadius(fStrong, vPerp)
+    if fabs(rStrong * 4.0 - rC) > 1e-9 { return 7 }
+
+    // 8: cyclotron PERIOD is speed-independent (the isochronous property) --
+    // a particle launched twice as fast still completes exactly one full
+    // revolution in the very SAME period T_c
+    let vel0Fast: Vec2 = { x: vel0.x * 2.0, y: vel0.y * 2.0 }
+    let sFastFull = exactState(f, pos0, vel0Fast, 0.0, tPeriod)
+    if fabs(sFastFull.pos.x - pos0.x) > 1e-6 { return 8 }
+    if fabs(sFastFull.pos.y - pos0.y) > 1e-6 { return 8 }
+    if fabs(sFastFull.vel.x - vel0Fast.x) > 1e-6 { return 8 }
+    if fabs(sFastFull.vel.y - vel0Fast.y) > 1e-6 { return 8 }
+
+    // 9: flipping the charge sign is exactly equivalent to reversing the
+    // arrow of time (vel(-charge, t) == vel(+charge, -t), since both just
+    // negate the rotation rate omega_c), and the orbit radius stays the
+    // same magnitude either way
+    let fNeg: Field = { mass: f.mass, charge: -f.charge, bz: f.bz }
+    let sNeg = exactState(fNeg, pos0, vel0, 0.0, 0.05)
+    let sRev = exactState(f, pos0, vel0, 0.0, -0.05)
+    if fabs(sNeg.vel.x - sRev.vel.x) > 1e-9 { return 9 }
+    if fabs(sNeg.vel.y - sRev.vel.y) > 1e-9 { return 9 }
+    let centerNeg = orbitCenter(fNeg, pos0, vel0)
+    let offNeg: Vec2 = { x: pos0.x - centerNeg.x, y: pos0.y - centerNeg.y }
+    if fabs(speed2(offNeg) - rC) > 1e-9 { return 9 }
+
+    // 10: helical motion -- the parallel (z) velocity is untouched by B, so
+    // z advances exactly linearly while the xy projection still traces the
+    // same circle of radius r_c around the same center
+    let const vz = 1.25
+    let sHeli = exactState(f, pos0, vel0, vz, tPeriod)
+    if fabs(sHeli.z - vz * tPeriod) > 1e-9 { return 10 }
+    let offHeli: Vec2 = { x: sHeli.pos.x - center0.x, y: sHeli.pos.y - center0.y }
+    if fabs(speed2(offHeli) - rC) > 1e-6 { return 10 }
+
+    // 11: RK4 numerical simulation loop converges to the exact solution --
+    // integrate a full period in many small steps and compare
+    let const steps: uint = 4000u
+    let dt = tPeriod / (steps as f64)
+    let start: State = { pos: {x: pos0.x, y: pos0.y}, vel: {x: vel0.x, y: vel0.y}, z: 0.0, vz: vz, t: 0.0 }
+    let simmed = integrate(f, start, dt, steps)
+    if fabs(simmed.pos.x - sFull.pos.x) > 1e-6 { return 11 }
+    if fabs(simmed.pos.y - sFull.pos.y) > 1e-6 { return 11 }
+    if fabs(simmed.vel.x - sFull.vel.x) > 1e-6 { return 11 }
+    if fabs(simmed.vel.y - sFull.vel.y) > 1e-6 { return 11 }
+    if fabs(simmed.z - vz * tPeriod) > 1e-9 { return 11 }
+
+    // 12: speed conservation holds (to numerical-integration tolerance)
+    // along the RK4-simulated trajectory too, not just the exact one
+    if fabs(speed2(simmed.vel) - vPerp) > 1e-6 { return 12 }
+
+    return 42
+}

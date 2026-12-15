@@ -1,0 +1,254 @@
+//@exit 42
+// nul_030_weak_ref_sim
+// Features: nullable BASIC types int?/f64?/bool?, ?? (nullish coalescing),
+// ! (denull), ?. optional-chain (2-level), null checks with both branches
+// exercised throughout.
+from weaklib import Arena, WeakRef, Registry, newArena, newRegistry, alloc, release, setPinned, deref, isAlive, tagOf, registryHotPayload
+
+fn main() -> int {
+    let arena = newArena()
+
+    // check 1: freshly allocated slots dereference to exactly the
+    // payload they were given, and report alive.
+    let wA = alloc(arena, 10.5, 1)
+    let wB = alloc(arena, 20.25, null)
+    let dA = deref(arena, wA)
+    if dA is null {
+        return 1
+    } else {
+        if dA! != 10.5 {
+            return 1
+        }
+    }
+    if isAlive(arena, wB) {
+        // expected: ok
+    } else {
+        return 1
+    }
+
+    // check 2: release flips a live ref to dead — both the "still
+    // alive" and "now dead" branches are checked explicitly.
+    if isAlive(arena, wA) {
+        // expected: alive before release
+    } else {
+        return 2
+    }
+    let released = release(arena, wA.index)
+    if released {
+        // expected: ok
+    } else {
+        return 2
+    }
+    if isAlive(arena, wA) {
+        return 2
+    } else {
+        // expected: dead after release
+    }
+
+    // check 3: allocating again reuses wA's freed slot (same index) but
+    // bumps the generation by exactly one. The stale ref (wA) must go
+    // on reading as dead forever; the fresh ref (wC) must read alive
+    // with its own payload — the core generational-index invariant.
+    let wC = alloc(arena, 99.0, 3)
+    if wC.index != wA.index {
+        return 3
+    }
+    if wC.generation != wA.generation + 1u {
+        return 3
+    }
+    if isAlive(arena, wA) {
+        return 3
+    } else {
+        // expected: still stale
+    }
+    let dC = deref(arena, wC)
+    if dC is null {
+        return 3
+    } else {
+        if dC! != 99.0 {
+            return 3
+        }
+    }
+
+    // check 4: a fabricated ref pointing past the end of the arena is
+    // simply dead, never a crash — both isAlive and deref agree.
+    let farRef: WeakRef = {index: arena.slots.length + 100u, generation: 0u}
+    let dFar = deref(arena, farRef)
+    if dFar is null {
+        // expected: ok
+    } else {
+        return 4
+    }
+    if isAlive(arena, farRef) {
+        return 4
+    } else {
+        // expected: ok
+    }
+
+    // check 5: pinning blocks release (both attempts checked: the
+    // refused one and the subsequent successful one after unpinning).
+    let wD = alloc(arena, 5.5, 9)
+    let pinnedOk = setPinned(arena, wD.index, true)
+    if pinnedOk {
+        // expected: ok
+    } else {
+        return 5
+    }
+    let blockedRelease = release(arena, wD.index)
+    if blockedRelease {
+        return 5
+    } else {
+        // expected: pin blocked the release
+    }
+    if isAlive(arena, wD) {
+        // expected: still alive, pin held
+    } else {
+        return 5
+    }
+    let unpinOk = setPinned(arena, wD.index, false)
+    if unpinOk {
+        // expected: ok
+    } else {
+        return 5
+    }
+    let secondRelease = release(arena, wD.index)
+    if secondRelease {
+        // expected: ok, pin lifted
+    } else {
+        return 5
+    }
+    if isAlive(arena, wD) {
+        return 5
+    } else {
+        // expected: dead now
+    }
+
+    // check 6: int? tags round-trip through tagOf, an untagged alloc
+    // reads back null, and a stale ref's tag also collapses to null
+    // even though its numeric index is still in range.
+    if tagOf(arena, wB) is null {
+        // expected: wB was allocated with a null tag
+    } else {
+        return 6
+    }
+    let wCtag = tagOf(arena, wC)
+    if wCtag is null {
+        return 6
+    } else {
+        if wCtag! != 3 {
+            return 6
+        }
+    }
+    if tagOf(arena, wA) is null {
+        // expected: wA is stale, its old slot now belongs to wC
+    } else {
+        return 6
+    }
+
+    // check 7: ?? substitutes a sentinel exactly when deref fails, and
+    // never touches a value that actually dereferenced.
+    let sentinel = -1.0
+    let vStale = deref(arena, wA) ?? sentinel
+    if vStale != sentinel {
+        return 7
+    }
+    let vLive = deref(arena, wC) ?? sentinel
+    if vLive != 99.0 {
+        return 7
+    }
+
+    // check 8: structural invariant over a batch — allocate 5 slots
+    // with sequential int tags, deliberately leaving exactly one
+    // untagged (null). Summing the non-null tags and adding back the
+    // untagged slot's own index must reproduce the full 0..4 sum —
+    // exercises int? both branches (present vs. absent) across a
+    // real batch instead of a single hand-picked value.
+    let arena2 = newArena()
+    let untaggedIndex = 2
+    let refs: WeakRef[] = []
+    let i = 0
+    while i < 5 {
+        let t: int? = if i == untaggedIndex => null else i
+        let w = alloc(arena2, i as f64, t)
+        refs.push(w)
+        i = i + 1
+    }
+    let total = 0
+    let missingCount = 0u
+    foreach w in refs {
+        let t = tagOf(arena2, w)
+        if t is null {
+            missingCount = missingCount + 1u
+        } else {
+            total = total + t!
+        }
+    }
+    if missingCount != 1u {
+        return 8
+    }
+    let fullSum = 0
+    foreach idx in 0, 5 {
+        fullSum = fullSum + idx
+    }
+    if total + untaggedIndex != fullSum {
+        return 8
+    }
+
+    // check 9: a slot whose `pinned` field was never set (null, not
+    // false) must still behave as releasable — the bool? default path.
+    let wE = alloc(arena2, 42.0, 100)
+    let releasedDefault = release(arena2, wE.index)
+    if releasedDefault {
+        // expected: ok, null pinned treats as false
+    } else {
+        return 9
+    }
+
+    // check 10: two-level ?. chain (Registry -> HotCache? -> WeakRef? ->
+    // Arena payload). Each link state — cache missing, last missing, a
+    // live target, and a released (stale) target — is exercised, with
+    // both the null and non-null outcome checked.
+    let reg = newRegistry()
+    let regArena = reg.arena
+
+    let noChain = registryHotPayload(reg)
+    if noChain is null {
+        // expected: no cache at all yet
+    } else {
+        return 10
+    }
+
+    reg.cache = {last: null}
+    let noLast = registryHotPayload(reg)
+    if noLast is null {
+        // expected: cache present but empty
+    } else {
+        return 10
+    }
+
+    let wReg = alloc(regArena, 12.5, null)
+    reg.cache = {last: wReg}
+    let live = registryHotPayload(reg)
+    if live is null {
+        return 10
+    } else {
+        if live! != 12.5 {
+            return 10
+        }
+    }
+
+    let releasedForStale = release(regArena, wReg.index)
+    if releasedForStale {
+        // expected: ok
+    } else {
+        return 10
+    }
+    let stale = registryHotPayload(reg)
+    if stale is null {
+        // expected: cache still points at it, but the slot moved on
+    } else {
+        return 10
+    }
+
+    return 42
+}

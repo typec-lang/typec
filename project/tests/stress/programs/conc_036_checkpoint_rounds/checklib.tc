@@ -1,0 +1,96 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic per-(worker,round) contribution -- a small pure formula so
+// it can be independently recomputed as a sequential oracle. Modest range
+// keeps sums and XOR checksums easy to reason about across several rounds.
+fn contribution(id: uint, r: uint) -> uint {
+    return ((id + 1u) * (r + 3u) + id * id) % 89u
+}
+
+type Checkpoint = struct {
+    workerId: uint,
+    round: uint,
+    value: uint
+}
+
+type CheckpointEntry = struct {
+    round: uint,
+    sum: uint,
+    xorChk: uint,
+    cum: uint
+}
+
+// Coordinator side of one checkpoint round: fans in exactly `n` checkpoint
+// submissions for round `round`, merged via select from two source
+// channels (split by worker-id parity), cross-checks each against the
+// sequential oracle (every worker id reports exactly once, tagged with
+// this round, carrying the value the pure per-(worker,round) formula
+// predicts), and folds them into a running sum + XOR checksum.
+fn collectRound(n: uint, round: uint, evenCh: receiver<Checkpoint>, oddCh: receiver<Checkpoint>, oracleRound: uint[]) -> (uint, uint, bool) {
+    let seen: bool[] = []
+    foreach k: uint in 0u, n { seen.push(false) }
+    let sum: uint = 0u
+    let xorChk: uint = 0u
+    let ok: bool = true
+    let count: uint = 0u
+    while count < n {
+        select {
+            c << evenCh {
+                count = count + 1u
+                if c.round != round { ok = false }
+                if c.workerId >= n {
+                    ok = false
+                } else {
+                    if seen[c.workerId] { ok = false }
+                    seen[c.workerId] = true
+                    if c.value != oracleRound[c.workerId] { ok = false }
+                }
+                sum = sum + c.value
+                xorChk = xorChk ^ c.value
+            }
+            c << oddCh {
+                count = count + 1u
+                if c.round != round { ok = false }
+                if c.workerId >= n {
+                    ok = false
+                } else {
+                    if seen[c.workerId] { ok = false }
+                    seen[c.workerId] = true
+                    if c.value != oracleRound[c.workerId] { ok = false }
+                }
+                sum = sum + c.value
+                xorChk = xorChk ^ c.value
+            }
+        }
+    }
+    foreach k: uint in 0u, n {
+        if !seen[k] { ok = false }
+    }
+    return (sum, xorChk, ok)
+}
+
+// One worker's lifecycle across `rounds` checkpoint rounds: compute this
+// round's contribution, submit a checkpoint (routed to `even`/`odd` by the
+// parity of `id`), then block for the coordinator's commit broadcast (the
+// running cumulative checkpoint sum) before folding it in and moving to
+// the next round. Channel failures are folded into a large offset so they
+// surface as a value mismatch at the await call site instead of silently
+// vanishing. Returns own accumulated contributions plus the final
+// committed checkpoint.
+fn worker(id: uint, rounds: uint, even: sender<Checkpoint>, odd: sender<Checkpoint>, commit: receiver<uint>) -> uint {
+    let acc: uint = 0u
+    let bad: uint = 0u
+    let lastCum: uint = 0u
+    foreach r: uint in 0u, rounds {
+        let c: uint = contribution(id, r)
+        acc = acc + c
+        let chk: Checkpoint = {workerId: id, round: r, value: c}
+        let st: ChannelStatus = if id % 2u == 0u => even.send(chk) else odd.send(chk)
+        if st != ChannelStatus.Ok { bad = bad + 1u }
+        let (cum, cst) = commit.recv()
+        if cst != ChannelStatus.Ok { bad = bad + 1u }
+        if cst != ChannelStatus.Ok { throw "status not Ok" }
+        lastCum = cum
+    }
+    return acc + lastCum + bad * 1000000000u
+}

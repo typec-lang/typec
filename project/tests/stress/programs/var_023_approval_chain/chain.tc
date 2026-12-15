@@ -1,0 +1,111 @@
+// chain.tc — expense-approval chain: a Request escalates through fixed
+// authority tiers (Manager -> Director -> VP -> CEO) until an approver's
+// limit covers the amount, or a bad request is rejected outright.
+
+type ApprovalStep = variant {
+    Pending(approver: string),
+    Approved(approver: string, level: uint),
+    Rejected(approver: string, reason: string),
+    Escalated(from: string, to: string)
+}
+
+type Request = struct {
+    id: uint,
+    amount: uint,
+    requester: string
+}
+
+let const TIERS: string[] = ["Manager", "Director", "VP", "CEO"]
+let const LIMITS: uint[] = [1000u, 10000u, 100000u]
+
+// Walk the tier ladder, escalating past each limit; CEO always closes it.
+fn buildChain(req: Request) -> ApprovalStep[] {
+    let chain: ApprovalStep[] = []
+    if req.amount == 0u {
+        chain.push(ApprovalStep.Rejected("Manager", "zero amount"))
+        return chain
+    }
+    let level: uint = 0u
+    while level < TIERS.length {
+        let approver = TIERS[level]
+        let isTop = level == TIERS.length - 1u
+        if isTop || req.amount <= LIMITS[level] {
+            chain.push(ApprovalStep.Approved(approver, level))
+            return chain
+        }
+        let next = TIERS[level + 1u]
+        chain.push(ApprovalStep.Escalated(approver, next))
+        level = level + 1u
+    }
+    return chain
+}
+
+// match statement — side-effecting tally over the chain.
+fn tallyChain(chain: ApprovalStep[]) -> (uint, uint, uint) {
+    let approvals: uint = 0u
+    let rejections: uint = 0u
+    let escalations: uint = 0u
+    foreach step in chain {
+        match step {
+            ApprovalStep.Approved(a, lvl) { approvals = approvals + 1u }
+            ApprovalStep.Rejected(a, reason) { rejections = rejections + 1u }
+            ApprovalStep.Escalated(from, to) { escalations = escalations + 1u }
+            _ { }
+        }
+    }
+    return (approvals, rejections, escalations)
+}
+
+// match expression — exhaustive render of a single step.
+fn labelStep(step: ApprovalStep) -> string {
+    return match step {
+        ApprovalStep.Pending(a) => "pending:" + a,
+        ApprovalStep.Approved(a, lvl) => "approved:" + a,
+        ApprovalStep.Rejected(a, reason) => "rejected:" + a + ":" + reason,
+        ApprovalStep.Escalated(from, to) => "escalated:" + from + "->" + to
+    }
+}
+
+// is-check + as! narrowing: who made the terminal call?
+fn finalApprover(chain: ApprovalStep[]) -> string {
+    if chain.length == 0u { return "none" }
+    let last = chain[chain.length - 1u]
+    if last is ApprovalStep.Approved {
+        let a = (last as? ApprovalStep.Approved)!
+        return a.approver
+    }
+    if last is ApprovalStep.Rejected {
+        let r = (last as? ApprovalStep.Rejected)!
+        return r.approver
+    }
+    return "unresolved"
+}
+
+// is-check + as! narrowing: each Escalated hop's `to` must equal the
+// next step's origin — the chain is one unbroken handoff path.
+fn isCoherent(chain: ApprovalStep[]) -> bool {
+    let i: uint = 0u
+    while i + 1u < chain.length {
+        let cur = chain[i]
+        if !(cur is ApprovalStep.Escalated) { return false }
+        let esc = (cur as? ApprovalStep.Escalated)!
+        let nxtFrom = match chain[i + 1u] {
+            ApprovalStep.Approved(a, lvl) => a,
+            ApprovalStep.Rejected(a, reason) => a,
+            ApprovalStep.Escalated(from, to) => from,
+            ApprovalStep.Pending(a) => a
+        }
+        if esc.to != nxtFrom { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+// is-check + as! narrowing: tier depth of an Approved step, or -1.
+fn approvedLevel(step: ApprovalStep) -> int {
+    if step is ApprovalStep.Approved {
+        let a = (step as? ApprovalStep.Approved)!
+        return a.level as int
+    }
+    return -1
+}

@@ -1,0 +1,133 @@
+// crc8lib.tc — table-driven CRC-8 (poly 0x07, MSB-first, init 0, no
+// reflection) used to checksum ":"-delimited packet strings of the form
+// "SEQ:PAYLOAD:CRC", where CRC is a 2-digit uppercase hex string.
+//
+// Exercises string builtins over string arrays: split + toInt to parse a
+// packet, charAt + indexOf for hex-digit <-> nibble conversion and payload
+// charset validation, substring + lastIndexOf to recover a packet's header
+// independently of split, and cat to build one payload two different ways.
+
+type Packet = struct {
+    seq: uint,
+    payload: string,
+    crc: string
+}
+
+let const CRC8_POLY: uint = 0x07u
+let const HEX_DIGITS: string = "0123456789ABCDEF"
+let const ALLOWED_CHARS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+
+// The native indexOf/lastIndexOf sentinel for "not found" is max-uint, not
+// -1 (there is no negative uint). Centralize the check once.
+local fn isNotFound(idx: uint) -> bool = idx == (0u - 1u)
+
+// Build the 256-entry CRC-8 table: for every possible register value, run
+// the standard 8-step MSB-first polynomial reduction. Every shift is kept
+// as its own fully-parenthesized sub-expression before combining with `^`
+// or `&`, since shift binds looser than both here.
+fn buildCrc8Table() -> uint[] {
+    let table: uint[] = []
+    foreach i: uint in 0u, 256u {
+        let crc: uint = i
+        foreach bit: uint in 0u, 8u {
+            if (crc & 0x80u) != 0u {
+                crc = ((crc << 1u) ^ CRC8_POLY) & 0xFFu
+            } else {
+                crc = (crc << 1u) & 0xFFu
+            }
+        }
+        table.push(crc)
+    }
+    return table
+}
+
+// Table-driven update over a raw byte array. The CRC register is exactly
+// one byte wide here, so a plain table lookup replaces the whole reduction
+// step (unlike CRC-16/32, whose registers are wider than one input byte).
+fn crc8Bytes(data: byte[], table: uint[]) -> uint {
+    let crc: uint = 0u
+    foreach i: uint in 0u, data.length {
+        let idx: uint = (crc ^ (data[i] as uint)) & 0xFFu
+        crc = table[idx]
+    }
+    return crc
+}
+
+// Independent bit-by-bit reference implementation with no table at all —
+// used to cross-check the table-driven path against a from-scratch
+// reimplementation of the same polynomial division.
+fn crc8Naive(data: byte[]) -> uint {
+    let crc: uint = 0u
+    foreach i: uint in 0u, data.length {
+        crc = crc ^ (data[i] as uint)
+        foreach bit: uint in 0u, 8u {
+            if (crc & 0x80u) != 0u {
+                crc = ((crc << 1u) ^ CRC8_POLY) & 0xFFu
+            } else {
+                crc = (crc << 1u) & 0xFFu
+            }
+        }
+    }
+    return crc
+}
+
+fn crc8String(s: string, table: uint[]) -> uint = crc8Bytes(s.bytes(), table)
+
+// Byte value -> 2-digit uppercase hex, via a fixed hex-digit alphabet
+// indexed with charAt.
+fn byteToHex(v: uint) -> string {
+    let hi: uint = (v >> 4u) & 0x0Fu
+    let lo: uint = v & 0x0Fu
+    return HEX_DIGITS.charAt(hi).cat(HEX_DIGITS.charAt(lo))
+}
+
+// Single hex digit -> its 0..15 value, via indexOf on the same alphabet.
+fn hexDigitValue(c: string) -> uint = HEX_DIGITS.indexOf(c)
+
+// 2-digit hex string -> byte value (inverse of byteToHex).
+fn hexToByte(s: string) -> uint {
+    let hi: uint = hexDigitValue(s.charAt(0u))
+    let lo: uint = hexDigitValue(s.charAt(1u))
+    return (hi << 4u) + lo
+}
+
+// A payload may only contain letters, digits and underscore — validated
+// one code point at a time via charAt against the allow-list (indexOf).
+fn isValidPayload(payload: string) -> bool {
+    foreach i: uint in 0u, payload.length() {
+        if isNotFound(ALLOWED_CHARS.indexOf(payload.charAt(i))) {
+            return false
+        }
+    }
+    return true
+}
+
+// Format "SEQ:PAYLOAD:CRC" with the checksum computed from PAYLOAD.
+fn buildPacket(seq: uint, payload: string, table: uint[]) -> string {
+    let crcHex = byteToHex(crc8String(payload, table))
+    return "" + seq + ":" + payload + ":" + crcHex
+}
+
+// Parse a packet string back into its three fields via split + toInt.
+fn parsePacket(line: string) -> Packet {
+    let parts = line.split(":")
+    let seq: uint = parts[0u].toInt() as uint
+    let payload: string = parts[1u]
+    let crc: string = parts[2u]
+    return {seq, payload, crc}
+}
+
+// Everything before the final ":CRC" suffix, recovered via lastIndexOf +
+// substring rather than by re-joining split() parts — a different pair of
+// builtins from parsePacket, checked against it as a structural round trip.
+fn packetHeader(line: string) -> string {
+    let cut: uint = line.lastIndexOf(":")
+    return line.substring(0u, cut)
+}
+
+// A packet is valid iff its trailing hex checksum matches the CRC-8
+// recomputed from its payload.
+fn verifyPacket(line: string, table: uint[]) -> bool {
+    let pkt = parsePacket(line)
+    return hexToByte(pkt.crc) == crc8String(pkt.payload, table)
+}

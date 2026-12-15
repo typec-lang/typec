@@ -1,0 +1,127 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a Damageable-typed
+// variable AND a Damageable[] array), per-class stats objects (instance
+// counts + cumulative damage tallies, independent across three nominally
+// distinct classes), and impl-bundle mixins — Health/Elemental/ComboTracker
+// reused verbatim by all three classes, Armored reused by two of them only.
+// main.tc drives every entity through the SAME ordered damage pipeline and
+// checks the pipeline's own arithmetic (elemental scaling, armor floor,
+// combo-crit doubling, HP clamping, conservation) at each stage.
+from combat import Damageable, Knight, Golem, Sorcerer, ELEM_PHYSICAL, ELEM_FIRE, ELEM_ICE, aliveCount, describeAll, pipelineBarrage, tankiest, KnightStats, GolemStats, SorcererStats
+
+fn main() -> int {
+    let knightStats = new KnightStats()
+    let golemStats = new GolemStats()
+    let sorcererStats = new SorcererStats()
+    let k1 = new Knight(knightStats, "Arthur", 120, 15, 100u, 150u, 50u)
+    let k2 = new Knight(knightStats, "Lance", 90, 10, 100u, 100u, 100u)
+    let g1 = new Golem(golemStats, "Boulder", 200, 30, 80u, 60u, 140u)
+    let s1 = new Sorcerer(sorcererStats, "Mira", 70, 120u, 40u, 100u)
+
+    // -- stats objects: independent per-class instance counters --
+    if knightStats.instanceCount != 2u { return 1 }
+    if golemStats.instanceCount != 1u { return 2 }
+    if sorcererStats.instanceCount != 1u { return 3 }
+
+    // -- stats objects: cumulative damage tallies all start at zero --
+    if knightStats.totalDamageTaken != 0u { return 4 }
+    if golemStats.totalDamageTaken != 0u { return 5 }
+    if sorcererStats.totalDamageTaken != 0u { return 6 }
+
+    // k2 never takes a hit: a full-health invariant baseline.
+    if k2.currentHp() != 90 { return 7 }
+    if k2.hpPercent() != 100u { return 8 }
+    if !k2.isAlive() { return 9 }
+
+    // -- Knight k1 pipeline: physicalResist=100, fireResist=150 (weak),
+    //    iceResist=50 (resistant), armor=15. Hit #4 lands on a combo crit
+    //    (every 4th hit taken doubles post-armor damage). --
+    let d1 = k1.receiveDamage(40, ELEM_PHYSICAL)   // 40*100/100=40, -15 armor = 25
+    if d1 != 25 { return 10 }
+    if k1.currentHp() != 95 { return 11 }
+
+    // -- interface-typed variable: dispatch through `handle`, not `k1` --
+    let handle: Damageable = k1
+    let d2 = handle.receiveDamage(50, ELEM_FIRE)   // 50*150/100=75, -15 armor = 60
+    if d2 != 60 { return 12 }
+    if handle.currentHp() != 35 { return 13 }
+    if k1.currentHp() != 35 { return 14 }          // same underlying object
+
+    let d3 = handle.receiveDamage(30, ELEM_ICE)    // 30*50/100=15, -15 armor = 0
+    if d3 != 0 { return 15 }
+    if handle.currentHp() != 35 { return 16 }
+
+    let d4 = handle.receiveDamage(20, ELEM_PHYSICAL) // 20-15=5, hit #4 -> crit x2 = 10
+    if d4 != 10 { return 17 }
+    if k1.currentHp() != 25 { return 18 }
+    if !k1.isAlive() { return 19 }
+    if knightStats.totalDamageTaken != 95u { return 20 }  // 25+60+0+10
+
+    // -- Golem g1 pipeline: physicalResist=80, fireResist=60 (resistant),
+    //    iceResist=140 (weak), armor=30. --
+    let e1 = g1.receiveDamage(100, ELEM_PHYSICAL)  // 100*80/100=80, -30 = 50
+    if e1 != 50 { return 21 }
+    let e2 = g1.receiveDamage(100, ELEM_FIRE)      // 100*60/100=60, -30 = 30
+    if e2 != 30 { return 22 }
+    let e3 = g1.receiveDamage(50, ELEM_ICE)        // 50*140/100=70, -30 = 40
+    if e3 != 40 { return 23 }
+    let e4 = g1.receiveDamage(60, ELEM_PHYSICAL)   // 60*80/100=48, -30=18, crit x2=36
+    if e4 != 36 { return 24 }
+    if g1.currentHp() != 44 { return 25 }
+    if golemStats.totalDamageTaken != 156u { return 26 } // 50+30+40+36
+    if !g1.isAlive() { return 27 }
+
+    // -- Sorcerer s1 pipeline: no armor field, mitigation stage is skipped
+    //    entirely. physicalResist=120 (weak), fireResist=40 (resistant),
+    //    iceResist=100 (normal). --
+    let f1 = s1.receiveDamage(20, ELEM_PHYSICAL)   // 20*120/100=24
+    if f1 != 24 { return 28 }
+    let f2 = s1.receiveDamage(50, ELEM_FIRE)       // 50*40/100=20
+    if f2 != 20 { return 29 }
+    if s1.currentHp() != 26 { return 30 }           // 70-24-20
+    let f3 = s1.receiveDamage(30, ELEM_ICE)        // 30*100/100=30 -> lethal overkill
+    if f3 != 30 { return 31 }
+    if s1.currentHp() != 0 { return 32 }            // clamps at zero, not negative
+    if s1.isAlive() { return 33 }
+    let f4 = s1.receiveDamage(10, ELEM_PHYSICAL)   // 10*120/100=12, hit #4 -> crit x2=24
+    if f4 != 24 { return 34 }                       // pipeline still computes on the dead
+    if s1.currentHp() != 0 { return 35 }            // still clamped at zero
+    if sorcererStats.totalDamageTaken != 98u { return 36 } // 24+20+30+24
+
+    // Health mixin's heal(), reused verbatim across all three classes:
+    // clamps at maxHp and revives the check on isAlive().
+    s1.heal(1000)
+    if s1.currentHp() != 70 { return 37 }
+    if !s1.isAlive() { return 38 }
+    if s1.hpPercent() != 100u { return 39 }
+
+    // -- interface dispatch through a Damageable[] array mixing all three
+    //    nominal classes --
+    let squad: Damageable[] = [k1, k2, g1, s1]
+    if aliveCount(squad) != 4u { return 40 }
+
+    let desc = describeAll(squad)
+    if !desc.contains("Arthur") { return 41 }
+    if !desc.contains("Boulder") { return 42 }
+    if !desc.contains("Mira") { return 43 }
+    if !desc.contains("Lance") { return 44 }
+
+    let strongest = tankiest(squad)
+    if strongest == null { return 45 }
+    if strongest!.name() != "Lance" { return 46 }   // k2 at full 90 hp beats all others
+
+    // One shared barrage through the interface array: hitsTaken continues
+    // accumulating per entity (k1/g1/s1 are on hit #5, k2 on hit #1), so
+    // none of these four lands on a crit boundary this round.
+    let barrageTotal = pipelineBarrage(squad, 1000, ELEM_PHYSICAL)
+    if barrageTotal != 3945 { return 47 }           // 985+990+770+1200
+    if aliveCount(squad) != 0u { return 48 }        // the barrage wipes the squad
+    if k1.hpPercent() != 0u { return 49 }
+
+    // -- conservation: tallies now include the barrage --
+    if knightStats.totalDamageTaken != 2070u { return 50 }  // 95 + 985 + 990
+    if golemStats.totalDamageTaken != 926u { return 51 }    // 156 + 770
+    if sorcererStats.totalDamageTaken != 1298u { return 52 } // 98 + 1200
+
+    return 42
+}

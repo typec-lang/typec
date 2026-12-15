@@ -1,0 +1,152 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: invariants of a freshly constructed, unfocused, empty zipper.
+// Phase 2: hand-traced build-from-array + explicit navigate/insert/delete
+// sequence, checked against exact expected front-to-back snapshots.
+// Phase 3: a fixed-seed LCG drives 220 randomized moveLeft/moveRight/
+// insertLeft/insertRight/deleteFocus operations against an independent
+// (seq, leftCount, hasFocus) mirror model built only from plain array
+// insert/remove — cross-checking size/position/focus/full contents after
+// every single operation (a real structural invariant, not a mirrored
+// constant).
+// Phase 4: round-trip invariant — rebuilding a fresh zipper from the final
+// mirror snapshot must reproduce that same snapshot exactly.
+from zipper import Zipper, ArrayZipperList, buildZipperFromArray
+
+local fn arraysEqual(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Routes moveRight through the structural interface, forcing dispatch via
+// Zipper rather than the concrete ArrayZipperList type.
+local fn moveRightVia(mut z: Zipper) -> bool {
+    return z.moveRight()
+}
+
+fn main() -> int {
+    // ---- Phase 1: empty-zipper invariants ----
+    let z0 = new ArrayZipperList(2u)
+    if z0.hasFocus() { return 1 }
+    if z0.focus() != null { return 2 }
+    if z0.size() != 0u { return 3 }
+    if z0.position() != 0u { return 4 }
+    if z0.moveLeft() { return 5 }
+    if z0.moveRight() { return 6 }
+    if z0.deleteFocus() != null { return 7 }
+    if z0.toArray().length != 0u { return 8 }
+
+    // ---- Phase 2: hand-traced build + navigate + insert + delete ----
+    let z = buildZipperFromArray([10, 20, 30, 40, 50])
+    if !z.hasFocus() { return 9 }
+    let f0 = z.focus()
+    if f0 == null || f0! != 10 { return 10 }
+    if z.position() != 0u { return 11 }
+    let expA: int[] = [10, 20, 30, 40, 50]
+    if !arraysEqual(z.toArray(), expA) { return 12 }
+
+    if !moveRightVia(z) { return 13 }   // through the interface
+    if !z.moveRight() { return 14 }
+    if !z.moveRight() { return 15 }     // focus now on 40, position 3
+    let f1 = z.focus()
+    if f1 == null || f1! != 40 { return 16 }
+    if z.position() != 3u { return 17 }
+    if !arraysEqual(z.toArray(), expA) { return 18 }   // moves never mutate contents
+
+    z.insertLeft(99)
+    z.insertRight(88)
+    let expB: int[] = [10, 20, 30, 99, 40, 88, 50]
+    if !arraysEqual(z.toArray(), expB) { return 19 }
+    if z.position() != 4u { return 20 }   // insertLeft shifted the focus's index
+
+    let del1 = z.deleteFocus()
+    if del1 == null || del1! != 40 { return 21 }
+    let expC: int[] = [10, 20, 30, 99, 88, 50]
+    if !arraysEqual(z.toArray(), expC) { return 22 }
+    let f2 = z.focus()
+    if f2 == null || f2! != 88 { return 23 }   // right neighbor absorbed the focus
+    if z.position() != 4u { return 24 }
+
+    if !z.moveLeft() { return 25 }
+    if !z.moveLeft() { return 26 }
+    if !z.moveLeft() { return 27 }
+    if !z.moveLeft() { return 28 }   // focus now back on 10, position 0
+    if z.position() != 0u { return 29 }
+    if z.moveLeft() { return 30 }    // no left neighbor left to move onto
+
+    // ---- Phase 3: LCG-driven randomized cross-check against a mirror ----
+    let zf = new ArrayZipperList(1u)
+    let seq: int[] = []
+    let leftCount = 0u
+    let hasFocus = false
+    let seed = 987654321u
+    let step = 0u
+    while step < 220u {
+        seed = (seed * 1103515245u + 12345u) % 2147483648u
+        let op = seed % 5u
+        let v = (seed / 5u) % 500u
+
+        if op == 0u {
+            let ok = zf.moveLeft()
+            let expectOk = leftCount > 0u
+            if ok != expectOk { return 31 }
+            if ok {
+                leftCount = leftCount - 1u
+                hasFocus = true
+            }
+        } else if op == 1u {
+            let focusAdj: uint = if hasFocus => 1u else 0u
+            let rightSize = seq.length - leftCount - focusAdj
+            let ok = zf.moveRight()
+            let expectOk = rightSize > 0u
+            if ok != expectOk { return 32 }
+            if ok {
+                leftCount = leftCount + focusAdj
+                hasFocus = true
+            }
+        } else if op == 2u {
+            zf.insertLeft(v as int)
+            seq.insert(leftCount, v as int)
+            leftCount = leftCount + 1u
+        } else if op == 3u {
+            zf.insertRight(v as int)
+            let focusAdj: uint = if hasFocus => 1u else 0u
+            seq.insert(leftCount + focusAdj, v as int)
+        } else {
+            let del = zf.deleteFocus()
+            if hasFocus {
+                if del == null || del! != seq[leftCount] { return 33 }
+                seq.remove(leftCount)
+                let rightAfter = seq.length - leftCount
+                if rightAfter == 0u {
+                    if leftCount > 0u { leftCount = leftCount - 1u } else { hasFocus = false }
+                }
+            } else {
+                if del != null { return 34 }
+            }
+        }
+
+        if zf.size() != seq.length { return 35 }
+        if zf.position() != leftCount { return 36 }
+        if zf.hasFocus() != hasFocus { return 37 }
+        let zfFocus = zf.focus()
+        if hasFocus {
+            if zfFocus == null || zfFocus! != seq[leftCount] { return 38 }
+        } else {
+            if zfFocus != null { return 39 }
+        }
+        if !arraysEqual(zf.toArray(), seq) { return 40 }
+
+        step = step + 1u
+    }
+
+    // ---- Phase 4: round-trip rebuild invariant ----
+    let rebuilt = buildZipperFromArray(seq)
+    if !arraysEqual(rebuilt.toArray(), seq) || rebuilt.size() != seq.length { return 41 }
+
+    return 42
+}

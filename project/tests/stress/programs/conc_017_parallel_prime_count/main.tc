@@ -1,0 +1,80 @@
+//@exit 42
+// Features: spawn/await (two worker pools), channel send/recv with status,
+// select-based fan-in over two channels, deterministic range-vs-residue
+// partitioning of the same problem.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from primelib import sieveFlags, countRangeTrial, countRangeSieve, rangeWorker, residueWorker
+
+fn main() -> int {
+    let const N: uint = 302u
+    let const BOUNDS: uint[] = [2u, 62u, 122u, 182u, 242u, 302u]
+    let const M: uint = 4u
+    let const K: uint = BOUNDS.length - 1u
+
+    // Serial oracles: sieve vs. trial division must agree with each other.
+    let flags = sieveFlags(N)
+    let sieveCount = countRangeSieve(flags, 2u, N)
+    let trialCount = countRangeTrial(2u, N)
+    if sieveCount != trialCount { return 1 }
+
+    let chunkChan: channel<uint> = channel<uint>(K)
+    let residueChan: channel<uint> = channel<uint>(M)
+    let rangeWorkers: process<uint>[] = []
+    foreach i: uint in 0u, K {
+        rangeWorkers.push(spawn rangeWorker(BOUNDS[i], BOUNDS[i + 1u], chunkChan))
+    }
+    let residueWorkers: process<uint>[] = []
+    foreach w: uint in 0u, M {
+        residueWorkers.push(spawn residueWorker(w, M, 2u, N, residueChan))
+    }
+
+    // Cross-check 1 (spawn/await): two disjoint partitions of the same
+    // range must both reproduce the serial oracle's total.
+    let awaitedChunkCount: uint = 0u
+    foreach p in rangeWorkers {
+        let (r, status) = p.await()
+        if status != ProcessStatus.Ok { return 2 }
+        awaitedChunkCount = awaitedChunkCount + r
+    }
+    if awaitedChunkCount != sieveCount { return 3 }
+
+    let awaitedResidueCount: uint = 0u
+    foreach p in residueWorkers {
+        let (r, status) = p.await()
+        if status != ProcessStatus.Ok { return 4 }
+        awaitedResidueCount = awaitedResidueCount + r
+    }
+    if awaitedResidueCount != sieveCount { return 5 }
+
+    // Cross-check 2 (channel/select fan-in): drain both channels via
+    // select until every worker has reported once. Order is irrelevant
+    // since accumulation is commutative.
+    let received: uint = 0u
+    let channelChunkCount: uint = 0u
+    let channelResidueCount: uint = 0u
+    while received < K + M {
+        select {
+            rc << chunkChan {
+                channelChunkCount = channelChunkCount + rc
+                received = received + 1u
+            }
+            rr << residueChan {
+                channelResidueCount = channelResidueCount + rr
+                received = received + 1u
+            }
+        }
+    }
+    if channelChunkCount != awaitedChunkCount { return 6 }
+    if channelResidueCount != awaitedResidueCount { return 7 }
+
+    // Explicit recv-with-status: after close, recv on a drained channel
+    // must report Closed.
+    chunkChan.close()
+    residueChan.close()
+    let (_, chunkDrainStatus) = chunkChan.recv()
+    if chunkDrainStatus != ChannelStatus.Closed { return 8 }
+    let (_, residueDrainStatus) = residueChan.recv()
+    if residueDrainStatus != ChannelStatus.Closed { return 9 }
+
+    return 42
+}

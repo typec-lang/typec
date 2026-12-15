@@ -1,0 +1,119 @@
+// Redundant-sensor monitoring ladder: each station reports through a
+// priority chain of sensors (primary > backup > tertiary > relay uplink),
+// falling back to a station/zone/global default ladder for thresholds and
+// manual-override flags. Every "??" chain here is a literal null-coalesce
+// ladder; resolveReading()/sourceTier() re-derive the same priority order
+// via explicit if/else so main.tc can cross-check the two encodings agree.
+
+type Sensor = struct {
+    calibrated: bool?,
+    reading: f64?
+}
+
+type Uplink = struct {
+    label: string,
+    relay: Sensor?
+}
+
+type Zone = struct {
+    thresholdOverride: int?,
+    manualOverride: bool?
+}
+
+type Station = struct {
+    name: string,
+    primary: Sensor?,
+    backup: Sensor?,
+    tertiary: Sensor?,
+    uplink: Uplink?,
+    thresholdOverride: int?,
+    localZone: Zone?,
+    manualOverride: bool?
+}
+
+let const DEFAULT_READING: f64 = 0.0
+let const GLOBAL_THRESHOLD: int = 100
+
+// The ladder, written as one chain of ?. hops and ?? fallbacks.
+fn ladderReading(s: Station) -> f64 =
+    s.primary?.reading ?? s.backup?.reading ?? s.tertiary?.reading ?? s.uplink?.relay?.reading ?? DEFAULT_READING
+
+fn ladderCalibrated(s: Station) -> bool =
+    s.primary?.calibrated ?? s.backup?.calibrated ?? s.tertiary?.calibrated ?? false
+
+fn resolveThreshold(s: Station, defaultZone: Zone) -> int =
+    s.thresholdOverride ?? s.localZone?.thresholdOverride ?? defaultZone.thresholdOverride ?? GLOBAL_THRESHOLD
+
+fn isManualOverride(s: Station, defaultZone: Zone) -> bool =
+    s.manualOverride ?? s.localZone?.manualOverride ?? defaultZone.manualOverride ?? false
+
+// Same priority order as ladderReading/sourceTier, but written out with
+// explicit null checks on both branches instead of ??. Returns (value, found).
+fn resolveReading(s: Station) -> (f64, bool) {
+    if s.primary != null && s.primary!.reading != null {
+        return (s.primary!.reading!, true)
+    } else if s.backup != null && s.backup!.reading != null {
+        return (s.backup!.reading!, true)
+    } else if s.tertiary != null && s.tertiary!.reading != null {
+        return (s.tertiary!.reading!, true)
+    } else if s.uplink != null && s.uplink!.relay != null && s.uplink!.relay!.reading != null {
+        return (s.uplink!.relay!.reading!, true)
+    } else {
+        return (DEFAULT_READING, false)
+    }
+}
+
+// Which rung of the ladder actually answered.
+fn sourceTier(s: Station) -> string {
+    if s.primary != null && s.primary!.reading != null {
+        return "primary"
+    } else if s.backup != null && s.backup!.reading != null {
+        return "backup"
+    } else if s.tertiary != null && s.tertiary!.reading != null {
+        return "tertiary"
+    } else if s.uplink != null && s.uplink!.relay != null && s.uplink!.relay!.reading != null {
+        return "uplink"
+    } else {
+        return "fallback"
+    }
+}
+
+// Classifies a nullable reading against a threshold. Real logic on both the
+// null branch and the non-null branch.
+fn describeReading(v: f64?, threshold: f64) -> string {
+    if v == null {
+        return "no-data"
+    } else {
+        let val = v!
+        if val > threshold {
+            return "critical"
+        } else if val > threshold * 0.5 {
+            return "warning"
+        } else {
+            return "nominal"
+        }
+    }
+}
+
+fn foundCount(stations: Station[]) -> int {
+    let n = 0
+    foreach s in stations {
+        let (_, found) = resolveReading(s)
+        if found {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+fn alarmCount(stations: Station[], zone: Zone) -> int {
+    let n = 0
+    foreach s in stations {
+        let (v, found) = resolveReading(s)
+        let th = resolveThreshold(s, zone)
+        if found && v > (th as f64) {
+            n = n + 1
+        }
+    }
+    return n
+}

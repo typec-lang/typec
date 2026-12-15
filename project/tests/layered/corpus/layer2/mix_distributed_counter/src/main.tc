@@ -1,0 +1,109 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// mix_distributed_counter — a grow-only counter CRDT. Each worker process owns a
+// shard and increments its own slot; the merge takes the elementwise max of two
+// shard vectors (CRDT join), and the value is the sum of slots. Workers run
+// concurrently and report their final shard value over a channel; the reduce is
+// order-independent (sum). Asserts the merged CRDT value + idempotent merge.
+//
+// Features: classes, generics, processes/channels, closures, recursion, variant.
+
+// G-Counter: a vector of per-shard counts.
+type GCounter = class {
+    let slots: uint[]
+    mut fn init(n: uint) {
+        this.slots = []
+        let i: uint = 0u
+        while i < n {
+            this.slots.push(0u)
+            i = i + 1u
+        }
+    }
+    mut fn inc(shard: uint, by: uint) -> void { this.slots[shard] = this.slots[shard] + by }
+    mut fn value() -> uint {
+        let s = 0u
+        let i: uint = 0u
+        while i < this.slots.length {
+            s = s + this.slots[i]
+            i = i + 1u
+        }
+        return s
+    }
+    // CRDT merge: elementwise max
+    mut fn merge(other: GCounter) -> void {
+        let i: uint = 0u
+        while i < this.slots.length {
+            if other.slots[i] > this.slots[i] { this.slots[i] = other.slots[i] }
+            i = i + 1u
+        }
+    }
+    fn slotAt(i: uint) -> uint = this.slots[i]
+}
+
+// worker process: increment a private shard count `times` and report final value
+fn shardWorker(start: uint, times: uint) -> uint {
+    let local0 = start
+    let i = 0u
+    while i < times {
+        local0 = local0 + 1u
+        i = i + 1u
+    }
+    return local0
+}
+
+fn t_dc(mut rn: TestUnit) {
+    // 3 shards. Each worker increments its own shard a fixed number of times.
+    let nShards = 3u
+
+    // spawn 3 workers; each reports its shard's final count (flat scalar)
+    let p0 = spawn shardWorker(0u, 4u)   // -> 4
+    let p1 = spawn shardWorker(0u, 7u)   // -> 7
+    let p2 = spawn shardWorker(0u, 2u)   // -> 2
+
+    let (v0, s0) = p0.await()
+    let (v1, s1) = p1.await()
+    let (v2, s2) = p2.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+
+    // assemble the CRDT from worker results
+    let g = new GCounter(nShards)
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    g.inc(0u, v0)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    g.inc(1u, v1)
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    g.inc(2u, v2)
+    rn.assertEq(g.value(), 13u)   // 4+7+2
+
+    // a replica that saw stale shard counts {3,7,1}
+    let replica = new GCounter(nShards)
+    replica.inc(0u, 3u)
+    replica.inc(1u, 7u)
+    replica.inc(2u, 1u)
+
+    // merge replica into g: elementwise max of {4,7,2} and {3,7,1} = {4,7,2}
+    g.merge(replica)
+    rn.assertEq(g.slotAt(0u), 4u)
+    rn.assertEq(g.slotAt(1u), 7u)
+    rn.assertEq(g.slotAt(2u), 2u)
+    rn.assertEq(g.value(), 13u)   // unchanged
+
+    // merge is idempotent: merging again changes nothing
+    g.merge(replica)
+    rn.assertEq(g.value(), 13u)
+
+    // now replica gets ahead on shard 2 ({3,7,5}); merge bumps g to {4,7,5} = 16
+    replica.inc(2u, 4u)   // 1 -> 5
+    g.merge(replica)
+    rn.assertEq(g.slotAt(2u), 5u)
+    rn.assertEq(g.value(), 16u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-distributed-counter", "GCounter CRDT+shard workers+merge max+reduce", t_dc)
+    let set = new UnitSet("layer2/mix_distributed_counter", "distributed counter kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,120 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+// structural invariants over magic constants (radix-2 real-input FFT:
+// naive-DFT cross-check, DC bin, inverse round trip, Parseval energy,
+// linearity, conjugate symmetry, impulse response, shift invariance,
+// f32 energy cross-check, bit-reversal involution).
+from fftlib import Cplx, fft, ifft, dftNaive, realToCplx, circularShift, countSignificant, energy32, log2u, bitReverse
+
+fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { d = 0.0 - d }
+    let s = if b < 0.0 => 0.0 - b else b
+    if s < 1.0 { s = 1.0 }
+    return d < s * 1e-9
+}
+
+fn approxC(a: Cplx, b: Cplx) -> bool = approx(a.re, b.re) && approx(a.im, b.im)
+
+fn main() -> int {
+    let const n: uint = 16u
+
+    // Two deterministic, hand-authored signals of the same power-of-two
+    // length (no randomness, no wall clock).
+    let x1: f64[] = [
+        1.0, 2.5, -0.5, 3.0, 1.5, -2.0, 0.0, 4.0,
+        2.0, -1.0, 3.5, 0.5, -3.0, 1.0, 2.0, -0.5
+    ]
+    let x2: f64[] = [
+        0.5, -1.0, 2.0, 0.0, -0.5, 1.5, 3.0, -2.0,
+        1.0, 0.0, -1.5, 2.5, 0.0, -3.0, 1.0, 0.5
+    ]
+
+    // 1. iterative radix-2 FFT must agree with the independent O(n^2) DFT.
+    let X1 = fft(x1)
+    let D1 = dftNaive(realToCplx(x1))
+    foreach k: uint in 0u, n {
+        if !approxC(X1[k], D1[k]) { return 1 }
+    }
+
+    // 2. DC bin (k=0) is exactly the sum of the time-domain samples, with a
+    //    vanishing imaginary part.
+    let sum1: f64 = 0.0
+    foreach v in x1 { sum1 = sum1 + v }
+    if !approx(X1[0u].re, sum1) { return 2 }
+    if !approx(X1[0u].im, 0.0) { return 2 }
+
+    // 3. inverse FFT recovers the original real signal (round trip).
+    let rec1 = ifft(X1)
+    foreach k: uint in 0u, n {
+        if !approx(rec1[k].re, x1[k]) { return 3 }
+        if !approx(rec1[k].im, 0.0) { return 3 }
+    }
+
+    // 4. Parseval's theorem: N * sum(x^2) == sum(|X|^2).
+    let energyTime: f64 = 0.0
+    foreach v in x1 { energyTime = energyTime + v * v }
+    let energyFreq: f64 = 0.0
+    foreach k: uint in 0u, n { energyFreq = energyFreq + X1[k].norm2() }
+    if !approx(energyFreq, energyTime * (n as f64)) { return 4 }
+
+    // 5. linearity: FFT(x1 + x2) == FFT(x1) + FFT(x2), bin by bin.
+    let xs: f64[] = []
+    foreach k: uint in 0u, n { xs.push(x1[k] + x2[k]) }
+    let Xs = fft(xs)
+    let X2 = fft(x2)
+    foreach k: uint in 0u, n {
+        if !approxC(Xs[k], X1[k] + X2[k]) { return 5 }
+    }
+
+    // 6. conjugate symmetry for real input: X[n-k] == conj(X[k]).
+    foreach k: uint in 1u, n {
+        let mirror = X1[n - k]
+        if !approx(mirror.re, X1[k].re) { return 6 }
+        if !approx(mirror.im, 0.0 - X1[k].im) { return 6 }
+    }
+
+    // 7. impulse response: FFT of a unit impulse is exactly 1+0i in every
+    //    bin (derived structurally from n, no hardcoded expected array).
+    let impulse: f64[] = []
+    foreach k: uint in 0u, n {
+        impulse.push(if k == 0u => 1.0 else 0.0)
+    }
+    let Ximp = fft(impulse)
+    foreach k: uint in 0u, n {
+        if !approx(Ximp[k].re, 1.0) { return 7 }
+        if !approx(Ximp[k].im, 0.0) { return 7 }
+    }
+
+    // 8. every one of the n impulse bins is "significant" -> int/uint
+    //    mixing: an int accumulator compared against n cast to int.
+    let sig: int = countSignificant(Ximp, 1e-6)
+    if sig != n as int { return 8 }
+
+    // 9. circular shift invariance: |FFT(shift(x,s))[k]| == |FFT(x)[k]|
+    //    for every shift amount and every bin — only phase changes.
+    foreach s: uint in 0u, n {
+        let shifted = circularShift(x1, s)
+        let Xshift = fft(shifted)
+        foreach k: uint in 0u, n {
+            if !approx(Xshift[k].norm2(), X1[k].norm2()) { return 9 }
+        }
+    }
+
+    // 10. f32 cross-check: time-domain energy accumulated at reduced
+    //     precision must still agree with the f64 Parseval energy within a
+    //     looser (precision-appropriate) bound.
+    let e32AsF64: f64 = energy32(x1) as f64
+    let diff = e32AsF64 - energyTime
+    let diffAbs = if diff < 0.0 => 0.0 - diff else diff
+    if diffAbs > energyTime * 0.0001 { return 10 }
+
+    // 11. bit-reversal is an involution: reversing twice returns the input,
+    //     for every index up to n (structural, derived from n's bit width).
+    let bits = log2u(n)
+    foreach i: uint in 0u, n {
+        if bitReverse(bitReverse(i, bits), bits) != i { return 11 }
+    }
+
+    return 42
+}

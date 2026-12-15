@@ -1,0 +1,180 @@
+// bandmat.tc — banded (diagonal-strip) matrix storage + multiplication.
+// Exercises: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//            structural invariants (band-width theorem, associativity).
+//
+// A band matrix with lower bandwidth kl and upper bandwidth ku stores only
+// entries A[i,j] with j - i in [-kl, ku]. Storage is a flat f64[] of length
+// n * (kl + ku + 1), row-major, where column j of row i lives at band
+// position p = (j - i) + kl.
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn zeros(n: uint) -> f64[] {
+    let a: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        a[i] = 0.0
+    }
+    return a
+}
+
+fn band_width(kl: uint, ku: uint) -> uint = kl + ku + 1u
+
+fn band_new(n: uint, kl: uint, ku: uint) -> f64[] = zeros(n * band_width(kl, ku))
+
+// Reads A[i,j]; 0.0 for any (i,j) outside the band or outside [0,n).
+fn band_get(a: f64[], n: uint, kl: uint, ku: uint, i: uint, j: uint) -> f64 {
+    if i >= n || j >= n { return 0.0 }
+    let p: int = (j as int) - (i as int) + (kl as int)
+    if p < 0 || p >= (band_width(kl, ku) as int) { return 0.0 }
+    return a[i * band_width(kl, ku) + (p as uint)]
+}
+
+// Writes A[i,j]; silently ignored if (i,j) falls outside the band (the
+// caller only ever targets in-band cells, but this keeps the accessor total).
+fn band_set(mut a: f64[], n: uint, kl: uint, ku: uint, i: uint, j: uint, v: f64) -> void {
+    if i >= n || j >= n { return }
+    let p: int = (j as int) - (i as int) + (kl as int)
+    if p < 0 || p >= (band_width(kl, ku) as int) { return }
+    a[i * band_width(kl, ku) + (p as uint)] = v
+}
+
+fn identity_band(n: uint) -> f64[] {
+    let a = band_new(n, 0u, 0u)
+    foreach i: uint in 0u, n {
+        band_set(a, n, 0u, 0u, i, i, 1.0)
+    }
+    return a
+}
+
+fn band_to_dense(a: f64[], n: uint, kl: uint, ku: uint) -> f64[] {
+    let d = zeros(n * n)
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            d[i * n + j] = band_get(a, n, kl, ku, i, j)
+        }
+    }
+    return d
+}
+
+// Independent, dense O(n^3) reference multiply.
+fn dense_matmul(a: f64[], b: f64[], n: uint) -> f64[] {
+    let r = zeros(n * n)
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let acc: f64 = 0.0
+            foreach k: uint in 0u, n {
+                acc = acc + a[i * n + k] * b[k * n + j]
+            }
+            r[i * n + j] = acc
+        }
+    }
+    return r
+}
+
+fn dense_mat_vec_mul(a: f64[], n: uint, x: f64[]) -> f64[] {
+    let y = zeros(n)
+    foreach i: uint in 0u, n {
+        let acc: f64 = 0.0
+        foreach j: uint in 0u, n {
+            acc = acc + a[i * n + j] * x[j]
+        }
+        y[i] = acc
+    }
+    return y
+}
+
+// Multiplies two band matrices, writing only the theorem-predicted result
+// band (lower kl1+kl2, upper ku1+ku2) — everything else stays implicitly 0.
+fn band_mat_mul(a: f64[], kl1: uint, ku1: uint, b: f64[], kl2: uint, ku2: uint, n: uint) -> f64[] {
+    let klr = kl1 + kl2
+    let kur = ku1 + ku2
+    let r = band_new(n, klr, kur)
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let acc: f64 = 0.0
+            foreach k: uint in 0u, n {
+                acc = acc + band_get(a, n, kl1, ku1, i, k) * band_get(b, n, kl2, ku2, k, j)
+            }
+            band_set(r, n, klr, kur, i, j, acc)
+        }
+    }
+    return r
+}
+
+fn band_mat_vec_mul(a: f64[], n: uint, kl: uint, ku: uint, x: f64[]) -> f64[] {
+    let y = zeros(n)
+    foreach i: uint in 0u, n {
+        let acc: f64 = 0.0
+        foreach j: uint in 0u, n {
+            acc = acc + band_get(a, n, kl, ku, i, j) * x[j]
+        }
+        y[i] = acc
+    }
+    return y
+}
+
+// Number of (i,j) cells the band [kl,ku] actually covers for an n x n matrix
+// (rows clipped at the matrix edges) — the closed-form count to check the
+// loop-counted population against.
+fn band_cell_count(n: uint, kl: uint, ku: uint) -> uint {
+    let count: uint = 0u
+    foreach i: uint in 0u, n {
+        let lo: uint = if i >= kl => i - kl else 0u
+        let hiExclusive: uint = i + ku + 1u
+        let hi: uint = if hiExclusive > n => n else hiExclusive
+        count = count + (hi - lo)
+    }
+    return count
+}
+
+// Round-trips every cell of the dense form of a band matrix against a
+// generating formula: in-band cells must match the formula, out-of-band
+// cells must read back as exactly 0.
+fn verify_band_roundtrip(a: f64[], n: uint, kl: uint, ku: uint, f: fn(uint, uint) -> f64, eps: f64) -> bool {
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let v = band_get(a, n, kl, ku, i, j)
+            let p: int = (j as int) - (i as int) + (kl as int)
+            if p < 0 || p >= (band_width(kl, ku) as int) {
+                if fabs(v) > eps { return false }
+            } else {
+                if fabs(v - f(i, j)) > eps { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn max_abs_diff(a: f64[], b: f64[], n: uint) -> f64 {
+    let m: f64 = 0.0
+    foreach i: uint in 0u, n {
+        let d = fabs(a[i] - b[i])
+        if d > m { m = d }
+    }
+    return m
+}
+
+// Largest magnitude found strictly outside band [kl,ku] of a dense matrix —
+// should be 0.0 for anything produced by band_to_dense / a correct multiply.
+fn max_abs_outside_band(dense: f64[], n: uint, kl: uint, ku: uint) -> f64 {
+    let m: f64 = 0.0
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let diff: int = (j as int) - (i as int)
+            if diff < -(kl as int) || diff > (ku as int) {
+                let v = fabs(dense[i * n + j])
+                if v > m { m = v }
+            }
+        }
+    }
+    return m
+}
+
+fn diag_energy_f32(dense: f64[], n: uint) -> f32 {
+    let acc: f32 = 0.0f
+    foreach i: uint in 0u, n {
+        let d: f32 = dense[i * n + i] as f32
+        acc = acc + d * d
+    }
+    return acc
+}

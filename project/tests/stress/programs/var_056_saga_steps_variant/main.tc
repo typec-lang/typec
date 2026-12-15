@@ -1,0 +1,93 @@
+//@exit 42
+// Features: variant w/ payload ctors (SagaOp, StepRecord), match
+// statement (SagaOp dispatch in applyOp/compensateOp), match expression
+// (opName/compensationAmount), is-checks + as! narrowing (SagaOp and
+// StepRecord ctors). Theme: saga orchestration — compensable steps
+// (charge/reserve/notify) run forward against a shared ledger; the first
+// failure aborts and compensates every committed step in reverse order.
+// Checks verify algebraic invariants (history length vs. steps committed
+// before failure; full ledger restoration after rollback), not transcripts.
+
+from saga import SagaOp, StepRecord, Ledger, runSaga
+
+// Tally of Committed/Aborted/Compensated entries + as!-narrowed sum of
+// every reverted magnitude — reused by every scenario check below.
+fn summarize(history: StepRecord[]) -> (uint, uint, uint, int) {
+    let committed: uint = 0u
+    let aborted: uint = 0u
+    let compensated: uint = 0u
+    let revertedSum = 0
+    let i: uint = 0u
+    while i < history.length {
+        let r = history[i]
+        if r is StepRecord.Committed { committed = committed + 1u }
+        if r is StepRecord.Aborted { aborted = aborted + 1u }
+        if r is StepRecord.Compensated {
+            compensated = compensated + 1u
+            let c = (r as? StepRecord.Compensated)!
+            revertedSum = revertedSum + c.revertedValue
+        }
+        i = i + 1u
+    }
+    return (committed, aborted, compensated, revertedSum)
+}
+
+// as! narrowing: reason text of the (unique) Aborted entry, else "".
+fn abortReason(history: StepRecord[]) -> string {
+    let i: uint = 0u
+    while i < history.length {
+        let r = history[i]
+        if r is StepRecord.Aborted {
+            let a = (r as? StepRecord.Aborted)!
+            return a.reason
+        }
+        i = i + 1u
+    }
+    return ""
+}
+
+// Algebraic invariant tying history length to how many steps committed: a
+// clean run logs 2 entries/step (Attempted+Committed); a failed run logs
+// 2/committed step, 2 for the failing step (Attempted+Aborted), and 1
+// compensation entry per committed step (3*committed + 2).
+fn invariantsHold(history: StepRecord[], committed: uint, aborted: uint, compensated: uint) -> bool {
+    if aborted > 1u { return false }
+    if aborted == 1u {
+        return compensated == committed && history.length == 3u * committed + 2u
+    }
+    return compensated == 0u && history.length == 2u * committed
+}
+
+fn main() -> int {
+    // is-check + as! narrowing directly on a SagaOp payload constructor.
+    let sampleOp: SagaOp = SagaOp.Charge("checking", 30)
+    if !(sampleOp is SagaOp.Charge) { return 1 }
+    let sampleCharge = (sampleOp as? SagaOp.Charge)!
+    if !(sampleCharge.account == "checking" && sampleCharge.amount == 30) { return 2 }
+
+    // A: every step commits — a pure forward saga, no compensation.
+    let opsA: SagaOp[] = [SagaOp.Charge("checking", 30), SagaOp.Reserve("widget", 5), SagaOp.Notify("email")]
+    let (historyA, ledgerA) = runSaga(opsA, 100, 10)
+    let (cmA, abA, coA, rsA) = summarize(historyA)
+    if !(invariantsHold(historyA, cmA, abA, coA) && cmA == 3u && abA == 0u && coA == 0u) { return 3 }
+    if !(ledgerA.balance == 70 && ledgerA.inventory == 5 && ledgerA.notifications == 1) { return 4 }
+
+    // B: fails on the very first step — nothing to compensate.
+    let opsB: SagaOp[] = [SagaOp.Reserve("only", 100)]
+    let (historyB, ledgerB) = runSaga(opsB, 10, 5)
+    let (cmB, abB, coB, rsB) = summarize(historyB)
+    if !(invariantsHold(historyB, cmB, abB, coB) && cmB == 0u && abB == 1u && coB == 0u) { return 5 }
+    if abortReason(historyB) != "insufficient inventory:only" { return 6 }
+    if !(ledgerB.balance == 10 && ledgerB.inventory == 5 && ledgerB.notifications == 0) { return 7 }
+
+    // C: all three op kinds commit, then it fails — full rollback across
+    // balance, inventory, and notifications simultaneously.
+    let opsC: SagaOp[] = [SagaOp.Charge("acc", 10), SagaOp.Reserve("item", 1), SagaOp.Notify("sms"), SagaOp.Charge("acc", 99999)]
+    let (historyC, ledgerC) = runSaga(opsC, 50, 2)
+    let (cmC, abC, coC, rsC) = summarize(historyC)
+    if !(invariantsHold(historyC, cmC, abC, coC) && cmC == 3u && coC == 3u && rsC == 12) { return 8 }
+    if abortReason(historyC) != "insufficient funds:acc" { return 9 }
+    if !(ledgerC.balance == 50 && ledgerC.inventory == 2 && ledgerC.notifications == 0) { return 10 }
+
+    return 42
+}

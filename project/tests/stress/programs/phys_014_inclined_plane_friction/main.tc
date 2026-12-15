@@ -1,0 +1,122 @@
+//@exit 42
+// phys_014_inclined_plane_friction — block on a ramp: static-hold vs kinetic
+// sliding, up-slope deceleration, full up-then-down round trips.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+// Invariants checked (algebraic/structural, not magic constants):
+//   - angle of repose inverts tan() exactly, and brackets the slide/no-slide
+//     boundary on either side
+//   - Newton's second law (F=ma, forces() vs kineticAccelDown()) agree even
+//     though forces() carries an explicit mass and kineticAccelDown() cancels it
+//   - kineticAccelUp - kineticAccelDown == 2*g*muK*cos(angle) algebraically
+//   - steeper ramps and lower muK both strictly increase the down-slope
+//     acceleration (monotonic in each parameter)
+//   - simulate() matches the exact closed-form telescoping sum of a constant-
+//     acceleration regime (from rest, and mid-deceleration)
+//   - simulate() is a pure fold: splitting one run into two consecutive
+//     halves lands on the identical final state, even across a direction
+//     reversal (up-slope launch, momentary stop, slide back down)
+//   - kinetic friction strictly dissipates mechanical energy over a full
+//     up-then-down round trip
+from incline import Plane, Block, State, Forces
+from incline import forces, willSlideFromRest, angleOfRepose, kineticAccelDown, kineticAccelUp
+from incline import accel, step, simulate, expectedVel, expectedPos, energy, fabs
+from std.math import tan
+
+fn main() -> int {
+    let const g = 9.8
+    let const dt = 0.001
+    let const eps = 0.000001
+
+    // 1: angle of repose is the exact inverse of tan()
+    let const mu = 0.5
+    let repose = angleOfRepose(mu)
+    if fabs(tan(repose) - mu) > eps { return 1 }
+
+    // 2/3: it is the precise slide/no-slide boundary — nudging the angle
+    // a hair above it triggers sliding, a hair below it does not (muK is
+    // irrelevant to the at-rest decision, only muS is)
+    let justAbove: Plane = {angle: repose + 0.01, muS: mu, muK: 0.4}
+    let justBelow: Plane = {angle: repose - 0.01, muS: mu, muK: 0.4}
+    if willSlideFromRest(justAbove) != true { return 2 }
+    if willSlideFromRest(justBelow) != false { return 3 }
+
+    // Shallow ramp: static friction alone must hold the block at rest.
+    let planeA: Plane = {angle: 0.2, muS: 0.5, muK: 0.3}
+    if willSlideFromRest(planeA) != false { return 4 }
+
+    // 5: released from rest on planeA, the block never budges — acceleration
+    // is exactly 0.0 every step, so pos/vel stay exactly 0.0 (no float drift)
+    let restStart: State = {pos: 0.0, vel: 0.0}
+    let held = simulate(restStart, planeA, g, dt, 5000u)
+    if held.pos != 0.0 { return 5 }
+    if held.vel != 0.0 { return 5 }
+
+    // Steep ramp: gravity overcomes static friction, block slides.
+    let planeB: Plane = {angle: 0.9, muS: 0.5, muK: 0.4}
+    if willSlideFromRest(planeB) != true { return 6 }
+
+    // 7: F = m*a two ways — forces() carries an explicit block mass and
+    // divides it back out; kineticAccelDown() cancels mass algebraically.
+    // They must agree regardless of which mass is plugged into forces().
+    let heavy: Block = {mass: 5.0}
+    let f = forces(planeB, heavy, g)
+    let aFromForces = (f.gravityComp - f.kinetic) / heavy.mass
+    if fabs(aFromForces - kineticAccelDown(planeB, g)) > eps { return 7 }
+
+    // 8: friction flips sign with velocity direction, so the up-slope and
+    // down-slope accelerations differ by exactly twice the friction term.
+    let diff = kineticAccelUp(planeB, g) - kineticAccelDown(planeB, g)
+    let const twiceFriction = 2.0 * g * planeB.muK * (f.normal / (heavy.mass * g))
+    if fabs(diff - twiceFriction) > eps { return 8 }
+
+    // 9: steeper ramp (same coefficients) slides faster.
+    let planeSteep: Plane = {angle: 1.2, muS: 0.5, muK: 0.4}
+    if kineticAccelDown(planeSteep, g) <= kineticAccelDown(planeB, g) { return 9 }
+
+    // 10: more kinetic friction (same angle) slows the down-slide and speeds
+    // up the deceleration on the way up — opposite effects, both monotonic.
+    let planeGrippy: Plane = {angle: 0.9, muS: 0.5, muK: 0.6}
+    if kineticAccelDown(planeGrippy, g) >= kineticAccelDown(planeB, g) { return 10 }
+    if kineticAccelUp(planeGrippy, g) <= kineticAccelUp(planeB, g) { return 10 }
+
+    // 11: sliding down from rest — the acceleration is constant for the
+    // whole run (vel never changes sign), so simulate() must match the
+    // exact closed-form telescoping sum step() implies.
+    let aDown = kineticAccelDown(planeB, g)
+    let slid = simulate(restStart, planeB, g, dt, 3000u)
+    if fabs(slid.vel - expectedVel(0.0, aDown, dt, 3000u)) > eps { return 11 }
+    if fabs(slid.pos - expectedPos(0.0, 0.0, aDown, dt, 3000u)) > eps { return 11 }
+
+    // 12: launched up-slope at 6.0 m/s, still decelerating (hasn't reversed
+    // direction yet after 500 of ~593 steps to a stop) — single regime again.
+    let aUp = kineticAccelUp(planeB, g)
+    let launch: State = {pos: 0.0, vel: 0.0 - 6.0}
+    let braking = simulate(launch, planeB, g, dt, 500u)
+    if braking.vel >= 0.0 { return 12 }
+    if fabs(braking.vel - expectedVel(0.0 - 6.0, aUp, dt, 500u)) > eps { return 12 }
+    if fabs(braking.pos - expectedPos(0.0, 0.0 - 6.0, aUp, dt, 500u)) > eps { return 12 }
+
+    // 13: the full round trip (launch up-slope, decelerate, momentarily
+    // stall, slide back down and past the start) crosses the vel==0
+    // boundary partway through — but simulate() is a pure fold over step(),
+    // so splitting the same 5000 steps into two consecutive chunks must
+    // land on the identical final state as one unbroken run.
+    let full = simulate(launch, planeB, g, dt, 5000u)
+    let firstLeg = simulate(launch, planeB, g, dt, 2200u)
+    let composed = simulate(firstLeg, planeB, g, dt, 2800u)
+    if composed.pos != full.pos { return 13 }
+    if composed.vel != full.vel { return 13 }
+
+    // 14: after the round trip, the block ends up strictly down-slope of
+    // where it launched, still moving down-slope (gravity won out over the
+    // stall), and kinetic friction strictly bled off mechanical energy
+    // (an up-leg plus a down-leg of friction is a lot of dissipated energy,
+    // so the drop is checked against a comfortable structural margin).
+    if full.pos <= 0.0 { return 14 }
+    if full.vel <= 0.0 { return 14 }
+    let e0 = energy(launch, planeB, heavy, g)
+    let e1 = energy(full, planeB, heavy, g)
+    if e1 >= e0 - 10.0 { return 14 }
+
+    return 42
+}

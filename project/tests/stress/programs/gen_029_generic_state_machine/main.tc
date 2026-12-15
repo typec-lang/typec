@@ -1,0 +1,254 @@
+//@exit 42
+// Features: generic class VendingMachine<T: int | uint>; generic functions
+// (resetAmt, coinEvent, selectEvent, cancelEvent, timeoutEvent,
+// newVendingMachine, runSequence) with explicit (`new VendingMachine<int>`,
+// `newVendingMachine<int>(...)`, `coinEvent<int>(...)`) and inferred
+// (`newVendingMachine(50u)`, `coinEvent(50u)`) instantiation; a union
+// constraint T: int | uint dispatched through overloaded addAmt/subAmt/
+// geAmt helpers inside the library. Domain: a vending-machine finite state
+// machine — checks cross-check the library's event-by-event behavior
+// against an independently coded reference simulation for both int-cents
+// and uint-cents currencies, plus structural invariants (log-length
+// bookkeeping, explicit-vs-inferred equivalence, revenue = price *
+// dispensedCount).
+from fsm import VendState, EventKind, Event, VendingMachine, newVendingMachine, coinEvent, selectEvent, cancelEvent, timeoutEvent, runSequence
+
+local fn eqStates(a: VendState[], b: VendState[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a { if v != b[i] { return false } }
+    return true
+}
+
+local fn logMatches<T: int | uint>(vm: VendingMachine<T>, expected: VendState[]) -> bool {
+    if vm.logLength() != expected.length { return false }
+    let i: uint = 0u
+    while i < expected.length {
+        if vm.logAt(i) != expected[i] { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+// Independently coded reference model (int currency) — re-derives the
+// same transition rules via a flat if/else chain instead of the library's
+// match statements, so a dispatch bug in one won't be masked by the other.
+local fn simVendInt(kinds: EventKind[], amounts: int[], price: int) -> (VendState[], VendState[], int, uint, int, int, uint) {
+    let finals: VendState[] = []
+    let log: VendState[] = []
+    let state = VendState.Idle
+    let balance = 0
+    let dispensed: uint = 0u
+    let revenue = 0
+    let changeGiven = 0
+    let errors: uint = 0u
+    let i: uint = 0u
+    while i < kinds.length {
+        let kind = kinds[i]
+        let amt = amounts[i]
+        if state == VendState.Idle {
+            if kind == EventKind.Coin {
+                balance = amt
+                state = if balance >= price => VendState.Ready else VendState.Collecting
+            } else if kind == EventKind.Select {
+                state = VendState.Error
+                errors = errors + 1u
+            } else {
+                state = VendState.Idle
+            }
+        } else if state == VendState.Collecting {
+            if kind == EventKind.Coin {
+                balance = balance + amt
+                state = if balance >= price => VendState.Ready else VendState.Collecting
+            } else if kind == EventKind.Select {
+                state = VendState.Error
+                errors = errors + 1u
+            } else {
+                balance = 0
+                state = VendState.Idle
+            }
+        } else if state == VendState.Ready {
+            if kind == EventKind.Coin {
+                balance = balance + amt
+                state = VendState.Ready
+            } else if kind == EventKind.Select {
+                log.push(VendState.Dispensing)
+                changeGiven = changeGiven + (balance - price)
+                revenue = revenue + price
+                dispensed = dispensed + 1u
+                balance = 0
+                state = VendState.Idle
+            } else {
+                balance = 0
+                state = VendState.Idle
+            }
+        } else {
+            if kind == EventKind.Cancel {
+                balance = 0
+                state = VendState.Idle
+            } else {
+                state = VendState.Error
+            }
+        }
+        log.push(state)
+        finals.push(state)
+        i = i + 1u
+    }
+    return (finals, log, balance, dispensed, revenue, changeGiven, errors)
+}
+
+// Same reference model, uint currency.
+local fn simVendUint(kinds: EventKind[], amounts: uint[], price: uint) -> (VendState[], VendState[], uint, uint, uint, uint, uint) {
+    let finals: VendState[] = []
+    let log: VendState[] = []
+    let state = VendState.Idle
+    let balance = 0u
+    let dispensed: uint = 0u
+    let revenue = 0u
+    let changeGiven = 0u
+    let errors: uint = 0u
+    let i: uint = 0u
+    while i < kinds.length {
+        let kind = kinds[i]
+        let amt = amounts[i]
+        if state == VendState.Idle {
+            if kind == EventKind.Coin {
+                balance = amt
+                state = if balance >= price => VendState.Ready else VendState.Collecting
+            } else if kind == EventKind.Select {
+                state = VendState.Error
+                errors = errors + 1u
+            } else {
+                state = VendState.Idle
+            }
+        } else if state == VendState.Collecting {
+            if kind == EventKind.Coin {
+                balance = balance + amt
+                state = if balance >= price => VendState.Ready else VendState.Collecting
+            } else if kind == EventKind.Select {
+                state = VendState.Error
+                errors = errors + 1u
+            } else {
+                balance = 0u
+                state = VendState.Idle
+            }
+        } else if state == VendState.Ready {
+            if kind == EventKind.Coin {
+                balance = balance + amt
+                state = VendState.Ready
+            } else if kind == EventKind.Select {
+                log.push(VendState.Dispensing)
+                changeGiven = changeGiven + (balance - price)
+                revenue = revenue + price
+                dispensed = dispensed + 1u
+                balance = 0u
+                state = VendState.Idle
+            } else {
+                balance = 0u
+                state = VendState.Idle
+            }
+        } else {
+            if kind == EventKind.Cancel {
+                balance = 0u
+                state = VendState.Idle
+            } else {
+                state = VendState.Error
+            }
+        }
+        log.push(state)
+        finals.push(state)
+        i = i + 1u
+    }
+    return (finals, log, balance, dispensed, revenue, changeGiven, errors)
+}
+
+fn main() -> int {
+    // --- Scenario A: int-cents machine, explicit class instantiation ---
+    let priceA = 100
+    let vmA = new VendingMachine<int>(priceA)
+    let eventsA: Event<int>[] = [
+        coinEvent<int>(30),
+        coinEvent(50),
+        coinEvent(20),
+        selectEvent(priceA),
+        coinEvent(40),
+        selectEvent<int>(priceA),
+        coinEvent(10),
+        cancelEvent(priceA),
+        coinEvent(150),
+        selectEvent(priceA),
+        timeoutEvent(priceA),
+        cancelEvent(priceA)
+    ]
+    let finalsA = runSequence(vmA, eventsA)
+
+    let kindsA: EventKind[] = [EventKind.Coin, EventKind.Coin, EventKind.Coin, EventKind.Select, EventKind.Coin, EventKind.Select, EventKind.Coin, EventKind.Cancel, EventKind.Coin, EventKind.Select, EventKind.Timeout, EventKind.Cancel]
+    let amountsA: int[] = [30, 50, 20, 0, 40, 0, 10, 0, 150, 0, 0, 0]
+    let (refFinalsA, refLogA, refBalA, refDispA, refRevA, refChgA, refErrA) = simVendInt(kindsA, amountsA, priceA)
+
+    if !eqStates(finalsA, refFinalsA) { return 1 }
+    if !logMatches(vmA, refLogA) { return 2 }
+    if vmA.getBalance() != refBalA { return 3 }
+    if vmA.getDispensedCount() != refDispA { return 4 }
+    if vmA.getRevenue() != refRevA { return 5 }
+    if vmA.getChangeGiven() != refChgA { return 6 }
+    if vmA.getErrorCount() != refErrA { return 7 }
+    // Structural invariant: every event contributes one log entry, plus
+    // one extra for each dispense (the transient Dispensing hop).
+    if vmA.logLength() != eventsA.length + vmA.getDispensedCount() { return 8 }
+
+    // --- Scenario B: uint-cents machine, inferred class instantiation ---
+    let priceB = 50u
+    let vmB = newVendingMachine(priceB)
+    let eventsB: Event<uint>[] = [
+        coinEvent<uint>(50u),
+        coinEvent(5u),
+        selectEvent(priceB),
+        selectEvent<uint>(priceB),
+        timeoutEvent(priceB),
+        cancelEvent(priceB),
+        coinEvent(20u),
+        coinEvent(20u),
+        coinEvent(20u),
+        selectEvent(priceB)
+    ]
+    let finalsB = runSequence(vmB, eventsB)
+
+    let kindsB: EventKind[] = [EventKind.Coin, EventKind.Coin, EventKind.Select, EventKind.Select, EventKind.Timeout, EventKind.Cancel, EventKind.Coin, EventKind.Coin, EventKind.Coin, EventKind.Select]
+    let amountsB: uint[] = [50u, 5u, 0u, 0u, 0u, 0u, 20u, 20u, 20u, 0u]
+    let (refFinalsB, refLogB, refBalB, refDispB, refRevB, refChgB, refErrB) = simVendUint(kindsB, amountsB, priceB)
+
+    if !eqStates(finalsB, refFinalsB) { return 9 }
+    if !logMatches(vmB, refLogB) { return 10 }
+    if vmB.getBalance() != refBalB { return 11 }
+    if vmB.getDispensedCount() != refDispB { return 12 }
+    if vmB.getRevenue() != refRevB { return 13 }
+    if vmB.getChangeGiven() != refChgB { return 14 }
+    if vmB.getErrorCount() != refErrB { return 15 }
+    if vmB.logLength() != eventsB.length + vmB.getDispensedCount() { return 16 }
+    // The Error state locks out everything but Cancel: exactly one
+    // rejected Select (event #4) produced exactly one error.
+    if vmB.getErrorCount() != 1u { return 17 }
+
+    // --- Scenario C: explicit vs. inferred generic-function instantiation
+    //     must produce byte-for-byte identical machines ---
+    let probeEvents: Event<int>[] = [coinEvent<int>(60), coinEvent(60), selectEvent<int>(100), cancelEvent(100)]
+    let vmExplicit = newVendingMachine<int>(100)
+    let vmInferred = newVendingMachine(100)
+    let rExplicit = runSequence(vmExplicit, probeEvents)
+    let rInferred = runSequence(vmInferred, probeEvents)
+
+    if !eqStates(rExplicit, rInferred) { return 18 }
+    if vmExplicit.getBalance() != vmInferred.getBalance() { return 19 }
+    if vmExplicit.getDispensedCount() != vmInferred.getDispensedCount() { return 20 }
+    if vmExplicit.getRevenue() != vmInferred.getRevenue() { return 21 }
+    if vmExplicit.getChangeGiven() != vmInferred.getChangeGiven() { return 22 }
+    if !logMatches(vmExplicit, [VendState.Collecting, VendState.Ready, VendState.Dispensing, VendState.Idle, VendState.Idle]) { return 23 }
+
+    // Algebraic invariant: total revenue always equals price times the
+    // number of successful dispenses, for both currencies.
+    if vmA.getRevenue() != priceA * (vmA.getDispensedCount() as int) { return 24 }
+    if vmB.getRevenue() != priceB * vmB.getDispensedCount() { return 25 }
+    if vmExplicit.getRevenue() != vmExplicit.getPrice() * (vmExplicit.getDispensedCount() as int) { return 26 }
+
+    return 42
+}

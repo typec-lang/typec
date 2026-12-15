@@ -1,0 +1,123 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A tokenizer implemented as a COROUTINE that yields one Token struct per
+// resume, lazily scanning the source it was created with. A parser drives the
+// coroutine pull-style (calling it for the next token) to evaluate a flat
+// '+'/'*' arithmetic stream with multiply-binds-tighter precedence. The token
+// stream is terminated by an End token (kind 3).
+// Mixes: coroutines (lazy token stream), structs (Token), enums (TokKind),
+// classes-free, recursion-free precedence fold.
+
+type TokKind = enum { KNum, KPlus, KTimes, KEnd }
+
+type Token = struct {
+    kind: TokKind,
+    value: int
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+
+// Coroutine tokenizer: bound to `src` at creation; yields tokens until End,
+// then yields End forever. The same `src` is passed on each resume (ignored
+// after the first since the coroutine keeps its own scan position).
+cfn lexer(src: string) -> Token {
+    let n = src.length()
+    let i = 0u
+    while i < n {
+        let c = src.charCodeAt(i)
+        if c == 32u {
+            i = i + 1u
+            continue
+        }
+        if isDigit(c) {
+            let v = 0
+            while i < n && isDigit(src.charCodeAt(i)) {
+                v = v * 10 + ((src.charCodeAt(i) - 48u) as int)
+                i = i + 1u
+            }
+            yield {kind: TokKind.KNum, value: v}
+            continue
+        }
+        if c == 43u {
+            i = i + 1u
+            yield {kind: TokKind.KPlus, value: 0}
+            continue
+        }
+        // assume '*'
+        i = i + 1u
+        yield {kind: TokKind.KTimes, value: 0}
+    }
+    while true {
+        yield {kind: TokKind.KEnd, value: 0}
+    }
+}
+
+// Drive the coroutine to evaluate the stream with * before +.
+fn evalStream(src: string) -> int {
+    let c = coro lexer
+    let total = 0
+    let acc = 1
+    let started = false
+    let pendingTimes = false
+    let done = false
+    while !done {
+        let t = c(src) as Token
+        if t.kind == TokKind.KEnd {
+            done = true
+        } else if t.kind == TokKind.KNum {
+            if !started {
+                acc = t.value
+                started = true
+            } else if pendingTimes {
+                acc = acc * t.value
+                pendingTimes = false
+            } else {
+                acc = t.value
+            }
+        } else if t.kind == TokKind.KTimes {
+            pendingTimes = true
+        } else {
+            // Plus: flush current term
+            total = total + acc
+            acc = 1
+            started = false
+            pendingTimes = false
+        }
+    }
+    if started {
+        total = total + acc
+    }
+    return total
+}
+
+fn t_count_tokens(mut rn: TestUnit) {
+    // pull tokens one at a time from "3 + 4"
+    let c = coro lexer
+    let t1 = c("3 + 4") as Token
+    let t2 = c("3 + 4") as Token
+    let t3 = c("3 + 4") as Token
+    let t4 = c("3 + 4") as Token
+    rn.assertEq(t1.kind == TokKind.KNum, true)
+    rn.assertEq(t1.value, 3)
+    rn.assertEq(t2.kind == TokKind.KPlus, true)
+    rn.assertEq(t3.value, 4)
+    rn.assertEq(t4.kind == TokKind.KEnd, true)
+}
+
+fn t_eval(mut rn: TestUnit) {
+    // 3 + 4 * 2 == 11
+    rn.assertEq(evalStream("3 + 4 * 2"), 11)
+    // 2 * 3 + 4 * 5 == 26
+    rn.assertEq(evalStream("2 * 3 + 4 * 5"), 26)
+    // 1 + 2 + 3 == 6
+    rn.assertEq(evalStream("1 + 2 + 3"), 6)
+    // 10 == 10
+    rn.assertEq(evalStream("10"), 10)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-cor-tokens", "pull tokens from coroutine", t_count_tokens)
+    let t2 = new TestUnit("interp-cor-eval", "eval coroutine token stream", t_eval)
+    let set = new UnitSet("layer2/interp_coroutine_token_stream", "Coroutine token stream", [t1, t2])
+    return set.run()
+}

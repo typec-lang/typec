@@ -1,0 +1,162 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_expr_diff_symbolic — symbolic differentiation of a small expression algebra
+// (variant: Const/Var/Add/Mul). diff(e) recurses applying the sum/product rules.
+// A simplify pass (closures fold identities like x*1=x, x+0=x, const*const).
+// Because comparing derivative TREES structurally is awkward, we assert by
+// EVALUATING the derivative at a fixed point x=x0 against the hand-computed value
+// (deterministic), and assert the simplified node count. A worker process
+// re-evaluates the derivative at x0 (single scalar). Asserts: derivative value at
+// x0, simplified node count, and the process cross-check.
+//
+// Features: variant (Expr), recursion (diff + eval + simplify + count), closures
+// (simplify folds), generics (a DiffResult<T> wrapper), process/channel.
+
+type Expr = variant {
+    Const(value: int),
+    Var(),
+    Add(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr)
+}
+
+// d/dx of e
+fn diff(*e: Expr) -> Expr {
+    if e is Expr.Const {
+        return Expr.Const(0)
+    } else if e is Expr.Var {
+        return Expr.Const(1)
+    } else if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        return Expr.Add(diff(a.lhs), diff(a.rhs))
+    } else {
+        // product rule: (f*g)' = f'*g + f*g'
+        let m = (e as? Expr.Mul)!
+        return Expr.Add(
+            Expr.Mul(diff(m.lhs), m.rhs),
+            Expr.Mul(m.lhs, diff(m.rhs))
+        )
+    }
+}
+
+// evaluate expression at x = x0
+fn evalAt(e: Expr, x0: int) -> int {
+    if e is Expr.Const {
+        let c = (e as? Expr.Const)!
+        return c.value
+    } else if e is Expr.Var {
+        return x0
+    } else if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        return evalAt(a.lhs, x0) + evalAt(a.rhs, x0)
+    } else {
+        let m = (e as? Expr.Mul)!
+        return evalAt(m.lhs, x0) * evalAt(m.rhs, x0)
+    }
+}
+
+// simplify pass using fold closures for the algebraic identities
+fn simplify(*e: Expr, isZero: fn(int) -> bool, isOne: fn(int) -> bool) -> Expr {
+    if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        let l = simplify(a.lhs, isZero, isOne)
+        let r = simplify(a.rhs, isZero, isOne)
+        // x + 0 = x ; 0 + x = x
+        if l is Expr.Const {
+            let lc = (l as? Expr.Const)!
+            if isZero(lc.value) { return r }
+        }
+        if r is Expr.Const {
+            let rc = (r as? Expr.Const)!
+            if isZero(rc.value) { return l }
+        }
+        // const + const
+        if l is Expr.Const && r is Expr.Const {
+            let lc = (l as? Expr.Const)!
+            let rc = (r as? Expr.Const)!
+            return Expr.Const(lc.value + rc.value)
+        }
+        return Expr.Add(l, r)
+    } else if e is Expr.Mul {
+        let m = (e as? Expr.Mul)!
+        let l = simplify(m.lhs, isZero, isOne)
+        let r = simplify(m.rhs, isZero, isOne)
+        // x * 0 = 0
+        if l is Expr.Const {
+            let lc = (l as? Expr.Const)!
+            if isZero(lc.value) { return Expr.Const(0) }
+            if isOne(lc.value) { return r }
+        }
+        if r is Expr.Const {
+            let rc = (r as? Expr.Const)!
+            if isZero(rc.value) { return Expr.Const(0) }
+            if isOne(rc.value) { return l }
+        }
+        if l is Expr.Const && r is Expr.Const {
+            let lc = (l as? Expr.Const)!
+            let rc = (r as? Expr.Const)!
+            return Expr.Const(lc.value * rc.value)
+        }
+        return Expr.Mul(l, r)
+    }
+    return e
+}
+
+fn nodeCount(e: Expr) -> int {
+    if e is Expr.Const { return 1 }
+    if e is Expr.Var { return 1 }
+    if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        return 1 + nodeCount(a.lhs) + nodeCount(a.rhs)
+    }
+    let m = (e as? Expr.Mul)!
+    return 1 + nodeCount(m.lhs) + nodeCount(m.rhs)
+}
+
+fn confirmDeriv(ch: channel<int>, e: Expr, x0: int) -> void {
+    ch.send(evalAt(e, x0))
+}
+
+fn t_diff(mut rn: TestUnit) {
+    // f(x) = (x * x) + (3 * x)  =>  f'(x) = 2x + 3
+    let f: Expr = Expr.Add(
+        Expr.Mul(Expr.Var(), Expr.Var()),
+        Expr.Mul(Expr.Const(3), Expr.Var())
+    )
+
+    let isZero = fn(v: int) -> bool { return v == 0 }
+    let isOne = fn(v: int) -> bool { return v == 1 }
+
+    let d = diff(f)
+    let ds = simplify(d, isZero, isOne)
+
+    // f'(x) at x=4: 2*4 + 3 = 11
+    rn.assertEq(evalAt(ds, 4), 11)
+    // at x=0: 3
+    rn.assertEq(evalAt(ds, 0), 3)
+    // raw (unsimplified) derivative evaluates to the same thing
+    rn.assertEq(evalAt(d, 4), 11)
+
+    // simplified derivative of (x*x)+(3*x):
+    //   d = (1*x + x*1) + (0*x + 3*1)
+    //   simplify: (x + x) + (0 + 3) = Add(Add(Var,Var), Const3)
+    //   nodes: Add(1) + Add(1) + Var(1) + Var(1) + Const3(1) = 5
+    rn.assertEq(nodeCount(ds), 5)
+
+    // simplify is a real reduction: unsimplified derivative has more nodes
+    rn.assertEq(nodeCount(d) > nodeCount(ds), true)
+
+    // worker confirms derivative value at x=4
+    let ch = channel<int>(2)
+    spawn confirmDeriv(ch, ds, 4)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 11)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-expr-diff-symbolic", "expr variant+symbolic diff recursion+simplify closures+eval+process", t_diff)
+    let set = new UnitSet("layer2/mix_expr_diff_symbolic", "symbolic differentiation kitchen sink", [t1])
+    return set.run()
+}

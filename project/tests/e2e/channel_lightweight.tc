@@ -1,0 +1,326 @@
+// A lightweight message is copied across a channel (spec 3.10.3): a string, a flat struct with
+// string and nullable fields, a flat variant in each of its alternatives, a nullable message,
+// and a generic instance of those, through send, trySend, a select send arm and an inbox,
+// buffered and handed to a parked receiver or taken from a parked sender. The receiver's copy
+// is its own: a change on either side never shows on the other, and a losing select arm's
+// copy is simply dropped.
+//@exit 42
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+type Msg = struct { id: int, text: string, note: string?, score: f64? }
+type Shape = variant { Dot(x: int), Tag(name: string, w: int?), Empty() }
+type Pair<T> = struct { key: string, value: T }
+
+fn spin(n: int) -> int {
+    let s = 0
+    let i = 0
+    while i < n { s = s + (i % 3)  i = i + 1 }
+    return s
+}
+
+fn strings() -> int {
+    let ch = channel<string>(4u)
+    let long = "a string well past the small-buffer size: 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789"
+    let s1 = ch.send("hello")
+    let s2 = ch.trySend(long)
+    let s3 = ch.send("")
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    let (c, t3) = ch.recv()
+    if t1 != ChannelStatus.Ok || t2 != ChannelStatus.Ok || t3 != ChannelStatus.Ok { return 1 }
+    if a != "hello" { return 2 }
+    if b != long || b.length() != long.length() { return 3 }
+    if c != "" { return 4 }
+    return 0
+}
+
+fn structs() -> int {
+    let ch = channel<Msg>(2u)
+    let m: Msg = {id: 7, text: "seven", note: null, score: 1.5}
+    let s1 = ch.send(m)
+    m.text = "changed"                               // the sender's original, after the send
+    m.id = 8
+    let (r, t) = ch.recv()
+    if t != ChannelStatus.Ok { return 1 }
+    if r.id != 7 || r.text != "seven" { return 2 }
+    if r.note != null { return 3 }
+    if r.score == null || r.score != 1.5 { return 4 }
+    r.text = "mine"                                  // the receiver's copy
+    if m.text != "changed" || m.id != 8 { return 5 }
+    let m2: Msg = {id: 9, text: "nine", note: "n", score: null}
+    let s2 = ch.trySend(m2)
+    let (r2, t2) = ch.recv()
+    if t2 != ChannelStatus.Ok || r2.id != 9 { return 6 }
+    if r2.note == null || r2.note != "n" || r2.score != null { return 7 }
+    return 0
+}
+
+fn variants() -> int {
+    let ch = channel<Shape>(4u)
+    let s1 = ch.send(Shape.Dot(3))
+    let s2 = ch.send(Shape.Tag("t", 4))
+    let s3 = ch.send(Shape.Empty())
+    let s4 = ch.send(Shape.Tag("n", null))
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    let (d, t3) = ch.recv()
+    let (e, t4) = ch.recv()
+    if t1 != ChannelStatus.Ok || t2 != ChannelStatus.Ok || t3 != ChannelStatus.Ok || t4 != ChannelStatus.Ok { return 16 }
+    let ba = match a { Shape.Dot(x) => if x == 3 => 0 else 1, _ => 1 }
+    let bb = match b { Shape.Tag(n, w) => if n == "t" && w != null && w == 4 => 0 else 1, _ => 1 }
+    let bd = match d { Shape.Empty() => 0, _ => 1 }
+    let be = match e { Shape.Tag(n, w) => if n == "n" && w == null => 0 else 1, _ => 1 }
+    return ba + bb * 2 + bd * 8 + be * 4
+}
+
+fn nullableMessage() -> int {
+    let ch = channel<Msg?>(2u)
+    let n: Msg? = null
+    let s1 = ch.send(n)
+    let m: Msg = {id: 1, text: "one", note: null, score: null}
+    let s2 = ch.send(m)
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    if t1 != ChannelStatus.Ok || t2 != ChannelStatus.Ok { return 1 }
+    if a != null { return 2 }
+    if b == null || b.text != "one" || b.id != 1 { return 3 }
+    return 0
+}
+
+fn generic() -> int {
+    let ch = channel<Pair<int>>(1u)
+    let p: Pair<int> = {key: "k", value: 5}
+    let s1 = ch.send(p)
+    let (r, t) = ch.recv()
+    if t != ChannelStatus.Ok || r.key != "k" || r.value != 5 { return 1 }
+    let cs = channel<Pair<string>>(1u)
+    let q: Pair<string> = {key: "a", value: "b"}
+    let s2 = cs.send(q)
+    let (r2, t2) = cs.recv()
+    if t2 != ChannelStatus.Ok || r2.key != "a" || r2.value != "b" { return 2 }
+    return 0
+}
+
+fn relay<T>(*v: T) -> T {
+    let ch = channel<T>(1u)
+    let s = ch.send(v)
+    let (r, t) = ch.recv()
+    if t != ChannelStatus.Ok { throw "status not Ok" }
+    return r
+}
+
+fn genericBody() -> int {
+    if relay<string>("g") != "g" { return 1 }
+    let m: Msg = {id: 2, text: "two", note: "x", score: 2.5}
+    let r = relay<Msg>(m)
+    if r.id != 2 || r.text != "two" || r.note == null || r.note != "x" || r.score == null || r.score != 2.5 { return 2 }
+    if relay<int>(4) != 4 { return 3 }
+    return 0
+}
+
+fn consumer(rx: receiver<Msg>) -> int {
+    let (a, t) = rx.recv()
+    if t != ChannelStatus.Ok { return -1 }
+    if a.text != "parked" || a.id != 5 { return -2 }
+    a.text = "theirs"
+    return a.id
+}
+
+fn parkedReceiver() -> int {
+    let ch = channel<Msg>(0u)
+    let p = spawn consumer(ch.getReceiver())
+    let w = spin(200000)
+    let m: Msg = {id: 5, text: "parked", note: null, score: null}
+    let st = ch.send(m)
+    let (r, ps) = p.await()
+    if st != ChannelStatus.Ok { return 1 }
+    if m.text != "parked" { return 2 }
+    if ps != ProcessStatus.Ok { throw "status not Ok" }
+    return if r == 5 => 0 else 3
+}
+
+fn producer(tx: sender<Msg>) -> int {
+    let m: Msg = {id: 6, text: "sender", note: "p", score: null}
+    let st = tx.send(m)
+    m.text = "after"
+    return 0
+}
+
+fn parkedSender() -> int {
+    let ch = channel<Msg>(0u)
+    let p = spawn producer(ch.getSender())
+    let w = spin(200000)
+    let (r, t) = ch.recv()
+    let (x, ps) = p.await()
+    if t != ChannelStatus.Ok { return 1 }
+    if r.id != 6 || r.text != "sender" || r.note == null || r.note != "p" { return 2 }
+    return 0
+}
+
+fn selectSend() -> int {
+    let ch = channel<Msg>(1u)
+    let full = channel<int>(0u)
+    let m: Msg = {id: 3, text: "sel", note: null, score: null}
+    select {
+        ch >> m { }
+        full >> 1 { }
+    }
+    let (r, t) = ch.recv()
+    if t != ChannelStatus.Ok || r.text != "sel" || r.id != 3 { return 1 }
+    let ready = channel<int>(1u)
+    let s = ready.send(1)
+    let lost = 0
+    let fullm = channel<Msg>(0u)
+    select {                                         /* the send arm loses: its copy is dropped */
+        fullm >> m { lost = 1 }
+        v << ready { }
+    }
+    if lost != 0 { return 2 }
+    let ms = channel<Shape>(1u)
+    select {
+        ms >> Shape.Tag("arm", 9) { }
+        full >> 1 { }
+    }
+    let (sh, t2) = ms.recv()
+    if t2 != ChannelStatus.Ok { throw "status not Ok" }
+    let bad = match sh { Shape.Tag(n, w) => if n == "arm" && w != null && w == 9 => 0 else 1, _ => 1 }
+    return bad * 3
+}
+
+fn logger(rx: inbox<Msg>) -> int {
+    let (a, t) = rx.recv()
+    if t != ChannelStatus.Ok { return -1 }
+    let (b, t2) = rx.recv()
+    if t2 != ChannelStatus.Ok { return -2 }
+    if a.text != "box" || b.text != "car" { return -3 }
+    return a.id + b.id
+}
+
+fn inboxSend() -> int {
+    let (tx, rx) = inbox<Msg>(4u)
+    let m: Msg = {id: 11, text: "box", note: null, score: null}
+    let s1 = tx.send(m)
+    m.text = "gone"
+    let p = spawn logger(rx)
+    let m2: Msg = {id: 12, text: "car", note: null, score: null}
+    let s2 = tx.send(m2)
+    let (r, st) = p.await()
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    return if r == 23 => 0 else 1
+}
+
+type Small = struct { a: int }
+type Wide = struct { a: int, text: string, inner: Small, xs: int[] }
+
+fn wideOnNarrow() -> int {
+    let ch = channel<Small>(1u)
+    let w: Wide = {a: 7, text: "w", inner: {a: 1}, xs: [1, 2]}
+    let st = ch.send(w)                              // a wider value: the Small view is what crosses
+    let (r, t) = ch.recv()
+    if st != ChannelStatus.Ok || t != ChannelStatus.Ok { return 1 }
+    return if r.a == 7 => 0 else 2
+}
+
+fn ownerCell() -> string[] = ["owner-string"]
+
+fn foreignString() -> int {
+    let b = shared spawn ownerCell()
+    let s = when b as ys => ys[0u]                   // a string living in the owner's heap
+    b.close()
+    let ch = channel<Msg>(1u)
+    let m: Msg = {id: 1, text: s, note: s, score: null}
+    let st = ch.send(m)
+    let (r, t) = ch.recv()
+    if st != ChannelStatus.Ok || t != ChannelStatus.Ok { return 1 }
+    if r.text != "owner-string" || r.note == null || r.note != "owner-string" { return 2 }
+    return 0
+}
+
+fn twoArms(c1: receiver<Msg>, c2: receiver<int>) -> int {
+    let r = 0
+    select {
+        v << c1 { r = 1 }
+        w << c2 { r = 2 }
+    }
+    return r
+}
+
+fn lateReader(c1: receiver<Msg>) -> int {
+    let w = spin(400000)
+    let (m, t) = c1.recv()
+    if t != ChannelStatus.Ok { return 50 }
+    return m.id
+}
+
+/* a finished select leaves a stale node on ch1's receivers, so the next send arm on ch1 looks
+ * ready yet fails; the arm must keep its copy and park with it for the late reader */
+fn staleSelectNode() -> int {
+    let ch1 = channel<Msg>(0u)
+    let ch2 = channel<int>(0u)
+    let other = channel<int>(0u)
+    let b = spawn twoArms(ch1.getReceiver(), ch2.getReceiver())
+    let w1 = spin(400000)
+    let s = ch2.send(1)
+    let (br, bs) = b.await()
+    let c = spawn lateReader(ch1.getReceiver())
+    let m: Msg = {id: 7, text: "seven", note: null, score: null}
+    let res = 0
+    select {
+        ch1 >> m { res = 1 }
+        other >> 1 { res = 2 }
+    }
+    let (cr, cs) = c.await()
+    if cs != ProcessStatus.Ok { throw "status not Ok" }
+    if bs != ProcessStatus.Ok { throw "status not Ok" }
+    return if br == 2 && res == 1 && cr == 7 => 0 else 1
+}
+
+fn mk(i: int) -> Msg {
+    let m: Msg = {id: i, text: "arm", note: null, score: null}
+    return m
+}
+
+fn boom(i: int) -> Msg {
+    let arr = [1, 2, 3]
+    return mk(arr[i as uint])
+}
+
+/* the second arm's value faults between the arms: the worker dies and the first arm's copy goes with it */
+fn armFaults(k: int) -> int {
+    let a = channel<Msg>(1u)
+    let b = channel<Msg>(1u)
+    select {
+        a >> mk(1) { }
+        b >> boom(k) { }
+    }
+    return 0
+}
+
+fn abandonedSelect() -> int {
+    let i = 0
+    while i < 5 {
+        let p = spawn armFaults(10 + i)
+        let (r, s) = p.await()
+        if s == ProcessStatus.Ok { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() -> int {
+    if staleSelectNode() != 0 { return 13 }
+    if abandonedSelect() != 0 { return 14 }
+    if wideOnNarrow() != 0 { return 11 }
+    if foreignString() != 0 { return 12 }
+    if strings() != 0 { return 1 }
+    if structs() != 0 { return 2 }
+    if variants() != 0 { return 3 }
+    if nullableMessage() != 0 { return 4 }
+    if generic() != 0 { return 5 }
+    if genericBody() != 0 { return 6 }
+    if parkedReceiver() != 0 { return 7 }
+    if parkedSender() != 0 { return 8 }
+    if selectSend() != 0 { return 9 }
+    if inboxSend() != 0 { return 10 }
+    return 42
+}

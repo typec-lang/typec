@@ -1,0 +1,99 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json, JsonValue
+
+// Deep-nesting test.
+//
+// yyjson parse is iterative (not recursive) so it has no stack-depth
+// concern. Our Type-C wrappers, however, recurse:
+//   - toValue() recurses through nested arrays/objects
+//   - manual at(0).at(0)...at(0) walks recurse via the call stack
+//
+// We use 100 levels which is well within Type-C's call-stack budget
+// but deep enough that any accidental quadratic / exponential
+// behavior would surface as timeout.
+
+fn make_nested(depth: uint, payload: string) -> string {
+    // Build [[[ ... 1 ... ]]] with `depth` levels of brackets.
+    let s = "" + payload
+    foreach i: uint in 0, depth, 1 {
+        s = "[" + s + "]"
+    }
+    return s
+}
+
+fn walk_to_innermost(j: Json, remaining: uint) -> int {
+    // Recurse via at(0) until depth is exhausted.
+    if remaining == 0 {
+        let n = j.asInt()
+        if n == null { return -3 }
+        return n!
+    }
+    if !j.isArray() { return -1 }
+    let next = j.at(0)
+    if next == null { return -2 }
+    return walk_to_innermost(next!, remaining - 1)
+}
+
+fn count_array_depth_via_to_value(v: JsonValue) -> uint {
+    // Materialize via toValue and count nested Array variants.
+    match v {
+        JsonValue.Array(arr) {
+            if arr.length == 0 {
+                return 1
+            }
+            return 1 + count_array_depth_via_to_value(arr[0])
+        }        JsonValue.Null { return 0 },
+        JsonValue.Bool(b) { return 0 },
+        JsonValue.Int(i) { return 0 },
+        JsonValue.Uint(u) { return 0 },
+        JsonValue.Float(f) { return 0 },
+        JsonValue.Str(s) { return 0 },
+        JsonValue.Object(entries) { return 0 }
+    }
+}
+
+fn run() -> uint {
+    let depth: uint = 100
+    let payload = make_nested(depth, "42")
+    match parse(payload) {
+        ParseResult.Ok(j) {
+            // === Recursive at(0) walk to innermost integer ===
+            let innermost = walk_to_innermost(j, depth)
+            println("walk.innermost=" + innermost)
+            if innermost != 42 {
+                println("FAIL: innermost mismatch")
+                return 1
+            }
+
+            // === toValue full materialization at depth ===
+            let v = j.toValue()
+            let d = count_array_depth_via_to_value(v)
+            println("toValue.depth=" + d)
+            if d != depth {
+                println("FAIL: toValue depth mismatch (expected " + depth + ")")
+                return 1
+            }
+
+            println("OK")
+            return 0
+        }        ParseResult.Err(e) {
+            println("FAIL: parse: " + e.message)
+            return 1
+        }        ParseResult.OutOfMemory {
+            println("FAIL: OOM")
+            return 1
+        }
+    }
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("deep-nesting", "json-v2 deep-nesting", t_run)
+    let set = new UnitSet("layer2/json_v2_deep_nesting", "json-v2 deep-nesting", [t1])
+    return set.run()
+}

@@ -1,0 +1,94 @@
+// gas.tc — reversible adiabatic (Q=0) process for an ideal gas.
+// A quasi-static adiabatic volume change is simulated by stepping volume in
+// small increments and RE-DERIVING pressure and temperature at every step
+// straight from the Poisson invariant K = P0 * V0^gamma (never integrating
+// pressure incrementally, so any drift away from P*V^gamma = K can only
+// ever be floating-point noise, never simulation error). Work of
+// expansion/compression is accumulated with the midpoint rule and
+// cross-checked against the closed-form adiabatic work integral
+// W = (P0*V0 - P1*V1) / (gamma - 1), and against the first law of
+// thermodynamics (Q=0 => deltaU = -W).
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+from std.math import pow, absF
+
+let const R: f64 = 8.314462618   // universal gas constant, J / (mol*K)
+
+type GasState = struct {
+    n: f64,   // amount of substance, mol
+    t: f64,   // absolute temperature, K
+    v: f64,   // volume, m^3
+    p: f64    // pressure, Pa
+}
+
+type AdiabaticSummary = struct {
+    finalState: GasState,
+    workNumeric: f64,     // midpoint-rule integral of P dV along the path
+    workAnalytic: f64,    // closed form (P0*V0 - P1*V1) / (gamma - 1)
+    deltaU: f64,           // n * Cv * (T1 - T0), internal energy change
+    pressureMonotone: bool,
+    invariantHeld: bool,   // P*V^gamma stayed within tolerance of K at every step
+    maxInvariantDrift: f64
+}
+
+// Pressure from the ideal gas law at fixed n, t, v.
+fn pressureOf(n: f64, t: f64, v: f64) -> f64 = n * R * t / v
+
+// Build a fully self-consistent state: p is always DERIVED from n, t, v via
+// the ideal gas law, never chosen independently.
+fn makeState(n: f64, t: f64, v: f64) -> GasState {
+    let p = pressureOf(n, t, v)
+    return {n, t, v, p}
+}
+
+// Molar heat capacity at constant volume, from the adiabatic index gamma.
+fn cvMolar(gamma: f64) -> f64 = R / (gamma - 1.0)
+
+// Poisson's invariant for a single state: P * V^gamma, constant along an
+// adiabat for fixed gamma.
+fn adiabaticInvariant(s: GasState, gamma: f64) -> f64 = s.p * pow(s.v, gamma)
+
+// Re-derive a full state at volume v from the Poisson invariant k (never
+// from the previous step's pressure), keeping n fixed. Temperature then
+// follows from the ideal gas law so the state stays self-consistent.
+fn stateAtVolume(n: f64, k: f64, gamma: f64, v: f64) -> GasState {
+    let p = k / pow(v, gamma)
+    let t = p * v / (n * R)
+    return {n, t, v, p}
+}
+
+// Quasi-statically move the volume from v0 to v1 at fixed n along the
+// adiabat through (t0, v0) over `steps` increments, accumulating work via
+// the midpoint rule and checking, at every single step, that the Poisson
+// invariant holds and that pressure moves monotonically opposite to volume.
+fn simulateAdiabatic(n: f64, t0: f64, v0: f64, v1: f64, gamma: f64, steps: uint) -> AdiabaticSummary {
+    let const dv = (v1 - v0) / (steps as f64)
+    let s0 = makeState(n, t0, v0)
+    let const k = adiabaticInvariant(s0, gamma)
+    let expanding = v1 > v0
+    let s = s0
+    let work = 0.0
+    let monotone = true
+    let invariantOk = true
+    let maxDrift = 0.0
+    foreach i: uint in 0u, steps {
+        let vMid = s.v + dv / 2.0
+        let pMid = k / pow(vMid, gamma)
+        work = work + pMid * dv
+        let next = stateAtVolume(n, k, gamma, s.v + dv)
+        if expanding {
+            if next.p > s.p { monotone = false }
+        } else {
+            if next.p < s.p { monotone = false }
+        }
+        let invariant = next.p * pow(next.v, gamma)
+        let drift = absF(invariant - k) / k
+        if drift > maxDrift { maxDrift = drift }
+        if drift > 1e-6 { invariantOk = false }
+        s = next
+    }
+    let const cv = cvMolar(gamma)
+    let deltaU = n * cv * (s.t - t0)
+    let workAnalytic = (s0.p * s0.v - s.p * s.v) / (gamma - 1.0)
+    return {finalState: s, workNumeric: work, workAnalytic: workAnalytic, deltaU: deltaU, pressureMonotone: monotone, invariantHeld: invariantOk, maxInvariantDrift: maxDrift}
+}

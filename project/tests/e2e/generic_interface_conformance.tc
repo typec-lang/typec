@@ -1,0 +1,87 @@
+// The other half of generic-interface-arguments.tc: tightening generic interface
+// conformance must not close the sound cases, which are the reason interfaces exist.
+//
+// The rule, once both sides' generic arguments are substituted, is per METHOD and per POSITION:
+//   return position    → COVARIANT   (an implementation may be more specific)
+//   parameter position → INVARIANT   (a caller may pass anything the interface's type admits)
+// Interface-wide "variance" is emergent, not computed — there is no variance pass.
+//
+// Three things here used to be WRONG in opposite directions and are now all correct:
+//   1. `Reader<Dog>` → `Reader<Animal>` was accepted for the wrong reason (an unsubstituted `T`
+//      matched anything); it is now accepted for the right one (Dog is assignable to Animal).
+//   2. A concrete covariant return (`fn get() -> Dog` implementing `fn get() -> Animal`) was
+//      REJECTED — a false positive, since signatures were compared by pointer equality.
+//   3. `fn slice() -> Array<T>` implementing `fn slice() -> Container<T>` (the self-returning
+//      container idiom) survived only because of the escape hatch; it is now allowed explicitly,
+//      in return position only, with the arguments still required to line up.
+//@exit 42
+type Animal = struct { name: string }
+type Dog    = struct { name: string, breed: string }
+
+type Reader<T>    = interface { fn *get() -> T }
+type Container<T> = interface { mut fn slice(end: uint) -> Container<T> }
+type Marker<T>    = interface { mut fn ping() -> int  mut fn held() -> T? }
+
+type RBox<T>  = class Reader<T> { let v: T  mut fn init(*x: T) { this.v = x }  fn *get() -> T = this.v }
+type Arr<T>   = class Container<T> { mut fn init() {}  fn slice(end: uint) -> Arr<T> { return new Arr<T>() } }
+type Mark<T>  = class Marker<T> { mut fn init() {}  fn ping() -> int = 7  mut fn held() -> T? = null }
+
+// a NON-generic class implementing a generic interface at a fixed argument
+type DogBox = class Reader<Dog> { let v: Dog  mut fn init(mut *x: Dog) { this.v = x }  fn *get() -> Dog = this.v }
+
+// a concrete interface with a covariant return implementation
+type AnimalSource = interface { fn *get() -> Animal }
+type DogSource = class AnimalSource { let v: Dog  mut fn init(mut *x: Dog) { this.v = x }  fn *get() -> Dog = this.v }
+
+fn readAnimal(r: Reader<Animal>) -> string { return r.get().name }
+fn readDog(r: Reader<Dog>) -> string { return r.get().breed }
+
+fn widening() -> int {                       // Dog flows OUT only — safe to widen
+    let d = new RBox<Dog>({name: "rex", breed: "lab"})
+    return if readAnimal(d) == "rex" => 0 else 1
+}
+
+fn exact() -> int {
+    let d = new RBox<Dog>({name: "rex", breed: "lab"})
+    return if readDog(d) == "lab" => 0 else 2
+}
+
+fn fixedArgumentClass() -> int {             // non-generic class, generic interface
+    let d = new DogBox({name: "rex", breed: "lab"})
+    return if readAnimal(d) == "rex" => 0 else 3
+}
+
+fn covariantReturn() -> int {                // was a FALSE POSITIVE before
+    let s: AnimalSource = new DogSource({name: "rex", breed: "lab"})
+    return if s.get().name == "rex" => 0 else 4
+}
+
+fn selfReturningContainer() -> int {         // `-> Arr<T>` implements `-> Container<T>`
+    let c: Container<uint> = new Arr<uint>()
+    let c2 = c.slice(1u)
+    return 0
+}
+
+fn phantomParameter() -> int {               // T unused: every instantiation conforms
+    let m: Marker<Animal> = new Mark<Dog>()
+    return if m.ping() == 7 => 0 else 5
+}
+
+// the constraint path, which is a separate entry point
+fn viaConstraint<X: Reader<Animal>>(r: X) -> string { return r.get().name }
+
+fn constraintOk() -> int {
+    let d = new RBox<Dog>({name: "rex", breed: "lab"})
+    return if viaConstraint(d) == "rex" => 0 else 6
+}
+
+fn main() -> int {
+    if widening() != 0 { return 1 }
+    if exact() != 0 { return 2 }
+    if fixedArgumentClass() != 0 { return 3 }
+    if covariantReturn() != 0 { return 4 }
+    if selfReturningContainer() != 0 { return 5 }
+    if phantomParameter() != 0 { return 6 }
+    if constraintOk() != 0 { return 7 }
+    return 42
+}

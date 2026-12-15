@@ -1,0 +1,79 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Retry-with-exponential-backoff FSM. States: Trying, Backoff, Succeeded, Failed.
+// On each attempt a closure decides success. On failure we enter Backoff, accumulate
+// backoff delay (1,2,4,8,... doubling) and re-enter Trying until maxRetries is hit
+// (-> Failed) or success (-> Succeeded). We assert the attempt count, total backoff
+// delay, and final state for two injected success-predicates.
+// Mix: enum (states), closures (success predicate fn(uint)->bool, injected), class
+// (Retrier), recursion-free drive loop, integer backoff doubling.
+
+type RState = enum {
+    Trying,
+    Backoff,
+    Succeeded,
+    Failed
+}
+
+type Retrier = class {
+    let state: RState
+    let attempts: uint
+    let totalBackoff: uint
+    let maxRetries: uint
+    let succeedsOn: fn(uint) -> bool
+
+    mut fn init(maxRetries: uint, *succeedsOn: fn(uint) -> bool) -> void {
+        this.state = RState.Trying
+        this.attempts = 0u
+        this.totalBackoff = 0u
+        this.maxRetries = maxRetries
+        this.succeedsOn = succeedsOn
+    }
+
+    mut fn run() -> void {
+        let delay = 1u
+        while this.state == RState.Trying {
+            this.attempts = this.attempts + 1u
+            if this.succeedsOn(this.attempts) {
+                this.state = RState.Succeeded
+            } else if this.attempts >= this.maxRetries {
+                this.state = RState.Failed
+            } else {
+                // enter Backoff: accumulate delay, double it, retry
+                this.state = RState.Backoff
+                this.totalBackoff = this.totalBackoff + delay
+                delay = delay * 2u
+                this.state = RState.Trying
+            }
+        }
+    }
+}
+
+fn t_retry(mut rn: TestUnit) {
+    // Succeeds on the 4th attempt; max 6. Backoff after attempts 1,2,3 = 1+2+4 = 7.
+    let r = new Retrier(6u, fn(n: uint) -> bool { return n == 4u })
+    r.run()
+    rn.assertEq(r.state == RState.Succeeded, true)
+    rn.assertEq(r.attempts, 4u)
+    rn.assertEq(r.totalBackoff, 7u)
+
+    // Never succeeds; max 5. Backoff after 1,2,3,4 = 1+2+4+8 = 15, then attempt 5 fails out.
+    let r2 = new Retrier(5u, fn(n: uint) -> bool { return false })
+    r2.run()
+    rn.assertEq(r2.state == RState.Failed, true)
+    rn.assertEq(r2.attempts, 5u)
+    rn.assertEq(r2.totalBackoff, 15u)
+
+    // Succeeds immediately; zero backoff.
+    let r3 = new Retrier(3u, fn(n: uint) -> bool { return n == 1u })
+    r3.run()
+    rn.assertEq(r3.state == RState.Succeeded, true)
+    rn.assertEq(r3.attempts, 1u)
+    rn.assertEq(r3.totalBackoff, 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-retry-backoff", "retry FSM counts attempts + backoff", t_retry)
+    let set = new UnitSet("layer2/fsm_retry_with_backoff_count", "retry/backoff FSM", [t1])
+    return set.run()
+}

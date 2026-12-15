@@ -1,0 +1,126 @@
+//@exit 42
+// Features: a fully generic (unconstrained) higher-order function
+// (prefixScan<T>) exercised with BOTH explicit (prefixScan<int>(...)) and
+// inferred (prefixScan(words, concatStr, "")) instantiation; union-
+// constrained generic functions (prefixSum, prefixMax, isNonDecreasing,
+// arraysEqual — all over T: int | f64, or T: int | f64 | string)
+// dispatched through per-type overloaded helpers; and a generic class
+// (ScanBuffer<T>) instantiated both explicitly (`new ScanBuffer<int>`,
+// `new ScanBuffer<string>`) and with T inferred purely from constructor
+// arguments (`new ScanBuffer(1, mulInt)`). Domain: running-total ledgers —
+// the same "prefix scan" idea applied to a batch of readings all at once
+// (prefixScan/prefixSum/prefixMax) and to a live streaming feed processed
+// one reading at a time (ScanBuffer) must always agree exactly, and every
+// result is cross-checked against an independently written reference
+// computation rather than a hardcoded constant.
+from scanlib import prefixScan, prefixSum, prefixMax, isNonDecreasing, arraysEqual, ScanBuffer, concatStr
+
+fn main() -> int {
+    // ---- int: batch prefixScan<int> (explicit) must agree with the
+    // union-constrained prefixSum (inferred) over the same data ----
+    let ints: int[] = [3, -1, 4, 1, 5, -9, 2, 6]
+    let addInt = fn(a: int, b: int) -> int = a + b
+    let scannedInts = prefixScan<int>(ints, addInt, 0)
+    let summedInts = prefixSum(ints, 0)
+    if !arraysEqual(scannedInts, summedInts) { return 1 }
+
+    // Cross-check the final (total) entry against an independent hand-loop.
+    let manualTotal = 0
+    foreach v in ints {
+        manualTotal = manualTotal + v
+    }
+    if scannedInts[scannedInts.length - 1u] != manualTotal { return 2 }
+
+    // Additive invariant: scan[i] - scan[i-1] == arr[i] for every i > 0.
+    let i: uint = 1u
+    while i < scannedInts.length {
+        if scannedInts[i] - scannedInts[i - 1u] != ints[i] { return 3 }
+        i = i + 1u
+    }
+
+    // ---- f64: prefixSum with explicit instantiation ----
+    let floats: f64[] = [1.5, -2.5, 3.0, 0.5, -1.0]
+    let summedFloats = prefixSum<f64>(floats, 0.0)
+    let manualTotalF = 1.5 + (-2.5) + 3.0 + 0.5 + (-1.0)
+    if summedFloats[summedFloats.length - 1u] != manualTotalF { return 4 }
+    let fi: uint = 1u
+    while fi < summedFloats.length {
+        if summedFloats[fi] - summedFloats[fi - 1u] != floats[fi] { return 5 }
+        fi = fi + 1u
+    }
+
+    // ---- prefixMax: inferred over int, explicit over f64 — result must
+    // be non-decreasing and match a brute-force max-of-prefix at every index ----
+    let maxedInts = prefixMax(ints)
+    if !isNonDecreasing(maxedInts) { return 6 }
+    let mi: uint = 0u
+    while mi < ints.length {
+        let bruteMax = ints[0u]
+        let mj: uint = 1u
+        while mj <= mi {
+            if ints[mj] > bruteMax { bruteMax = ints[mj] }
+            mj = mj + 1u
+        }
+        if maxedInts[mi] != bruteMax { return 7 }
+        mi = mi + 1u
+    }
+
+    let maxedFloats = prefixMax<f64>(floats)
+    if !isNonDecreasing(maxedFloats) { return 8 }
+    if maxedFloats[maxedFloats.length - 1u] != 3.0 { return 9 }
+
+    // ---- arraysEqual sanity: must actually reject a tampered array,
+    // never just report true unconditionally ----
+    let tamperedInts = prefixSum(ints, 0)
+    tamperedInts[2u] = tamperedInts[2u] + 1
+    if arraysEqual(scannedInts, tamperedInts) { return 10 }
+
+    // ---- string: fully generic prefixScan, inferred instantiation ----
+    let words: string[] = ["a", "bb", "ccc", "d"]
+    let joined = prefixScan(words, concatStr, "")
+    if joined[joined.length - 1u] != "abbcccd" { return 11 }
+    // Structural invariant: each entry's length is the running sum of the
+    // source words' lengths up to that point (an independently computed
+    // oracle, not a hardcoded table of widths).
+    let wordLens: int[] = [1, 2, 3, 1]
+    let expectedLens = prefixSum(wordLens, 0)
+    let wi: uint = 0u
+    while wi < joined.length {
+        if joined[wi].length() != (expectedLens[wi] as uint) { return 12 }
+        wi = wi + 1u
+    }
+
+    // ---- ScanBuffer<int>: explicit instantiation — streaming must equal
+    // batch, element for element ----
+    let bufI = new ScanBuffer<int>(0, addInt)
+    foreach v in ints {
+        bufI.push(v)
+    }
+    if bufI.size() != ints.length { return 13 }
+    if !arraysEqual(bufI.snapshot(), scannedInts) { return 14 }
+    if bufI.current() != manualTotal { return 15 }
+
+    // ---- ScanBuffer<T> inferred from constructor args: running product
+    // over a small factor sequence ----
+    let mulInt = fn(a: int, b: int) -> int = a * b
+    let factors: int[] = [1, 2, 3, 4, 5]
+    let bufP = new ScanBuffer(1, mulInt)
+    let lastProduct = 0
+    foreach v in factors {
+        lastProduct = bufP.push(v)
+    }
+    let manualProduct = 1 * 2 * 3 * 4 * 5
+    if lastProduct != manualProduct { return 16 }
+    if bufP.current() != manualProduct { return 17 }
+    if bufP.size() != factors.length { return 18 }
+
+    // ---- ScanBuffer<string> explicit instantiation: streaming
+    // concatenation must match the batch prefixScan computed above ----
+    let bufS = new ScanBuffer<string>("", concatStr)
+    foreach w in words {
+        bufS.push(w)
+    }
+    if !arraysEqual(bufS.snapshot(), joined) { return 19 }
+
+    return 42
+}

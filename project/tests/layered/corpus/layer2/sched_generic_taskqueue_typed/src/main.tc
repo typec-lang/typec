@@ -1,0 +1,113 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Generic FIFO TaskQueue<T> backed by a head index + array (amortized O(1) dequeue
+// without shifting). enqueue appends; dequeue advances a head cursor and returns a
+// variant Pop<T> Dequeued(T)/Empty. We instantiate it for two distinct T (uint task
+// ids and a Job struct) to stress monomorphization in one module, and assert FIFO
+// dequeue order for both. Mix: generics (TaskQueue<T>, Pop<T>), struct (Job), variant
+// (Pop<T>), deterministic.
+//
+// NOTE: generic variant constructors are written bare (Pop.Dequeued(v), Pop.Empty()) —
+// applying explicit type args to the constructor (Pop<uint>.Dequeued) is rejected;
+// the declared return type Pop<T> supplies the parameter. is/as! also use the bare
+// constructor (is Pop.Dequeued / as! Pop.Dequeued).
+
+type Job = struct {
+    id: uint,
+    cost: uint
+}
+
+fn mkJob(id: uint, cost: uint) -> Job {
+    let j: Job = {id: id, cost: cost}
+    return j
+}
+
+type Pop<T> = variant {
+    Dequeued(value: T),
+    Empty()
+}
+
+type TaskQueue<T> = class {
+    let items: T[]
+    let head: uint
+    mut fn init() {
+        this.items = []
+        this.head = 0u
+    }
+    mut fn enqueue(*v: T) -> void {
+        this.items.push(v)
+    }
+    fn size() -> uint = this.items.length - this.head
+    fn isEmpty() -> bool = this.head >= this.items.length
+    mut fn *dequeue() -> Pop<T> {
+        if this.head >= this.items.length {
+            return Pop.Empty()
+        }
+        let v = this.items[this.head]
+        this.head = this.head + 1u
+        return Pop.Dequeued(v)
+    }
+}
+
+fn t_taskqueue_uint(mut rn: TestUnit) {
+    let q = new TaskQueue<uint>()
+    q.enqueue(10u)
+    q.enqueue(20u)
+    q.enqueue(30u)
+    rn.assertEq(q.size(), 3u)
+
+    // FIFO: dequeue 10, 20, 30
+    let d0 = q.dequeue()
+    rn.assertEq(d0 is Pop.Dequeued, true)
+    let v0 = (d0 as? Pop.Dequeued)!
+    rn.assertEq(v0.value, 10u)
+
+    let d1 = q.dequeue()
+    let v1 = (d1 as? Pop.Dequeued)!
+    rn.assertEq(v1.value, 20u)
+
+    // enqueue more after partial drain (head cursor keeps FIFO order)
+    q.enqueue(40u)
+    let d2 = q.dequeue()
+    let v2 = (d2 as? Pop.Dequeued)!
+    rn.assertEq(v2.value, 30u)
+    let d3 = q.dequeue()
+    let v3 = (d3 as? Pop.Dequeued)!
+    rn.assertEq(v3.value, 40u)
+
+    rn.assertEq(q.isEmpty(), true)
+    let d4 = q.dequeue()
+    rn.assertEq(d4 is Pop.Empty, true)
+}
+
+fn t_taskqueue_job(mut rn: TestUnit) {
+    let q = new TaskQueue<Job>()
+    q.enqueue(mkJob(1u, 100u))
+    q.enqueue(mkJob(2u, 200u))
+    q.enqueue(mkJob(3u, 300u))
+    rn.assertEq(q.size(), 3u)
+
+    // FIFO by id and carried cost
+    let d0 = q.dequeue()
+    let j0 = (d0 as? Pop.Dequeued)!
+    rn.assertEq(j0.value.id, 1u)
+    rn.assertEq(j0.value.cost, 100u)
+
+    let d1 = q.dequeue()
+    let j1 = (d1 as? Pop.Dequeued)!
+    rn.assertEq(j1.value.id, 2u)
+
+    let d2 = q.dequeue()
+    let j2 = (d2 as? Pop.Dequeued)!
+    rn.assertEq(j2.value.id, 3u)
+    rn.assertEq(j2.value.cost, 300u)
+
+    rn.assertEq(q.isEmpty(), true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-taskqueue-uint", "generic FIFO of uint ids", t_taskqueue_uint)
+    let t2 = new TestUnit("sched-taskqueue-job", "generic FIFO of Job structs", t_taskqueue_job)
+    let set = new UnitSet("layer2/sched_generic_taskqueue_typed", "Generic TaskQueue", [t1, t2])
+    return set.run()
+}

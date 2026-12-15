@@ -1,0 +1,89 @@
+from std.concurrent.primitives import ChannelStatus
+
+// A completed batch of deterministically-generated items, reduced to a
+// small order-independent summary (sum/xor/min/max/count) before ever
+// leaving the producer -- so no matter which interleaving the consumer
+// observes batches in, folding the summaries together is commutative.
+type BatchResult = struct {
+    producer: uint,
+    batchIdx: uint,
+    count: uint,
+    sum: uint,
+    xorv: uint,
+    minv: uint,
+    maxv: uint
+}
+
+// Deterministic per-item value -- a fixed hash of (producer, batch, item),
+// never wall-clock or scheduler dependent.
+fn genValue(producerId: uint, batchIdx: uint, itemIdx: uint) -> uint {
+    let h: uint = (producerId * 7919u + batchIdx * 104729u + itemIdx * 1299709u + 12345u) % 2147483648u
+    return (h % 500u) + 1u
+}
+
+// Purely sequential reduction of one batch -- shared by both the producer
+// (which sends the result) and the oracle (which never touches a channel).
+fn foldBatch(producerId: uint, batchIdx: uint, batchSize: uint) -> BatchResult {
+    let sum: uint = 0u
+    let xorv: uint = 0u
+    let minv: uint = 0u
+    let maxv: uint = 0u
+    foreach i: uint in 0u, batchSize {
+        let v: uint = genValue(producerId, batchIdx, i)
+        sum = sum + v
+        xorv = xorv ^ v
+        if i == 0u {
+            minv = v
+            maxv = v
+        } else {
+            if v < minv { minv = v }
+            if v > maxv { maxv = v }
+        }
+    }
+    return {producer: producerId, batchIdx: batchIdx, count: batchSize, sum: sum, xorv: xorv, minv: minv, maxv: maxv}
+}
+
+// Independent ground truth: fold every producer's every batch, purely
+// sequentially, with no concurrency involved at all. sum/xor/min/max
+// combine associatively across batches, so the result must equal what the
+// concurrent run below observes regardless of arrival interleaving.
+fn oracleTotals(producerCount: uint, batchesPerProducer: uint, batchSize: uint) -> (uint, uint, uint, uint) {
+    let sum: uint = 0u
+    let xorv: uint = 0u
+    let minv: uint = 0u
+    let maxv: uint = 0u
+    let first: bool = true
+    foreach p: uint in 0u, producerCount {
+        foreach b: uint in 0u, batchesPerProducer {
+            let batch: BatchResult = foldBatch(p, b, batchSize)
+            sum = sum + batch.sum
+            xorv = xorv ^ batch.xorv
+            if first {
+                minv = batch.minv
+                maxv = batch.maxv
+                first = false
+            } else {
+                if batch.minv < minv { minv = batch.minv }
+                if batch.maxv > maxv { maxv = batch.maxv }
+            }
+        }
+    }
+    return (sum, xorv, minv, maxv)
+}
+
+// A producer: builds batchesPerProducer batches in order, sending each
+// completed batch summary (never individual items) down its assigned
+// channel. Returns its own local grand total, reachable only via
+// spawn/await, never via the channel -- an independent cross-check path.
+fn producer(id: uint, batchesPerProducer: uint, batchSize: uint, out: sender<BatchResult>) -> uint {
+    let localSum: uint = 0u
+    foreach b: uint in 0u, batchesPerProducer {
+        let batch: BatchResult = foldBatch(id, b, batchSize)
+        localSum = localSum + batch.sum
+        let st: ChannelStatus = out.send(batch)
+        if st != ChannelStatus.Ok {
+            localSum = localSum + 1000000000u
+        }
+    }
+    return localSum
+}

@@ -1,0 +1,183 @@
+// validate.tc — a small form-validation engine. Field rules (username, age,
+// email, password) each return zero or more ValidationError payload
+// variants; a report layer classifies (match expression), tallies (match
+// statement) and narrows (is + as!) the resulting error list.
+
+type ValidationError = variant {
+    Missing(field: string),
+    TooShort(field: string, min: uint, actual: uint),
+    TooLong(field: string, max: uint, actual: uint),
+    OutOfRange(field: string, min: int, max: int, actual: int),
+    InvalidFormat(field: string, reason: string)
+}
+
+type Signup = struct {
+    username: string,
+    age: int,
+    email: string,
+    password: string
+}
+
+let const DIGITS: string[] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+fn hasDigit(s: string) -> bool {
+    foreach d in DIGITS {
+        if s.contains(d) { return true }
+    }
+    return false
+}
+
+fn validateUsername(name: string) -> ValidationError[] {
+    let errs: ValidationError[] = []
+    if name.isEmpty() {
+        errs.push(ValidationError.Missing("username"))
+        return errs
+    }
+    if name.length() < 3u {
+        errs.push(ValidationError.TooShort("username", 3u, name.length()))
+    }
+    if name.length() > 20u {
+        errs.push(ValidationError.TooLong("username", 20u, name.length()))
+    }
+    if name.contains(" ") {
+        errs.push(ValidationError.InvalidFormat("username", "contains whitespace"))
+    }
+    return errs
+}
+
+fn validateAge(age: int) -> ValidationError[] {
+    let errs: ValidationError[] = []
+    if age < 0 || age > 150 {
+        errs.push(ValidationError.OutOfRange("age", 0, 150, age))
+    }
+    return errs
+}
+
+fn validateEmail(email: string) -> ValidationError[] {
+    let errs: ValidationError[] = []
+    if email.isEmpty() {
+        errs.push(ValidationError.Missing("email"))
+        return errs
+    }
+    if !email.contains("@") {
+        errs.push(ValidationError.InvalidFormat("email", "missing @"))
+        return errs
+    }
+    if !email.contains(".") {
+        errs.push(ValidationError.InvalidFormat("email", "missing domain dot"))
+    }
+    return errs
+}
+
+fn validatePassword(pw: string) -> ValidationError[] {
+    let errs: ValidationError[] = []
+    if pw.isEmpty() {
+        errs.push(ValidationError.Missing("password"))
+        return errs
+    }
+    if pw.length() < 8u {
+        errs.push(ValidationError.TooShort("password", 8u, pw.length()))
+    }
+    if !hasDigit(pw) {
+        errs.push(ValidationError.InvalidFormat("password", "no digit"))
+    }
+    return errs
+}
+
+// Reusable pipeline: run every field rule, in a fixed field order, and
+// concatenate the results.
+fn validateSignup(s: Signup) -> ValidationError[] {
+    let all: ValidationError[] = []
+    all = all.concat(validateUsername(s.username))
+    all = all.concat(validateAge(s.age))
+    all = all.concat(validateEmail(s.email))
+    all = all.concat(validatePassword(s.password))
+    return all
+}
+
+// match expression — exhaustive classification of one error into a stable
+// numeric code (1=Missing .. 5=InvalidFormat).
+fn errorCode(e: ValidationError) -> uint {
+    return match e {
+        ValidationError.Missing(field) => 1u,
+        ValidationError.TooShort(field, min, actual) => 2u,
+        ValidationError.TooLong(field, max, actual) => 3u,
+        ValidationError.OutOfRange(field, min, max, actual) => 4u,
+        ValidationError.InvalidFormat(field, reason) => 5u
+    }
+}
+
+// match expression — human-readable rendering.
+fn describeError(e: ValidationError) -> string {
+    return match e {
+        ValidationError.Missing(field) => field + " is required",
+        ValidationError.TooShort(field, min, actual) => field + " too short (min " + min + ", got " + actual + ")",
+        ValidationError.TooLong(field, max, actual) => field + " too long (max " + max + ", got " + actual + ")",
+        ValidationError.OutOfRange(field, min, max, actual) => field + " out of range [" + min + "," + max + "], got " + actual,
+        ValidationError.InvalidFormat(field, reason) => field + " invalid: " + reason
+    }
+}
+
+// match statement — side-effecting tally over a full error list. Order of
+// the returned tuple matches the errorCode() weights (1..5) so that
+// sum(errorCode(e)) == 1*missing + 2*short + 3*long + 4*range + 5*format.
+fn tally(errs: ValidationError[]) -> (uint, uint, uint, uint, uint) {
+    let missingN: uint = 0u
+    let shortN: uint = 0u
+    let longN: uint = 0u
+    let rangeN: uint = 0u
+    let formatN: uint = 0u
+    foreach e in errs {
+        match e {
+            ValidationError.Missing(field) { missingN = missingN + 1u }
+            ValidationError.TooShort(field, min, actual) { shortN = shortN + 1u }
+            ValidationError.TooLong(field, max, actual) { longN = longN + 1u }
+            ValidationError.OutOfRange(field, min, max, actual) { rangeN = rangeN + 1u }
+            ValidationError.InvalidFormat(field, reason) { formatN = formatN + 1u }
+        }
+    }
+    return (missingN, shortN, longN, rangeN, formatN)
+}
+
+fn sumCodes(errs: ValidationError[]) -> uint {
+    let total: uint = 0u
+    foreach e in errs {
+        total = total + errorCode(e)
+    }
+    return total
+}
+
+fn isMissing(e: ValidationError) -> bool = e is ValidationError.Missing
+
+// "Blocking" errors are ones that mean the field has no usable value at
+// all (absent, or numerically nonsensical); TooShort/TooLong/InvalidFormat
+// are recoverable by the user editing the same field's value in place.
+fn isBlocking(e: ValidationError) -> bool = e is ValidationError.Missing || e is ValidationError.OutOfRange
+
+// is-check + as! narrowing outside of match: TooShort and TooLong describe
+// the same underlying concept (distance from a length bound) through
+// different field names (min vs max), so a single match arm can't unify
+// them — narrow explicitly instead.
+fn deficitOf(e: ValidationError) -> int {
+    if e is ValidationError.TooShort {
+        let t = (e as? ValidationError.TooShort)!
+        return (t.min as int) - (t.actual as int)
+    }
+    if e is ValidationError.TooLong {
+        let t = (e as? ValidationError.TooLong)!
+        return (t.actual as int) - (t.max as int)
+    }
+    return 0
+}
+
+// match expression — every constructor carries a `field`, so this is a
+// clean exhaustive extraction (distinct from the is!/as! narrowing above).
+fn fieldOf(e: ValidationError) -> string {
+    return match e {
+        ValidationError.Missing(field) => field,
+        ValidationError.TooShort(field, min, actual) => field,
+        ValidationError.TooLong(field, max, actual) => field,
+        ValidationError.OutOfRange(field, min, max, actual) => field,
+        ValidationError.InvalidFormat(field, reason) => field
+    }
+}

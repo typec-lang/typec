@@ -1,0 +1,94 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// A bank-account actor (spawned process) holds a balance and processes a single
+// ordered stream of Op variant messages (Deposit / Withdraw) sequentially. A
+// Withdraw that would overdraw is rejected (no-op) and counted as a rejection.
+// Because there is a SINGLE ordered producer, the final balance and the rejection
+// count are fully deterministic. The actor returns a flat summary struct (balance,
+// rejections, applied count) via await. Mix: processes/channels + variants (Op) +
+// match + a class wrapping the balance (Account) + flat struct await + guarded state.
+
+type Op = variant {
+    Deposit(amount: uint),
+    Withdraw(amount: uint)
+}
+
+type Account = class {
+    let balance: uint
+    let rejections: uint
+    let applied: uint
+    mut fn init(opening: uint) {
+        this.balance = opening
+        this.rejections = 0u
+        this.applied = 0u
+    }
+    mut fn deposit(amt: uint) -> void {
+        this.balance = this.balance + amt
+        this.applied = this.applied + 1u
+    }
+    mut fn withdraw(amt: uint) -> void {
+        if amt <= this.balance {
+            this.balance = this.balance - amt
+            this.applied = this.applied + 1u
+        } else {
+            this.rejections = this.rejections + 1u
+        }
+    }
+}
+
+type Summary = {
+    balance: uint,
+    rejections: uint,
+    applied: uint,
+}
+
+fn bankActor(mailbox: channel<Op>, opening: uint) -> Summary {
+    let acct = new Account(opening)
+    let done: bool = false
+    while !done {
+        let (m, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            match m {
+                Op.Deposit(amount) {
+                    acct.deposit(amount)
+                }
+                Op.Withdraw(amount) {
+                    acct.withdraw(amount)
+                }
+            }
+        }
+    }
+    let s: Summary = {balance: acct.balance, rejections: acct.rejections, applied: acct.applied}
+    return s
+}
+
+fn t_actor_bank_balance(mut rn: TestUnit) {
+    let mailbox = channel<Op>(32)
+    let p = spawn bankActor(mailbox, 100u)
+
+    // open 100
+    mailbox.send(Op.Deposit(50u))    // 150
+    mailbox.send(Op.Withdraw(30u))   // 120
+    mailbox.send(Op.Withdraw(200u))  // rejected (insufficient), 120
+    mailbox.send(Op.Deposit(10u))    // 130
+    mailbox.send(Op.Withdraw(130u))  // 0
+    mailbox.send(Op.Withdraw(1u))    // rejected, 0
+    mailbox.close()
+
+    let (summary, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(summary.balance, 0u)
+    rn.assertEq(summary.rejections, 2u)
+    rn.assertEq(summary.applied, 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("actor-bank-balance", "bank actor processes deposits/withdrawals sequentially", t_actor_bank_balance)
+    let set = new UnitSet("layer2/pipe_actor_bank_balance", "pipe actor bank balance", [t1])
+    return set.run()
+}

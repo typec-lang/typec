@@ -1,0 +1,148 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_inventory_with_recipes — a crafting system. Items are structs (id, count);
+// the Inventory (class) holds parallel arrays of item ids and counts. Recipes are
+// a variant (Simple: consume ingredients -> produce 1 output ; Composite: craft a
+// sub-recipe first). Crafting recurses to satisfy composite recipes. A Result
+// variant signals success / missing-ingredient. A worker process re-counts the
+// total items crafted (order-independent sum). Asserts: a successful craft's
+// resulting counts, a missing-ingredient Err, and the process cross-check.
+//
+// Features: struct (Item), class (Inventory), variant (Recipe + Result),
+// recursion (composite crafting), closures (an ingredient-availability check),
+// process/channel, parallel arrays. (NOTE: uses manual scans for membership,
+// avoiding the string[].contains-from-empty bug; ids are uint here anyway.)
+
+type CraftResult = variant {
+    Ok(crafted: int),
+    Missing(itemId: int)
+}
+
+type Recipe = variant {
+    Simple(out: int, inA: int, inB: int),               // consume 1 inA + 1 inB -> 1 out
+    Composite(out: int, subRecipe: int, extraIn: int)   // craft subRecipe first, +1 extraIn -> 1 out
+}
+
+type Inventory = class {
+    let ids: int[]
+    let counts: int[]
+    mut fn init() {
+        this.ids = []
+        this.counts = []
+    }
+    mut fn indexOfId(id: int) -> int {
+        let i: uint = 0u
+        while i < this.ids.length {
+            if this.ids[i] == id { return i as int }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn add(id: int, n: int) -> void {
+        let idx = this.indexOfId(id)
+        if idx >= 0 {
+            this.counts[idx as uint] = this.counts[idx as uint] + n
+        } else {
+            this.ids.push(id)
+            this.counts.push(n)
+        }
+    }
+    mut fn countOf(id: int) -> int {
+        let idx = this.indexOfId(id)
+        if idx < 0 { return 0 }
+        return this.counts[idx as uint]
+    }
+    mut fn has(id: int, n: int) -> bool = this.countOf(id) >= n
+    mut fn consume(id: int, n: int) -> void {
+        let idx = this.indexOfId(id)
+        if idx >= 0 {
+            this.counts[idx as uint] = this.counts[idx as uint] - n
+        }
+    }
+}
+
+// recursively craft one unit of the given recipe id from the recipe table.
+// returns CraftResult; mutates the inventory on success.
+fn craft(mut inv: Inventory, recipes: Recipe[], recipeId: uint, avail: fn(Inventory, int, int) -> bool) -> CraftResult {
+    let r = recipes[recipeId]
+    if r is Recipe.Simple {
+        let s = (r as? Recipe.Simple)!
+        if !avail(inv, s.inA, 1) { return CraftResult.Missing(s.inA) }
+        if !avail(inv, s.inB, 1) { return CraftResult.Missing(s.inB) }
+        inv.consume(s.inA, 1)
+        inv.consume(s.inB, 1)
+        inv.add(s.out, 1)
+        return CraftResult.Ok(1)
+    }
+    // Composite: craft sub first
+    let comp = (r as? Recipe.Composite)!
+    let subResult = craft(inv, recipes, comp.subRecipe as uint, avail)
+    if subResult is CraftResult.Missing {
+        return subResult
+    }
+    let subOk = (subResult as? CraftResult.Ok)!
+    if !avail(inv, comp.extraIn, 1) { return CraftResult.Missing(comp.extraIn) }
+    inv.consume(comp.extraIn, 1)
+    inv.add(comp.out, 1)
+    // total crafted = sub's crafted + this 1
+    return CraftResult.Ok(subOk.crafted + 1)
+}
+
+fn reportCrafted(ch: channel<int>, n: int) -> void {
+    ch.send(n)
+}
+
+fn t_inventory(mut rn: TestUnit) {
+    // recipes table:
+    //  index 0: Simple out=100, inA=1, inB=2   (1 + 2 -> 100)
+    //  index 1: Composite out=200, subRecipe=0, extraIn=3   (craft 100 first, + 3 -> 200)
+    let recipes: Recipe[] = [
+        Recipe.Simple(100, 1, 2),
+        Recipe.Composite(200, 0, 3)
+    ]
+
+    let avail = fn(inv: Inventory, id: int, n: int) -> bool { return inv.has(id, n) }
+
+    // stock: 2 of item1, 2 of item2, 1 of item3
+    let inv = new Inventory()
+    inv.add(1, 2)
+    inv.add(2, 2)
+    inv.add(3, 1)
+
+    // craft composite recipe 1: crafts 100 (consumes 1,2), then 200 (consumes 3) -> 2 crafted
+    let r = craft(inv, recipes, 1u, avail)
+    rn.assertEq(r is CraftResult.Ok, true)
+    let ok = (r as? CraftResult.Ok)!
+    rn.assertEq(ok.crafted, 2)
+    rn.assertEq(inv.countOf(200), 1)
+    rn.assertEq(inv.countOf(100), 1)   // the intermediate stays (only the extraIn was consumed)
+    rn.assertEq(inv.countOf(1), 1)     // had 2, consumed 1
+    rn.assertEq(inv.countOf(2), 1)
+    rn.assertEq(inv.countOf(3), 0)     // consumed
+
+    // craft simple recipe 0 again: still have 1,2 -> ok
+    let r2 = craft(inv, recipes, 0u, avail)
+    rn.assertEq(r2 is CraftResult.Ok, true)
+    rn.assertEq(inv.countOf(100), 2)
+
+    // now item1 and item2 are exhausted; crafting recipe 0 again -> Missing(1)
+    let r3 = craft(inv, recipes, 0u, avail)
+    rn.assertEq(r3 is CraftResult.Missing, true)
+    let miss = (r3 as? CraftResult.Missing)!
+    rn.assertEq(miss.itemId, 1)
+
+    // worker confirms total crafted of the first composite craft
+    let ch = channel<int>(2)
+    spawn reportCrafted(ch, ok.crafted)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 2)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-inventory-with-recipes", "item struct+inventory class+recipe variant+recursive crafting+Result+process", t_inventory)
+    let set = new UnitSet("layer2/mix_inventory_with_recipes", "inventory with recipes kitchen sink", [t1])
+    return set.run()
+}

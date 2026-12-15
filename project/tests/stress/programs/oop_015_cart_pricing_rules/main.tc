@@ -1,0 +1,119 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through PricingRule-typed
+// arrays and a nullable PricingRule-typed handle), per-class
+// attrs (ruleCount, classDiscountGiven -- independent across three
+// unrelated rule classes, plus cartStats.cartsCreated), and a reused impl
+// bundle (DiscountLedger) shared verbatim by PercentageOff,
+// FlatAmountOff, and ThresholdPercentOff for application bookkeeping.
+from pricing import Cart, PricingRule, PercentageOff, FlatAmountOff, ThresholdPercentOff, applyRuleChain, totalDiscountGivenByAll, totalApplications, findByLabel, approxEq, PercentageOffStats, FlatAmountOffStats, ThresholdPercentOffStats, CartStats
+
+fn main() -> int {
+    let percentageOffStats = new PercentageOffStats()
+    let flatAmountOffStats = new FlatAmountOffStats()
+    let thresholdPercentOffStats = new ThresholdPercentOffStats()
+    let cartStats = new CartStats()
+    let const EPS: f64 = 0.0000001
+
+    let cart = new Cart(cartStats)
+    cart.addItem("Widget", 20.0, 3u)
+    cart.addItem("Gadget", 15.0, 2u)
+
+    if !approxEq(cart.subtotal(), 90.0, EPS) { return 1 }
+    if cart.itemCount() != 5u { return 2 }
+
+    let r1 = new PercentageOff(percentageOffStats, "SUMMER10", 0.10)
+    let r2 = new FlatAmountOff(flatAmountOffStats, "FIVEOFF", 5.0)
+    let r3 = new ThresholdPercentOff(thresholdPercentOffStats, "BULK20", 0.20, 100.0)
+
+    // -- stats objects: independent per-class rule counts --
+    if percentageOffStats.ruleCount != 1u { return 3 }
+    if flatAmountOffStats.ruleCount != 1u { return 4 }
+    if thresholdPercentOffStats.ruleCount != 1u { return 5 }
+    if !approxEq(percentageOffStats.classDiscountGiven, 0.0, EPS) { return 6 }
+
+    let r4 = new PercentageOff(percentageOffStats, "WINTER5", 0.05)
+    if percentageOffStats.ruleCount != 2u { return 7 }
+    if flatAmountOffStats.ruleCount != 1u { return 8 }        // untouched by sibling class
+
+    // -- chain r1, r2, r3 against cart's subtotal: each rule discounts the
+    //    RUNNING price, so 90 -> (10% off) 81 -> (-5) 76 -> (20% over 100,
+    //    but 76 < 100 so it does NOT fire) 76 --
+    let rules1: PricingRule[] = [r1, r2, r3]
+    let finalPrice1 = applyRuleChain(rules1, cart.subtotal())
+    if !approxEq(finalPrice1, 76.0, EPS) { return 9 }
+
+    // Conservation: subtotal minus final price equals the sum of what
+    // every rule in the chain reports it discounted.
+    if !approxEq(cart.subtotal() - finalPrice1, totalDiscountGivenByAll(rules1), EPS) { return 10 }
+
+    if r1.applicationCount() != 1u { return 11 }
+    if !approxEq(r1.totalDiscountGiven(), 9.0, EPS) { return 12 }
+    if r2.applicationCount() != 1u { return 13 }
+    if !approxEq(r2.totalDiscountGiven(), 5.0, EPS) { return 14 }
+
+    // Threshold rule below its minimum must NOT record an application at all.
+    if r3.applicationCount() != 0u { return 15 }
+    if !approxEq(r3.totalDiscountGiven(), 0.0, EPS) { return 16 }
+
+    // Per-class totals reflect only THAT class's fired rules so far.
+    if !approxEq(percentageOffStats.classDiscountGiven, 9.0, EPS) { return 17 }
+    if !approxEq(flatAmountOffStats.classDiscountGiven, 5.0, EPS) { return 18 }
+    if !approxEq(thresholdPercentOffStats.classDiscountGiven, 0.0, EPS) { return 19 }
+
+    // DiscountLedger bundle method, called directly on the instance from
+    // outside the class (external interface-bundle dispatch).
+    if !approxEq(r1.averageDiscount(), 9.0, EPS) { return 20 }
+
+    // -- interface dispatch through a PricingRule[] search helper --
+    let found = findByLabel(rules1, "FIVEOFF")
+    if found == null { return 21 }
+    if found!.describe() != "FIVEOFF" { return 22 }
+    if findByLabel(rules1, "NOPE") != null { return 23 }
+
+    // -- a bigger cart pushes the running price past r3's threshold, so
+    //    r3 fires for the first time here --
+    let cart2 = new Cart(cartStats)
+    cart2.addItem("Server", 500.0, 1u)
+    if !approxEq(cart2.subtotal(), 500.0, EPS) { return 24 }
+
+    let finalPrice2 = applyRuleChain([r3], cart2.subtotal())
+    if !approxEq(finalPrice2, 400.0, EPS) { return 25 }
+    if r3.applicationCount() != 1u { return 26 }
+    if !approxEq(r3.totalDiscountGiven(), 100.0, EPS) { return 27 }
+    if !approxEq(thresholdPercentOffStats.classDiscountGiven, 100.0, EPS) { return 28 }
+
+    // -- a third cart exercises r4, the SECOND PercentageOff instance:
+    //    its own bookkeeping is independent of r1's, but the
+    //    classDiscountGiven aggregates across BOTH instances --
+    let cart3 = new Cart(cartStats)
+    cart3.addItem("Trinket", 10.0, 4u)
+    if !approxEq(cart3.subtotal(), 40.0, EPS) { return 29 }
+
+    let finalPrice3 = applyRuleChain([r4], cart3.subtotal())
+    if !approxEq(finalPrice3, 38.0, EPS) { return 30 }
+    if r4.applicationCount() != 1u { return 31 }
+    if !approxEq(r4.totalDiscountGiven(), 2.0, EPS) { return 32 }
+    if !approxEq(percentageOffStats.classDiscountGiven, 11.0, EPS) { return 33 }   // 9.0 (r1) + 2.0 (r4)
+
+    // -- a tiny cart exercises FlatAmountOff's clamp: a $1000 flat rule
+    //    against a $3 price can only ever discount $3 --
+    let cart4 = new Cart(cartStats)
+    cart4.addItem("Bauble", 3.0, 1u)
+    if !approxEq(cart4.subtotal(), 3.0, EPS) { return 34 }
+
+    let r5 = new FlatAmountOff(flatAmountOffStats, "BIGFLAT", 1000.0)
+    let finalPrice4 = applyRuleChain([r5], cart4.subtotal())
+    if !approxEq(finalPrice4, 0.0, EPS) { return 35 }
+    if !approxEq(r5.totalDiscountGiven(), 3.0, EPS) { return 36 }
+    if flatAmountOffStats.ruleCount != 2u { return 37 }
+
+    // -- aggregate checks across every rule instance created, through the
+    //    interface only --
+    let allRules: PricingRule[] = [r1, r2, r3, r4, r5]
+    if totalApplications(allRules) != 5u { return 38 }
+    if !approxEq(totalDiscountGivenByAll(allRules), 119.0, EPS) { return 39 }
+
+    if cartStats.cartsCreated != 4u { return 40 }
+
+    return 42
+}

@@ -1,0 +1,213 @@
+// lattice.tc — a 2D mass-spring grid. Points connect to right/down
+// neighbors by springs; every spring/damping force is an internal
+// action/reaction pair, so only external drift can move the center of mass.
+// Features: structural structs of floats, struct-returning fns, simulation loops.
+from std.math import sqrt
+
+type Particle = struct { x: f64, y: f64, vx: f64, vy: f64, m: f64 }
+type Edge = struct { a: uint, b: uint, k: f64, restLen: f64 }
+type COM = struct { x: f64, y: f64, vx: f64, vy: f64 }
+type Mom = struct { px: f64, py: f64 }
+type EnergyRange = struct { minE: f64, maxE: f64 }
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn idxOf(i: uint, j: uint, nx: uint) -> uint = j * nx + i
+
+// Unit-mass grid at rest, no perturbation — every spring starts exactly
+// at its rest length, so net force is exactly zero everywhere.
+fn makeUniformGrid(nx: uint, ny: uint, spacing: f64) -> Particle[] {
+    let particles: Particle[] = []
+    foreach j: uint in 0u, ny, 1u {
+        foreach i: uint in 0u, nx, 1u {
+            particles.push({x: (i as f64) * spacing, y: (j as f64) * spacing, vx: 0.0, vy: 0.0, m: 1.0})
+        }
+    }
+    return particles
+}
+
+// Per-column mass + a perturbation antisymmetric in x / symmetric in y
+// about the middle column (column i always mirrors column nx-1-i).
+// vx0/vy0 give every particle the same drift velocity, so total momentum
+// is exactly totalMass * (vx0, vy0).
+fn makeGrid(nx: uint, ny: uint, spacing: f64, vx0: f64, vy0: f64) -> Particle[] {
+    let particles: Particle[] = []
+    let mid = ((nx - 1u) as f64) / 2.0
+    foreach j: uint in 0u, ny, 1u {
+        foreach i: uint in 0u, nx, 1u {
+            let fi = (i as f64) - mid
+            let fj = j as f64
+            let m = 1.0 + 0.1 * fj + 0.05 * fabs(fi)
+            let px = (i as f64) * spacing + 0.05 * fi
+            let py = fj * spacing + 0.03 * (fj - 0.5)
+            particles.push({x: px, y: py, vx: vx0, vy: vy0, m: m})
+        }
+    }
+    return particles
+}
+
+// Mesh edges: every point springs to its right neighbor and its down
+// neighbor (if any), all sharing one stiffness and rest length.
+fn makeEdges(nx: uint, ny: uint, k: f64, spacing: f64) -> Edge[] {
+    let edges: Edge[] = []
+    foreach j: uint in 0u, ny, 1u {
+        foreach i: uint in 0u, nx, 1u {
+            let here = idxOf(i, j, nx)
+            if i + 1u < nx {
+                edges.push({a: here, b: idxOf(i + 1u, j, nx), k: k, restLen: spacing})
+            }
+            if j + 1u < ny {
+                edges.push({a: here, b: idxOf(i, j + 1u, nx), k: k, restLen: spacing})
+            }
+        }
+    }
+    return edges
+}
+
+fn totalMass(particles: Particle[]) -> f64 {
+    let sm = 0.0
+    foreach idx, p in particles { sm = sm + p.m }
+    return sm
+}
+
+fn computeCOM(particles: Particle[]) -> COM {
+    let sm = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let svx = 0.0
+    let svy = 0.0
+    foreach idx, p in particles {
+        sm = sm + p.m
+        sx = sx + p.m * p.x
+        sy = sy + p.m * p.y
+        svx = svx + p.m * p.vx
+        svy = svy + p.m * p.vy
+    }
+    return {x: sx / sm, y: sy / sm, vx: svx / sm, vy: svy / sm}
+}
+
+fn totalMomentum(particles: Particle[]) -> Mom {
+    let px = 0.0
+    let py = 0.0
+    foreach idx, p in particles {
+        px = px + p.m * p.vx
+        py = py + p.m * p.vy
+    }
+    return {px: px, py: py}
+}
+
+// Accumulates every edge's spring + relative-velocity-damping force into
+// fx/fy, applied +on a / -on b — an exact action/reaction pair per edge.
+fn computeForces(particles: Particle[], edges: Edge[], c: f64, mut fx: f64[], mut fy: f64[]) -> void {
+    foreach idx, e in edges {
+        let pa = particles[e.a]
+        let pb = particles[e.b]
+        let dx = pb.x - pa.x
+        let dy = pb.y - pa.y
+        let dist = sqrt(dx * dx + dy * dy)
+        let ux = dx / dist
+        let uy = dy / dist
+        let springMag = e.k * (dist - e.restLen)
+        let relAlong = (pb.vx - pa.vx) * ux + (pb.vy - pa.vy) * uy
+        let mag = springMag + c * relAlong
+        let fex = mag * ux
+        let fey = mag * uy
+        fx[e.a] = fx[e.a] + fex
+        fy[e.a] = fy[e.a] + fey
+        fx[e.b] = fx[e.b] - fex
+        fy[e.b] = fy[e.b] - fey
+    }
+}
+
+// One semi-implicit Euler step for the whole grid.
+fn stepSystem(particles: Particle[], edges: Edge[], c: f64, dt: f64) -> Particle[] {
+    let n = particles.length
+    let fx: f64[] = new f64[](n, 0.0)
+    let fy: f64[] = new f64[](n, 0.0)
+    computeForces(particles, edges, c, fx, fy)
+    let next: Particle[] = []
+    foreach idx, p in particles {
+        let nvx = p.vx + (fx[idx] / p.m) * dt
+        let nvy = p.vy + (fy[idx] / p.m) * dt
+        next.push({x: p.x + nvx * dt, y: p.y + nvy * dt, vx: nvx, vy: nvy, m: p.m})
+    }
+    return next
+}
+
+fn simulate(*particles: Particle[], edges: Edge[], c: f64, dt: f64, steps: uint) -> Particle[] {
+    let cur = particles
+    foreach i: uint in 0u, steps, 1u {
+        cur = stepSystem(cur, edges, c, dt)
+    }
+    return cur
+}
+
+fn totalEnergy(particles: Particle[], edges: Edge[]) -> f64 {
+    let ke = 0.0
+    foreach idx, p in particles {
+        ke = ke + 0.5 * p.m * (p.vx * p.vx + p.vy * p.vy)
+    }
+    let pe = 0.0
+    foreach idx, e in edges {
+        let pa = particles[e.a]
+        let pb = particles[e.b]
+        let dx = pb.x - pa.x
+        let dy = pb.y - pa.y
+        let dist = sqrt(dx * dx + dy * dy)
+        let stretch = dist - e.restLen
+        pe = pe + 0.5 * e.k * stretch * stretch
+    }
+    return ke + pe
+}
+
+// Runs the full simulation tracking the min/max total energy seen at every
+// step (not just start/end) — catches transient blow-ups a start/end-only
+// comparison would miss.
+fn energyRange(particles: Particle[], edges: Edge[], c: f64, dt: f64, steps: uint) -> EnergyRange {
+    let cur = particles
+    let e0 = totalEnergy(cur, edges)
+    let lo = e0
+    let hi = e0
+    foreach i: uint in 0u, steps, 1u {
+        cur = stepSystem(cur, edges, c, dt)
+        let e = totalEnergy(cur, edges)
+        if e < lo { lo = e }
+        if e > hi { hi = e }
+    }
+    return {minE: lo, maxE: hi}
+}
+
+// Worst mirror asymmetry seen at any step of the run — should stay ~0 for
+// a grid built by makeGrid with vx0=vy0=0.0 (the perturbation is
+// mirror-antisymmetric in x / symmetric in y and every spring constant is
+// uniform, so column i must mirror column nx-1-i for all time).
+fn maxMirrorAsymmetry(particles: Particle[], nx: uint, ny: uint, spacing: f64) -> f64 {
+    let center = ((nx - 1u) as f64) * spacing / 2.0
+    let worst = 0.0
+    foreach j: uint in 0u, ny, 1u {
+        foreach i: uint in 0u, nx, 1u {
+            let a = particles[idxOf(i, j, nx)]
+            let b = particles[idxOf(nx - 1u - i, j, nx)]
+            let ex = fabs((a.x - center) + (b.x - center))
+            let ey = fabs(a.y - b.y)
+            let evx = fabs(a.vx + b.vx)
+            let evy = fabs(a.vy - b.vy)
+            if ex > worst { worst = ex }
+            if ey > worst { worst = ey }
+            if evx > worst { worst = evx }
+            if evy > worst { worst = evy }
+        }
+    }
+    return worst
+}
+
+fn maxMirrorAsymmetryOverRun(particles: Particle[], edges: Edge[], c: f64, dt: f64, steps: uint, nx: uint, ny: uint, spacing: f64) -> f64 {
+    let cur = particles
+    let worst = maxMirrorAsymmetry(cur, nx, ny, spacing)
+    foreach i: uint in 0u, steps, 1u {
+        cur = stepSystem(cur, edges, c, dt)
+        let w = maxMirrorAsymmetry(cur, nx, ny, spacing)
+        if w > worst { worst = w }
+    }
+    return worst
+}

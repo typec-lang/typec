@@ -1,0 +1,370 @@
+//@exit 42
+// ffi_011_file_seek_slices — build a fixed-width "record" file by seeking
+// each record straight to its FINAL offset (File.seek + SEEK_SET) and
+// writing the records in REVERSE index order — the last record hits disk
+// first. If seek-then-pwrite is sound, write order must not matter: the
+// packed bytes must come out byte-identical to a pure (no-I/O) formula.
+// Then exercises SEEK_SET/SEEK_CUR/SEEK_END slice reads — including reads
+// that straddle a record boundary and a read that continues from the
+// cursor left by a previous read — a negative-seek error path, a mid-file
+// in-place overwrite that must not perturb neighboring records or change
+// the file's size, and an std.os cwd/chdir round trip.
+//
+// Features: std.fs (open/File.seek/File.read/File.write/File.close,
+// WRONLY|CREATE|TRUNCATE|RDONLY, SEEK_SET|SEEK_CUR|SEEK_END, fs.mkdir/
+// exists/isDir/remove/stat, readText), std.os (os.cwd/os.chdir), std.time
+// (time.monotonic ordering, fromMillis/millis pure Duration round trip),
+// Result/Status pattern matching, sibling library import.
+
+from reclib import Record, RECORD_WIDTH, genId, genValue, encodeRecord,
+    decodeRecord, recordOffset, expectedContent, sumValues, decodeAll
+from std.fs.fs import fs, open, File, WRONLY, CREATE, TRUNCATE, RDONLY,
+    SEEK_SET, SEEK_CUR, SEEK_END, readText
+from std.os import os
+from std.time import time, fromMillis, millis
+from std.common import Result, Status
+
+fn main() -> int {
+    let dir = "./ffi011_seek"
+    let path = dir + "/records.dat"
+    let const n: uint = 10u
+    let failCode = 0
+
+    // 0. Pure std.time sanity: Duration round-trips with no clock involved.
+    if millis(fromMillis(2500u)) != 2500u {
+        failCode = 1
+    }
+
+    // 1. Clean slate.
+    if failCode == 0 && (fs.exists(dir) || fs.exists(path)) {
+        failCode = 2
+    }
+
+    // 2. Working directory.
+    if failCode == 0 {
+        match fs.mkdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 3 }
+        }
+        if failCode == 0 && (!fs.exists(dir) || !fs.isDir(dir)) {
+            failCode = 3
+        }
+    }
+
+    // 3. std.os round trip: chdir into `dir` and back must restore cwd
+    // exactly; the deeper cwd must end in the directory's own name.
+    if failCode == 0 {
+        let cwdBefore = os.cwd()
+        match os.chdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 4 }
+        }
+        if failCode == 0 {
+            let cwdDeep = os.cwd()
+            let suffixOk = cwdDeep.length() >= 11u &&
+                cwdDeep.substring(cwdDeep.length() - 11u, cwdDeep.length()) == "ffi011_seek"
+            match os.chdir("..") {
+                Status.Done() { }
+                Status.Failed(_) { failCode = 4 }
+            }
+            let cwdAfter = os.cwd()
+            if failCode == 0 && (!suffixOk || cwdAfter != cwdBefore) {
+                failCode = 4
+            }
+        }
+    }
+
+    // 4. Create the file and write all n records to their FINAL offsets in
+    // REVERSE index order (last record first). If seek+pwrite is sound,
+    // write order cannot matter — the packed bytes come out identical to
+    // the pure expectedContent() formula.
+    let tBefore = time.monotonic()
+    if failCode == 0 {
+        match open(path, WRONLY | CREATE | TRUNCATE) {
+            Result.Ok(f) {
+                let allOk = true
+                let i: uint = n
+                while i > 0u && allOk {
+                    i = i - 1u
+                    let rec: Record = {id: genId(i), value: genValue(i)}
+                    match f.seek(recordOffset(i) as int, SEEK_SET) {
+                        Result.Ok(pos) {
+                            if pos != recordOffset(i) {
+                                allOk = false
+                            }
+                        }
+                        Result.Err(_) { allOk = false }
+                    }
+                    if allOk {
+                        let data = encodeRecord(rec).bytes()
+                        match f.write(data, data.length) {
+                            Result.Ok(_) { }
+                            Result.Err(_) { allOk = false }
+                        }
+                    }
+                }
+                f.close()
+                if !allOk {
+                    failCode = 5
+                }
+            }
+            Result.Err(_) { failCode = 5 }
+        }
+    }
+    let tAfter = time.monotonic()
+    if failCode == 0 && tAfter.nanos < tBefore.nanos {
+        failCode = 6
+    }
+
+    let expected = expectedContent(n)
+
+    // 5. Whole-file size and content must match the pure expectation.
+    if failCode == 0 {
+        match fs.stat(path) {
+            Result.Ok(info) {
+                if info.size != n * RECORD_WIDTH {
+                    failCode = 7
+                }
+            }
+            Result.Err(_) { failCode = 7 }
+        }
+    }
+    if failCode == 0 {
+        match readText(path) {
+            Result.Ok(text) {
+                if text != expected {
+                    failCode = 8
+                }
+            }
+            Result.Err(_) { failCode = 8 }
+        }
+    }
+
+    // 6. Slice reads: a SEEK_SET read starting mid-record that straddles a
+    // record boundary, then a second read with NO reseek — it must
+    // continue from the cursor the first read left behind.
+    if failCode == 0 {
+        match open(path, RDONLY) {
+            Result.Ok(f) {
+                let sliceStart = RECORD_WIDTH / 2u
+                let sliceLen = RECORD_WIDTH
+                let ok1 = false
+                let buf1: byte[] = new byte[](sliceLen, 0)
+                match f.seek(sliceStart as int, SEEK_SET) {
+                    Result.Ok(_) {
+                        match f.read(buf1, sliceLen) {
+                            Result.Ok(got) {
+                                ok1 = got == sliceLen &&
+                                    string(buf1) == expected.substring(sliceStart, sliceStart + sliceLen)
+                            }
+                            Result.Err(_) { }
+                        }
+                    }
+                    Result.Err(_) { }
+                }
+                let start2 = sliceStart + sliceLen
+                let ok2 = false
+                let buf2: byte[] = new byte[](RECORD_WIDTH, 0)
+                match f.read(buf2, RECORD_WIDTH) {
+                    Result.Ok(got) {
+                        ok2 = got == RECORD_WIDTH &&
+                            string(buf2) == expected.substring(start2, start2 + RECORD_WIDTH)
+                    }
+                    Result.Err(_) { }
+                }
+                f.close()
+                if !ok1 || !ok2 {
+                    failCode = 9
+                }
+            }
+            Result.Err(_) { failCode = 9 }
+        }
+    }
+
+    // 7. SEEK_CUR: seek to 0, then step forward by RECORD_WIDTH three times
+    // via SEEK_CUR — the record read afterward must be exactly index 3.
+    if failCode == 0 {
+        match open(path, RDONLY) {
+            Result.Ok(f) {
+                let ok = true
+                match f.seek(0, SEEK_SET) {
+                    Result.Ok(_) { }
+                    Result.Err(_) { ok = false }
+                }
+                let step: uint = 0u
+                while step < 3u && ok {
+                    match f.seek(RECORD_WIDTH as int, SEEK_CUR) {
+                        Result.Ok(_) { }
+                        Result.Err(_) { ok = false }
+                    }
+                    step = step + 1u
+                }
+                if ok {
+                    let buf: byte[] = new byte[](RECORD_WIDTH, 0)
+                    match f.read(buf, RECORD_WIDTH) {
+                        Result.Ok(got) {
+                            let rec = decodeRecord(string(buf))
+                            ok = got == RECORD_WIDTH && rec.id == genId(3u) && rec.value == genValue(3u)
+                        }
+                        Result.Err(_) { ok = false }
+                    }
+                }
+                f.close()
+                if !ok {
+                    failCode = 10
+                }
+            }
+            Result.Err(_) { failCode = 10 }
+        }
+    }
+
+    // 8. SEEK_END: seek(0, SEEK_END) must land exactly at the file size;
+    // seeking RECORD_WIDTH back from the end must land on the last record.
+    if failCode == 0 {
+        match open(path, RDONLY) {
+            Result.Ok(f) {
+                let ok = true
+                match f.seek(0, SEEK_END) {
+                    Result.Ok(pos) { if pos != n * RECORD_WIDTH { ok = false } }
+                    Result.Err(_) { ok = false }
+                }
+                if ok {
+                    let widthAsInt = RECORD_WIDTH as int
+                    match f.seek(-widthAsInt, SEEK_END) {
+                        Result.Ok(_) { }
+                        Result.Err(_) { ok = false }
+                    }
+                }
+                if ok {
+                    let buf: byte[] = new byte[](RECORD_WIDTH, 0)
+                    match f.read(buf, RECORD_WIDTH) {
+                        Result.Ok(got) {
+                            let rec = decodeRecord(string(buf))
+                            ok = got == RECORD_WIDTH && rec.id == genId(n - 1u) && rec.value == genValue(n - 1u)
+                        }
+                        Result.Err(_) { ok = false }
+                    }
+                }
+                f.close()
+                if !ok {
+                    failCode = 11
+                }
+            }
+            Result.Err(_) { failCode = 11 }
+        }
+    }
+
+    // 9. Negative-seek error path: seeking before the start of the file
+    // must fail cleanly, never silently clamp to 0.
+    if failCode == 0 {
+        match open(path, RDONLY) {
+            Result.Ok(f) {
+                let errOk = false
+                match f.seek(-1, SEEK_SET) {
+                    Result.Ok(_) { }
+                    Result.Err(_) { errOk = true }
+                }
+                f.close()
+                if !errOk {
+                    failCode = 12
+                }
+            }
+            Result.Err(_) { failCode = 12 }
+        }
+    }
+
+    // 10. Mid-file in-place overwrite ("tombstone" a single record) via
+    // seek + write on a WRONLY (non-truncating) open — the file must not
+    // grow or shrink.
+    let const tombIdx: uint = 4u
+    let const tombId: uint = 99999999u
+    if failCode == 0 {
+        match open(path, WRONLY) {
+            Result.Ok(f) {
+                let ok = true
+                match f.seek(recordOffset(tombIdx) as int, SEEK_SET) {
+                    Result.Ok(_) { }
+                    Result.Err(_) { ok = false }
+                }
+                if ok {
+                    let tomb: Record = {id: tombId, value: 0u}
+                    let data = encodeRecord(tomb).bytes()
+                    match f.write(data, data.length) {
+                        Result.Ok(_) { }
+                        Result.Err(_) { ok = false }
+                    }
+                }
+                f.close()
+                if !ok {
+                    failCode = 13
+                }
+            }
+            Result.Err(_) { failCode = 13 }
+        }
+    }
+
+    // 11. Verify the overwrite: size unchanged, only record `tombIdx`
+    // changed, every other record survives untouched, and the value sum
+    // (recomputed from a fresh full-file read) reflects exactly that swap.
+    if failCode == 0 {
+        match fs.stat(path) {
+            Result.Ok(info) { if info.size != n * RECORD_WIDTH { failCode = 14 } }
+            Result.Err(_) { failCode = 14 }
+        }
+    }
+    if failCode == 0 {
+        match readText(path) {
+            Result.Ok(text) {
+                let records = decodeAll(text)
+                if records.length != n {
+                    failCode = 15
+                }
+                else {
+                    let ok = records[tombIdx].id == tombId && records[tombIdx].value == 0u
+                    let idx: uint = 0u
+                    while idx < n && ok {
+                        if idx != tombIdx && (records[idx].id != genId(idx) || records[idx].value != genValue(idx)) {
+                            ok = false
+                        }
+                        idx = idx + 1u
+                    }
+                    let total: uint = 0u
+                    foreach r in records {
+                        total = total + r.value
+                    }
+                    let expectedTotal = sumValues(n) - genValue(tombIdx)
+                    if !ok || total != expectedTotal {
+                        failCode = 16
+                    }
+                }
+            }
+            Result.Err(_) { failCode = 16 }
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    if fs.exists(path) {
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(dir) {
+        match fs.remove(dir) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 17
+    }
+    if failCode == 0 && (fs.exists(path) || fs.exists(dir)) {
+        failCode = 18
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

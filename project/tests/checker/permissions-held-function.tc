@@ -1,0 +1,230 @@
+// Spec 3.7: the result of a method whose body is not known may be anything its receiver reaches. A
+// body that passes it to a function value its object holds is accepted on the condition that the
+// two stay apart. That is an obligation of the object: it is checked where the object is given what
+// it holds, and at every later store into it.
+type St = struct { n: int }
+type Src = interface {
+    mut fn *next() -> St
+    mut fn mapper() -> fn(v: St) -> int
+}
+type Arr = class Src {
+    let items: St[]
+    mut fn init(mut *items: St[]) { this.items = items }
+    fn *next() -> St = this.items[0u]
+    fn mapper() -> fn(v: St) -> int = fn(v: St) -> int = v.n
+    mut fn add(mut *s: St) { this.items.push(s) }
+}
+type Gen = class Src {
+    let g: fn() -> St
+    mut fn init(mut *g: fn() -> St) { this.g = g }
+    fn next() -> St = this.g()
+    fn mapper() -> fn(v: St) -> int = fn(v: St) -> int = v.n
+}
+type Map = class {
+    let source: Src
+    let fn_: fn(v: St) -> int
+    mut fn init(mut *source: Src, mut *fn_: fn(v: St) -> int) {
+        this.source = source
+        this.fn_ = fn_
+    }
+    mut fn next() -> int = this.fn_(this.source.next())                     /// @NoError
+    mut fn setFn(mut *g: fn(v: St) -> int) { this.fn_ = g }
+    mut fn setSource(mut *s: Src) { this.source = s }
+    mut fn ownMapper() { this.fn_ = this.source.mapper() }                   /// @NoError
+}
+type Fns = class {
+    let source: Src
+    let fns: (fn(v: St) -> int)[]
+    mut fn init(mut *source: Src) { this.source = source  this.fns = [] }
+    mut fn add(mut *g: fn(v: St) -> int) { this.fns.push(g) }
+    mut fn run() -> int = this.fns[0u](this.source.next())
+}
+
+// The function value writes what the source reaches: refused where the object is built.
+fn conflict() -> Map {
+    let a: St = {n: 0}
+    let src = new Arr([a])
+    /// @NoWarn(TCW30802)
+    return new Map(src, fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+}
+fn conflictThenCall() -> int {
+    let a: St = {n: 0}
+    let src = new Arr([a])
+    /// @NoWarn(TCW30802)
+    let m = new Map(src, fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    /// @NoWarn(TCW30802)
+    return m.next()
+}
+fn sourceGivesBackACapture() -> Map {
+    let both: St = {n: 0}
+    /// @NoWarn(TCW30802)
+    return new Map(new Gen(fn() -> St = both), fn(v: St) -> int { both.n = both.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+}
+
+// A later store, into the source or into the object: reported at the store that breaks the condition.
+fn laterStoreIntoTheSource() -> Map {
+    let a: St = {n: 0}
+    let b: St = {n: 0}
+    let src = new Arr([a])
+    let m = new Map(src, fn(v: St) -> int { b.n = b.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    src.add(b)                                      // @NoWarn(TCW30802)
+    return m
+}
+fn laterFunction() -> Map {
+    let a: St = {n: 0}
+    let m = new Map(new Arr([a]), fn(v: St) -> int = v.n)
+    /// @NoWarn(TCW30802)
+    m.setFn(fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    return m
+}
+fn laterSource() -> Map {
+    let a: St = {n: 0}
+    let b: St = {n: 0}
+    let m = new Map(new Gen(fn() -> St = a), fn(v: St) -> int { b.n = b.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    /// @NoWarn(TCW30802)
+    m.setSource(new Arr([b]))
+    return m
+}
+fn directStore() -> Map {
+    let a: St = {n: 0}
+    let m = new Map(new Arr([a]), fn(v: St) -> int = v.n)
+    /// @NoWarn(TCW30802)
+    m.fn_ = fn(v: St) -> int { a.n = a.n + 1  return v.n }   /// @Error(TCE30002) // closure capture write
+    return m
+}
+fn functionInAnArray() -> Fns {
+    let a: St = {n: 0}
+    let fs = new Fns(new Arr([a]))
+    /// @NoWarn(TCW30802)
+    fs.add(fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    return fs
+}
+fn functionPushed() -> Fns {
+    let a: St = {n: 0}
+    let fs = new Fns(new Arr([a]))
+    /// @NoWarn(TCW30802)
+    fs.fns.push(fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    return fs
+}
+
+// The obligation goes to the callers of a function that builds or fills the object.
+fn build(mut *src: Src, mut *g: fn(v: St) -> int) -> Map = new Map(src, g)        /// @NoError
+fn fill(mut m: Map, mut *g: fn(v: St) -> int) { m.fn_ = g }                      /// @NoError
+fn throughABuilder() -> Map {
+    let a: St = {n: 0}
+    /// @NoWarn(TCW30802)
+    return build(new Arr([a]), fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+}
+fn throughAHelper() -> Map {
+    let a: St = {n: 0}
+    let m = new Map(new Arr([a]), fn(v: St) -> int = v.n)
+    /// @NoWarn(TCW30802)
+    fill(m, fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    return m
+}
+fn passedOn(mut *src: Src, mut *g: fn(v: St) -> int) -> Map = build(src, g)       /// @NoError
+fn throughTwoBuilders() -> Map {
+    let a: St = {n: 0}
+    /// @NoWarn(TCW30802)
+    return passedOn(new Arr([a]), fn(v: St) -> int { a.n = a.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+}
+
+// Nothing a lambda's callers can answer for: refused in the lambda.
+fn insideALambda() -> Map {
+    let a: St = {n: 0}
+    /// @NoWarn(TCW30802)
+    let mk = fn(mut *s: Src, mut *g: fn(v: St) -> int) -> Map = new Map(s, g)
+    return mk(new Arr([a]), fn(v: St) -> int = v.n)
+}
+
+// Accepted: the function value writes another object, or nothing.
+fn countsCalls() -> int {
+    let a: St = {n: 0}
+    let count: St = {n: 0}
+    let m = new Map(new Arr([a]), fn(v: St) -> int { count.n = count.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    return m.next() + count.n
+}
+fn onlyReads() -> int {
+    let a: St = {n: 0}
+    let m = new Map(new Arr([a]), fn(v: St) -> int = v.n + a.n)
+    return m.next()
+}
+fn safeLater() -> Map {
+    let a: St = {n: 0}
+    let b: St = {n: 0}
+    let c: St = {n: 0}
+    let src = new Arr([a])
+    let m = new Map(src, fn(v: St) -> int = v.n)
+    src.add(b)
+    m.setFn(fn(v: St) -> int { c.n = c.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    m.setSource(new Arr([b]))
+    return m
+}
+fn safeThroughBuilders() -> Map {
+    let a: St = {n: 0}
+    let c: St = {n: 0}
+    let m = passedOn(new Arr([a]), fn(v: St) -> int { c.n = c.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    fill(m, fn(v: St) -> int { c.n = c.n + 2  return v.n })   /// @Error(TCE30002) // closure capture write
+    return m
+}
+fn safeArray() -> int {
+    let a: St = {n: 0}
+    let c: St = {n: 0}
+    let fs = new Fns(new Arr([a]))
+    fs.add(fn(v: St) -> int { c.n = c.n + 1  return v.n })   /// @Error(TCE30002) // closure capture write
+    return fs.run()
+}
+
+// A source made in the body reaches nothing the held function can write.
+type Hold = class {
+    let f: fn(v: St) -> int
+    let kept: St
+    mut fn init(mut *f: fn(v: St) -> int) { this.f = f  this.kept = {n: 0} }
+    fn localSource() -> int {
+        let s: Src = new Arr([{n: 0}])
+        return this.f(s.next())                                         /// @NoError
+    }
+    fn localSourceWithOwnData() -> int {
+        let s: Src = new Arr([this.kept])
+        return this.f(s.next())                                         /// @NoError
+    }
+}
+fn ownDataThroughALocalSource() -> int {
+    let h = new Hold(fn(v: St) -> int = v.n)
+    return h.localSource() + h.localSourceWithOwnData()                 /// @NoError
+}
+
+// A class that holds a function value and never calls it with what a source gives back has no
+// such obligation.
+type Button = class {
+    let data: St
+    let onClick: fn() -> void
+    mut fn init(mut *data: St, mut *onClick: fn() -> void) { this.data = data  this.onClick = onClick }
+    fn click() { this.onClick() }
+}
+fn noObligation() -> Button {
+    let d: St = {n: 0}
+    return new Button(d, fn() { d.n = d.n + 1 })   /// @Error(TCE30002) // closure capture write
+}
+
+// A function value the parameter made. Every class that answers `mapper` gives back a function it
+// made, which writes nothing (3.7.1: "When every possible target of a call is statically
+// identified, the result keeps the restrictions of every reference that any target may return"):
+// it is apart from any source. Where no class answers, it may write all the parameter reaches.
+fn functionOfAParameterLocalSource(mut reg: Src) -> Map {
+    let a: St = {n: 0}
+    let localSrc = new Arr([a])
+    return new Map(localSrc, reg.mapper())                              /// @NoError
+}
+fn functionOfAParameterSameSource(mut *reg: Src) -> Map {
+    return new Map(reg, reg.mapper())                                   /// @NoError
+}
+type Maker = interface { mut fn make() -> fn(v: St) -> int }
+type MkSrc = class Src {
+    let k: Maker
+    mut fn init(mut *k: Maker) { this.k = k }
+    fn next() -> St = {n: 0}
+    fn mapper() -> fn(v: St) -> int = fn(v: St) -> int = v.n
+    mut fn *ownMade() -> Map = new Map(this, this.k.make())                  // @NoWarn(TCW30802)
+}
+fn main() -> int = 0

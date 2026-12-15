@@ -1,0 +1,106 @@
+// An owner whose body fails ends, and nothing waits for it forever: askers whose bodies were
+// queued behind the failing one fail, the asker of a failing body fails, a `when` expression
+// sent after the failure fails at once, and `when` statements, parked on a full mailbox or
+// sent later, are dropped while their senders go on. Each asker's error says which way it
+// failed, so a run whose processes started too late to queue fails here instead of passing.
+//@exit 42
+from std.concurrent.primitives import ProcessStatus
+from std.time import time
+
+fn newCell() -> int[] = [0]
+
+fn askOnce(s: shared<int[]>) -> int {
+    let v = when s as xs => xs[0u]
+    return v + 1
+}
+
+fn askFailing(s: shared<int[]>) -> int {
+    let v = when s as xs => xs[10u]
+    return v + 1
+}
+
+fn askMany(s: shared<int[]>, n: int) -> int {
+    let i = 0
+    while i < n {
+        let v = when s as xs => do { xs[0u] = xs[0u] + 1  return xs[0u] }
+        i = i + 1
+    }
+    return i
+}
+
+fn push(s: shared<int[]>, n: int) -> int {
+    let i = 0
+    while i < n {
+        when s as xs { xs[0u] = xs[0u] + 1 }
+        i = i + 1
+    }
+    return i
+}
+
+/* the owner keeps busy for `ms` milliseconds, so that others queue behind it, then fails */
+fn failLater(s: shared<int[]>, ms: uint) {
+    when s as xs {
+        let until = time.monotonic().nanos + ms * 1000000u
+        while time.monotonic().nanos < until { }
+        xs[10u] = 1
+    }
+}
+
+fn unanswered(p: process<int>) -> bool {
+    let (code, msg) = p.getError()
+    return msg == "when: the owner ended before answering"
+}
+
+fn refused(p: process<int>) -> bool {
+    let (code, msg) = p.getError()
+    return msg == "when: the shared structure is closed"
+}
+
+fn main() -> int {
+    /* askers queued behind the failing body */
+    let s1 = shared spawn newCell()
+    failLater(s1, 200u)
+    let a1 = spawn askOnce(s1)
+    let a2 = spawn askOnce(s1)
+    let a3 = spawn askOnce(s1)
+    let (v1, st1) = a1.await()
+    let (v2, st2) = a2.await()
+    let (v3, st3) = a3.await()
+    let (o1, so1) = s1.p.await()
+    if st1 != ProcessStatus.Crashed || st2 != ProcessStatus.Crashed || st3 != ProcessStatus.Crashed || so1 != ProcessStatus.Crashed { return 1 }
+    if !unanswered(a1) || !unanswered(a2) || !unanswered(a3) { return 11 }
+
+    /* the failing body is the ask itself */
+    let s2 = shared spawn newCell()
+    let b1 = spawn askFailing(s2)
+    let (w1, sb1) = b1.await()
+    if sb1 != ProcessStatus.Crashed { return 2 }
+    if !unanswered(b1) { return 12 }
+
+    /* statements after the failure are dropped; an ask after it fails at once */
+    let s3 = shared spawn newCell()
+    when s3 as xs { xs[10u] = 1 }
+    let (o3, so3) = s3.p.await()
+    let i = 0
+    while i < 1000 {
+        when s3 as xs { xs[0u] = xs[0u] + 1 }
+        i = i + 1
+    }
+    let c1 = spawn askOnce(s3)
+    let (x1, sc1) = c1.await()
+    if so3 != ProcessStatus.Crashed || sc1 != ProcessStatus.Crashed { return 3 }
+    if !refused(c1) { return 13 }
+
+    /* senders parked on a full mailbox when the owner fails */
+    let s4 = shared spawn newCell()
+    failLater(s4, 200u)
+    let p1 = spawn push(s4, 3000)
+    let p2 = spawn push(s4, 3000)
+    let d1 = spawn askMany(s4, 1000)
+    let (n1, sp1) = p1.await()
+    let (n2, sp2) = p2.await()
+    let (n3, sd1) = d1.await()
+    if sp1 != ProcessStatus.Ok || sp2 != ProcessStatus.Ok || n1 != 3000 || n2 != 3000 || sd1 != ProcessStatus.Crashed { return 4 }
+    if !unanswered(d1) && !refused(d1) { return 14 }
+    return 42
+}

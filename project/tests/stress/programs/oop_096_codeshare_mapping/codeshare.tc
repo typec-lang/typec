@@ -1,0 +1,200 @@
+// codeshare.tc — airline codeshare mapping: several marketing flight codes
+// resolve onto ONE physical operating flight. A `CodeMapped` interface lets
+// callers dispatch resolveCode/addCodeshare/bookSeat/seat-ledger queries
+// through an interface-typed fleet regardless of concrete flight class.
+// A `SeatLedger` impl bundle centralizes the shared booking arithmetic
+// reused by both flight classes below — its seatsBooked/seatsAvailable/
+// seatCapacity methods satisfy CodeMapped directly (a mixin fulfilling an
+// interface obligation, same pattern as Health.isAlive() in oop_003).
+// `CodeshareRegistry` holds counters shared across BOTH
+// MainlineFlight and RegionalFlight, while each concrete class also keeps
+// its own per-class instance count.
+
+type CodeMapped = interface {
+    mut fn resolveCode(code: string) -> bool
+    mut fn addCodeshare(code: string) -> bool
+    mut fn codeCount() -> uint
+    mut fn bookSeat(code: string) -> bool
+    mut fn seatsBooked() -> uint
+    mut fn seatsAvailable() -> uint
+    mut fn seatCapacity() -> uint
+}
+
+// Shared seat-accounting math, bound to (capacity, bookedSeats) on every
+// concrete flight class (impl param names MATCH the host field names, per
+// the working convention — renamed impl params crash codegen).
+type SeatLedger = impl (capacity: uint, bookedSeats: uint) {
+    fn seatsBooked() -> uint = this.bookedSeats
+    fn seatsAvailable() -> uint = this.capacity - this.bookedSeats
+    fn seatCapacity() -> uint = this.capacity
+
+    mut fn ledgerTryBook() -> bool {
+        if this.bookedSeats >= this.capacity {
+            return false
+        }
+        this.bookedSeats = this.bookedSeats + 1u
+        return true
+    }
+}
+
+// The running numbers kept for CodeshareRegistry as a whole: main creates one and hands it to the code that uses it.
+type CodeshareRegistryStats = class {
+    let totalFlights: uint = 0u
+    let totalLinks: uint = 0u
+}
+
+// Central ledger across ALL flight classes, regardless of concrete type.
+type CodeshareRegistry = class {
+    static fn recordFlight(mut codeshareRegistryStats: CodeshareRegistryStats) -> void {
+        codeshareRegistryStats.totalFlights = codeshareRegistryStats.totalFlights + 1u
+    }
+    static fn recordLink(mut codeshareRegistryStats: CodeshareRegistryStats) -> void {
+        codeshareRegistryStats.totalLinks = codeshareRegistryStats.totalLinks + 1u
+    }
+    static fn getTotalFlights(codeshareRegistryStats: CodeshareRegistryStats) -> uint = codeshareRegistryStats.totalFlights
+    static fn getTotalLinks(codeshareRegistryStats: CodeshareRegistryStats) -> uint = codeshareRegistryStats.totalLinks
+}
+
+// The running numbers kept for MainlineFlight as a whole: main creates one and hands it to every MainlineFlight.
+type MainlineFlightStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Mainline carrier: wide-body flight, unbounded codeshare partner list.
+type MainlineFlight = class CodeMapped {
+    let operatingCode: string
+    let codeshareCodes: string[]
+    let capacity: uint
+    let bookedSeats: uint
+    let codeshareRegistryStats: CodeshareRegistryStats
+
+    impl SeatLedger(capacity, bookedSeats)
+
+    mut fn init(mut *codeshareRegistryStats: CodeshareRegistryStats, mut mainlineFlightStats: MainlineFlightStats, operatingCode: string, capacity: uint) {
+        this.codeshareRegistryStats = codeshareRegistryStats
+        this.operatingCode = operatingCode
+        this.codeshareCodes = []
+        this.capacity = capacity
+        this.bookedSeats = 0u
+        mainlineFlightStats.instanceCount = mainlineFlightStats.instanceCount + 1u
+        CodeshareRegistry.recordFlight(codeshareRegistryStats)
+    }
+
+    mut fn resolveCode(code: string) -> bool {
+        if code == this.operatingCode {
+            return true
+        }
+        return this.codeshareCodes.contains(code)
+    }
+
+    mut fn addCodeshare(code: string) -> bool {
+        if this.resolveCode(code) {
+            return false
+        }
+        this.codeshareCodes.push(code)
+        CodeshareRegistry.recordLink(this.codeshareRegistryStats)
+        return true
+    }
+
+    fn codeCount() -> uint = 1u + this.codeshareCodes.length
+
+    mut fn bookSeat(code: string) -> bool {
+        if !this.resolveCode(code) {
+            return false
+        }
+        return this.ledgerTryBook()
+    }
+
+    static fn getInstanceCount(mainlineFlightStats: MainlineFlightStats) -> uint = mainlineFlightStats.instanceCount
+}
+
+// The running numbers kept for RegionalFlight as a whole: main creates one and hands it to every RegionalFlight.
+type RegionalFlightStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Regional carrier: smaller capacity, and caps how many partner codes a
+// single flight may carry.
+type RegionalFlight = class CodeMapped {
+    let operatingCode: string
+    let codeshareCodes: string[]
+    let maxPartners: uint
+    let capacity: uint
+    let bookedSeats: uint
+    let codeshareRegistryStats: CodeshareRegistryStats
+
+    impl SeatLedger(capacity, bookedSeats)
+
+    mut fn init(mut *codeshareRegistryStats: CodeshareRegistryStats, mut regionalFlightStats: RegionalFlightStats, operatingCode: string, capacity: uint, maxPartners: uint) {
+        this.codeshareRegistryStats = codeshareRegistryStats
+        this.operatingCode = operatingCode
+        this.codeshareCodes = []
+        this.maxPartners = maxPartners
+        this.capacity = capacity
+        this.bookedSeats = 0u
+        regionalFlightStats.instanceCount = regionalFlightStats.instanceCount + 1u
+        CodeshareRegistry.recordFlight(codeshareRegistryStats)
+    }
+
+    mut fn resolveCode(code: string) -> bool {
+        if code == this.operatingCode {
+            return true
+        }
+        return this.codeshareCodes.contains(code)
+    }
+
+    mut fn addCodeshare(code: string) -> bool {
+        if this.resolveCode(code) {
+            return false
+        }
+        if this.codeshareCodes.length >= this.maxPartners {
+            return false
+        }
+        this.codeshareCodes.push(code)
+        CodeshareRegistry.recordLink(this.codeshareRegistryStats)
+        return true
+    }
+
+    fn codeCount() -> uint = 1u + this.codeshareCodes.length
+
+    mut fn bookSeat(code: string) -> bool {
+        if !this.resolveCode(code) {
+            return false
+        }
+        return this.ledgerTryBook()
+    }
+
+    fn partnerLimit() -> uint = this.maxPartners
+
+    static fn getInstanceCount(regionalFlightStats: RegionalFlightStats) -> uint = regionalFlightStats.instanceCount
+}
+
+// Fleet-wide lookups, reused by main's checks.
+fn resolveInFleet(mut fleet: CodeMapped[], code: string) -> int {
+    foreach idx, flight in fleet {
+        if flight.resolveCode(code) {
+            return idx as int
+        }
+    }
+    return -1
+}
+
+fn countMatches(mut fleet: CodeMapped[], code: string) -> uint {
+    let count = 0u
+    foreach flight in fleet {
+        if flight.resolveCode(code) {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+fn conserves(mut flight: CodeMapped) -> bool = flight.seatsBooked() + flight.seatsAvailable() == flight.seatCapacity()
+
+fn totalBooked(mut fleet: CodeMapped[]) -> uint {
+    let sum = 0u
+    foreach flight in fleet {
+        sum = sum + flight.seatsBooked()
+    }
+    return sum
+}

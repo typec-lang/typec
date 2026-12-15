@@ -1,0 +1,88 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Simulate an exclusive resource granted sequentially. Each worker process is given
+// an entity id and a quota; it "holds" the resource and returns the work units it
+// completed (a flat scalar). The coordinator awaits each worker IN TURN (sequential
+// await), so grants never overlap. We assert: total work == sum of quotas, and the
+// per-grant order is exactly the await order (deterministic by construction).
+// Mix: processes/channels-free await, classes (Coordinator), struct (Grant), match
+// over ProcessStatus, closures (the verification reducer).
+
+type Grant = struct {
+    entity: uint,
+    work: int
+}
+
+// worker: completes `quota` units of work using the exclusive resource, returns it
+fn useResource(entity: uint, quota: int) -> int {
+    let done: int = 0
+    let i: int = 0
+    while i < quota {
+        done += 1
+        i += 1
+    }
+    return done
+}
+
+type Coordinator = class {
+    let grants: Grant[]
+    mut fn init() {
+        this.grants = []
+    }
+    mut fn record(entity: uint, work: int) -> void {
+        this.grants.push({entity: entity, work: work})
+    }
+    mut fn totalWork() -> int {
+        let s: int = 0
+        for let i: uint = 0; i < this.grants.length; i += 1 {
+            s += this.grants[i].work
+        }
+        return s
+    }
+}
+
+fn t_locking(mut rn: TestUnit) {
+    let coord = new Coordinator()
+
+    // Spawn three workers up front, then award the resource sequentially by awaiting
+    // each in a fixed order. Awaiting one fully completes before the next is read,
+    // modeling exclusive serial access.
+    let p0 = spawn useResource(0u, 5)
+    let p1 = spawn useResource(1u, 3)
+    let p2 = spawn useResource(2u, 7)
+
+    let (w0, s0) = p0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    coord.record(0u, w0)
+
+    let (w1, s1) = p1.await()
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    coord.record(1u, w1)
+
+    let (w2, s2) = p2.await()
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    coord.record(2u, w2)
+
+    // exactly three grants, in the deterministic await order, no double-grant
+    rn.assertEq(coord.grants.length, 3u)
+    rn.assertEq(coord.grants[0u].entity, 0u)
+    rn.assertEq(coord.grants[1u].entity, 1u)
+    rn.assertEq(coord.grants[2u].entity, 2u)
+
+    rn.assertEq(coord.grants[0u].work, 5)
+    rn.assertEq(coord.grants[1u].work, 3)
+    rn.assertEq(coord.grants[2u].work, 7)
+
+    // total work is the sum of all quotas
+    rn.assertEq(coord.totalWork(), 15)   // 5+3+7
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_resource_locking_sequential", "exclusive resource via sequential await", t_locking)
+    let set = new UnitSet("layer2/ecs_resource_locking_sequential", "ECS resource locking sequential", [t1])
+    return set.run()
+}

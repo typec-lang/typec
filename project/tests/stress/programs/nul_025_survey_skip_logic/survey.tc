@@ -1,0 +1,151 @@
+// Reusable skip-logic engine for a small health survey.
+//
+// Two questions are conditional ("skipped" unless a prior answer routes to
+// them): cigsPerDay is only meaningful when smoker is known-true, and
+// medicationDosageMg is only meaningful when hasChronicCondition is
+// known-true. An unknown (null) gate answer also means the follow-up must
+// have been skipped -- only a known-TRUE gate authorizes an answer.
+//
+// Contact is a nested optional struct, giving a genuine 2-hop `?.` chain:
+// Respondent.contact (Contact?) -> Contact.phone (string?) -> .length().
+
+type Contact = struct {
+    phone: string?,
+    email: string?
+}
+
+type Respondent = struct {
+    id: uint,
+    age: int?,
+    contact: Contact?,
+    smoker: bool?,
+    cigsPerDay: int?,
+    hasChronicCondition: bool?,
+    medicationDosageMg: f64?,
+    exerciseHoursPerWeek: f64?
+}
+
+// --- Skip-logic consistency ------------------------------------------------
+
+// cigsPerDay must be present iff smoker is known-true; false OR unknown
+// both mean the follow-up was (correctly) skipped, so cigsPerDay is null.
+fn validSmokingSkip(r: Respondent) -> bool {
+    let gate = r.smoker
+    if gate == null {
+        return r.cigsPerDay == null
+    } else {
+        if gate! {
+            return r.cigsPerDay != null
+        } else {
+            return r.cigsPerDay == null
+        }
+    }
+}
+
+// medicationDosageMg must be present iff hasChronicCondition is known-true.
+fn validChronicSkip(r: Respondent) -> bool {
+    let gate = r.hasChronicCondition
+    if gate == null {
+        return r.medicationDosageMg == null
+    } else {
+        if gate! {
+            return r.medicationDosageMg != null
+        } else {
+            return r.medicationDosageMg == null
+        }
+    }
+}
+
+// --- Defaults for skipped / declined answers --------------------------------
+
+fn effectiveCigsPerDay(r: Respondent) -> int = r.cigsPerDay ?? 0
+fn effectiveExercise(r: Respondent) -> f64 = r.exerciseHoursPerWeek ?? 0.0
+fn effectiveChronic(r: Respondent) -> bool = r.hasChronicCondition ?? false
+
+// --- Optional chains through the nested Contact struct -----------------------
+
+fn contactPhone(r: Respondent) -> string? = r.contact?.phone
+fn contactEmail(r: Respondent) -> string? = r.contact?.email
+
+// Two-hop chain: Respondent -> Contact? -> phone (string?) -> length (uint?).
+fn contactPhoneLength(r: Respondent) -> uint? = r.contact?.phone?.length()
+
+fn hasReachableContact(r: Respondent) -> bool {
+    let p = r.contact?.phone
+    if p != null {
+        return true
+    } else {
+        let e = r.contact?.email
+        if e != null {
+            return true
+        } else {
+            return false
+        }
+    }
+}
+
+// --- Age bracketing: explicit null check, real logic on BOTH branches -------
+
+fn ageBracket(age: int?) -> string {
+    if age == null {
+        return "unknown"
+    } else {
+        let a = age!
+        if a < 18 {
+            return "minor"
+        } else {
+            if a < 65 {
+                return "adult"
+            } else {
+                return "senior"
+            }
+        }
+    }
+}
+
+// --- Composite risk score: null-propagates when the mandatory age is missing.
+// Weights are dyadic (0.5, 2.0, 1.0, 10.0) so results are exact in f64 --
+// no rounding-dependent comparisons downstream.
+fn riskScore(r: Respondent) -> f64? {
+    if r.age == null {
+        return null
+    } else {
+        let ageF = r.age! as f64
+        let cigsF = effectiveCigsPerDay(r) as f64
+        let exerciseF = effectiveExercise(r)
+        let chronicBonus = if effectiveChronic(r) => 10.0 else 0.0
+        return ageF * 0.5 + cigsF * 2.0 - exerciseF + chronicBonus
+    }
+}
+
+fn classifyRisk(score: f64?) -> string {
+    if score == null {
+        return "insufficient-data"
+    } else {
+        let s = score!
+        if s < 10.0 {
+            return "low"
+        } else {
+            if s < 30.0 {
+                return "moderate"
+            } else {
+                return "high"
+            }
+        }
+    }
+}
+
+// --- Completeness: how many of the six optional questions were answered ----
+
+fn answeredCount(r: Respondent) -> uint {
+    let n: uint = 0u
+    let n2 = if r.age != null => n + 1u else n
+    let n3 = if r.smoker != null => n2 + 1u else n2
+    let n4 = if r.cigsPerDay != null => n3 + 1u else n3
+    let n5 = if r.hasChronicCondition != null => n4 + 1u else n4
+    let n6 = if r.medicationDosageMg != null => n5 + 1u else n5
+    let n7 = if r.exerciseHoursPerWeek != null => n6 + 1u else n6
+    return n7
+}
+
+fn completenessScore(r: Respondent) -> f64 = (answeredCount(r) as f64) / 6.0

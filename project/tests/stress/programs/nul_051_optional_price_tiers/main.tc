@@ -1,0 +1,164 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` nullish coalescing,
+// `!` denull after explicit checks, `?.` optional-chain hops (through a
+// nullable Customer and a nested nullable Badge, including short-circuit
+// through a null receiver), null checks with real logic on BOTH branches.
+// Domain: a tiered unit-price catalog where a customer's final quote
+// depends on optional quantity/discount/membership overrides, an optional
+// coupon code, and a two-hop loyalty-badge lookup.
+
+from pricing import Tier, Coupon, Customer, buildTiers, buildCoupons, buildCustomers,
+    tierUnitPrice, findCustomer, resolvedQty, resolvedDiscount, membershipBonus,
+    badgeBonus, couponPercent, quotePrice
+
+local fn approxEq(a: f64, b: f64) -> bool {
+    let diff: f64 = a - b
+    let ad: f64 = if diff < 0.0 => -diff else diff
+    return ad < 0.0000001
+}
+
+// Exercises int?/f64?/bool? locals directly: `??` defaults, `is null` /
+// `!= null` checks with real logic on BOTH branches, and `!` denull.
+local fn checkNullableBasics() -> bool {
+    let a: int? = null
+    let b: int? = 7
+    let c: f64? = null
+    let d: f64? = 2.5
+    let e: bool? = null
+    let f: bool? = true
+
+    if (a ?? -1) != -1 { return false }
+    if (b ?? -1) != 7 { return false }
+    if !approxEq(c ?? -1.0, -1.0) { return false }
+    if !approxEq(d ?? -1.0, 2.5) { return false }
+    if (e ?? false) != false { return false }
+    if (f ?? false) != true { return false }
+
+    let aIsNull: bool = if a is null => true else false
+    let bIsNull: bool = if b is null => true else false
+    if aIsNull != true { return false }
+    if bIsNull != false { return false }
+
+    let bDenulled: int = if b != null => b! else 0
+    if bDenulled != 7 { return false }
+
+    let dDenulled: f64 = if d != null => d! else 0.0
+    if !approxEq(dDenulled, 2.5) { return false }
+
+    let fDenulled: bool = if f != null => f! else false
+    if fDenulled != true { return false }
+
+    // Both branches carry real logic (not just an early return), covering
+    // the null side and the non-null side for a bool? and an int?.
+    let eResult: string = ""
+    if e == null {
+        eResult = "absent"
+    } else {
+        if e! {
+            eResult = "yes"
+        } else {
+            eResult = "no"
+        }
+    }
+    if eResult != "absent" { return false }
+
+    let bResult: string = ""
+    if b == null {
+        bResult = "absent"
+    } else {
+        if b! > 5 {
+            bResult = "big"
+        } else {
+            bResult = "small"
+        }
+    }
+    if bResult != "big" { return false }
+
+    return true
+}
+
+fn main() -> int {
+    if !checkNullableBasics() { return 1 }
+
+    let tiers = buildTiers()
+    let coupons = buildCoupons()
+    let customers = buildCustomers()
+
+    // 1) Baseline: no overrides, no coupon, a non-premium/badge-less
+    //    customer -> price is exactly the tier's list price.
+    let base1 = quotePrice(tiers, coupons, customers, 2u, 5u, null, null, null, null)
+    let expected1 = tierUnitPrice(tiers, 5u) * 5.0
+    if !approxEq(base1, expected1) { return 2 }
+
+    // 2) A positive quantity override changes which tier applies.
+    let higherQty = quotePrice(tiers, coupons, customers, 2u, 5u, 60, null, null, null)
+    let expectedHigher = tierUnitPrice(tiers, 60u) * 60.0
+    if !approxEq(higherQty, expectedHigher) { return 3 }
+
+    // 3) A negative quantity override is invalid and must behave exactly
+    //    like no override at all (both-branches logic inside resolvedQty).
+    let negQty = quotePrice(tiers, coupons, customers, 2u, 5u, -3, null, null, null)
+    if !approxEq(negQty, base1) { return 4 }
+
+    // 4) A direct two-hop `?.` chain must agree with the library's chained
+    //    lookup, for both a badge hit and a badge miss (null receiver).
+    let badge1 = customers[0u].badge?.weight ?? -1.0
+    let viaLookup1 = badgeBonus(findCustomer(customers, 1u))
+    if !approxEq(badge1, viaLookup1) { return 5 }
+    let badgeMiss = badgeBonus(findCustomer(customers, 2u))
+    if !approxEq(badgeMiss, 0.0) { return 6 }
+
+    // 5) The catalog/membership discount applies by default for a premium
+    //    customer, and the badge bonus stacks on top of it.
+    let premiumNoOverride = quotePrice(tiers, coupons, customers, 1u, 5u, null, null, null, null)
+    let expectedPremiumDefault = tierUnitPrice(tiers, 5u) * 5.0 * (1.0 - (0.03 + badge1))
+    if !approxEq(premiumNoOverride, expectedPremiumDefault) { return 7 }
+
+    // 6) An explicit discount override replaces the catalog discount, but
+    //    the badge bonus still stacks on top of it.
+    let premiumWithOverride = quotePrice(tiers, coupons, customers, 1u, 5u, null, 0.15, null, null)
+    let expectedOverride = tierUnitPrice(tiers, 5u) * 5.0 * (1.0 - (0.15 + badge1))
+    if !approxEq(premiumWithOverride, expectedOverride) { return 8 }
+    if approxEq(premiumWithOverride, premiumNoOverride) { return 9 }
+
+    // 7) An explicit `false` membership override suppresses the bonus even
+    //    for an actually-premium customer -- but the badge is independent
+    //    of membership, so it still applies.
+    let premiumForcedOff = quotePrice(tiers, coupons, customers, 1u, 5u, null, null, false, null)
+    let expectedForcedOff = tierUnitPrice(tiers, 5u) * 5.0 * (1.0 - badge1)
+    if !approxEq(premiumForcedOff, expectedForcedOff) { return 10 }
+
+    // 8) An explicit `true` membership override grants the bonus even for a
+    //    non-premium, badge-less customer, so the price must strictly drop.
+    let nonPremiumForcedOn = quotePrice(tiers, coupons, customers, 2u, 5u, null, null, true, null)
+    let expectedForcedOn = tierUnitPrice(tiers, 5u) * 5.0 * (1.0 - 0.03)
+    if !approxEq(nonPremiumForcedOn, expectedForcedOn) { return 11 }
+    if nonPremiumForcedOn >= base1 { return 12 }
+
+    // 9) Coupon stacking is additive: against a zero-discount baseline, the
+    //    price gap must equal exactly the coupon's percent of the
+    //    subtotal. A missing coupon code must fall back (through `?.` +
+    //    `??`) to no discount at all.
+    let withCoupon = quotePrice(tiers, coupons, customers, 2u, 5u, null, null, null, "SAVE10")
+    let stackDiff = base1 - withCoupon
+    let expectedStackDiff = tierUnitPrice(tiers, 5u) * 5.0 * 0.10
+    if !approxEq(stackDiff, expectedStackDiff) { return 13 }
+
+    let missingCoupon = quotePrice(tiers, coupons, customers, 2u, 5u, null, null, null, "NOPE")
+    if !approxEq(missingCoupon, base1) { return 14 }
+
+    // 10) The discount stack clamps at 90% even when override + coupon +
+    //     badge would otherwise exceed it.
+    let clampedPrice = quotePrice(tiers, coupons, customers, 1u, 5u, null, 0.85, null, "SAVE10")
+    let expectedClamped = tierUnitPrice(tiers, 5u) * 5.0 * (1.0 - 0.9)
+    if !approxEq(clampedPrice, expectedClamped) { return 15 }
+
+    // 11) An unknown customer id makes findCustomer return null; every
+    //     `?.` chain fed by it (membership, badge) must short-circuit to
+    //     its `??` default rather than erroring, landing exactly on the
+    //     no-discount baseline.
+    let unknownCustomerPrice = quotePrice(tiers, coupons, customers, 999u, 5u, null, null, null, null)
+    if !approxEq(unknownCustomerPrice, base1) { return 16 }
+
+    return 42
+}

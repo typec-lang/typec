@@ -1,0 +1,165 @@
+from std.testing.test import TestUnit, UnitSet
+
+// An interpreter with NESTED function definitions and lexical scoping. A FnDef
+// node captures the defining environment; calling it creates a child Env whose
+// parent is the captured (lexical) env, so an inner function sees the outer
+// function's parameter even when called from elsewhere. Distinct variable names
+// throughout (to dodge the let-in shadow bug). Mixes: classes (Env chain +
+// Closure), variants (Expr), recursion (eval), nullables/BNT (Env? parent),
+// match-free is/as! dispatch.
+
+type Env = class {
+    let names: string[]
+    let vals: int[]
+    let parent: Env?
+    mut fn init(*parent: Env?) {
+        this.names = []
+        this.vals = []
+        this.parent = parent
+    }
+    mut fn bind(name: string, v: int) -> void {
+        this.names.push(name)
+        this.vals.push(v)
+    }
+    mut fn localGet(name: string) -> int {
+        for let i: int = (this.names.length as int) - 1; i >= 0; i -= 1 {
+            if this.names[i as uint] == name {
+                return this.vals[i as uint]
+            }
+        }
+        return -999999
+    }
+    mut fn has(name: string) -> bool {
+        foreach nm in this.names {
+            if nm == name { return true }
+        }
+        return false
+    }
+    mut fn get(name: string) -> int {
+        if this.has(name) {
+            return this.localGet(name)
+        }
+        let p = this.parent
+        if p == null {
+            return -999999
+        }
+        return p!.get(name)
+    }
+}
+
+type Expr = variant {
+    Num(v: int),
+    Var(name: string),
+    Add(a: Expr, b: Expr),
+    Mul(a: Expr, b: Expr),
+    // a single-parameter function literal: param name + body
+    Lam(param: string, body: Expr),
+    // application: function expr applied to an argument expr
+    App(fnE: Expr, argE: Expr)
+}
+
+// A runtime closure: the lambda's param/body plus the captured defining env.
+type Closure = class {
+    let param: string
+    let body: Expr
+    let env: Env
+    mut fn init(param: string, *body: Expr, *env: Env) {
+        this.param = param
+        this.body = body
+        this.env = env
+    }
+}
+
+// Closures are stored in a side table indexed by an int "function handle" so
+// the int-valued evaluator can pass functions around as plain ints.
+type FnTable = class {
+    let closures: Closure[]
+    mut fn init() { this.closures = [] }
+    mut fn add(*c: Closure) -> int {
+        this.closures.push(c)
+        return (this.closures.length as int) - 1
+    }
+    fn *get(h: int) -> Closure {
+        return this.closures[h as uint]
+    }
+}
+
+fn eval(*e: Expr, mut *env: Env, mut tbl: FnTable) -> int {
+    if e is Expr.Num {
+        let n = (e as? Expr.Num)!
+        return n.v
+    }
+    if e is Expr.Var {
+        let v = (e as? Expr.Var)!
+        return env.get(v.name)
+    }
+    if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        return eval(a.a, env, tbl) + eval(a.b, env, tbl)
+    }
+    if e is Expr.Mul {
+        let m = (e as? Expr.Mul)!
+        return eval(m.a, env, tbl) * eval(m.b, env, tbl)
+    }
+    if e is Expr.Lam {
+        let l = (e as? Expr.Lam)!
+        // capture the current (defining) env -> lexical scope
+        let clo = new Closure(l.param, l.body, env)
+        return tbl.add(clo)
+    }
+    // App
+    let ap = (e as? Expr.App)!
+    let handle = eval(ap.fnE, env, tbl)
+    let argv = eval(ap.argE, env, tbl)
+    let clo = tbl.get(handle)
+    // child env whose parent is the closure's CAPTURED env (lexical)
+    let callEnv = new Env(clo.env)
+    callEnv.bind(clo.param, argv)
+    return eval(clo.body, callEnv, tbl)
+}
+
+fn t_inner_sees_outer(mut rn: TestUnit) {
+    // outer = \x. (\y. x + y)         (returns inner closure capturing x)
+    // program = (outer 10) applied to 5  -> inner sees x=10, y=5 -> 15
+    let inner: Expr = Expr.Lam("y", Expr.Add(Expr.Var("x"), Expr.Var("y")))
+    let outer: Expr = Expr.Lam("x", inner)
+    let applied: Expr = Expr.App(Expr.App(outer, Expr.Num(10)), Expr.Num(5))
+
+    let tbl = new FnTable()
+    let topEnv = new Env(null)
+    rn.assertEq(eval(applied, topEnv, tbl), 15)
+}
+
+fn t_capture_distinct(mut rn: TestUnit) {
+    // (outer 100) gives a closure adding 100; apply to 7 -> 107.
+    // a SECOND partial (outer 1) adds 1; apply to 7 -> 8. Independent captures.
+    let inner: Expr = Expr.Lam("y", Expr.Add(Expr.Var("x"), Expr.Var("y")))
+    let outer: Expr = Expr.Lam("x", inner)
+
+    let tbl = new FnTable()
+    let topEnv = new Env(null)
+
+    let r1: Expr = Expr.App(Expr.App(outer, Expr.Num(100)), Expr.Num(7))
+    let r2: Expr = Expr.App(Expr.App(outer, Expr.Num(1)), Expr.Num(7))
+    rn.assertEq(eval(r1, topEnv, tbl), 107)
+    rn.assertEq(eval(r2, topEnv, tbl), 8)
+}
+
+fn t_nested_mul(mut rn: TestUnit) {
+    // \a. (\b. a * (b + 1))  ; apply (f 6) to 3 -> 6 * 4 == 24
+    let inner: Expr = Expr.Lam("b", Expr.Mul(Expr.Var("a"), Expr.Add(Expr.Var("b"), Expr.Num(1))))
+    let outer: Expr = Expr.Lam("a", inner)
+    let prog: Expr = Expr.App(Expr.App(outer, Expr.Num(6)), Expr.Num(3))
+
+    let tbl = new FnTable()
+    let topEnv = new Env(null)
+    rn.assertEq(eval(prog, topEnv, tbl), 24)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-nest-inner", "inner sees outer arg", t_inner_sees_outer)
+    let t2 = new TestUnit("interp-nest-distinct", "independent captures", t_capture_distinct)
+    let t3 = new TestUnit("interp-nest-mul", "nested mul scope", t_nested_mul)
+    let set = new UnitSet("layer2/interp_nested_function_scopes", "Nested function scopes", [t1, t2, t3])
+    return set.run()
+}

@@ -1,0 +1,51 @@
+// An owner never waits: inside a `when` body nothing may wait for another process, so two
+// owners can never wait for each other.
+//   TCE34014 — a `when` expression, `recv`, `send`, `await`, or a `select` without a default arm, in a body
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+fn newCell() -> int[] = [0]
+
+fn ok(s: shared<int[]>, t: shared<int[]>, ch: channel<int>, p: process<int>) -> int {
+    when s as xs { when t as ys { ys[0u] = 1 } }
+    when s as xs { let (v, st) = ch.tryRecv() if st != ChannelStatus.Ok { throw "status not Ok" } xs[0u] = v }
+    when s as xs { let q = ch.trySend(xs[0u]) }
+    when s as xs { let (v, st) = p.tryAwait() if st != ProcessStatus.Ok { throw "status not Ok" } xs[0u] = v }
+    when s as xs { let q = spawn (fn(c: channel<int>) -> int { let (v, st) = c.recv() if st != ChannelStatus.Ok { throw "status not Ok" } return v })(ch) }
+    when s as xs {
+        select {
+            v << ch { xs[0u] = v }
+            _ { }
+        }
+    }
+    let n = when s as xs => xs[0u]
+    return n
+}
+
+fn bad(s: shared<int[]>, t: shared<int[]>, ch: channel<int>, p: process<int>) -> int {
+    //@Error(TCE34014)
+    when s as xs { let v = when t as ys => ys[0u]  xs[0u] = v }
+    //@Error(TCE34014)
+    when s as xs { let (v, st) = ch.recv() if st != ChannelStatus.Ok { throw "status not Ok" } xs[0u] = v }
+    //@Error(TCE34014)
+    when s as xs { let (v, st) = p.await() if st != ProcessStatus.Ok { throw "status not Ok" } xs[0u] = v }
+    //@Error(TCE34014)
+    let n = when s as xs => do { let (v, st) = ch.recv() if st != ChannelStatus.Ok { throw "status not Ok" } return v }
+    //@Error(TCE34014)
+    when s as xs { let q = ch.send(xs[0u]) }
+    when s as xs {
+        //@Error(TCE34014)
+        select {
+            v << ch { xs[0u] = v }
+        }
+    }
+    return n
+}
+
+fn job() -> int = 1
+
+fn main() -> int {
+    let s = shared spawn newCell()
+    let t = shared spawn newCell()
+    let ch = channel<int>(1u)
+    let p = spawn job()
+    return ok(s, t, ch, p) + bad(s, t, ch, p)
+}

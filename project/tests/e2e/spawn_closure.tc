@@ -1,0 +1,63 @@
+// `spawn` of a function VALUE -- a local closure, a lambda, a parameter -- rather than a fn by name.
+// The checker accepted every shape here; lowering passed the variable's name through as if it were
+// a fn decl and emission stopped with "TCE900: 'spawn' of unresolved function". PROC_SPAWN_CL is the
+// VM's opcode for exactly this: the child is built from the closure and its captures land in the
+// child's registers after the parameters (pointer captures are foreign-ref'd into the child heap).
+//@exit 42
+
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+fn inc(x: uint) -> uint = x + 1u
+
+fn viaParam(*g: fn(x: uint) -> uint) -> uint {
+    let p = spawn g(41u)
+    let (r, st) = p.await()
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    return r
+}
+
+fn main() -> int {
+    // a closure variable with no captures
+    let f = fn(x: uint) -> uint { return x + 1u }
+    let p1 = spawn f(41u)
+    let (r1, s1) = p1.await()
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    if r1 != 42u { return 1 }
+    // a lambda spawned directly, capturing a scalar
+    let k: uint = 40u
+    let p2 = spawn (fn(x: uint) -> uint { return x + k })(2u)
+    let (r2, s2) = p2.await()
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    if r2 != 42u { return 2 }
+    // a closure variable capturing a scalar AND a pointer (the array crosses into the child heap)
+    let base: uint[] = [10u, 20u, 30u]
+    let g = fn(i: uint) -> uint { return base[i] + k }
+    let p3 = spawn g(0u)
+    let (r3, s3) = p3.await()
+    if s3 != ProcessStatus.Ok { throw "status not Ok" }
+    if r3 != 50u { return 3 }
+    // a named fn passed as a value, spawned through the parameter
+    if viaParam(inc) != 42u { return 4 }
+    // spawn of a closure, awaited: the status tuple is the named path's
+    let p4 = spawn f(1u)
+    let (r4, s4) = p4.await()
+    if s4 != ProcessStatus.Ok { throw "status not Ok" }
+    if r4 != 2u { return 5 }
+    // a closure with a channel argument, as the named workers take them
+    let ch = channel<uint>(2)
+    let w = fn(n: uint, out: channel<uint>) -> void { out.send(n * 2u + k) }
+    spawn w(1u, ch)
+    let (v, okst8) = ch.recv()
+    if okst8 != ChannelStatus.Ok { throw "status not Ok" }
+    if v != 42u { return 6 }
+    // many closure spawns in a loop, each with its own capture
+    let acc: uint = 0u
+    foreach i: uint in 0u, 8u, 1u {
+        let h = fn(x: uint) -> uint { return x * i }
+        let p = spawn h(2u)
+        let (r, s) = p.await()
+        if s != ProcessStatus.Ok { throw "status not Ok" }
+        acc = acc + r
+    }
+    if acc != 56u { return 7 }
+    return 42
+}

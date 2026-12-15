@@ -1,0 +1,67 @@
+// Runtime guard: the null bit of a nullable SCALAR follows ONE rule at every slot — a value is
+// lowered AGAINST the slot's type (lower_expr_as: `null` → a BNT null, a `do` marshals its returns
+// into the slot) and copied/stored by the source REGISTER's mark (emit_mov_into / set_nb_store).
+// Each case below once went its own way: a bare-name field store `v = null` inside a method stored
+// non-null; a fn/method with an INFERRED nullable return never set its ret slot (`f(1) == null` was
+// false); `let (a, b) = obj.m(null)` lowered the args without param types; a `null` arm on a
+// `string?` scrutinee compared contents against a null pointer; `d ?? do { return null }` and
+// `x = do { return null }` cleared the bit because the do's own type is `null`, not `int?`. And the
+// converse: a value merged into a NON-nullable slot carries no bit — `let hi = if f.v is null => eff
+// else f.v!` must not inherit the `!` arm's mark, or the store into an `f64?` field copies a stale bit
+// on the other arm's path (stress nul_012).
+//@exit 42
+
+type Box = class {
+    let v: int?
+    mut fn init() { this.v = 1 }
+    mut fn clear() { this.v = null }                          // bare-name field store
+    fn isNull() -> bool = this.v == null
+    mut fn maybe(x: int) { if x > 0 { return null }  return x }      // inferred `int?` return (method)
+    mut fn pair(x: int?) -> (bool, int) { return (x == null, 1) }
+}
+
+fn f(x: int) { if x > 0 { return null }  return 1 }   // inferred `int?` return (fn, block body)
+fn g(x: int) = if x > 0 => null else 1              // inferred `int?` return (fn, expr body)
+
+fn tag(s: string?) -> int = match s { null => 1, "a" => 2, _ => 3 }
+fn tag2(s: string?) -> int { match s { null { return 1 }  "a" { return 2 }  _ { return 3 } } }
+
+type Acc = struct { hi: f64? }
+fn step(acc: Acc, eff: f64) -> Acc {
+    let hi = if acc.hi is null => eff else if eff > acc.hi! => eff else acc.hi!   // non-null merge of `!` and a param
+    return { hi: hi }
+}
+
+fn main() -> int {
+    let a: Acc = { hi: null }
+    a = step(a, 2.0)
+    if a.hi != 2.0 { return 13 }
+    a = step(a, 8.0)
+    a = step(a, 1.0)
+    if a.hi != 8.0 { return 14 }
+    let b = new Box()
+    b.clear()
+    if !b.isNull() { return 1 }
+    if f(1) != null || f(0) != 1 { return 2 }
+    if g(1) != null || g(0) != 1 { return 3 }
+    if b.maybe(1) != null || b.maybe(0) != 0 { return 4 }
+    let (a1, _) = b.pair(null)
+    if !a1 { return 5 }
+    let n: int? = null
+    let (a2, _) = b.pair(n)
+    if !a2 { return 6 }
+    let (a3, _) = b.pair(7)
+    if a3 { return 7 }
+    if tag(null) != 1 || tag("a") != 2 || tag("z") != 3 { return 8 }
+    if tag2(null) != 1 || tag2("a") != 2 || tag2("z") != 3 { return 9 }
+    let d: int? = null
+    let e = d ?? do { return null }
+    if e != null { return 10 }
+    let x: int? = 5
+    x = do { return null }
+    if x != null { return 11 }
+    let arr: int?[] = [1]
+    arr[0] = do { return null }
+    if arr[0] != null { return 12 }
+    return 42
+}

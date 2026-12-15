@@ -1,0 +1,108 @@
+//@exit 42
+// phys_032_thermal_expansion — linear thermal expansion, constrained
+// thermal stress, composite (segmented) rods, and Newton-law heating/
+// cooling relaxation simulated toward a near steady state.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from thermex import Rod, ThermalState, makeRod, lengthAt, strainAt, constrainedStress, stepState, absf
+from composite import seriesLength, seriesLength0, effectiveAlpha
+
+fn main() -> int {
+    let steel = makeRod(2.0, 20.0, 12e-6, 200e9)
+
+    // check 1: length at the rod's own reference temperature is exactly length0
+    if absf(lengthAt(steel, steel.temp0) - steel.length0) > 1e-9 { return 1 }
+
+    let hot = steel.temp0 + 80.0
+    let cold = steel.temp0 - 30.0
+    let lHot = lengthAt(steel, hot)
+    let lCold = lengthAt(steel, cold)
+
+    // check 2/3: heating expands, cooling contracts (alpha > 0)
+    if lHot <= steel.length0 { return 2 }
+    if lCold >= steel.length0 { return 3 }
+
+    // check 4: strain is homogeneous (linear) in delta-T — doubling delta-T
+    // doubles the strain
+    let dT = hot - steel.temp0
+    let sFull = strainAt(steel, steel.temp0 + dT)
+    let sHalf = strainAt(steel, steel.temp0 + dT / 2.0)
+    if absf(sFull - 2.0 * sHalf) > 1e-12 { return 4 }
+
+    // check 5/6: a rigidly constrained rod develops compressive stress when
+    // heated and tensile stress when cooled
+    let stressHot = constrainedStress(steel, hot)
+    let stressCold = constrainedStress(steel, cold)
+    if stressHot >= 0.0 { return 5 }
+    if stressCold <= 0.0 { return 6 }
+
+    // check 7: constrained-stress magnitude matches E * alpha * deltaT exactly
+    let expectedHotMag = steel.youngs * steel.alpha * (hot - steel.temp0)
+    if absf(0.0 - stressHot - expectedHotMag) > 1.0 { return 7 }
+
+    // --- composite rod: three materials in series, common reference temp ---
+    let seg1 = makeRod(1.0, 20.0, 12e-6, 200e9)
+    let seg2 = makeRod(1.5, 20.0, 23e-6, 69e9)
+    let seg3 = makeRod(0.5, 20.0, 17e-6, 110e9)
+    let rods: Rod[] = [seg1, seg2, seg3]
+
+    // check 8: the effective-alpha formula requires a common reference temp
+    if seg1.temp0 != seg2.temp0 { return 8 }
+    if seg2.temp0 != seg3.temp0 { return 8 }
+
+    let l0 = seriesLength0(rods)
+    // check 9: series length0 is exactly the sum of the segment lengths
+    if absf(l0 - (seg1.length0 + seg2.length0 + seg3.length0)) > 1e-9 { return 9 }
+
+    let aEff = effectiveAlpha(rods)
+    let tempC = seg1.temp0 + 70.0
+    let lSeries = seriesLength(rods, tempC)
+    let lExpected = l0 * (1.0 + aEff * (tempC - seg1.temp0))
+
+    // check 10: the length0-weighted effective alpha exactly reproduces the
+    // series total length (both formulas are affine in temperature)
+    if absf(lSeries - lExpected) > 1e-9 { return 10 }
+
+    // --- Newton-law relaxation: heat the rod toward a hot ambient ---
+    let k = 0.05
+    let dt = 1.0
+    let ambientHot = steel.temp0 + 80.0
+    let st: ThermalState = {temp: steel.temp0, length: steel.length0}
+    let steps: uint = 200u
+    let prevTemp = st.temp
+    let prevLen = st.length
+    let monotoneHeat = true
+    foreach i: uint in 0u, steps {
+        st = stepState(steel, st, ambientHot, k, dt)
+        if st.temp < prevTemp { monotoneHeat = false }
+        if st.length < prevLen { monotoneHeat = false }
+        prevTemp = st.temp
+        prevLen = st.length
+    }
+    // check 11: heating relaxation is monotone (0 < k*dt < 1 => no overshoot)
+    if !monotoneHeat { return 11 }
+    // check 12: after enough steps the loop has converged to the direct
+    // steady-state formula (temperature -> ambient, length -> lengthAt(ambient))
+    if absf(st.temp - ambientHot) > 1e-2 { return 12 }
+    if absf(st.length - lengthAt(steel, ambientHot)) > 1e-4 { return 12 }
+
+    // --- cool back down to the rod's original reference temperature ---
+    let ambientCold = steel.temp0
+    let monotoneCool = true
+    let prevTemp2 = st.temp
+    let prevLen2 = st.length
+    foreach i: uint in 0u, steps {
+        st = stepState(steel, st, ambientCold, k, dt)
+        if st.temp > prevTemp2 { monotoneCool = false }
+        if st.length > prevLen2 { monotoneCool = false }
+        prevTemp2 = st.temp
+        prevLen2 = st.length
+    }
+    // check 13: cooling relaxation is also monotone
+    if !monotoneCool { return 13 }
+    // check 14: length is a pure function of temperature — round-tripping the
+    // temperature back to the reference value returns length to length0
+    // (path independence of the thermal-expansion state function)
+    if absf(st.length - steel.length0) > 1e-4 { return 14 }
+
+    return 42
+}

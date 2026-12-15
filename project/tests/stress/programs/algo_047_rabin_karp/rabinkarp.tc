@@ -1,0 +1,234 @@
+// rabinkarp.tc — Rabin-Karp rolling-hash substring search over strings:
+// single-pattern search, same-length multi-pattern search sharing one scan,
+// and brute-force baselines used by main for differential verification.
+
+let const BASE: uint = 257u
+let const MOD: uint = 1000000007u
+
+// Deterministic LCG step (no wall clock, no unseeded randomness).
+fn lcgNext(seed: uint) -> uint = (seed * 1103515245u + 12345u) % 2147483648u
+
+// Build a length-n string over the 5-symbol alphabet {a,b,c,d,e} from an
+// LCG seed.
+fn makeText(n: uint, seed: uint) -> string {
+    let const alphabet: string[] = ["a", "b", "c", "d", "e"]
+    let text = ""
+    let s = seed
+    let i = 0u
+    while i < n {
+        s = lcgNext(s)
+        text = text + alphabet[s % 5u]
+        i = i + 1u
+    }
+    return text
+}
+
+// unit repeated `times` times.
+fn makeRepeat(unit: string, times: uint) -> string {
+    let text = ""
+    let r = 0u
+    while r < times {
+        text = text + unit
+        r = r + 1u
+    }
+    return text
+}
+
+// Strings are immutable — return a copy of text with pattern spliced in
+// at [pos, pos + pattern.length()).
+fn plant(text: string, pattern: string, pos: uint) -> string {
+    let before = text.substring(0u, pos)
+    let after = text.substring(pos + pattern.length(), text.length())
+    return before + pattern + after
+}
+
+// Modular exponentiation: base^exp mod m.
+fn modPow(base: uint, exp: uint, m: uint) -> uint {
+    let result = 1u
+    let b = base % m
+    let e = exp
+    while e > 0u {
+        if e % 2u == 1u {
+            result = (result * b) % m
+        }
+        e = e / 2u
+        b = (b * b) % m
+    }
+    return result
+}
+
+// Polynomial hash of text[start, start+len).
+fn hashOf(text: string, start: uint, len: uint) -> uint {
+    let h = 0u
+    let i = 0u
+    while i < len {
+        h = (h * BASE + text.charCodeAt(start + i)) % MOD
+        i = i + 1u
+    }
+    return h
+}
+
+// Verify text[start, start+pattern.length()) == pattern, char by char.
+fn matchesAt(text: string, pattern: string, start: uint) -> bool {
+    let m = pattern.length()
+    if start + m > text.length() {
+        return false
+    }
+    let i = 0u
+    while i < m {
+        if text.charCodeAt(start + i) != pattern.charCodeAt(i) {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// Rabin-Karp single-pattern search: sorted starting indices of every
+// (possibly overlapping) occurrence of pattern in text.
+fn rabinKarpSearch(text: string, pattern: string) -> uint[] {
+    let result: uint[] = []
+    let n = text.length()
+    let m = pattern.length()
+    if m == 0u || m > n {
+        return result
+    }
+    let patHash = hashOf(pattern, 0u, m)
+    let highOrder = modPow(BASE, m - 1u, MOD)
+    let windowHash = hashOf(text, 0u, m)
+    let i = 0u
+    while true {
+        if windowHash == patHash {
+            if matchesAt(text, pattern, i) {
+                result.push(i)
+            }
+        }
+        if i + m >= n {
+            break
+        }
+        let leading = (text.charCodeAt(i) * highOrder) % MOD
+        let removed = (windowHash + MOD - leading) % MOD
+        windowHash = (removed * BASE + text.charCodeAt(i + m)) % MOD
+        i = i + 1u
+    }
+    return result
+}
+
+// Brute-force reference search — quadratic, used as the differential oracle.
+fn naiveSearch(text: string, pattern: string) -> uint[] {
+    let result: uint[] = []
+    let n = text.length()
+    let m = pattern.length()
+    if m == 0u || m > n {
+        return result
+    }
+    let i = 0u
+    while i + m <= n {
+        if text.charCodeAt(i) != pattern.charCodeAt(0u) {
+            i = i + 1u
+            continue
+        }
+        let ok = true
+        let j = 1u
+        while j < m {
+            if text.charCodeAt(i + j) != pattern.charCodeAt(j) {
+                ok = false
+                break
+            }
+            j = j + 1u
+        }
+        if ok {
+            result.push(i)
+        }
+        i = i + 1u
+    }
+    return result
+}
+
+// The window hash value at every valid start position, computed with the
+// same rolling recurrence rabinKarpSearch uses internally. Cross-checking
+// this against hashOf at every position catches rolling-update bugs that a
+// single pattern search might not exercise (e.g. a wrong-sign subtraction).
+fn rollingHashes(text: string, m: uint) -> uint[] {
+    let hashes: uint[] = []
+    let n = text.length()
+    if m == 0u || m > n {
+        return hashes
+    }
+    let highOrder = modPow(BASE, m - 1u, MOD)
+    let h = hashOf(text, 0u, m)
+    hashes.push(h)
+    let i = 0u
+    while i + m < n {
+        let leading = (text.charCodeAt(i) * highOrder) % MOD
+        let removed = (h + MOD - leading) % MOD
+        h = (removed * BASE + text.charCodeAt(i + m)) % MOD
+        hashes.push(h)
+        i = i + 1u
+    }
+    return hashes
+}
+
+// Multi-pattern Rabin-Karp: all patterns must share one length. One linear
+// scan over text computes a single rolling window hash and compares it
+// against every pattern hash, verifying on collision. Returns, per pattern
+// index, the number of occurrences found.
+fn rabinKarpMultiCount(text: string, patterns: string[]) -> uint[] {
+    let counts: uint[] = []
+    let k = 0u
+    while k < patterns.length {
+        counts.push(0u)
+        k = k + 1u
+    }
+    if patterns.length == 0u {
+        return counts
+    }
+    let m = patterns[0u].length()
+    let n = text.length()
+    if m == 0u || m > n {
+        return counts
+    }
+    let patHashes: uint[] = []
+    let pi = 0u
+    while pi < patterns.length {
+        patHashes.push(hashOf(patterns[pi], 0u, m))
+        pi = pi + 1u
+    }
+    let highOrder = modPow(BASE, m - 1u, MOD)
+    let windowHash = hashOf(text, 0u, m)
+    let i = 0u
+    while true {
+        let pj = 0u
+        while pj < patHashes.length {
+            if windowHash == patHashes[pj] {
+                if matchesAt(text, patterns[pj], i) {
+                    counts[pj] = counts[pj] + 1u
+                }
+            }
+            pj = pj + 1u
+        }
+        if i + m >= n {
+            break
+        }
+        let leading = (text.charCodeAt(i) * highOrder) % MOD
+        let removed = (windowHash + MOD - leading) % MOD
+        windowHash = (removed * BASE + text.charCodeAt(i + m)) % MOD
+        i = i + 1u
+    }
+    return counts
+}
+
+// Structural equality for uint arrays (used to diff match-position lists).
+fn arraysEqual(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let i = 0u
+    while i < a.length {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}

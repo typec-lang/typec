@@ -1,0 +1,62 @@
+from std.concurrent.primitives import ChannelStatus
+from std.testing.test import TestUnit, UnitSet
+
+// Bug C regression: two processes each send a different Maybe<T> variant
+// to their own reply channels. Each parent read must deliver the variant
+// the corresponding process sent, independent of spawn order.
+
+type Maybe<T> = variant {
+    Value(value: T),
+    None()
+}
+
+fn good_worker(reply: channel<Maybe<uint>>) -> void {
+    reply.send(Maybe.Value<uint>(7))
+}
+
+fn bad_worker(reply: channel<Maybe<uint>>) -> void {
+    reply.send(Maybe.None<uint>())
+}
+
+fn t_multi_process_variant_channels(mut rn: TestUnit) {
+    let g_reply = channel<Maybe<uint>>(1)
+    let b_reply = channel<Maybe<uint>>(1)
+    spawn good_worker(g_reply)
+    spawn bad_worker(b_reply)
+    let (gm, gs) = g_reply.recv()
+    let (bm, bs) = b_reply.recv()
+    if gs != ChannelStatus.Ok { throw "status not Ok" }
+    match gm {
+        Maybe.Value(v) { rn.assertEq(v as uint, 7u) }
+        Maybe.None() { rn.assertUnreachable() }
+    }
+    if bs != ChannelStatus.Ok { throw "status not Ok" }
+    match bm {
+        Maybe.Value(v) { rn.assertUnreachable() }
+        Maybe.None() { rn.assertReachable() }
+    }
+
+    // Reverse-spawn variant: determinism must not flip with order.
+    let g2 = channel<Maybe<uint>>(1)
+    let b2 = channel<Maybe<uint>>(1)
+    spawn bad_worker(b2)
+    spawn good_worker(g2)
+    let (bm2, bs2) = b2.recv()
+    let (gm2, gs2) = g2.recv()
+    if bs2 != ChannelStatus.Ok { throw "status not Ok" }
+    match bm2 {
+        Maybe.Value(v) { rn.assertUnreachable() }
+        Maybe.None() { rn.assertReachable() }
+    }
+    if gs2 != ChannelStatus.Ok { throw "status not Ok" }
+    match gm2 {
+        Maybe.Value(v) { rn.assertEq(v as uint, 7u) }
+        Maybe.None() { rn.assertUnreachable() }
+    }
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("multi-process-variant-channels", "per-process variant marshaling, order-independent", t_multi_process_variant_channels)
+    let set = new UnitSet("layer2/processes_multi_process_variant_channels", "multi-process variant channels", [t1])
+    return set.run()
+}

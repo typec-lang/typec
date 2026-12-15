@@ -1,0 +1,84 @@
+// A generic interface's TYPE ARGUMENTS are part of the question "does this class conform?"
+//
+// `assignable_to_nominal` accepted ANY nominal source against a generic interface target
+// unconditionally — a deliberate "not fully checkable here, don't false-positive" escape hatch.
+// It was a wholesale bypass of class→interface conformance, not merely of argument comparison:
+// a class with the wrong method name, the wrong arity, or no methods at all satisfied any generic
+// interface, and `Impl<int>` passed as `I<string>` reached codegen and SEGFAULTED reading an
+// integer as a string pointer.
+//
+// The root cause was one line down in the subtype layer: `sig_compatible` treats TCS_NAMED as a
+// wildcard, and `method_matches` lowered each side's annotations in its own declaring scope
+// WITHOUT substituting the arguments — so the class's `T` met the interface's `T` and matched for
+// every instantiation. Both sides are now substituted (`inst_ctx`), after which the comparison
+// that already existed does the work: returns COVARIANT, parameters INVARIANT.
+//
+// The trigger was the TARGET interface being generic; the same shapes against a non-generic
+// interface were always rejected correctly.
+type Animal = struct { name: string }
+type Dog    = struct { name: string, breed: string }
+
+type Reader<T> = interface { fn get() -> T }
+type Writer<T> = interface { mut fn set(v: T) -> void }
+type Both<T>   = interface { fn get() -> T   mut fn set(v: T) -> void }
+type Lister<T> = interface { mut fn all() -> T[] }
+
+type RBox<T> = class Reader<T> { let v: T  mut fn init(x: T) { this.v = x }  fn get() -> T = this.v }
+type WBox<T> = class Writer<T> { let v: T  mut fn init(x: T) { this.v = x }  mut fn set(v: T) -> void { this.v = v } }
+type BBox<T> = class Both<T>   { let v: T  mut fn init(x: T) { this.v = x }  fn get() -> T = this.v  mut fn set(v: T) -> void { this.v = v } }
+type LBox<T> = class Lister<T> { let v: T[]  mut fn init(x: T[]) { this.v = x }  fn all() -> T[] = this.v }
+
+// a class that does NOT declare the interface — the purely structural path, which is the one
+// the escape hatch left completely unguarded
+type Wrong<T>  = class { let v: T  mut fn init(x: T) { this.v = x }  fn fetch() -> T = this.v }
+type Empty<T>  = class { mut fn init() {}  mut fn peek() -> T? = null }
+type Arity<T>  = class { let v: T  mut fn init(x: T) { this.v = x }  fn get(k: int) -> T = this.v }
+
+// ---- writing T is a mutable position: widening it is the array hole one level up -------------
+fn writeWiden(w: WBox<Dog>) -> void {
+    let x: Writer<Animal> = w         //@Error(TCE30001)
+}
+
+fn bothWiden(b: BBox<Dog>) -> void {
+    let x: Both<Animal> = b           //@Error(TCE30001)
+}
+
+// ---- narrowing is unsound in every shape ------------------------------------------------------
+fn readNarrow(r: RBox<Animal>) -> void {
+    let x: Reader<Dog> = r            //@Error(TCE30001)
+}
+
+fn writeNarrow(w: WBox<Animal>) -> void {
+    let x: Writer<Dog> = w            //@Error(TCE30001)
+}
+
+// ---- unrelated arguments: this one used to SEGFAULT -------------------------------------------
+fn unrelated(r: RBox<int>) -> void {
+    let x: Reader<string> = r         //@Error(TCE30001)
+}
+
+// ---- T inside a returned CONTAINER is a mutable position too -------------------
+// The reference accepts this and its own bytecode crashes when the array is written through.
+fn containerWiden(l: LBox<Dog>) -> void {
+    let x: Lister<Animal> = l         //@Error(TCE30001)
+}
+
+// ---- conformance itself, which the escape hatch skipped wholesale ----------------------------
+fn wrongName(w: Wrong<int>) -> void {
+    let x: Reader<int> = w            //@Error(TCE30001)
+}
+
+fn noMethods(e: Empty<int>) -> void {
+    let x: Reader<int> = e            //@Error(TCE30001)
+}
+
+fn wrongArity(a: Arity<int>) -> void {
+    let x: Reader<int> = a            //@Error(TCE30001)
+}
+
+// ---- the constraint path is a SEPARATE entry point and needed its own fix --------------------
+fn viaConstraint<X: Reader<string>>(r: X) -> int { return r.get().length() as int }
+
+fn callConstraint(r: RBox<int>) -> int {
+    return viaConstraint(r)           //@Error(TCE06002)
+}

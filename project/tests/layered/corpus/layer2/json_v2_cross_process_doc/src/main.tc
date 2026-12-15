@@ -1,0 +1,206 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json, stringify
+from std.concurrent.primitives import ChannelStatus
+
+// Witness: document crossing processes.
+
+let const _PAYLOAD: string = "{\"id\":7,\"name\":\"neo\",\"tags\":[\"a\",\"b\",\"c\"],\"meta\":{\"depth\":2,\"ok\":true},\"mixed\":[1,{\"x\":9},3]}"
+
+// Walk everything the receiver can reach and fold it into one number, so a
+// single reply value witnesses the whole traversal.
+fn inspect(j: Json) -> int {
+    if !j.isObject() { return -1 }
+    if j.size() != 5 { return -2 }
+
+    let id = j.get("id")
+    if id == null { return -3 }
+    let idv = id!.asInt()
+    if idv == null { return -4 }
+    if idv != 7 { return -5 }
+
+    let name = j.get("name")
+    if name == null { return -6 }
+    let nv = name!.asString()
+    if nv == null { return -7 }
+    if nv != "neo" { return -8 }
+
+    // array iteration in the child
+    let tags = j.get("tags")
+    if tags == null { return -9 }
+    let tit = tags!.values()
+    if tit == null { return -10 }
+    let joined = ""
+    let tcount: uint = 0u
+    foreach i, v in tit! {
+        let s = v.asString()
+        if s == null { return -11 }
+        joined = joined + s
+        tcount = tcount + 1u
+    }
+    if tcount != 3u { return -12 }
+    if joined != "abc" { return -13 }
+
+    // object iteration in the child
+    let meta = j.get("meta")
+    if meta == null { return -14 }
+    let mit = meta!.entries()
+    if mit == null { return -15 }
+    let mkeys = ""
+    let mcount: uint = 0u
+    foreach k, v in mit! {
+        mkeys = mkeys + k
+        mcount = mcount + 1u
+    }
+    if mcount != 2u { return -16 }
+    if mkeys != "depthok" { return -17 }
+
+    // a non-flat array: every step crosses the binding with a live cursor
+    let mixed = j.get("mixed")
+    if mixed == null { return -18 }
+    let xit = mixed!.values()
+    if xit == null { return -19 }
+    let shape = ""
+    foreach i, v in xit! {
+        if v.isNumber() {
+            let n = v.asInt()
+            if n == null { return -20 }
+            shape = shape + "n" + n
+        } else if v.isObject() {
+            let x = v.get("x")
+            if x == null { return -21 }
+            let xv = x!.asInt()
+            if xv == null { return -22 }
+            shape = shape + "o" + xv
+        } else {
+            return -23
+        }
+    }
+    if shape != "n1o9n3" { return -24 }
+
+    // top-level iteration, and a full materialization round-trip
+    let top = j.entries()
+    if top == null { return -25 }
+    let tk = ""
+    foreach k, v in top! {
+        tk = tk + k + ";"
+    }
+    if tk != "id;name;tags;meta;mixed;" { return -26 }
+
+    let text = stringify(j.toValue())
+    if text != _PAYLOAD { return -27 }
+
+    return 0
+}
+
+fn consumer(docs: channel<Json>, reply: channel<int>) -> void {
+    let (j, st) = docs.recv()
+    if st != ChannelStatus.Ok {
+        reply.send(-100)
+    } else {
+        reply.send(inspect(j))
+    }
+}
+
+// A document is a graph, not a lightweight value: the child's copy is parsed
+// inside the message builder from a copy of the text.
+fn sendDoc(docs: channel<Json>, text: string) -> ChannelStatus {
+    return with docs.send {
+        match parse(text.copy()) {
+            ParseResult.Ok(j) { return j }
+            ParseResult.Err(e) { throw "parse failed in the builder" }
+            ParseResult.OutOfMemory { throw "out of memory in the builder" }
+        }
+    }
+}
+
+fn run() -> uint {
+    let docs = channel<Json>(2)
+    let reply = channel<int>(2)
+    let payload = _PAYLOAD
+
+    match parse(payload) {
+        ParseResult.Ok(j) {
+            // the parent proves the document is good before handing one over
+            let here = inspect(j)
+            if here != 0 {
+                println("FAIL: parent inspect = " + here)
+                return 1u
+            }
+            spawn consumer(docs, reply)
+            let sst = sendDoc(docs, payload)
+            if sst != ChannelStatus.Ok {
+                println("FAIL: send status")
+                return 1u
+            }
+        }
+        ParseResult.Err(e) {
+            println("FAIL: parse: " + e.message)
+            return 1u
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL: OOM")
+            return 1u
+        }
+    }
+
+    let (code, rst) = reply.recv()
+    if rst != ChannelStatus.Ok {
+        println("FAIL: reply status")
+        return 1u
+    }
+    if code != 0 {
+        println("FAIL: child inspect = " + code)
+        return 1u
+    }
+
+    // Second round: the parent never parses this document itself, so the copy
+    // built in the message is the only one, and the child alone anchors it.
+    let docs2 = channel<Json>(2)
+    let reply2 = channel<int>(2)
+    spawn consumer(docs2, reply2)
+    let s2 = sendDoc(docs2, payload)
+    if s2 != ChannelStatus.Ok {
+        println("FAIL: send2 status")
+        return 1u
+    }
+    // churn in the parent while the child navigates its document
+    let acc: uint = 0u
+    foreach r: uint in 0, 24, 1 {
+        let scratch: uint[] = []
+        scratch.resize(256, 0u)
+        foreach k: uint in 0, 256, 1 { scratch[k] = k + r }
+        acc = acc + scratch[255]
+        match parse("[1,2,3,4,5,6,7,8]") {
+            ParseResult.Ok(tmp) { acc = acc + (tmp.size() as uint) }
+            ParseResult.Err(e) {}
+            ParseResult.OutOfMemory {}
+        }
+    }
+    if acc == 0u {
+        println("FAIL: churn produced nothing")
+        return 1u
+    }
+    let (code2, rst2) = reply2.recv()
+    if rst2 != ChannelStatus.Ok {
+        println("FAIL: reply2 status")
+        return 1u
+    }
+    if code2 != 0 {
+        println("FAIL: child2 inspect = " + code2)
+        return 1u
+    }
+
+    println("OK")
+    return 0u
+}
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("cross-process-doc", "json-v2 cross-process-doc", t_run)
+    let set = new UnitSet("layer2/json_v2_cross_process_doc", "json-v2 cross-process-doc", [t1])
+    return set.run()
+}

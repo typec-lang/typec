@@ -1,0 +1,179 @@
+// rtree.tc — a lightweight R-tree over axis-aligned integer boxes: items are
+// packed sequentially into fixed-capacity Leaf nodes, each leaf tracking the
+// minimum bounding rectangle (MBR) of everything it holds. Queries skip a
+// whole leaf (and every box inside it) whenever the leaf's own MBR can't
+// intersect the query box — the same prune-by-MBR idea a real R-tree uses,
+// just without the recursive internal-node levels ("lite").
+
+type Box = struct {
+    minX: int,
+    minY: int,
+    maxX: int,
+    maxY: int
+}
+
+local fn minInt(a: int, b: int) -> int = if a < b => a else b
+local fn maxInt(a: int, b: int) -> int = if a > b => a else b
+
+fn boxIntersects(a: Box, b: Box) -> bool =
+    a.minX <= b.maxX && b.minX <= a.maxX && a.minY <= b.maxY && b.minY <= a.maxY
+
+fn boxContains(outer: Box, inner: Box) -> bool =
+    outer.minX <= inner.minX && outer.minY <= inner.minY &&
+    outer.maxX >= inner.maxX && outer.maxY >= inner.maxY
+
+fn boxArea(b: Box) -> int = (b.maxX - b.minX) * (b.maxY - b.minY)
+
+fn boxUnion(a: Box, b: Box) -> Box = {
+    minX: minInt(a.minX, b.minX),
+    minY: minInt(a.minY, b.minY),
+    maxX: maxInt(a.maxX, b.maxX),
+    maxY: maxInt(a.maxY, b.maxY)
+}
+
+type SpatialIndex = interface {
+    mut fn insert(mut *box: Box, id: int) -> void
+    mut fn count() -> uint
+    mut fn isEmpty() -> bool
+    mut fn anyHit(query: Box) -> bool
+    mut fn *firstHit(query: Box) -> Box?
+    mut fn query(query: Box) -> int[]
+}
+
+// A fixed-capacity bucket of (id, box) pairs plus the running MBR of
+// everything added so far. `hasMbr` distinguishes "no members yet" from a
+// degenerate zero-area MBR at the origin.
+type Leaf = class {
+    let ids: int[]
+    let boxes: Box[]
+    let n: uint
+    let cap: uint
+    let mbr: Box
+    let hasMbr: bool
+
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.n = 0u
+        this.ids = new int[](cap, 0)
+        this.boxes = new Box[](cap, {minX: 0, minY: 0, maxX: 0, maxY: 0})
+        this.mbr = {minX: 0, minY: 0, maxX: 0, maxY: 0}
+        this.hasMbr = false
+    }
+
+    fn isFull() -> bool = this.n >= this.cap
+
+    mut fn add(mut *box: Box, id: int) -> void {
+        this.ids[this.n] = id
+        this.boxes[this.n] = box
+        this.n = this.n + 1u
+        if this.hasMbr {
+            this.mbr = boxUnion(this.mbr, box)
+        } else {
+            this.mbr = box
+            this.hasMbr = true
+        }
+    }
+
+    fn mightHit(query: Box) -> bool = this.hasMbr && boxIntersects(this.mbr, query)
+}
+
+// Sequential leaf packing (fill a leaf to `leafCap`, then start the next).
+// `leaves` is preallocated once to a computed worst-case leaf count so
+// insert() never has to grow it.
+type RTreeLite = class SpatialIndex {
+    let leaves: Leaf[]
+    let leafCap: uint
+    let leafCount: uint
+    let itemCount: uint
+
+    mut fn init(expectedItems: uint, leafCap: uint) {
+        let lc = if leafCap == 0u => 1u else leafCap
+        let maxLeaves = if expectedItems == 0u => 1u else (expectedItems + lc - 1u) / lc
+        this.leafCap = lc
+        this.leaves = new Leaf[](maxLeaves, new Leaf(0u))
+        foreach i: uint in 0u, maxLeaves {
+            this.leaves[i] = new Leaf(lc)
+        }
+        this.leafCount = 0u
+        this.itemCount = 0u
+    }
+
+    mut fn insert(mut *box: Box, id: int) -> void {
+        if this.leafCount == 0u || this.leaves[this.leafCount - 1u].isFull() {
+            this.leafCount = this.leafCount + 1u
+        }
+        this.leaves[this.leafCount - 1u].add(box, id)
+        this.itemCount = this.itemCount + 1u
+    }
+
+    fn count() -> uint = this.itemCount
+
+    fn isEmpty() -> bool = this.itemCount == 0u
+
+    mut fn anyHit(query: Box) -> bool {
+        foreach i: uint in 0u, this.leafCount {
+            let leaf = this.leaves[i]
+            if leaf.mightHit(query) {
+                let j = 0u
+                while j < leaf.n {
+                    if boxIntersects(leaf.boxes[j], query) {
+                        return true
+                    }
+                    j = j + 1u
+                }
+            }
+        }
+        return false
+    }
+
+    fn *firstHit(query: Box) -> Box? {
+        foreach i: uint in 0u, this.leafCount {
+            let leaf = this.leaves[i]
+            if leaf.mightHit(query) {
+                let j = 0u
+                while j < leaf.n {
+                    if boxIntersects(leaf.boxes[j], query) {
+                        return leaf.boxes[j]
+                    }
+                    j = j + 1u
+                }
+            }
+        }
+        return null
+    }
+
+    fn query(query: Box) -> int[] {
+        let out: int[] = new int[](this.itemCount, 0)
+        let written = 0u
+        foreach i: uint in 0u, this.leafCount {
+            let leaf = this.leaves[i]
+            if leaf.mightHit(query) {
+                let j = 0u
+                while j < leaf.n {
+                    if boxIntersects(leaf.boxes[j], query) {
+                        out[written] = leaf.ids[j]
+                        written = written + 1u
+                    }
+                    j = j + 1u
+                }
+            }
+        }
+        return out.slice(0u, written)
+    }
+
+    // Structural invariant every leaf must uphold: its MBR contains every
+    // member box it was unioned from.
+    mut fn checkInvariant() -> bool {
+        foreach i: uint in 0u, this.leafCount {
+            let leaf = this.leaves[i]
+            let j = 0u
+            while j < leaf.n {
+                if !boxContains(leaf.mbr, leaf.boxes[j]) {
+                    return false
+                }
+                j = j + 1u
+            }
+        }
+        return true
+    }
+}

@@ -1,0 +1,229 @@
+//@exit 42
+// ffi_019_file_line_numbering — write a deterministically generated
+// multi-line text file, build a "cat -n"-style numbered rendition of it
+// entirely in memory, persist that too, and cross-check a byte-offset line
+// index against independent File.seek/File.read reads of the raw file on
+// disk. Also sanity-checks std.os/std.env and a fixed-instant std.time
+// ISO-8601 round trip. Cleans up unconditionally.
+//
+// Features: std.fs.fs (mkdir/exists/isDir/remove), std.fs (writeText/
+// readText/open/File.seek/File.read/File.close), std.os (os.cwd), std.env
+// (env.getOr), std.time (Instant/formatISO8601/parseISO8601), Result/Status
+// pattern matching, nullable struct-array return, sibling library import.
+
+from linelib import NumberedLine, generateText, numberLines, encodeNumbered,
+    decodeNumbered, lineOffsets, offsetToLineNumber, lineAt
+from std.fs.fs import fs, open, File, RDONLY, SEEK_SET, writeText, readText
+from std.os import os, env
+from std.time import Instant, NANOS_PER_SEC, formatISO8601, parseISO8601
+from std.common import Result, Status
+
+fn main() -> int {
+    let dir = "./ffi019_lines"
+    let rawPath = dir + "/source.txt"
+    let numberedPath = dir + "/numbered.txt"
+    let failCode = 0
+
+    // 1. Clean slate: nothing this run creates may pre-exist.
+    if fs.exists(dir) || fs.exists(rawPath) || fs.exists(numberedPath) {
+        failCode = 1
+    }
+
+    // 2. Create the working directory.
+    if failCode == 0 {
+        match fs.mkdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+        if failCode == 0 && (!fs.exists(dir) || !fs.isDir(dir)) {
+            failCode = 2
+        }
+    }
+
+    let lineCount = 9u
+    let sourceText = generateText(lineCount)
+    let sourceLines = sourceText.split("\n")
+
+    // 3. Persist the raw source text and confirm it round-trips exactly.
+    if failCode == 0 {
+        match writeText(rawPath, sourceText) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 3 }
+        }
+        if failCode == 0 {
+            let reread = match readText(rawPath) {
+                Result.Ok(t) => t,
+                Result.Err(_) => "MISMATCH"
+            }
+            if reread != sourceText || sourceLines.length != lineCount {
+                failCode = 3
+            }
+        }
+    }
+
+    // 4. Build the "cat -n"-style numbered rendition from the round-tripped
+    //    text and verify every number/content pair against the source.
+    let numbered: NumberedLine[] = []
+    if failCode == 0 {
+        numbered = numberLines(sourceText)
+        let numOk = numbered.length == lineCount
+        if numOk {
+            foreach idx, nl in numbered {
+                if nl.number != idx + 1u || nl.text != sourceLines[idx] {
+                    numOk = false
+                }
+            }
+        }
+        if !numOk {
+            failCode = 4
+        }
+    }
+
+    let numberedText = encodeNumbered(numbered)
+    if failCode == 0 {
+        match writeText(numberedPath, numberedText) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 5 }
+        }
+    }
+
+    // 5. Reload the numbered file from disk and decode it back — the parsed
+    //    structure must equal the numbered records built purely in memory.
+    if failCode == 0 {
+        let reloadedText = match readText(numberedPath) {
+            Result.Ok(t) => t,
+            Result.Err(_) => "MISMATCH"
+        }
+        let decoded = decodeNumbered(reloadedText)
+        if decoded == null {
+            failCode = 6
+        } else {
+            let dl = decoded!
+            let decodeOk = dl.length == numbered.length
+            if decodeOk {
+                foreach idx, nl in dl {
+                    if nl.number != numbered[idx].number || nl.text != numbered[idx].text {
+                        decodeOk = false
+                    }
+                }
+            }
+            if !decodeOk {
+                failCode = 6
+            }
+        }
+    }
+
+    // 6. Byte-offset line index: compute in memory, then verify each offset
+    //    independently by seeking into the raw file on disk and reading
+    //    back exactly the expected number of bytes at that offset.
+    let offsets = lineOffsets(sourceLines)
+    if failCode == 0 {
+        match open(rawPath, RDONLY) {
+            Result.Ok(handle) {
+                let byteOk = true
+                foreach idx, off in offsets {
+                    let expectedLine = sourceLines[idx]
+                    let seekOk = match handle.seek(off as int, SEEK_SET) {
+                        Result.Ok(_) => true,
+                        Result.Err(_) => false
+                    }
+                    let want = expectedLine.bytesLength()
+                    let buf: byte[] = new byte[](want, 0)
+                    let readN = match handle.read(buf, want) {
+                        Result.Ok(n) => n,
+                        Result.Err(_) => 0u
+                    }
+                    let got = string(buf)
+                    if !seekOk || readN != want || got != expectedLine {
+                        byteOk = false
+                    }
+                }
+                handle.close()
+                if !byteOk {
+                    failCode = 7
+                }
+            }
+            Result.Err(_) { failCode = 7 }
+        }
+    }
+
+    // 7. offsetToLineNumber must invert lineOffsets exactly, and lineAt must
+    //    agree with direct indexing at every line, including out-of-range.
+    if failCode == 0 {
+        let mapOk = true
+        foreach idx, off in offsets {
+            let lineNo = offsetToLineNumber(offsets, off)
+            if lineNo != idx + 1u {
+                mapOk = false
+            }
+            let byNumber = lineAt(sourceLines, lineNo)
+            if byNumber == null || byNumber! != sourceLines[idx] {
+                mapOk = false
+            }
+        }
+        if lineAt(sourceLines, 0u) != null || lineAt(sourceLines, lineCount + 1u) != null {
+            mapOk = false
+        }
+        if !mapOk {
+            failCode = 8
+        }
+    }
+
+    // 8. std.os / std.env sanity: cwd is non-empty and stable, and an unset
+    //    env var falls back correctly.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        let missing = env.getOr("TCCC_STRESS_FFI019_UNSET_PROBE", "fallback-value")
+        if cwd1.length() == 0u || cwd1 != cwd2 || missing != "fallback-value" {
+            failCode = 9
+        }
+    }
+
+    // 9. std.time: a FIXED instant (never wall-clock) round-trips through
+    //    ISO-8601 formatting and parsing exactly.
+    if failCode == 0 {
+        let fixedInstant: Instant = {nanos: 1700000000u * NANOS_PER_SEC}
+        let iso = formatISO8601(fixedInstant)
+        let isoOk = match parseISO8601(iso) {
+            Result.Ok(inst) => inst.nanos == fixedInstant.nanos,
+            Result.Err(_) => false
+        }
+        if !isoOk || iso.length() != 20u {
+            failCode = 10
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above, so no
+    // file or directory this program created is ever left behind. ----
+    let cleanupOk = true
+    if fs.exists(rawPath) {
+        match fs.remove(rawPath) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(numberedPath) {
+        match fs.remove(numberedPath) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(dir) {
+        match fs.remove(dir) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 11
+    }
+    if failCode == 0 && (fs.exists(rawPath) || fs.exists(numberedPath) || fs.exists(dir)) {
+        failCode = 12
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

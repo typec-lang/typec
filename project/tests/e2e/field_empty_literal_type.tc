@@ -1,0 +1,75 @@
+//@exit 42
+// Regression guard: an array/struct LITERAL assigned to a FIELD must be built against the
+// field's DECLARED type.
+//
+// ROOT CAUSE: the member-store path lowered the RHS with no expected-type hint, so
+// `this.ids = []` allocated an array of UNKNOWN element type. A `string[]` field therefore
+// got a NON-POINTER element shape, and two things followed:
+//   - `contains`/`indexOf` compared raw 8-byte slots instead of string VALUES, so a
+//     present element read as not-found (the reported symptom); and
+//   - the GC would not scan those slots at all, so live strings were invisible to it.
+// A non-empty literal (`= ["seed"]`) or a value from a parameter both carry a known element
+// type, which is exactly why this hid — the empty-literal initializer is the common idiom.
+type FromEmpty = class {
+    let ids: string[]
+    let nums: int[]
+    mut fn init() {
+        this.ids = []
+        this.nums = []
+    }
+    mut fn add(s: string) { this.ids.push(s) }
+    fn has(s: string) -> bool = this.ids.contains(s)
+}
+
+type Seeded = class {
+    let ids: string[]
+    mut fn init() { this.ids = ["seed"] }
+}
+
+// the same field reached through an impl bundle's positional binding
+type Bag = impl (items: string[]) {
+    mut fn put(s: string) -> void { this.items.push(s) }
+    fn holds(s: string) -> bool = this.items.contains(s)
+}
+type Holder = class {
+    let items: string[]
+    impl Bag(items)
+    mut fn init() { this.items = [] }
+}
+
+fn main() -> int {
+    let a = new FromEmpty()
+    if a.has("x") { return 1 }                 // empty: nothing found
+    a.add("x")
+    a.add("y")
+    if a.ids.length != 2u { return 2 }
+    // by-VALUE comparison: the needle is a distinct string object with equal bytes
+    if !a.has("x") { return 3 }
+    if !a.has("y") { return 4 }
+    if a.has("z") { return 5 }
+    if !a.ids.contains("x") { return 6 }       // direct, not through the method
+    if a.ids.indexOf("y") != 1u { return 7 }
+    if a.ids.indexOf("x") != 0u { return 8 }
+
+    // non-string element type through the same path
+    a.nums.push(7)
+    a.nums.push(9)
+    if !a.nums.contains(9) { return 9 }
+    if a.nums.indexOf(7) != 0u { return 10 }
+    if a.nums.contains(5) { return 11 }
+
+    // the seeded form must keep working
+    let s = new Seeded()
+    s.ids.push("x")
+    if !s.ids.contains("x") { return 12 }
+    if !s.ids.contains("seed") { return 13 }
+
+    // and through an impl-bundle binding
+    let h = new Holder()
+    h.put("a")
+    h.put("b")
+    if !h.holds("a") { return 14 }
+    if !h.holds("b") { return 15 }
+    if h.holds("c") { return 16 }
+    return 42
+}

@@ -1,0 +1,84 @@
+from std.concurrent.primitives import ChannelStatus
+from std.testing.test import TestUnit, UnitSet
+
+// Send class objects through channels between processes; each producer has
+// its own reply channel. Deterministic: 80 messages, 0 mismatches,
+// payloadSum 158800.
+
+type Message = class {
+    let id: uint
+    let payload: uint[]
+    let tag: string
+
+    mut fn init(id: uint) {
+        this.id = id
+        this.payload = []
+        this.tag = "msg_" + id
+    }
+}
+
+fn producer(reply: channel<Message>, start: uint, count: uint) {
+    foreach i: uint in 0, count {
+        let id: uint = start + i
+        with reply.send {
+            let msg = new Message(id)
+            foreach j: uint in 0, 5 {
+                msg.payload = [...msg.payload, id * 10u + j]
+            }
+            return msg
+        }
+    }
+}
+
+fn t_channel_class(mut rn: TestUnit) {
+    let numProducers: uint = 8u
+    let msgsPerProducer: uint = 10u
+
+    let channels: channel<Message>[] = []
+    let handles: process<void>[] = []
+    foreach i: uint in 0, numProducers {
+        let ch = channel<Message>(msgsPerProducer)
+        channels = [...channels, ch]
+        handles = [...handles, spawn producer(ch, i * msgsPerProducer, msgsPerProducer)]
+    }
+
+    let received: uint = 0u
+    let mismatches: uint = 0u
+    let payloadSum: uint = 0u
+
+    foreach cidx, ch in channels {
+        foreach i: uint in 0, msgsPerProducer {
+            let (msg, _status) = ch.recv()
+            received = received + 1u
+
+            if _status != ChannelStatus.Ok { throw "status not Ok" }
+            if msg.payload.length != 5u {
+                mismatches = mismatches + 1u
+            } else {
+                foreach pidx, pval in msg.payload {
+                    payloadSum = payloadSum + pval
+                }
+                if msg.payload[0u] != msg.id * 10u {
+                    mismatches = mismatches + 1u
+                }
+            }
+            if msg.tag.length() == 0u {
+                mismatches = mismatches + 1u
+            }
+        }
+    }
+
+    foreach h in handles {
+        let (_r, _s) = h.await()
+    }
+
+    rn.assertEq(received, 80u)
+    rn.assertEq(mismatches, 0u)
+    rn.assertEq(payloadSum, 158800u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("gc-process-stress-channel-class-roundtrip", "class objects over channels across processes", t_channel_class)
+    let set = new UnitSet("layer2/gc_process_stress_channel_class_roundtrip", "channel class roundtrip stress", [t1])
+    return set.run()
+}

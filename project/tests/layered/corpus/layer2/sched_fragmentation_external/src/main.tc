@@ -1,0 +1,91 @@
+from std.testing.test import TestUnit, UnitSet
+
+// External fragmentation metric over a free-list. With total free bytes F and the
+// largest single free hole L, external fragmentation = 1 - L/F (a request of size
+// up to F could fail because no single hole >= it). We build a deterministic memory
+// layout of holes, compute F, L, and the metric in f64, and assert with _pre.
+// Mix: struct (Hole), class (MemoryMap), closure (a reduce over holes), f64 math.
+
+type Hole = struct {
+    offset: uint,
+    size: uint
+}
+
+fn mkHole(offset: uint, size: uint) -> Hole {
+    let h: Hole = {offset: offset, size: size}
+    return h
+}
+
+type MemoryMap = class {
+    let holes: Hole[]
+    mut fn init() {
+        this.holes = []
+    }
+    mut fn addHole(offset: uint, size: uint) -> void {
+        this.holes.push(mkHole(offset, size))
+    }
+    // total free via an injected reduce closure
+    mut fn totalFree(red: fn(uint, Hole) -> uint) -> uint {
+        let acc: uint = 0u
+        let i: uint = 0u
+        while i < this.holes.length {
+            acc = red(acc, this.holes[i])
+            i = i + 1u
+        }
+        return acc
+    }
+    mut fn largestHole() -> uint {
+        let best: uint = 0u
+        let i: uint = 0u
+        while i < this.holes.length {
+            if this.holes[i].size > best {
+                best = this.holes[i].size
+            }
+            i = i + 1u
+        }
+        return best
+    }
+    // external fragmentation = 1 - largest/total (0 if no free memory)
+    mut fn fragmentation() -> f64 {
+        let sumF = fn(acc: uint, h: Hole) -> uint { return acc + h.size }
+        let total = this.totalFree(sumF)
+        if total == 0u {
+            return 0.0
+        }
+        let largest = this.largestHole()
+        let lf = largest as f64
+        let tf = total as f64
+        return 1.0 - (lf / tf)
+    }
+}
+
+fn t_frag(mut rn: TestUnit) {
+    let m = new MemoryMap()
+    // four holes: sizes 10, 30, 20, 40 -> total 100, largest 40
+    m.addHole(0u, 10u)
+    m.addHole(20u, 30u)
+    m.addHole(60u, 20u)
+    m.addHole(90u, 40u)
+
+    let sumF = fn(acc: uint, h: Hole) -> uint { return acc + h.size }
+    rn.assertEq(m.totalFree(sumF), 100u)
+    rn.assertEq(m.largestHole(), 40u)
+
+    // fragmentation = 1 - 40/100 = 0.6
+    rn.assertF64EqPre(m.fragmentation(), 0.6, 0.0000001)
+
+    // a single contiguous hole -> zero fragmentation
+    let m2 = new MemoryMap()
+    m2.addHole(0u, 256u)
+    rn.assertF64EqPre(m2.fragmentation(), 0.0, 0.0000001)
+
+    // empty map -> defined as 0.0
+    let m3 = new MemoryMap()
+    rn.assertF64EqPre(m3.fragmentation(), 0.0, 0.0000001)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-fragmentation-external", "external fragmentation metric", t_frag)
+    let set = new UnitSet("layer2/sched_fragmentation_external", "External fragmentation", [t1])
+    return set.run()
+}

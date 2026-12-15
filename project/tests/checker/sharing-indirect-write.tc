@@ -1,0 +1,167 @@
+// Spec 3.10.1: "The warnings of 3.7 do not weaken them: a write that 3.7 reports as a warning, or
+// does not report, is an error here when it may target shared data." Each function below makes a
+// write that the permission rules report as a warning, or do not report, while a child process
+// holds the data: the sharing rules refuse it.
+type Point = struct { x: uint }
+type Node = class {
+    let n: uint
+    let kids: Node[]
+    mut fn init() { this.n = 0u  this.kids = [] }
+}
+type Sink = interface {
+    mut fn add(x: Point) -> void
+    mut fn set(mut a: Point, b: Point) -> void
+    mut fn pick(x: Point) -> Point
+}
+extern lib from "lib" = {
+    fn overlap(mut a: Point, b: Point) -> void
+}
+fn readP(p: Point) -> uint = p.x
+fn readPs(ps: Point[]) -> uint = ps.length
+fn readN(n: Node) -> uint = n.n
+fn setX(mut a: Point, b: Point) { a.x = b.x + 1u }
+fn setN(mut a: Node, b: Node) { a.n = b.n + 1u }
+fn run(f: fn() -> void) { f() }
+fn pass(mut p: Point, q: Point) { setX(p, q) }
+fn maker(mut *q: Point) -> fn() -> void = fn() -> void { q.x = 7u }   /// @Error(TCE30002) // closure capture write
+
+// ---- a warning from the permission rules, an error from the sharing rules --------------------
+
+fn sameReferenceTwice() {
+    let s: Point = { x: 1u }
+    let h = spawn readP(s)
+    /// @Error(TCE34009)
+    /// @Warn(TCW30802)
+    setX(s, s)
+    let (r, st) = h.await()
+}
+fn throughAWrapper() {
+    let s: Point = { x: 1u }
+    let h = spawn readP(s)
+    /// @Error(TCE34009)
+    /// @Warn(TCW30802)
+    pass(s, s)
+    let (r, st) = h.await()
+}
+fn backReferenceStoredHere() {
+    let root = new Node()
+    let kid = new Node()
+    kid.kids.push(root)
+    let h = spawn readN(kid)
+    /// @Error(TCE34009)
+    /// @Warn(TCW30802)
+    setN(root, kid)
+    let (r, st) = h.await()
+}
+fn storageFilledHere(mut xs: Point[], mut *p: Point) {
+    xs.push(p)
+    let h = spawn readP(p)
+    /// @NoError // not certain: the written value may be another object
+    /// @NoWarn(TCW30802)
+    xs[0u].x = 5u
+    let (r, st) = h.await()
+}
+fn arrayLiteralFilledHere(*p: Point) {
+    let xs = [p]
+    let h = spawn readP(p)
+    /// @Error(TCE34009)
+    /// @NoWarn(TCW30802)
+    xs[0u].x = 5u
+    let (r, st) = h.await()
+}
+fn callbackThatWrites() {
+    let s: Point = { x: 1u }
+    let h = spawn readP(s)
+    /// @Error(TCE34009)
+    /// @Warn(TCW30802)
+    run(fn() -> void { s.x = 1u })
+    let (r, st) = h.await()
+}
+fn functionValueWritesItsOwnArgument() {
+    let s: Point = { x: 1u }
+    let f = fn(x: Point) -> void { s.x = x.x + 1u }   /// @Error(TCE30002) // closure capture write
+    let h = spawn readP(s)
+    /// @Error(TCE34009)
+    /// @Warn(TCW30802)
+    f(s)
+    let (r, st) = h.await()
+}
+
+// ---- no diagnostic from the permission rules, an error from the sharing rules ----------------
+
+fn throughAnInterface(mut dst: Sink, mut *src: Point[]) {
+    let h = spawn readPs(src)
+    /// @NoError // not certain: code that is not known or a value of unknown origin
+    /// @NoWarn(TCW30802)
+    foreach x in src { dst.add(x) }
+    let (r, st) = h.await()
+}
+fn interfaceGivenTheSameReferenceTwice(mut s: Sink) {
+    let p: Point = { x: 1u }
+    let h = spawn readP(p)
+    /// @NoError // not certain: code that is not known or a value of unknown origin
+    /// @NoWarn(TCW30802)
+    s.set(p, p)
+    let (r, st) = h.await()
+}
+fn externGivenTheSameReferenceTwice() {
+    let p: Point = { x: 1u }
+    let h = spawn readP(p)
+    /// @NoError // not certain: code that is not known or a value of unknown origin
+    /// @NoWarn(TCW30802)
+    lib.overlap(p, p)
+    let (r, st) = h.await()
+}
+fn unknownFunctionValue(mut *g: fn(mut Point, Point) -> void) {
+    let p: Point = { x: 1u }
+    let h = spawn readP(p)
+    /// @NoError // not certain: code that is not known or a value of unknown origin
+    /// @NoWarn(TCW30802)
+    g(p, p)
+    let (r, st) = h.await()
+}
+fn resultOfUnknownOrigin(mut s: Sink, mut *p: Point) {
+    let q = s.pick(p)
+    let h = spawn readP(p)
+    /// @NoError // not certain: code that is not known or a value of unknown origin
+    /// @NoWarn(TCW30802)
+    q.x = 1u
+    let (r, st) = h.await()
+}
+fn twoElementsOfACollectionNotKnown(mut *ps: Point[]) {
+    let h = spawn readPs(ps)
+    /// @Error(TCE34009)
+    /// @NoWarn(TCW30802)
+    setX(ps[0u], ps[1u])
+    let (r, st) = h.await()
+}
+fn unknownCallbackRunsWhileItHoldsTheData(mut *k: fn(mut Point) -> void, mut k2: fn() -> void) {
+    let s: Point = { x: 1u }
+    k(s)
+    let h = spawn readP(s)
+    /// @NoError // not certain: code that is not known or a value of unknown origin
+    /// @NoWarn(TCW30802)
+    run(k2)
+    let (r, st) = h.await()
+}
+fn functionValueACalleeMade() {
+    let s: Point = { x: 1u }
+    let k = maker(s)
+    let h = spawn readP(s)
+    /// @Error(TCE34009)
+    /// @NoWarn(TCW30802)
+    k()
+    let (r, st) = h.await()
+}
+
+// ---- after the child has ended the write is the permission rules' alone -----------------------
+
+fn afterTheAwait() {
+    let s: Point = { x: 1u }
+    let h = spawn readP(s)
+    let (r, st) = h.await()
+    /// @Warn(TCW30802)
+    setX(s, s)
+}
+
+fn main() -> int = 0

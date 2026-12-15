@@ -1,0 +1,224 @@
+// pathseg.tc — POSIX-style path segments as a payload variant, plus a tiny
+// route-pattern matcher over the same segment model.
+//
+// Segment is Root/CurrentDir/ParentDir/Named. parsePath() tokenizes a raw
+// string; normalize() runs the standard stack-based ".."/"." collapse
+// (same algorithm as os.path.normpath): a ParentDir cancels the most
+// recent Named on the stack, but for a RELATIVE path that has nothing
+// left to cancel it is kept as a leading ".." marker (you cannot invent
+// a name to cancel it), while for an ABSOLUTE path it is simply dropped
+// (you cannot go above root). This makes normalize() idempotent
+// (normalizing an already-normal path is a no-op) — the algebraic
+// invariant main.tc leans on instead of hardcoding output strings for
+// every case.
+
+type Segment = variant {
+    Root(),
+    CurrentDir(),
+    ParentDir(),
+    Named(name: string)
+}
+
+type PatternSeg = variant {
+    Literal(name: string),
+    Star(),
+    DoubleStar()
+}
+
+fn joinStrings(parts: string[], sep: string) -> string {
+    let out = ""
+    foreach i, p in parts {
+        if i > 0u { out = out + sep }
+        out = out + p
+    }
+    return out
+}
+
+fn parsePath(path: string) -> Segment[] {
+    let result: Segment[] = []
+    // Checked against the raw string (not the first split token) so that
+    // parsePath("") — which still splits to a single empty token — is
+    // correctly non-absolute, unlike parsePath("/").
+    let absolute = path.length() > 0u && path.substring(0u, 1u) == "/"
+    let tokens = path.split("/")
+    if absolute { result.push(Segment.Root()) }
+    foreach tok in tokens {
+        if tok.isEmpty() {
+            // swallow leading '/', trailing '/', and '//' runs
+        } else if tok == "." {
+            result.push(Segment.CurrentDir())
+        } else if tok == ".." {
+            result.push(Segment.ParentDir())
+        } else {
+            result.push(Segment.Named(tok))
+        }
+    }
+    return result
+}
+
+fn isAbsolute(segs: Segment[]) -> bool {
+    if segs.length == 0u { return false }
+    return segs[0u] is Segment.Root
+}
+
+// Stack-based collapse of "." and ".." — see file header for the rule.
+fn normalize(*segs: Segment[]) -> Segment[] {
+    let absolute = isAbsolute(segs)
+    let stack: Segment[] = []
+    foreach s in segs {
+        match s {
+            Segment.Root() { }
+            Segment.CurrentDir() { }
+            Segment.ParentDir() {
+                if stack.length > 0u && stack[stack.length - 1u] is Segment.Named {
+                    stack.pop()
+                } else if !absolute {
+                    stack.push(Segment.ParentDir())
+                }
+                // absolute with nothing to cancel: ".." above root is dropped
+            }
+            Segment.Named(_) {
+                stack.push(s)
+            }
+        }
+    }
+    let result: Segment[] = []
+    if absolute { result.push(Segment.Root()) }
+    foreach part in stack { result.push(part) }
+    return result
+}
+
+fn toStringPath(segs: Segment[]) -> string {
+    let absolute = isAbsolute(segs)
+    let parts: string[] = []
+    foreach s in segs {
+        match s {
+            Segment.Named(name) { parts.push(name) }
+            Segment.ParentDir() { parts.push("..") }
+            Segment.CurrentDir() { parts.push(".") }
+            Segment.Root() { }
+        }
+    }
+    let joined = joinStrings(parts, "/")
+    if absolute { return "/" + joined }
+    if parts.length == 0u { return "." }
+    return joined
+}
+
+fn depth(segs: Segment[]) -> uint {
+    let c = 0u
+    foreach s in segs {
+        if s is Segment.Named { c = c + 1u }
+    }
+    return c
+}
+
+// Relative rel wins its own root; otherwise base ++ rel, then normalized.
+// (Built with push(), not spread: base/rel are non-`mut` params — const
+// bindings over a non-flat element type — and spreading a const non-flat
+// variable into a fresh mutable array literal is TCE152.)
+fn joinPaths(*base: Segment[], *rel: Segment[]) -> Segment[] {
+    if isAbsolute(rel) {
+        return normalize(rel)
+    }
+    let combined: Segment[] = []
+    foreach s in base { combined.push(s) }
+    foreach s in rel { combined.push(s) }
+    return normalize(combined)
+}
+
+// is-check + as! narrowing: pull the name out of a Named segment, or null.
+fn segmentName(s: Segment) -> string? {
+    if s is Segment.Named {
+        let n = (s as? Segment.Named)!
+        return n.name
+    }
+    return null
+}
+
+fn kindName(s: Segment) -> string = match s {
+    Segment.Root() => "root",
+    Segment.CurrentDir() => "current",
+    Segment.ParentDir() => "parent",
+    Segment.Named(_) => "named"
+}
+
+fn parsePattern(pattern: string) -> PatternSeg[] {
+    let result: PatternSeg[] = []
+    let tokens = pattern.split("/")
+    foreach tok in tokens {
+        if tok.isEmpty() {
+            // swallow leading/trailing/duplicate '/'
+        } else if tok == "**" {
+            result.push(PatternSeg.DoubleStar())
+        } else if tok == "*" {
+            result.push(PatternSeg.Star())
+        } else {
+            result.push(PatternSeg.Literal(tok))
+        }
+    }
+    return result
+}
+
+// Matches a route pattern against the NAMED segments of a path (Root and
+// any leftover "." / ".." markers do not participate in routing). "*"
+// matches exactly one segment, "**" matches zero or more remaining
+// segments and short-circuits the rest of the pattern.
+fn matchesRoute(pattern: PatternSeg[], segs: Segment[]) -> bool {
+    let parts: string[] = []
+    foreach s in segs {
+        if s is Segment.Named {
+            let n = (s as? Segment.Named)!
+            parts.push(n.name)
+        }
+    }
+    let pi = 0u
+    let si = 0u
+    while pi < pattern.length {
+        let p = pattern[pi]
+        if p is PatternSeg.DoubleStar {
+            return true
+        }
+        if si >= parts.length {
+            return false
+        }
+        if p is PatternSeg.Literal {
+            let lit = (p as? PatternSeg.Literal)!
+            if lit.name != parts[si] { return false }
+        }
+        pi = pi + 1u
+        si = si + 1u
+    }
+    return si == parts.length
+}
+
+// Tallies a batch of segments by kind via a match STATEMENT (mirrors
+// normalize()'s dispatch but accumulates into object state instead of
+// building a new array) — gives main.tc an independent cross-check path.
+type PathStats = class {
+    let namedCount: uint
+    let parentCount: uint
+    let currentCount: uint
+    let hasRoot: bool
+
+    mut fn init() {
+        this.namedCount = 0u
+        this.parentCount = 0u
+        this.currentCount = 0u
+        this.hasRoot = false
+    }
+
+    mut fn visit(s: Segment) -> void {
+        match s {
+            Segment.Root() { this.hasRoot = true }
+            Segment.Named(_) { this.namedCount = this.namedCount + 1u }
+            Segment.ParentDir() { this.parentCount = this.parentCount + 1u }
+            Segment.CurrentDir() { this.currentCount = this.currentCount + 1u }
+        }
+    }
+
+    mut fn total() -> uint {
+        let rootN = if this.hasRoot => 1u else 0u
+        return this.namedCount + this.parentCount + this.currentCount + rootN
+    }
+}

@@ -1,0 +1,145 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_generic_cache_interface — a Cache interface (uint key -> int value, capacity K)
+// with TWO implementations exercising different eviction policies: LRU (evict least
+// recently used) and FIFO (evict oldest inserted). The same access trace is run
+// against both; the divergent eviction outcomes are asserted. Features: interface
+// (Cache), classes (2 impls), polymorphic dispatch through the interface,
+// recursion-free, deterministic eviction asserts.
+
+type Cache = interface {
+    mut fn put(k: uint, v: int) -> void
+    mut fn get(k: uint) -> int       // -1 on miss
+    mut fn lastEvicted() -> int      // -1 if none
+}
+
+// LRU: recency list, evict front (LRU). get() promotes to MRU.
+type LRUCache = class Cache {
+    let cap: uint
+    let keys: uint[]
+    let vals: int[]
+    let evicted: int
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.keys = []
+        this.vals = []
+        this.evicted = -1
+    }
+    mut fn idxOf(k: uint) -> int {
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if this.keys[i] == k { return i as int }
+        }
+        return -1
+    }
+    mut fn touch(k: uint, v: int) -> void {
+        let idx = this.idxOf(k)
+        if idx >= 0 {
+            this.keys.remove(idx as uint)
+            this.vals.remove(idx as uint)
+        }
+        this.keys.push(k)
+        this.vals.push(v)
+    }
+    mut fn put(k: uint, v: int) -> void {
+        let idx = this.idxOf(k)
+        if idx >= 0 {
+            this.touch(k, v)
+            return
+        }
+        if this.keys.length >= this.cap {
+            this.evicted = this.keys[0] as int
+            this.keys.remove(0u)
+            this.vals.remove(0u)
+        }
+        this.keys.push(k)
+        this.vals.push(v)
+    }
+    mut fn get(k: uint) -> int {
+        let idx = this.idxOf(k)
+        if idx < 0 { return -1 }
+        let v = this.vals[idx as uint]
+        this.touch(k, v)
+        return v
+    }
+    mut fn lastEvicted() -> int {
+        return this.evicted
+    }
+}
+
+// FIFO: insertion order, evict oldest. get() does NOT change order.
+type FIFOCache = class Cache {
+    let cap: uint
+    let keys: uint[]
+    let vals: int[]
+    let evicted: int
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.keys = []
+        this.vals = []
+        this.evicted = -1
+    }
+    mut fn idxOf(k: uint) -> int {
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if this.keys[i] == k { return i as int }
+        }
+        return -1
+    }
+    mut fn put(k: uint, v: int) -> void {
+        let idx = this.idxOf(k)
+        if idx >= 0 {
+            this.vals[idx as uint] = v
+            return
+        }
+        if this.keys.length >= this.cap {
+            this.evicted = this.keys[0] as int
+            this.keys.remove(0u)
+            this.vals.remove(0u)
+        }
+        this.keys.push(k)
+        this.vals.push(v)
+    }
+    mut fn get(k: uint) -> int {
+        let idx = this.idxOf(k)
+        if idx < 0 { return -1 }
+        return this.vals[idx as uint]
+    }
+    mut fn lastEvicted() -> int {
+        return this.evicted
+    }
+}
+
+// run a fixed trace through any Cache; the trace: put 1,2,3; get 1; put 4.
+fn runTrace(mut c: Cache) -> void {
+    c.put(1u, 10)
+    c.put(2u, 20)
+    c.put(3u, 30)
+    let _x = c.get(1u)   // touches 1 (matters for LRU only)
+    c.put(4u, 40)        // triggers eviction (cap 3)
+}
+
+fn t_cache_iface(mut rn: TestUnit) {
+    // LRU: after get(1), order is [2,3,1]; put 4 evicts 2.
+    let lru: Cache = new LRUCache(3u)
+    runTrace(lru)
+    rn.assertEq(lru.lastEvicted(), 2)
+    rn.assertEq(lru.get(2u), -1)   // 2 gone
+    rn.assertEq(lru.get(1u), 10)   // 1 survived
+    rn.assertEq(lru.get(4u), 40)
+
+    // FIFO: get(1) doesn't reorder; put 4 evicts oldest = 1.
+    let fifo: Cache = new FIFOCache(3u)
+    runTrace(fifo)
+    rn.assertEq(fifo.lastEvicted(), 1)
+    rn.assertEq(fifo.get(1u), -1)  // 1 gone (oldest)
+    rn.assertEq(fifo.get(2u), 20)  // 2 survived
+    rn.assertEq(fifo.get(4u), 40)
+
+    // the two policies diverge on which key got evicted
+    rn.assertNeq(lru.lastEvicted(), fifo.lastEvicted())
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-generic-cache-interface", "Cache iface: LRU vs FIFO eviction", t_cache_iface)
+    let set = new UnitSet("layer2/db_generic_cache_interface", "Generic cache interface", [t1])
+    return set.run()
+}

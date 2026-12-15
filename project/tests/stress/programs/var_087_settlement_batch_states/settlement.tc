@@ -1,0 +1,118 @@
+// settlement.tc — payment settlement batch lifecycle.
+//
+// A batch of payment items moves through:
+//   PENDING -> VALIDATED -> POSTED -> REVERSED
+//                  \-> REJECTED         (also directly from PENDING)
+// Once REJECTED or REVERSED the batch is terminal: every further event is a
+// stray and is dropped (apply() returns false, state untouched).
+
+type SettlementItem = struct {
+    amount: int,
+    valid: bool
+}
+
+type SettlementState = variant {
+    Pending(),
+    Validated(count: uint, totalAmount: int, failedCount: uint),
+    Posted(count: uint, totalAmount: int, ledgerRef: uint),
+    Rejected(reason: string, failedCount: uint),
+    Reversed(originalRef: uint, reason: string)
+}
+
+type SettlementEvent = variant {
+    Validate(items: SettlementItem[]),
+    Post(ledgerRef: uint),
+    Reject(reason: string),
+    Reverse(reason: string)
+}
+
+// Human-readable label — match EXPRESSION form.
+fn stateName(s: SettlementState) -> string {
+    return match s {
+        SettlementState.Pending() => "PENDING",
+        SettlementState.Validated(_, _, _) => "VALIDATED",
+        SettlementState.Posted(_, _, _) => "POSTED",
+        SettlementState.Rejected(_, _) => "REJECTED",
+        SettlementState.Reversed(_, _) => "REVERSED"
+    }
+}
+
+// Lifecycle ordinal — used by callers to check the batch only ever moves
+// forward through the happy path (strictly increasing) until it either
+// posts+reverses or is rejected (jump to 9) — match EXPRESSION form again.
+fn phaseCode(s: SettlementState) -> uint {
+    return match s {
+        SettlementState.Pending() => 0u,
+        SettlementState.Validated(_, _, _) => 1u,
+        SettlementState.Posted(_, _, _) => 2u,
+        SettlementState.Reversed(_, _) => 3u,
+        SettlementState.Rejected(_, _) => 9u
+    }
+}
+
+fn isTerminal(s: SettlementState) -> bool = s is SettlementState.Rejected || s is SettlementState.Reversed
+
+type Batch = class {
+    let state: SettlementState
+    let history: SettlementState[]
+    let batchId: uint
+
+    mut fn init(batchId: uint) {
+        this.batchId = batchId
+        this.state = SettlementState.Pending()
+        this.history = [this.state]
+    }
+
+    // Returns true iff the event was a legal transition from the current
+    // state. Illegal/stray events are dropped: state and history untouched.
+    mut fn apply(event: SettlementEvent) -> bool {
+        let applied: bool = false
+        match event {
+            SettlementEvent.Validate(items) {
+                if this.state is SettlementState.Pending {
+                    let count: uint = 0u
+                    let total: int = 0
+                    let failed: uint = 0u
+                    foreach item in items {
+                        if item.valid {
+                            count = count + 1u
+                            total = total + item.amount
+                        } else {
+                            failed = failed + 1u
+                        }
+                    }
+                    this.state = SettlementState.Validated(count, total, failed)
+                    applied = true
+                }
+            }
+            SettlementEvent.Post(ledgerRef) {
+                if this.state is SettlementState.Validated {
+                    let v = (this.state as? SettlementState.Validated)!
+                    this.state = SettlementState.Posted(v.count, v.totalAmount, ledgerRef)
+                    applied = true
+                }
+            }
+            SettlementEvent.Reject(reason) {
+                if this.state is SettlementState.Pending {
+                    this.state = SettlementState.Rejected(reason, 0u)
+                    applied = true
+                } else if this.state is SettlementState.Validated {
+                    let v = (this.state as? SettlementState.Validated)!
+                    this.state = SettlementState.Rejected(reason, v.failedCount)
+                    applied = true
+                }
+            }
+            SettlementEvent.Reverse(reason) {
+                if this.state is SettlementState.Posted {
+                    let p = (this.state as? SettlementState.Posted)!
+                    this.state = SettlementState.Reversed(p.ledgerRef, reason)
+                    applied = true
+                }
+            }
+        }
+        if applied {
+            this.history.push(this.state)
+        }
+        return applied
+    }
+}

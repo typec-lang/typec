@@ -1,0 +1,70 @@
+// Inline: every argument to a generic call is checked against the INSTANTIATED parameter type.
+//
+// Overload selection matched arguments against the UNSUBSTITUTED parameter — a bare `T` or `T[]`
+// is a placeholder that accepts anything — and once T was inferred (first-wins, from the first
+// argument that mentioned it) nothing looked at the other arguments again. So the reference's
+// soundness probe p6 compiled clean and SEGFAULTED: `setFirst<T>(mut xs: T[], v: T)` called with
+// (Big[], Small) bound T := Big and stored a Small into a Big[] slot; the next `bigs[0u].b` read a
+// field that was never there. That is the invariance rule — mutable positions are invariant,
+// `Big[] -> Small[]` is rejected — bypassed through generic instantiation.
+//
+// Two rules now hold at a generic call:
+//   1. Witnesses -> LUB, but only when every mention of T is the bare `T`: `pick(big, small)` is
+//      `Small`, not "Big and hope". A STRUCTURAL mention (`xs: T[]`) pins T to the element type.
+//   2. Every argument is re-checked against the substituted parameter (TCE30001).
+// The reference itself still accepts p6 (its checker is covariant in mutable positions);
+// this is a typec-only guarantee.
+type Big   = struct { a: uint, b: string }
+type Small = struct { a: uint }
+type Mid   = struct { a: uint, c: string }
+
+fn setFirst<T>(mut xs: T[], v: T) -> void { xs[0u] = v }
+fn pick<T>(a: T, b: T) -> T = a
+fn pickArr<T>(xs: T[], v: T) -> T = v
+fn firstOf<T>(xs: T[]) -> T = xs[0u]
+
+fn main() -> int {
+    let bigs: Big[] = [{a: 1u, b: "hello"}]
+    let smalls: Small[] = [{a: 9u}]
+    let big: Big = {a: 1u, b: "x"}
+    let s: Small = {a: 2u}
+    let m: Mid = {a: 3u, c: "y"}
+
+    // ---- p6, the reference's probe: T is pinned to Big by `xs: T[]`; a Small is not a Big -------
+    /// @Error(TCE30001)
+    setFirst(bigs, s)
+
+    // explicit type argument: T := Big, the Small argument still does not fit
+    /// @Error(TCE30001)
+    let r1: Big = pick<Big>(big, s)
+
+    // explicit T := Small with a Big[] argument: Big[] -> Small[] is the row-7 rejection itself
+    /// @Error(TCE30001)
+    let r2: Small = pickArr<Small>(bigs, s)
+
+    // ---- what MUST still be accepted -----------------------------------------------------------
+    // all-bare witnesses take the LUB: (Big, Small) is Small, and a Small result is what comes back
+    /// @Type(l1): Small
+    let l1 = pick(big, s)
+    /// @Type(l2): Small
+    let l2 = pick(s, big)
+    // ...and (Big, Small) is therefore NOT a Big — the old "T := first argument" answer was a lie
+    /// @Error(TCE30001)
+    let notBig: Big = pick(big, s)
+
+    // pinned by the array, and the bare argument DOES fit: a Big is a Small at depth 0
+    /// @Type(l3): Small
+    let l3 = pickArr(smalls, big)
+    // reading out of a pinned array
+    /// @Type(l4): Big
+    let l4 = firstOf(bigs)
+    // the reference's p5 control: pushing into a FRESH Small[] is sound and stays legal
+    let fresh: Small[] = []
+    fresh.push(bigs[0u])
+    fresh[0u] = {a: 4u}
+    // same-typed everything, trivially fine
+    setFirst(smalls, {a: 5u})
+    setFirst(bigs, big)
+
+    return 0
+}

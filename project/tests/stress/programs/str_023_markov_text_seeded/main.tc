@@ -1,0 +1,141 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Seeded Markov text generator: tokenizes a small repeating corpus, builds
+// a first-order word transition chain, and walks it with a deterministic
+// splitmix64 PRNG to synthesize text. Checks are structural -- every walk
+// stays on real chain edges, reseeding reproduces the same walk exactly,
+// and a compact edge-summary format round-trips -- rather than pinned to
+// one hand-typed "expected sentence".
+from markovlib import tokenize, buildChain, outDegree, edgeCount, totalEdges, rngNext, rngRange, generate, joinWords, capitalizeFirst, toSentence, formatEdgeSummary, parseEdgeSummary, wordArraysEqual
+
+fn main() -> int {
+    let corpus = "the cat sat on the mat the cat ran to the door the dog sat on the rug the dog ran to the mat"
+    let tokens = tokenize(corpus)
+
+    // check 1: tokenize hand-traced -- 24 space-separated words, none
+    // dropped (single spaces throughout), and it also collapses runs of
+    // extra spaces elsewhere.
+    if tokens.length != 24u { return 1 }
+    if tokens[0u] != "the" || tokens[1u] != "cat" || tokens[23u] != "mat" { return 1 }
+    if !wordArraysEqual(tokenize("  the   cat  "), ["the", "cat"]) { return 1 }
+
+    let chain = buildChain(tokens)
+
+    // check 2: bigram-count partition invariant -- summing every vocab
+    // word's out-degree reproduces tokens.length - 1 (one edge per
+    // consecutive pair; the final token contributes none).
+    if totalEdges(chain) != tokens.length - 1u { return 2 }
+
+    // check 3: "the" is the most frequent word (8 occurrences, none at
+    // the very last position) so its out-degree is exactly 8, and it is
+    // observed leading to "cat", "dog" and "mat" twice each, "door"/"rug"
+    // once each.
+    if outDegree(chain, "the") != 8u { return 3 }
+    if edgeCount(chain, "the", "cat") != 2u { return 3 }
+    if edgeCount(chain, "the", "dog") != 2u { return 3 }
+    if edgeCount(chain, "the", "mat") != 2u { return 3 }
+    if edgeCount(chain, "the", "door") != 1u { return 3 }
+    if edgeCount(chain, "the", "rug") != 1u { return 3 }
+    if edgeCount(chain, "the", "nonexistent") != 0u { return 3 }
+
+    // check 4: buildChain's final-token boundary handled on an isolated
+    // mini-corpus -- "z" occurs exactly once, in final position, so it is
+    // never processed as a "from" word and carries no outgoing edges, yet
+    // it is still recorded (lookups against it return 0, not a crash),
+    // while "x" (seen twice, never last) picks up both its edges.
+    let miniTokens: string[] = ["x", "y", "x", "z"]
+    let miniChain = buildChain(miniTokens)
+    if outDegree(miniChain, "x") != 2u { return 4 }
+    if outDegree(miniChain, "y") != 1u { return 4 }
+    if outDegree(miniChain, "z") != 0u { return 4 }
+    if edgeCount(miniChain, "x", "y") != 1u { return 4 }
+    if edgeCount(miniChain, "x", "z") != 1u { return 4 }
+    if outDegree(chain, "neverseen") != 0u { return 4 }
+
+    // check 5: every word that recurs earlier than the last position has
+    // the out-degree its occurrence count predicts.
+    if outDegree(chain, "cat") != 2u { return 5 }
+    if outDegree(chain, "dog") != 2u { return 5 }
+    if outDegree(chain, "sat") != 2u { return 5 }
+
+    // check 6: rngNext is a pure function of its input state -- calling
+    // it twice from the same state produces identical (value, next
+    // state) pairs, and three consecutive states from one seed are all
+    // pairwise distinct (no early collision in the first few steps).
+    let seed: uint = 20260724u
+    let (v1a, n1a) = rngNext(seed)
+    let (v1b, n1b) = rngNext(seed)
+    if v1a != v1b || n1a != n1b { return 6 }
+    let (v2, n2) = rngNext(n1a)
+    let (v3, n3) = rngNext(n2)
+    if v1a == v2 || v2 == v3 || v1a == v3 { return 6 }
+
+    // check 7: rngRange always lands strictly inside [0, n).
+    let ri: uint = 0u
+    let state = seed
+    while ri < 50u {
+        let (r, next) = rngRange(state, 8u)
+        if r >= 8u { return 7 }
+        state = next
+        ri = ri + 1u
+    }
+
+    // check 8: generate() only ever walks real chain edges -- every
+    // consecutive pair in the output must be an edge buildChain actually
+    // recorded (edgeCount > 0), and the requested length is met exactly.
+    let startIdx = chain.vocab.indexOf("the")
+    if startIdx >= chain.vocab.length { return 8 }
+    let (walk, endState) = generate(chain, startIdx, seed, 30u)
+    if walk.length != 30u { return 8 }
+    if walk[0u] != "the" { return 8 }
+    let wi: uint = 0u
+    while wi + 1u < walk.length {
+        if edgeCount(chain, walk[wi], walk[wi + 1u]) == 0u { return 8 }
+        wi = wi + 1u
+    }
+
+    // check 9: determinism -- reseeding and re-walking with the exact
+    // same seed and length reproduces the exact same word sequence and
+    // the exact same ending PRNG state, every single time.
+    let (walk2, endState2) = generate(chain, startIdx, seed, 30u)
+    if !wordArraysEqual(walk, walk2) { return 9 }
+    if endState != endState2 { return 9 }
+
+    // check 10: a different seed is free to diverge -- but must still
+    // stay on valid chain edges and produce the requested length. (Not
+    // required to differ from `walk` as a matter of law -- but for these
+    // two seeds and this corpus it does, which is worth confirming the
+    // seed is actually threaded through and not silently ignored.)
+    let (walk3, _) = generate(chain, startIdx, seed + 1u, 30u)
+    if walk3.length != 30u { return 10 }
+    let wj: uint = 0u
+    while wj + 1u < walk3.length {
+        if edgeCount(chain, walk3[wj], walk3[wj + 1u]) == 0u { return 10 }
+        wj = wj + 1u
+    }
+    if wordArraysEqual(walk, walk3) { return 10 }
+
+    // check 11: sentence formatting -- capitalizeFirst touches only the
+    // first character, joinWords glues every word with single spaces,
+    // and toSentence appends exactly one trailing period.
+    let sentence = toSentence(walk)
+    if sentence.charAt(0u) != sentence.charAt(0u).toUpperCase() { return 11 }
+    if sentence.substring(sentence.length() - 1u, sentence.length()) != "." { return 11 }
+    let rebuilt = joinWords(walk, " ")
+    if capitalizeFirst(rebuilt).cat(".") != sentence { return 11 }
+    if capitalizeFirst("") != "" { return 11 }
+
+    // check 12: formatEdgeSummary / parseEdgeSummary round trip -- the
+    // parsed entry count matches vocab size, and the parsed degree sum
+    // matches totalEdges().
+    let summary = formatEdgeSummary(chain)
+    let (entries, degSum) = parseEdgeSummary(summary)
+    if entries != chain.vocab.length { return 12 }
+    if degSum != totalEdges(chain) { return 12 }
+
+    // check 13: empty-input edge case for the summary round trip.
+    let (emptyEntries, emptyDeg) = parseEdgeSummary("")
+    if emptyEntries != 0u || emptyDeg != 0u { return 13 }
+
+    return 42
+}

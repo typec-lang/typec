@@ -1,0 +1,197 @@
+//@exit 42
+// Features: nullable BASIC types (int?, f64?, bool?), `??` nullish
+// coalescing, `!` denull, `?.` optional-chain access through a nullable
+// record lookup into nullable fields, and explicit null checks with BOTH
+// branches doing real work -- reconciling paired ledger records (matched
+// by integer id) sourced from two independently-nullable "loc"/"remote"
+// feeds, where individual fields -- or even whole records -- may be
+// missing on either side.
+from reconcile import Record, Merged, reconcileBalance, reconcileVerified, reconcilePriority, findById, balanceOrZero, verifiedOrFalse, mergeOne, collectIds, reconcileLedgers, sumBalances, countConflicts, countVerifiedTrue, findMerged
+
+fn main() -> int {
+    let tolerance = 5.0
+    let fallbackPriority = 0
+
+    // ---- reconcileBalance: both-null, one-sided, close-avg, far-conflict -
+    let rb1 = reconcileBalance(null, null, tolerance)
+    if rb1 == null {
+        // both sides silent -- correctly unresolved
+    } else {
+        return 1
+    }
+    let rb2 = reconcileBalance(null, 20.0, tolerance)
+    if rb2 == null { return 2 } else { if rb2! != 20.0 { return 3 } }
+    let rb3 = reconcileBalance(20.0, null, tolerance)
+    if rb3 == null { return 4 } else { if rb3! != 20.0 { return 5 } }
+    let rb4 = reconcileBalance(10.0, 12.0, tolerance)
+    if rb4 == null { return 6 } else { if rb4! != 11.0 { return 7 } }
+    let rb5 = reconcileBalance(10.0, 100.0, tolerance)
+    if rb5 == null {
+        // too far apart -- correctly flagged unresolved (caller's conflict)
+    } else {
+        return 8
+    }
+
+    // ---- reconcileVerified: full null/true/false truth table ------------
+    let rv1 = reconcileVerified(null, null)
+    if rv1 == null {
+        // neither side knows -- correctly unresolved
+    } else {
+        return 9
+    }
+    let rv2 = reconcileVerified(null, true)
+    if rv2 == null { return 10 } else { if !rv2! { return 11 } }
+    let rv3 = reconcileVerified(null, false)
+    if rv3 == null { return 12 } else { if rv3! { return 13 } }
+    let rv4 = reconcileVerified(true, null)
+    if rv4 == null { return 14 } else { if !rv4! { return 15 } }
+    let rv5 = reconcileVerified(false, null)
+    if rv5 == null { return 16 } else { if rv5! { return 17 } }
+    let rv6 = reconcileVerified(true, true)
+    if rv6 == null { return 18 } else { if !rv6! { return 19 } }
+    let rv7 = reconcileVerified(true, false)
+    if rv7 == null { return 20 } else { if rv7! { return 21 } }
+    let rv8 = reconcileVerified(false, true)
+    if rv8 == null { return 22 } else { if rv8! { return 23 } }
+    let rv9 = reconcileVerified(false, false)
+    if rv9 == null { return 24 } else { if rv9! { return 25 } }
+
+    // ---- reconcilePriority: pure `??` ladder ------------------------------
+    if reconcilePriority(5, 9, fallbackPriority) != 5 { return 26 }
+    if reconcilePriority(null, 9, fallbackPriority) != 9 { return 27 }
+    if reconcilePriority(null, null, 7) != 7 { return 28 }
+
+    // ---- ledgers: two sources, each with holes at the field AND record --
+    let loc: Record[] = [
+        {id: 1, balance: 100.0, verified: true, priority: 5},
+        {id: 2, balance: null, verified: null, priority: null},
+        {id: 3, balance: 50.0, verified: true, priority: null},
+        {id: 4, balance: 200.0, verified: false, priority: 2},
+        {id: 6, balance: 10.0, verified: null, priority: 9},
+        {id: 7, balance: 1000.0, verified: true, priority: 1}
+    ]
+    let remote: Record[] = [
+        {id: 1, balance: 101.0, verified: true, priority: null},
+        {id: 2, balance: null, verified: null, priority: 7},
+        {id: 3, balance: 52.0, verified: null, priority: 3},
+        {id: 4, balance: 500.0, verified: true, priority: null},
+        {id: 5, balance: 75.0, verified: false, priority: 4},
+        {id: 7, balance: 1000.0, verified: false, priority: 1},
+        {id: 8, balance: null, verified: null, priority: null}
+    ]
+
+    // ---- findById + two-level `?.` chain, both directions of holes ------
+    if balanceOrZero(loc, 1) != 100.0 { return 29 }
+    if balanceOrZero(loc, 2) != 0.0 { return 30 }   // record exists, field null
+    if balanceOrZero(loc, 5) != 0.0 { return 31 }   // record absent entirely
+    if verifiedOrFalse(remote, 5) { return 32 }        // present, explicitly false
+    if verifiedOrFalse(remote, 6) { return 33 }        // record absent entirely
+    if !verifiedOrFalse(loc, 1) { return 34 }
+
+    // ---- full reconciliation, one Merged row per id in either ledger ----
+    let merged = reconcileLedgers(loc, remote, tolerance, fallbackPriority)
+    if merged.length != 8u { return 35 }
+
+    // id 1: both close -> averaged; both verified true -> AND true; loc
+    // priority wins over remote's missing one.
+    let m1 = findMerged(merged, 1)
+    if m1 == null {
+        return 36
+    } else {
+        let r = m1!
+        if r.balance != 100.5 { return 37 }
+        if r.conflict { return 38 }
+        if r.verified == null { return 39 } else { if !r.verified! { return 40 } }
+        if r.priority != 5 { return 41 }
+    }
+
+    // id 2: both balances missing -> unresolved -> defaults to 0.0, no
+    // conflict (conflict only fires when BOTH sides disagree, not when
+    // both are silent); both verified missing -> stays unresolved (null);
+    // priority falls through the `??` ladder to remote's 7.
+    let m2 = findMerged(merged, 2)
+    if m2 == null {
+        return 43
+    } else {
+        let r = m2!
+        if r.balance != 0.0 { return 44 }
+        if r.conflict { return 45 }
+        if r.verified == null {
+            // correctly unresolved -- neither side ever reported it
+        } else {
+            return 46
+        }
+        if r.priority != 7 { return 47 }
+    }
+
+    // id 4: balances 300 apart (> tolerance) -> conflict, defaults to 0.0;
+    // verified false&&true -> AND false; loc priority wins.
+    let m4 = findMerged(merged, 4)
+    if m4 == null {
+        return 48
+    } else {
+        let r = m4!
+        if !r.conflict { return 49 }
+        if r.balance != 0.0 { return 50 }
+        if r.verified == null { return 51 } else { if r.verified! { return 52 } }
+        if r.priority != 2 { return 53 }
+    }
+
+    // id 6: remote has no record at all -> loc's fields pass straight
+    // through every reconciler unopposed.
+    let m6 = findMerged(merged, 6)
+    if m6 == null {
+        return 54
+    } else {
+        let r = m6!
+        if r.balance != 10.0 { return 55 }
+        if r.conflict { return 56 }
+        if r.verified == null {
+            // neither side ever set it -- loc had null too
+        } else {
+            return 57
+        }
+        if r.priority != 9 { return 58 }
+    }
+
+    // id 5: loc has no record at all -> remote's fields pass straight
+    // through unopposed.
+    let m5 = findMerged(merged, 5)
+    if m5 == null {
+        return 59
+    } else {
+        let r = m5!
+        if r.balance != 75.0 { return 60 }
+        if r.conflict { return 61 }
+        if r.verified == null { return 62 } else { if r.verified! { return 63 } }
+        if r.priority != 4 { return 64 }
+    }
+
+    // id 8: loc has no record; remote's own record has every field null
+    // -- the whole-record hole and the per-field holes compose correctly.
+    let m8 = findMerged(merged, 8)
+    if m8 == null {
+        return 65
+    } else {
+        let r = m8!
+        if r.balance != 0.0 { return 66 }
+        if r.conflict { return 67 }
+        if r.verified == null {
+            // both sides silent -- correctly unresolved
+        } else {
+            return 68
+        }
+        if r.priority != fallbackPriority { return 69 }
+    }
+
+    // a genuinely absent id (never appears in either ledger) reconciles to
+    // nothing at all.
+    if findMerged(merged, 99) != null { return 70 }
+
+    // ---- aggregate invariants over the whole reconciled ledger -----------
+    if sumBalances(merged) != 1236.5 { return 71 }
+    if countConflicts(merged) != 1 { return 72 }
+    if countVerifiedTrue(merged) != 2 { return 73 }
+
+    return 42
+}

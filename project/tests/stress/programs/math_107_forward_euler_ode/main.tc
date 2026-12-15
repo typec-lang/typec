@@ -1,0 +1,158 @@
+//@exit 42
+// Theme: forward-Euler ODE integration.
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants (exactness on a
+//           constant-derivative ODE, a closed-form cross-check of the Euler
+//           recurrence, linearity of that recurrence, the Markov/additivity
+//           property of single-step methods, monotone first-order
+//           convergence, and the method's own stability boundary).
+from euler import EulerMeta, linearRHS, constantRHS, eulerIntegrate, eulerTrajectory,
+    eulerIntegrateWithMeta, eulerLinearClosedForm, stepsForLevel, approxEq, approxEqF32, absF64
+
+// Error of the Euler approximation against a known-exact value, for the
+// decay/growth ODE dy/dt = k*y over [t0, t1] with a given step count.
+fn eulerErrorAt(exact: f64, y0: f64, k: f64, t0: f64, t1: f64, steps: uint) -> f64 {
+    let h = (t1 - t0) / (steps as f64)
+    let approxVal = eulerIntegrate(linearRHS, t0, y0, h, k, steps)
+    return absF64(exact - approxVal)
+}
+
+// Small fixed-term Taylor series for e^x (x is always a modest, known
+// negative number here — a few terms give ample precision for the 1e-9
+// tolerances used below, and keeps this self-check independent of the
+// library's own arithmetic).
+fn eulerExpApprox(x: f64) -> f64 {
+    let term = 1.0
+    let sum = 1.0
+    foreach n: uint in 1u, 20u {
+        term = term * x / (n as f64)
+        sum = sum + term
+    }
+    return sum
+}
+
+fn main() -> int {
+    let t0 = 0.0
+
+    // check 1: eulerTrajectory always produces steps+1 samples, for several
+    // step counts, regardless of the RHS or the step size.
+    foreach n: uint in 1u, 8u {
+        let ys = eulerTrajectory(linearRHS, t0, 1.0, 0.1, -1.0, n)
+        if ys.length != n + 1u { return 1 }
+    }
+
+    // check 2: EXACTNESS for a constant-derivative ODE. Euler telescopes to
+    // y0 + c*(t1-t0) EXACTLY for ANY step count/size — a structural property
+    // of the rule, not a fitted tolerance.
+    let y0c = 2.0
+    let c = 3.0
+    let t1c = 5.0
+    let expectedAffine = y0c + c * (t1c - t0)
+    foreach n: uint in 1u, 9u {
+        let h = (t1c - t0) / (n as f64)
+        let got = eulerIntegrate(constantRHS, t0, y0c, h, c, n)
+        if !approxEq(got, expectedAffine, 1e-9) { return 2 }
+    }
+
+    // check 3: the iterative Euler recurrence on the LINEAR ode dy/dt = k*y
+    // must agree with the independently-derived closed form
+    // y_n = y0 * (1 + h*k)^n, across several (k, steps) combinations.
+    let combos: uint[] = [3u, 5u, 8u, 12u]
+    foreach idx: uint in 0u, combos.length {
+        let steps = combos[idx]
+        let k = 0.2 + (idx as f64) * 0.1
+        let h = 0.05
+        let y0lin = 2.0
+        let viaLoop = eulerIntegrate(linearRHS, t0, y0lin, h, k, steps)
+        let viaClosed = eulerLinearClosedForm(y0lin, k, h, steps)
+        if !approxEq(viaLoop, viaClosed, 1e-9) { return 3 }
+    }
+
+    // check 4: LINEARITY of the recurrence — scaling the initial value
+    // scales the trajectory's endpoint by the same factor, since
+    // y_{n+1} = (1+hk)*y_n is a linear map in y.
+    let kLin = 0.3
+    let hLin = 0.05
+    let stepsLin = 10u
+    let y0Base = 1.0
+    let baseVal = eulerIntegrate(linearRHS, t0, y0Base, hLin, kLin, stepsLin)
+    let scale = 4.5
+    let scaledVal = eulerIntegrate(linearRHS, t0, scale * y0Base, hLin, kLin, stepsLin)
+    if !approxEq(scaledVal, scale * baseVal, 1e-9) { return 4 }
+
+    // check 5: ADDITIVITY / the Markov property — a single-step recurrence
+    // has no memory beyond its current state, so integrating n1+n2 steps in
+    // one call must equal integrating n1 steps, then continuing n2 more
+    // steps from wherever that landed.
+    let n1 = 6u
+    let n2 = 9u
+    let hAdd = 0.04
+    let kAdd = -0.7
+    let y0Add = 1.5
+    let full = eulerIntegrate(linearRHS, t0, y0Add, hAdd, kAdd, n1 + n2)
+    let mid = eulerIntegrate(linearRHS, t0, y0Add, hAdd, kAdd, n1)
+    let tMid = t0 + (n1 as f64) * hAdd
+    let continued = eulerIntegrate(linearRHS, tMid, mid, hAdd, kAdd, n2)
+    if !approxEq(full, continued, 1e-9) { return 5 }
+
+    // check 6: monotone first-order convergence. For the decay ODE (k<0)
+    // with a stable step size, refining via level-doubling must shrink the
+    // error against the true exponential solution monotonically at each
+    // level — no ratio bound needed, purely "more steps => strictly less
+    // error" for a convergent method.
+    let kDecay = -1.0
+    let t1Decay = 2.0
+    let y0Decay = 1.0
+    // exact solution of dy/dt = k*y is y0 * e^(k*(t1-t0)); build it from a
+    // few terms of its own defining series so this file needs no extra
+    // stdlib import beyond arithmetic (kept as a plain f64 constant here
+    // to keep the ODE-integrator library itself free of exp()).
+    let exact = y0Decay * eulerExpApprox(kDecay * (t1Decay - t0))
+    let baseSteps = 5u
+    let err0 = eulerErrorAt(exact, y0Decay, kDecay, t0, t1Decay, stepsForLevel(baseSteps, 0))
+    let err1 = eulerErrorAt(exact, y0Decay, kDecay, t0, t1Decay, stepsForLevel(baseSteps, 1))
+    let err2 = eulerErrorAt(exact, y0Decay, kDecay, t0, t1Decay, stepsForLevel(baseSteps, 2))
+    let err3 = eulerErrorAt(exact, y0Decay, kDecay, t0, t1Decay, stepsForLevel(baseSteps, 3))
+    if err1 >= err0 || err2 >= err1 || err3 >= err2 { return 6 }
+
+    // check 7: the level-doubling helper agrees with plain uint arithmetic —
+    // two independent derivations of the same step count must match exactly
+    // (int `level` mixed with uint `base`/step-count throughout).
+    let lvl3 = stepsForLevel(baseSteps, 3)
+    let expectedLvl3 = baseSteps * 2u * 2u * 2u
+    if lvl3 != expectedLvl3 { return 7 }
+
+    // check 8: STABILITY. With |1 + h*k| < 1 the trajectory decays
+    // monotonically and stays positive (y0>0, k<0, factor in (0,1)).
+    let stableTraj = eulerTrajectory(linearRHS, t0, 1.0, 0.2, -1.0, 10u)
+    foreach i: uint in 1u, stableTraj.length {
+        if stableTraj[i] >= stableTraj[i - 1u] { return 8 }
+        if stableTraj[i] <= 0.0 { return 8 }
+    }
+
+    // check 9: cross the stability boundary (|1 + h*k| > 1) and the
+    // trajectory must grow in magnitude and alternate sign every step —
+    // both are structural consequences of the recurrence's own (negative,
+    // >1-magnitude) growth factor, not tuned constants.
+    let unstableTraj = eulerTrajectory(linearRHS, t0, 1.0, 2.5, -1.0, 6u)
+    foreach i: uint in 1u, unstableTraj.length {
+        let prevMag = absF64(unstableTraj[i - 1u])
+        let curMag = absF64(unstableTraj[i])
+        if curMag <= prevMag { return 9 }
+        if (unstableTraj[i] > 0.0) == (unstableTraj[i - 1u] > 0.0) { return 9 }
+    }
+
+    // check 10: f32 metadata agrees with an independently-computed f32 step
+    // width, and the f64 value it packages matches the plain integrator.
+    let stepsMeta = 9u
+    let t1Meta = 3.0
+    let meta: EulerMeta = eulerIntegrateWithMeta(linearRHS, t0, t1Meta, 1.0, -0.5, stepsMeta)
+    if meta.steps != stepsMeta { return 10 }
+    let plainH = (t1Meta - t0) / (stepsMeta as f64)
+    let plain = eulerIntegrate(linearRHS, t0, 1.0, plainH, -0.5, stepsMeta)
+    if !approxEq(meta.finalValue, plain, 1e-12) { return 10 }
+    let expectedStepF32: f32 = ((t1Meta - t0) as f32) / (stepsMeta as f32)
+    if !approxEqF32(meta.stepSizeF32, expectedStepF32, 0.0001f) { return 10 }
+
+    return 42
+}

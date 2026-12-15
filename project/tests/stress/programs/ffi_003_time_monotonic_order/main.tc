@@ -1,0 +1,104 @@
+//@exit 42
+// ffi_003_time_monotonic_order — capture a sequence of real monotonic-clock
+// timestamps split across concurrent "sources", verify the clock's
+// non-decreasing invariant, k-way merge the per-source streams back into
+// global order, persist the merged log under ./ and read it back, then
+// sanity-check std.os.cwd. Cleans up its log file regardless of outcome.
+// Features: std.time (Instant/Duration/monotonic), std.fs, std.os,
+// sibling import, tuple unpacking, struct literals, k-way merge algorithm,
+// Result/Status variants.
+from std.common import Result, Status
+from std.fs.fs import fs, writeText, readText
+from std.os import os
+from timeline import Event, EVENT_COUNT, SOURCE_COUNT, captureEvents,
+    isNonDecreasing, splitBySource, merge3, encodeLog, decodeLog,
+    logChecksum, durationRoundTripHolds
+
+fn main() -> int {
+    let const logPath = "./mono_events.log"
+    let failCode = 0
+
+    // Clean slate.
+    if fs.exists(logPath) { failCode = 1 }
+
+    let events: Event[] = []
+    if failCode == 0 {
+        events = captureEvents(EVENT_COUNT, SOURCE_COUNT)
+        if events.length != EVENT_COUNT { failCode = 2 }
+    }
+
+    // Core invariant: the monotonic clock never goes backwards across the
+    // whole capture sequence.
+    if failCode == 0 && !isNonDecreasing(events) { failCode = 3 }
+
+    // Split into per-source streams (round robin over SOURCE_COUNT), then
+    // 3-way merge them back by (timestamp, seq). Because the global capture
+    // order was already non-decreasing in time, the merge must reproduce
+    // the exact original sequence numbers 0..EVENT_COUNT-1.
+    let merged: Event[] = []
+    if failCode == 0 {
+        let (a, b, c) = splitBySource(events, SOURCE_COUNT)
+        merged = merge3(a, b, c)
+        if merged.length != EVENT_COUNT { failCode = 4 }
+    }
+
+    if failCode == 0 {
+        foreach i: uint in 0u, EVENT_COUNT {
+            if merged[i].seq != i { failCode = 5 }
+        }
+    }
+
+    // Persist the merged log to disk, then read it back and re-parse it.
+    if failCode == 0 {
+        match writeText(logPath, encodeLog(merged)) {
+            Status.Failed(_) { failCode = 6 }
+            Status.Done() { }
+        }
+    }
+
+    let readBack = ""
+    if failCode == 0 {
+        match readText(logPath) {
+            Result.Ok(content) { readBack = content }
+            Result.Err(_) { failCode = 7 }
+        }
+    }
+
+    if failCode == 0 {
+        match decodeLog(readBack) {
+            Result.Ok(parsed) {
+                if parsed.length != merged.length {
+                    failCode = 8
+                } else {
+                    foreach i: uint in 0u, EVENT_COUNT {
+                        let p = parsed[i]
+                        let m = merged[i]
+                        if p.seq != m.seq || p.source != m.source || p.t.nanos != m.t.nanos {
+                            failCode = 9
+                        }
+                    }
+                }
+            }
+            Result.Err(_) { failCode = 9 }
+        }
+    }
+
+    // Same event set, two derivations (pre-merge capture order vs. the
+    // merged order) — their structural checksums must agree.
+    if failCode == 0 && logChecksum(merged) != logChecksum(events) { failCode = 10 }
+
+    if failCode == 0 && !durationRoundTripHolds() { failCode = 11 }
+    if failCode == 0 && os.cwd().length() == 0u { failCode = 12 }
+
+    // Cleanup always runs, regardless of what failed above.
+    if fs.exists(logPath) {
+        match fs.remove(logPath) {
+            Status.Failed(_) { if failCode == 0 { failCode = 13 } }
+            Status.Done() { }
+        }
+    }
+    if failCode == 0 && fs.exists(logPath) { failCode = 14 }
+
+    if failCode != 0 { return failCode }
+    return 42
+}

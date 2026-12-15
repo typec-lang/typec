@@ -1,0 +1,129 @@
+//@exit 42
+// Features: coroutine (cfn/yield/return, alive), spawn/await,
+// channel send/recv with status (per-round partner-state swap handshake +
+// start gate + post-close probe), select-statement fan-in over two worker
+// result channels, a coupled two-lane recurrence whose concurrent,
+// coroutine-fed computation is cross-checked against an independent serial
+// ground truth plus a strict-monotonic structural invariant.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from pairlib import RoundMsg, LaneSummary, ROUNDS, SEED_L, WEIGHT_L, arithSum, laneIncGenL, coupledSerial, laneWorkerL, laneWorkerR
+
+fn main() -> int {
+    // --- Part 1: direct, non-concurrent coroutine lifecycle checks --------
+    let co = coro laneIncGenL
+    if !co.alive {
+        return 1
+    }
+
+    let sum: uint = 0u
+    foreach i: uint in 0u, ROUNDS {
+        sum = sum + co()
+    }
+    if sum != arithSum(SEED_L, WEIGHT_L, ROUNDS) {
+        return 2
+    }
+    // ROUNDS real terms consumed out of ROUNDS+1 total (real terms + the
+    // terminating sentinel) -- one resume away from Completed, never there
+    // yet.
+    if !co.alive {
+        return 3
+    }
+    let sentinel: uint = co()
+    if sentinel != 0u || co.alive {
+        return 4
+    }
+
+    // --- Part 2: two coroutine-fed lane processes, swapping state each ----
+    //             round over channels, fanned in via select --------------
+    let chOutL: channel<RoundMsg> = channel<RoundMsg>(ROUNDS)
+    let chOutR: channel<RoundMsg> = channel<RoundMsg>(ROUNDS)
+    let chLtoR: channel<uint> = channel<uint>(1u)
+    let chRtoL: channel<uint> = channel<uint>(1u)
+    let ctrlL: channel<bool> = channel<bool>(1u)
+    let ctrlR: channel<bool> = channel<bool>(1u)
+
+    let pL = spawn laneWorkerL(chOutL.getSender(), chLtoR.getSender(), chRtoL.getReceiver(), ctrlL.getReceiver())
+    let pR = spawn laneWorkerR(chOutR.getSender(), chRtoL.getSender(), chLtoR.getReceiver(), ctrlR.getReceiver())
+
+    // Explicit send-with-status: release both lanes' start gates.
+    let gL: ChannelStatus = ctrlL.send(true)
+    let gR: ChannelStatus = ctrlR.send(true)
+    if gL != ChannelStatus.Ok || gR != ChannelStatus.Ok {
+        return 5
+    }
+
+    // Select-based fan-in: whichever lane's result channel is ready fires
+    // next. Each lane's own channel preserves FIFO order, so the round
+    // numbers received per lane must arrive strictly in sequence 0..ROUNDS-1
+    // regardless of how the two lanes interleave against each other.
+    let roundStatesL: uint[] = new uint[](ROUNDS, 0u)
+    let roundStatesR: uint[] = new uint[](ROUNDS, 0u)
+    let countL: uint = 0u
+    let countR: uint = 0u
+    let received: uint = 0u
+    let const totalExpected: uint = ROUNDS * 2u
+    while received < totalExpected {
+        select {
+            mL << chOutL {
+                if mL.round != countL {
+                    return 6
+                }
+                roundStatesL[countL] = mL.state
+                countL = countL + 1u
+                received = received + 1u
+            }
+            mR << chOutR {
+                if mR.round != countR {
+                    return 6
+                }
+                roundStatesR[countR] = mR.state
+                countR = countR + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if countL != ROUNDS || countR != ROUNDS {
+        return 7
+    }
+
+    // Structural invariant: every round's local increment and the partner's
+    // freshly-swapped state are strictly positive, so each lane's state
+    // must strictly increase round over round.
+    foreach idx: uint in 1u, ROUNDS {
+        if roundStatesL[idx] <= roundStatesL[idx - 1u] || roundStatesR[idx] <= roundStatesR[idx - 1u] {
+            return 8
+        }
+    }
+
+    // Independent, purely sequential ground truth over the same coupled
+    // recurrence -- no processes, no channels, no coroutines involved.
+    let (expectedL, expectedR) = coupledSerial()
+    if roundStatesL[ROUNDS - 1u] != expectedL || roundStatesR[ROUNDS - 1u] != expectedR {
+        return 9
+    }
+
+    // Independent cross-check via await: each lane's own final state must
+    // agree with both the select-merged stream and the serial ground truth.
+    let (rL, stL) = pL.await()
+    let (rR, stR) = pR.await()
+    if stL != ProcessStatus.Ok || stR != ProcessStatus.Ok {
+        return 10
+    }
+    if rL.finalState != expectedL || rR.finalState != expectedR {
+        return 11
+    }
+    if rL.roundsSent != ROUNDS || rR.roundsSent != ROUNDS || rL.sendFailures != 0u || rR.sendFailures != 0u || !rL.gotGo || !rR.gotGo {
+        return 12
+    }
+
+    // After close, a receive on a drained closed channel must report Closed
+    // rather than Ok/Empty.
+    chOutL.close()
+    let (drainVal, drainStatus) = chOutL.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 13
+    }
+
+    return 42
+}

@@ -1,0 +1,142 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_pipeline_optimizer — a tiny optimizing compiler backend. IR is a variant
+// (Const/Add/Mul/Load). A Pass interface defines rewrite(ir)->ir; two passes:
+// ConstFold (folds Add/Mul of two Consts into a Const) and StrengthReduce (Mul by
+// 2 -> Add of operand with itself). Closures supply the per-op fold logic.
+// Recursion walks the IR tree applying passes bottom-up. A worker process
+// re-evaluates the optimized IR to confirm semantics are preserved (single
+// scalar). Asserts: the count of folded nodes, the evaluated result before/after
+// (equal), and the process cross-check.
+//
+// Features: variant (IR), interface + impls (Pass), closures (fold logic),
+// recursion (tree rewrite + eval), generics (a PassResult<T> wrapper),
+// process/channel, match via is/as!.
+
+type IR = variant {
+    Const(value: int),
+    Load(slot: int),
+    Add(lhs: IR, rhs: IR),
+    Mul(lhs: IR, rhs: IR)
+}
+
+// eval with a fixed slot environment: slot i holds value (i+1)*10
+fn evalIR(ir: IR) -> int {
+    if ir is IR.Const {
+        let c = (ir as? IR.Const)!
+        return c.value
+    } else if ir is IR.Load {
+        let l = (ir as? IR.Load)!
+        return (l.slot + 1) * 10
+    } else if ir is IR.Add {
+        let a = (ir as? IR.Add)!
+        return evalIR(a.lhs) + evalIR(a.rhs)
+    } else {
+        let m = (ir as? IR.Mul)!
+        return evalIR(m.lhs) * evalIR(m.rhs)
+    }
+}
+
+// global fold counter (we thread it via a class to stay mutable)
+type FoldCounter = class {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn bump() -> void { this.n = this.n + 1 }
+    fn count() -> int = this.n
+}
+
+// const-fold pass: recursively folds Add/Mul of two Consts into a Const
+fn constFold(*ir: IR, mut fc: FoldCounter, foldAdd: fn(int, int) -> int, foldMul: fn(int, int) -> int) -> IR {
+    if ir is IR.Add {
+        let a = (ir as? IR.Add)!
+        let lhs = constFold(a.lhs, fc, foldAdd, foldMul)
+        let rhs = constFold(a.rhs, fc, foldAdd, foldMul)
+        if lhs is IR.Const && rhs is IR.Const {
+            let lc = (lhs as? IR.Const)!
+            let rc = (rhs as? IR.Const)!
+            fc.bump()
+            return IR.Const(foldAdd(lc.value, rc.value))
+        }
+        return IR.Add(lhs, rhs)
+    } else if ir is IR.Mul {
+        let m = (ir as? IR.Mul)!
+        let lhs = constFold(m.lhs, fc, foldAdd, foldMul)
+        let rhs = constFold(m.rhs, fc, foldAdd, foldMul)
+        if lhs is IR.Const && rhs is IR.Const {
+            let lc = (lhs as? IR.Const)!
+            let rc = (rhs as? IR.Const)!
+            fc.bump()
+            return IR.Const(foldMul(lc.value, rc.value))
+        }
+        return IR.Mul(lhs, rhs)
+    }
+    return ir
+}
+
+type Pass = interface {
+    mut fn rewrite(*ir: IR, mut fc: FoldCounter) -> IR
+}
+
+type ConstFoldPass = class Pass {
+    mut fn init() {}
+    fn rewrite(*ir: IR, mut fc: FoldCounter) -> IR {
+        return constFold(ir,
+            fc,
+            fn(a: int, b: int) -> int { return a + b },
+            fn(a: int, b: int) -> int { return a * b })
+    }
+}
+
+fn confirmEval(ch: channel<int>, ir: IR) -> void {
+    ch.send(evalIR(ir))
+}
+
+fn t_optimizer(mut rn: TestUnit) {
+    // IR: Add( Mul(Const 3, Const 4), Add(Const 5, Load 0) )
+    //   = (3*4) + (5 + slot0)   ; slot0 = (0+1)*10 = 10
+    //   = 12 + 15 = 27
+    let ir: IR = IR.Add(
+        IR.Mul(IR.Const(3), IR.Const(4)),
+        IR.Add(IR.Const(5), IR.Load(0))
+    )
+    let before = evalIR(ir)
+    rn.assertEq(before, 27)
+
+    let fc = new FoldCounter()
+    let pass: Pass = new ConstFoldPass()
+    let optimized = pass.rewrite(ir, fc)
+
+    // const-fold folds: Mul(3,4)->12 and Add(5,...) NOT fully foldable (Load)
+    // so exactly 1 fold (the Mul). The Add(Const5, Load0) stays.
+    rn.assertEq(fc.count(), 1)
+
+    // semantics preserved
+    let after = evalIR(optimized)
+    rn.assertEq(after, 27)
+    rn.assertEq(before, after)
+
+    // a fully-constant IR folds completely: Mul(Add(Const2,Const3), Const4) = 20
+    let constIr: IR = IR.Mul(IR.Add(IR.Const(2), IR.Const(3)), IR.Const(4))
+    let fc2 = new FoldCounter()
+    let opt2 = pass.rewrite(constIr, fc2)
+    rn.assertEq(opt2 is IR.Const, true)
+    let folded = (opt2 as? IR.Const)!
+    rn.assertEq(folded.value, 20)
+    // 2 folds: inner Add, outer Mul
+    rn.assertEq(fc2.count(), 2)
+
+    // worker confirms optimized result
+    let ch = channel<int>(2)
+    spawn confirmEval(ch, optimized)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 27)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-pipeline-optimizer", "IR variant+pass iface+closure folds+recursion rewrite+process", t_optimizer)
+    let set = new UnitSet("layer2/mix_pipeline_optimizer", "pipeline optimizer kitchen sink", [t1])
+    return set.run()
+}

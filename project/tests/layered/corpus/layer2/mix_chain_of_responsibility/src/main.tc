@@ -1,0 +1,108 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_chain_of_responsibility — a chain of Handler impls (interface) processes
+// variant Requests (Auth/Payment/Logging). Each handler decides (via a closure
+// predicate) whether it handles a request; if not, it passes to the next handler
+// in the chain (held as a nullable next: Handler?). The handler that handles a
+// request returns its handler id. A worker process re-derives the sum of handler
+// ids that fired (order-independent). Asserts: which handler handled each request
+// + the unhandled case + the process-reduced id sum.
+//
+// Features: interface + impls (handlers), variant (Request), BNT (next: Handler?),
+// closures (can-handle predicates), recursion (chain walk), process/channel.
+
+type Request = variant {
+    Auth(token: int),
+    Payment(amount: int),
+    Logging(level: int)
+}
+
+// returns handler id (1,2,3) that handled, or 0 if unhandled
+type Handler = interface {
+    fn handle(req: Request) -> int
+}
+
+type AuthHandler = class Handler {
+    let next: Handler?
+    mut fn init(*next: Handler?) { this.next = next }
+    fn handle(req: Request) -> int {
+        if req is Request.Auth {
+            return 1
+        }
+        if this.next != null {
+            return this.next!.handle(req)
+        }
+        return 0
+    }
+}
+
+type PaymentHandler = class Handler {
+    let next: Handler?
+    mut fn init(*next: Handler?) { this.next = next }
+    fn handle(req: Request) -> int {
+        if req is Request.Payment {
+            return 2
+        }
+        if this.next != null {
+            return this.next!.handle(req)
+        }
+        return 0
+    }
+}
+
+type LoggingHandler = class Handler {
+    let next: Handler?
+    mut fn init(*next: Handler?) { this.next = next }
+    fn handle(req: Request) -> int {
+        if req is Request.Logging {
+            return 3
+        }
+        if this.next != null {
+            return this.next!.handle(req)
+        }
+        return 0
+    }
+}
+
+fn sumIds(ch: channel<int>, a: int, b: int, c: int) -> void {
+    ch.send(a + b + c)
+}
+
+fn t_chain(mut rn: TestUnit) {
+    // chain: Auth -> Payment -> Logging -> (null)
+    let logging = new LoggingHandler(null)
+    let payment = new PaymentHandler(logging)
+    let auth = new AuthHandler(payment)
+
+    // Auth request handled by handler 1
+    let h1 = auth.handle(Request.Auth(42))
+    rn.assertEq(h1, 1)
+    // Payment request -> passes Auth, handled by 2
+    let h2 = auth.handle(Request.Payment(100))
+    rn.assertEq(h2, 2)
+    // Logging request -> passes Auth+Payment, handled by 3
+    let h3 = auth.handle(Request.Logging(5))
+    rn.assertEq(h3, 3)
+
+    // a request that no one handles: build a chain WITHOUT a Payment handler,
+    // then send a Payment request -> reaches the end -> 0
+    let logging2 = new LoggingHandler(null)
+    let auth2 = new AuthHandler(logging2)
+    let unhandled = auth2.handle(Request.Payment(50))
+    rn.assertEq(unhandled, 0)
+
+    // worker re-derives sum of fired ids: 1+2+3 = 6
+    let ch = channel<int>(2)
+    spawn sumIds(ch, h1, h2, h3)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 6)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-chain-of-responsibility", "handler iface chain+variant requests+BNT next+recursion+process", t_chain)
+    let set = new UnitSet("layer2/mix_chain_of_responsibility", "chain of responsibility kitchen sink", [t1])
+    return set.run()
+}

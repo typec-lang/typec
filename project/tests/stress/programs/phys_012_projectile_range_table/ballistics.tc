@@ -1,0 +1,83 @@
+// ballistics.tc — projectile range-table library
+// Features: structural structs of floats, struct-returning fns, simulation loops.
+// Semi-implicit Euler integration of a projectile under gravity + quadratic drag,
+// with linear interpolation of the ground-impact point for an accurate range/time.
+
+from std.math import PI, sin, cos, sqrt
+
+type Vec2 = struct { x: f64, y: f64 }
+type Env = struct { gravity: f64, dragK: f64, mass: f64 }
+type Projectile = struct { pos: Vec2, vel: Vec2 }
+type RangeEntry = struct { angleDeg: f64, range: f64, apex: f64, timeOfFlight: f64 }
+
+fn vadd(a: Vec2, b: Vec2) -> Vec2 = {x: a.x + b.x, y: a.y + b.y}
+fn vscale(a: Vec2, s: f64) -> Vec2 = {x: a.x * s, y: a.y * s}
+
+// acceleration = -(dragK/mass) * |v| * v  +  (0, -gravity)
+fn accel(vel: Vec2, env: Env) -> Vec2 {
+    let speed = sqrt(vel.x * vel.x + vel.y * vel.y)
+    let c = 0.0 - env.dragK * speed / env.mass
+    return {x: c * vel.x, y: c * vel.y - env.gravity}
+}
+
+// one semi-implicit Euler step: v' = v + a*dt, then x' = x + v'*dt
+fn step(p: Projectile, env: Env, dt: f64) -> Projectile {
+    let a = accel(p.vel, env)
+    let nv = vadd(p.vel, vscale(a, dt))
+    return {pos: vadd(p.pos, vscale(nv, dt)), vel: nv}
+}
+
+fn launchVelocity(speed: f64, angleDeg: f64) -> Vec2 {
+    let rad = angleDeg * PI / 180.0
+    return {x: speed * cos(rad), y: speed * sin(rad)}
+}
+
+// integrate one launch (from the origin) until ground impact, linearly
+// interpolating the exact crossing point for an accurate range/flight-time
+fn simulateLaunch(speed: f64, angleDeg: f64, env: Env, dt: f64) -> RangeEntry {
+    let v0 = launchVelocity(speed, angleDeg)
+    let p: Projectile = {pos: {x: 0.0, y: 0.0}, vel: v0}
+    let apex = 0.0
+    let t = 0.0
+    let guard = 0
+    while guard < 400000 {
+        let prevY = p.pos.y
+        let prevX = p.pos.x
+        p = step(p, env, dt)
+        t = t + dt
+        if p.pos.y > apex { apex = p.pos.y }
+        guard = guard + 1
+        if p.pos.y < 0.0 {
+            let frac = prevY / (prevY - p.pos.y)
+            let landX = prevX + frac * (p.pos.x - prevX)
+            let landT = t - dt + frac * dt
+            return {angleDeg: angleDeg, range: landX, apex: apex, timeOfFlight: landT}
+        }
+    }
+    return {angleDeg: angleDeg, range: p.pos.x, apex: apex, timeOfFlight: t}
+}
+
+// sweep launch angle from startDeg to endDeg (inclusive) in stepDeg increments
+fn buildRangeTable(speed: f64, env: Env, dt: f64, startDeg: f64, endDeg: f64, stepDeg: f64) -> RangeEntry[] {
+    let table: RangeEntry[] = []
+    let angle = startDeg
+    while angle <= endDeg + 1e-9 {
+        table.push(simulateLaunch(speed, angle, env, dt))
+        angle = angle + stepDeg
+    }
+    return table
+}
+
+fn maxRangeEntry(*table: RangeEntry[]) -> RangeEntry {
+    let best = table[0u]
+    foreach idx, e in table {
+        if e.range > best.range { best = e }
+    }
+    return best
+}
+
+// closed-form vacuum range: R = v0^2 * sin(2*theta) / g
+fn analyticRange(speed: f64, angleDeg: f64, gravity: f64) -> f64 {
+    let rad = angleDeg * PI / 180.0
+    return speed * speed * sin(2.0 * rad) / gravity
+}

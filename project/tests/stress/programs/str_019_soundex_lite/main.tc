@@ -1,0 +1,145 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Soundex-lite: a simplified phonetic-code engine (see soundexlib.tc for the
+// exact rule set) plus a small phonetic search index built on top of it.
+// Checks lean on algebraic/structural invariants (partition sums, max
+// property, round-trips, batch-vs-loop equivalence) with a core of
+// hand-verified codes (independently traced against the documented rule
+// table, not copied from the implementation).
+from soundexlib import soundex, soundexBatch, digitFor, toUpperChar, codeNumericPart, uniqueCodes, countMatches, phoneticMatches, mostFrequentCode, parseWordList, joinCodes
+
+fn main() -> int {
+    let dictionary: string[] = ["Robert", "Rupert", "Rubin", "Robbins", "Ashcroft", "Ashcraft", "Tymczak", "Honeyman", "Wojcik", "Lee", "Li", "Gauss", "Ghosh", "Waters", "Water"]
+
+    // check 1: exhaustive letter->digit classification against the rule
+    // table's own truth (not the implementation): a=0 b=1 c=2 d=3 e=0 f=1
+    // g=2 h=0 i=0 j=2 k=2 l=4 m=5 n=5 o=0 p=1 q=2 r=6 s=2 t=3 u=0 v=1 w=0
+    // x=2 y=0 z=2.
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    let expectedDigits = "01230120022455012623010202"
+    if alphabet.length() != expectedDigits.length() { return 1 }
+    let ai = 0u
+    while ai < alphabet.length() {
+        if digitFor(alphabet.charAt(ai)) != expectedDigits.charAt(ai) { return 1 }
+        ai = ai + 1u
+    }
+
+    // check 2: hand-verified codes, traced by hand against the rule table
+    // (first letter kept + uppercased; each following letter's digit
+    // appended only if nonzero and different from the previous letter's
+    // digit; padded/truncated to 4).
+    let knownWords: string[] = ["Robert", "Rupert", "Rubin", "Ashcroft", "Tymczak", "Honeyman", "Wojcik", "Lee", "Gauss", "Waters", "Water"]
+    let knownCodes: string[] = ["R163", "R163", "R150", "A226", "T522", "H555", "W220", "L000", "G200", "W362", "W360"]
+    let ki = 0u
+    while ki < knownWords.length {
+        if soundex(knownWords[ki]) != knownCodes[ki] { return 2 }
+        ki = ki + 1u
+    }
+
+    // check 3: edge cases — empty word, single-letter words.
+    if soundex("") != "0000" { return 3 }
+    if soundex("A") != "A000" { return 3 }
+    if soundex("B") != "B000" { return 3 }
+
+    // check 4: every code produced is exactly 4 characters.
+    let di = 0u
+    while di < dictionary.length {
+        if soundex(dictionary[di]).length() != 4u { return 4 }
+        di = di + 1u
+    }
+
+    // check 5: the code's first character always matches the uppercased
+    // first character of the input word.
+    di = 0u
+    while di < dictionary.length {
+        let w = dictionary[di]
+        if soundex(w).charAt(0u) != toUpperChar(w.charAt(0u)) { return 5 }
+        di = di + 1u
+    }
+
+    // check 6: soundex is case-insensitive — same code regardless of the
+    // casing of the input word.
+    di = 0u
+    while di < dictionary.length {
+        let w = dictionary[di]
+        let base = soundex(w)
+        if soundex(w.toUpperCase()) != base { return 6 }
+        if soundex(w.toLowerCase()) != base { return 6 }
+        di = di + 1u
+    }
+
+    // check 7: phonetic equivalence and discrimination. Names differing
+    // only by an interior vowel collapse to the same code; a genuinely
+    // different consonant skeleton does not.
+    if soundex("Robert") != soundex("Rupert") { return 7 }
+    if soundex("Ashcroft") != soundex("Ashcraft") { return 7 }
+    if soundex("Gauss") != soundex("Ghosh") { return 7 }
+    if soundex("Waters") == soundex("Water") { return 7 }
+
+    // check 8: the code's numeric suffix (substring(1,4) parsed with
+    // toInt) always lies in [0, 999], and matches hand-verified values.
+    di = 0u
+    while di < dictionary.length {
+        let n = codeNumericPart(soundex(dictionary[di]))
+        if n < 0 || n > 999 { return 8 }
+        di = di + 1u
+    }
+    if codeNumericPart(soundex("Robert")) != 163 { return 8 }
+    if codeNumericPart(soundex("Ashcroft")) != 226 { return 8 }
+    if codeNumericPart(soundex("Lee")) != 0 { return 8 }
+    if codeNumericPart(soundex("Waters")) != 362 { return 8 }
+
+    // check 9: batch mapping agrees with calling soundex() one at a time.
+    let batch = soundexBatch(dictionary)
+    if batch.length != dictionary.length { return 9 }
+    di = 0u
+    while di < dictionary.length {
+        if batch[di] != soundex(dictionary[di]) { return 9 }
+        di = di + 1u
+    }
+
+    // check 10: partition invariant — every word falls into exactly one
+    // unique code's bucket, so the counts across unique codes sum to the
+    // whole dictionary.
+    let codes = uniqueCodes(dictionary)
+    if codes.length == 0u { return 10 }
+    let total = 0u
+    let ci = 0u
+    while ci < codes.length {
+        total = total + countMatches(dictionary, codes[ci])
+        ci = ci + 1u
+    }
+    if total != dictionary.length { return 10 }
+
+    // check 11: mostFrequentCode really is a maximum — no other unique
+    // code has a strictly larger count — and matches the hand-traced value.
+    let top = mostFrequentCode(dictionary)
+    let topCount = countMatches(dictionary, top)
+    ci = 0u
+    while ci < codes.length {
+        if countMatches(dictionary, codes[ci]) > topCount { return 11 }
+        ci = ci + 1u
+    }
+    if top != "R163" { return 11 }
+    if topCount != 2u { return 11 }
+
+    // check 12: phonetic search — matches are exactly the words sharing
+    // the query's code, and the match count agrees with countMatches.
+    let robertMatches = phoneticMatches("Robert", dictionary)
+    if robertMatches.length != 2u { return 12 }
+    if robertMatches[0u] != "Robert" || robertMatches[1u] != "Rupert" { return 12 }
+    if robertMatches.length != countMatches(dictionary, soundex("Robert")) { return 12 }
+
+    let leeMatches = phoneticMatches("Lee", dictionary)
+    if leeMatches.length != 2u { return 12 }
+    if leeMatches[0u] != "Lee" || leeMatches[1u] != "Li" { return 12 }
+    if leeMatches.length != countMatches(dictionary, soundex("Lee")) { return 12 }
+
+    // check 13: parseWordList / joinCodes round-trip through soundexBatch.
+    let parsed = parseWordList("Robert,Rupert,Rubin")
+    if parsed.length != 3u { return 13 }
+    if parsed[0u] != "Robert" || parsed[1u] != "Rupert" || parsed[2u] != "Rubin" { return 13 }
+    if joinCodes(soundexBatch(parsed)) != "R163,R163,R150" { return 13 }
+
+    return 42
+}

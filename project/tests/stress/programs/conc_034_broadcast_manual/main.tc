@@ -1,0 +1,146 @@
+//@exit 42
+// Features: spawn/await (a broadcaster process and three subscriber
+// processes), channel send/recv with status (per-subscriber data channels
+// plus a shared-by-parity ack channel pair), select (fan-in merge of the
+// two ack channels). Type-C has no built-in broadcast/pub-sub channel
+// type, so the broadcaster manually replicates each round's payload to an
+// explicit array of subscriber senders -- and manually tracks which
+// subscribers are still active, letting one unsubscribe partway through.
+// Every result is checked two independent ways (await return value vs.
+// channel ack) and against a purely sequential oracle fold.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from broadcastlib import Msg, Report, BroadcastReport, foldChecksum, broadcast, subscribe
+
+fn main() -> int {
+    let const numRounds: uint = 8u
+    let const cutoff: uint = 5u
+
+    // Subscriber 0 and 2 stay subscribed the whole run; subscriber 1
+    // unsubscribes after `cutoff` rounds.
+    let const cnt0: uint = numRounds
+    let const cnt1: uint = cutoff
+    let const cnt2: uint = numRounds
+
+    // Purely sequential oracle: identical fold, no concurrency at all.
+    let const exp0: uint = foldChecksum(cnt0)
+    let const exp1: uint = foldChecksum(cnt1)
+    let const exp2: uint = foldChecksum(cnt2)
+
+    // Two independent full-length subscribers must land on the same
+    // oracle value; since every payload is strictly positive, the
+    // early-unsubscribed one must land strictly lower.
+    if exp0 != exp2 {
+        return 1
+    }
+    if exp1 >= exp0 {
+        return 2
+    }
+
+    let ch0: channel<Msg> = channel<Msg>(cnt0)
+    let ch1: channel<Msg> = channel<Msg>(cnt1)
+    let ch2: channel<Msg> = channel<Msg>(cnt2)
+    let ackEven: channel<Report> = channel<Report>(2u)
+    let ackOdd: channel<Report> = channel<Report>(1u)
+
+    let p0 = spawn subscribe(0u, cnt0, ch0.getReceiver(), ackEven.getSender())
+    let p1 = spawn subscribe(1u, cnt1, ch1.getReceiver(), ackOdd.getSender())
+    let p2 = spawn subscribe(2u, cnt2, ch2.getReceiver(), ackEven.getSender())
+
+    let txs: sender<Msg>[] = [ch0.getSender(), ch1.getSender(), ch2.getSender()]
+    let pB = spawn broadcast(numRounds, cutoff, txs)
+
+    // Fan-in merge of both ack channels via select -- summation-free here
+    // (each id is stored once, not summed), so which channel fires first
+    // in any given round is irrelevant to the final table.
+    let seen: bool[] = [false, false, false]
+    let ackReports: Report[] = [
+        {id: 3u, count: 0u, checksum: 0u, seqOk: false},
+        {id: 3u, count: 0u, checksum: 0u, seqOk: false},
+        {id: 3u, count: 0u, checksum: 0u, seqOk: false}
+    ]
+    let acked: uint = 0u
+    while acked < 3u {
+        select {
+            a << ackEven {
+                if a.id >= 3u || seen[a.id] { return 3 }
+                seen[a.id] = true
+                ackReports[a.id] = a
+                acked = acked + 1u
+            }
+            a << ackOdd {
+                if a.id >= 3u || seen[a.id] { return 3 }
+                seen[a.id] = true
+                ackReports[a.id] = a
+                acked = acked + 1u
+            }
+        }
+    }
+    if !seen[0u] || !seen[1u] || !seen[2u] {
+        return 4
+    }
+
+    if ackReports[0u].count != cnt0 || ackReports[0u].checksum != exp0 || !ackReports[0u].seqOk {
+        return 5
+    }
+    if ackReports[1u].count != cnt1 || ackReports[1u].checksum != exp1 || !ackReports[1u].seqOk {
+        return 6
+    }
+    if ackReports[2u].count != cnt2 || ackReports[2u].checksum != exp2 || !ackReports[2u].seqOk {
+        return 7
+    }
+
+    let (bReport, bStatus) = pB.await()
+    if bStatus != ProcessStatus.Ok {
+        return 8
+    }
+    let const expectedTotalSent: uint = cnt0 + cnt1 + cnt2
+    if bReport.totalSent != expectedTotalSent {
+        return 9
+    }
+    if bReport.sendFailures != 0u {
+        return 10
+    }
+
+    // Cross-check: await's return value must match the earlier channel ack
+    // exactly, for every subscriber.
+    let (r0, st0) = p0.await()
+    if st0 != ProcessStatus.Ok {
+        return 11
+    }
+    if r0.id != ackReports[0u].id || r0.count != ackReports[0u].count || r0.checksum != ackReports[0u].checksum || r0.seqOk != ackReports[0u].seqOk {
+        return 12
+    }
+
+    let (r1, st1) = p1.await()
+    if st1 != ProcessStatus.Ok {
+        return 13
+    }
+    if r1.id != ackReports[1u].id || r1.count != ackReports[1u].count || r1.checksum != ackReports[1u].checksum || r1.seqOk != ackReports[1u].seqOk {
+        return 14
+    }
+
+    let (r2, st2) = p2.await()
+    if st2 != ProcessStatus.Ok {
+        return 15
+    }
+    if r2.id != ackReports[2u].id || r2.count != ackReports[2u].count || r2.checksum != ackReports[2u].checksum || r2.seqOk != ackReports[2u].seqOk {
+        return 16
+    }
+
+    // Runtime proof (not just the oracle) that the manual unsubscribe
+    // actually took effect: subscriber 1 must have received strictly
+    // fewer messages than a full-length subscriber.
+    if r1.count >= r0.count {
+        return 17
+    }
+
+    // Explicit recv-with-status: subscriber 0 drained ch0 to exactly
+    // cnt0 messages, so a post-close recv must report Closed.
+    ch0.close()
+    let (drainVal, drainStatus) = ch0.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 18
+    }
+
+    return 42
+}

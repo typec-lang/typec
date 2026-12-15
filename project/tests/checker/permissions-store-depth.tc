@@ -1,0 +1,223 @@
+// Spec 3.7: during the invocation no write may target an object reachable from the actual argument
+// of an unmarked parameter, also when a helper stored a part of it somewhere first ("Storing a
+// reference into a field or into a collection makes it reachable through that storage"). Keeping
+// such a part is retention and is permitted; the write is what is refused. A write lands at a
+// level of what a parameter reaches: its own object, the objects in its fields, or anything further.
+// Separation is established by evidence and is never assumed: Node holds Node?[], so a child of a
+// parameter may hold the parameter or its array.
+type Node = class {
+    let n: int
+    let kids: Node?[]
+    let spare: Node?
+    mut fn init() { this.n = 0  this.kids = []  this.spare = null }
+    mut fn add(*k: Node?) { this.kids.push(k) }
+    mut fn setKid(i: uint, *k: Node?) { this.kids[i] = k }
+}
+type Mixer = interface { mut fn mix(mut n: Node) -> void }
+
+// A part of a parameter kept in the result by a direct store.
+fn kidOf(*a: Node) -> Node { let r = new Node()  r.kids.push(a.kids[0u])  return r }       /// @NoError
+fn writeThroughResult(p: Node) {
+    let w = kidOf(p)
+    /// @Error(TCE30002)
+    w.kids[0u]!.n = 1
+}
+fn writeThroughResultAlias(p: Node) {
+    let ks = kidOf(p).kids
+    let k = ks[0u]!
+    /// @Error(TCE30002)
+    k.n = 1
+}
+fn resultOwnObjects(p: Node) -> int {
+    let w = kidOf(p)
+    w.n = 1                                                                                /// @NoError
+    w.kids.push(null)                                                                      /// @NoError
+    w.spare = new Node()                                                                   /// @NoError
+    return w.kids[0u]!.n
+}
+fn resultOfAMutParameter(mut p: Node) {
+    let w = kidOf(p)
+    w.kids[0u]!.n = 1                                                                      /// @NoError
+}
+
+// The same part kept through a method: the body is retention and is accepted.
+fn kidOfM(*a: Node) -> Node { let r = new Node()  r.add(a.kids[0u])  return r }             /// @NoError
+fn kidOfSet(*a: Node) -> Node { let r = new Node()  r.kids.push(null)  r.setKid(0u, a.kids[0u])  return r }   /// @NoError
+fn writeThroughMethodResult(p: Node) {
+    let w = kidOfM(p)
+    /// @Error(TCE30002)
+    w.kids[0u]!.n = 1
+}
+fn writeThroughSetterResult(p: Node) {
+    let w = kidOfSet(p)
+    /// @Error(TCE30002)
+    w.kids[0u]!.n = 1
+}
+fn methodResultOwnObjects(p: Node) {
+    let w = kidOfM(p)
+    w.n = 1                                                                                /// @NoError
+    w.add(null)                                                                            /// @NoError
+}
+
+// A part of a parameter kept in another parameter.
+fn graft(mut a: Node, *b: Node) { a.kids.push(b.kids[0u]) }                                 /// @NoError
+fn graftM(mut a: Node, *b: Node) { a.add(b.kids[0u]) }                                      /// @NoError
+fn writeThroughHolder(mut x: Node, *p: Node) {
+    graft(x, p)
+    /// @Error(TCE30002)
+    x.kids[0u]!.n = 1
+}
+fn writeThroughMethodHolder(mut x: Node, *p: Node) {
+    graftM(x, p)
+    /// @Error(TCE30002)
+    x.kids[0u]!.n = 1
+}
+fn holderOwnObjects(mut x: Node, *p: Node) {
+    graft(x, p)
+    x.n = 1                                                                                /// @NoError
+    x.kids.push(null)                                                                      /// @NoError
+}
+fn bothMut(mut x: Node, mut *p: Node) {
+    graft(x, p)
+    x.kids[0u]!.n = 1                                                                      /// @NoError
+}
+
+// A part of const data keeps its restriction where it is kept (3.7.1: a fresh container does not
+// imply fresh contents).
+fn partOfConstInAMutSlot(mut x: Node) {
+    let c: const Node = new Node()
+    /// @Error(TCE30004)
+    graft(x, c)
+}
+fn partOfConstInAResult() {
+    let c: const Node = new Node()
+    let w = kidOf(c)
+    w.n = 1                                                                                /// @NoError
+    /// @Error(TCE30002)
+    w.kids[0u]!.n = 1
+}
+
+// A write to a parameter or to the objects in its fields is not apart from what lies further in:
+// a child may hold its parent and the parent's array. Where the parameter's own object or its
+// fields are written, that goes to the callers as a need inside the one argument; a write further
+// in, or of the argument against itself, cannot be told apart anywhere. Nodes made and filled here
+// discharge the need.
+fn pushKid(mut a: Node, b: Node) { a.kids.push(null) }
+fn setN(mut a: Node, b: Node) { a.n = b.n }
+fn bumpKid(mut a: Node, b: Node) { a.kids[0u]!.n = b.n }
+fn fieldAgainstFurther(mut n: Node) {
+    pushKid(n, n.kids[0u]!)                                                                /// @NoError
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn fieldAgainstFurtherChild(mut n: Node) {
+    /// @NoWarn(TCW30802)
+    fieldAgainstFurther(n.kids[0u]!)
+}
+fn fieldAgainstFurtherMade() {
+    let n = new Node()
+    n.kids.push(new Node())
+    pushKid(n, n.kids[0u]!)                                                                /// @NoError
+    setN(n, n.kids[0u]!)                                                                   /// @NoError
+}
+fn furtherAgainstFurther(mut n: Node) {
+    /// @NoWarn(TCW30802)
+    bumpKid(n, n.kids[0u]!)
+}
+fn fieldAgainstItself(mut n: Node) {
+    /// @Warn(TCW30802)
+    pushKid(n, n)
+}
+
+// A split as a 2-3 tree does it: the new node takes two children of the old one, and the parent
+// then takes the new node. By a direct store and by a setter. Handing the new node to a function
+// that writes the parent is refused: the new node holds grandchildren of the parent, which may hold
+// the parent. The parent's own store of it is accepted.
+fn splitDirect(mut *n: Node) -> Node {
+    let right = new Node()
+    right.kids.push(null)
+    right.kids[0u] = n.kids[2u]
+    n.n = 1
+    return right
+}
+fn splitSetter(mut *n: Node) -> Node {
+    let right = new Node()
+    right.kids.push(null)
+    right.setKid(0u, n.kids[2u])
+    n.n = 1
+    return right
+}
+fn takeChild(mut node: Node, pos: uint, *right: Node?) {
+    node.kids[pos] = right
+    node.n = node.n + 1
+}
+fn insertDirect(mut *n: Node, pos: uint) -> Node {
+    let child = n.kids[pos]!
+    let right = splitDirect(child)
+    takeChild(n, pos, right)                                                               /// @NoError
+    return splitDirect(n)
+}
+fn insertSetter(mut *n: Node, pos: uint) -> Node {
+    let child = n.kids[pos]!
+    let right = splitSetter(child)
+    takeChild(n, pos, right)                                                               /// @NoError
+    return splitSetter(n)
+}
+fn insertDeeper(mut *n: Node, pos: uint) -> Node {
+    /// @NoWarn(TCW30802)
+    return insertDirect(n.kids[0u]!, pos)
+}
+fn insertOwnStore(mut *n: Node, pos: uint) -> Node {
+    let child = n.kids[pos]!
+    let right = splitSetter(child)
+    n.kids[pos] = right                                                                    /// @NoError
+    n.n = n.n + 1                                                                          /// @NoError
+    return splitSetter(n)
+}
+
+// A function that moves an object of its parameter to another level says so. Without it, the
+// spare of a parameter may still be one of its children.
+fn lift(mut a: Node) { a.spare = a.kids[0u] }
+fn bumpSpare(mut a: Node, b: Node) { a.spare!.n = b.n }
+fn spareApart(mut n: Node) {
+    bumpSpare(n, n.kids[0u]!)                                                              /// @NoError
+}
+fn spareApartBack() {
+    let n = new Node()
+    let c = new Node()
+    n.kids.push(c)
+    n.spare = c
+    /// @NoWarn(TCW30802)
+    spareApart(n)
+}
+fn spareApartMade() {
+    let n = new Node()
+    n.kids.push(new Node())
+    n.spare = new Node()
+    bumpSpare(n, n.kids[0u]!)                                                              /// @NoError
+}
+fn liftedIntoAField(mut n: Node) {
+    lift(n)
+    /// @NoWarn(TCW30802)
+    bumpSpare(n, n.kids[0u]!)
+}
+fn heldIn(*a: Node) -> Node { let r = new Node()  r.kids.push(a)  return r }                /// @NoError
+fn liftedInAMadeObject(p: Node) {
+    let k = heldIn(p)
+    lift(k)
+    /// @Error(TCE30002)
+    k.spare!.n = 1
+}
+fn madeObjectNotLifted(p: Node) {
+    let k = heldIn(p)
+    k.spare = new Node()
+    k.spare!.n = 1                                                                         /// @NoError
+    k.kids.push(null)                                                                      /// @NoError
+}
+// Code that cannot be seen may move them too.
+fn mixedByUnknownCode(mut n: Node, mut m: Mixer) {
+    m.mix(n)
+    /// @NoWarn(TCW30802)
+    bumpSpare(n, n.kids[0u]!)
+}
+
+fn main() -> int = 0

@@ -1,0 +1,372 @@
+// A function does not change what a parameter without `mut` gave, by any route: read back from
+// storage the body filled, from storage a callee filled, from a result that may be it, or through
+// a function value the body hands to code that is not known. Keeping the parameter, giving it
+// back, and writing the body's own data are allowed. What a call of a function value gives back
+// is writable as its type says: the body that hands the function value over answers for it.
+from std.concurrent.primitives import ProcessStatus
+
+type P = struct { xs: int[], n: int }
+type W = struct { v: P }
+type Hs = struct { p: process<int[]> }
+type I = interface { mut fn add(v: int) -> void }
+type C = class I {
+    let xs: int[]
+    mut fn init() { this.xs = [] }
+    mut fn add(v: int) { this.xs.push(v) }
+}
+type Box<T> = class {
+    let v: T
+    mut fn init(mut *v: T) { this.v = v }
+}
+type Reg = class {
+    let items: P[]
+    mut fn init() { this.items = [] }
+    mut fn keep(*a: P) { this.items.push(a) }                                                    /// @NoError
+}
+
+// ---- storage the body filled ------------------------------------------------------------------
+
+fn structLiteral(a: P) { let w = { v: a }  w.v.xs.push(1) }                                 /// @Error(TCE30002)
+fn typedLiteral(a: P) { let w: W = { v: a }  w.v.n = 1 }                                    /// @Error(TCE30002)
+fn arrayLiteral(a: P) { let l = [a]  l[0u].n = 1 }                                          /// @Error(TCE30002)
+fn pushed(a: P) { let l: P[] = []  l.push(a)  l[0u].n = 1 }                                 /// @Error(TCE30002)
+fn fieldAssigned(a: P) { let w: W = { v: { xs: [], n: 0 } }  w.v = a  w.v.n = 1 }           /// @Error(TCE30002)
+fn aliasOfStored(a: P) { let w = { v: a }  let q = w.v  q.n = 1 }                           /// @Error(TCE30002)
+fn nullableStored(a: P?) { let w = { v: a }  let q = w.v  if q != null { q.n = 1 } }        /// @Error(TCE30002)
+fn nestedStorage(a: P) { let w = { v: a }  let ww = { w: w }  ww.w.v.n = 1 }                /// @Error(TCE30002)
+fn classMethod(c: C) { let w = { c: c }  w.c.add(1) }                                       /// @Error(TCE30002)
+fn interfaceMethod(c: I) { let w = { c: c }  w.c.add(1) }                                   /// @Error(TCE30002)
+fn typeParameter<T: I>(x: T) { let w = { v: x }  w.v.add(1) }                               /// @Error(TCE30002)
+
+// ---- storage a callee filled ------------------------------------------------------------------
+
+fn mk(*a: P) -> W = { v: a }                                                                 /// @NoError
+fn wr(mut q: W) { q.v.n = 1 }
+fn calleeWrapped(a: P) { let w = mk(a)  w.v.n = 1 }                                         /// @Error(TCE30002)
+fn boxed(a: P) { let b = new Box(a)  b.v.xs.push(1) }                                       /// @Error(TCE30002)
+fn storageToAWriter(a: P) { let q = { v: a }  wr(q) }                                       /// @Error(TCE30002)
+
+// ---- a result that may be it, hold it, or be a part of it -------------------------------------
+
+type WW = struct { w: W }
+type Sel = interface { fn first(*w: W) -> P }
+extern lib from "lib" = {
+    fn first(*w: W) -> P
+    fn wrap(*a: P) -> W
+}
+fn same(*x: P) -> P = x
+fn callbackResult(*a: P, g: fn(*P) -> P) { let x = g(a)  x.n = 1 }                            /// @Error(TCE30002)
+fn callbackResultHolds(*a: P, g: fn(*P) -> W) { let w = g(a)  w.v.xs.push(1) }                /// @Error(TCE30002)
+fn callbackResultHoldsDeep(*a: P, g: fn(*P) -> WW) { let x = g(a)  x.w.v.n = 1 }              /// @Error(TCE30002)
+fn callbackResultIsAPart(*a: W, g: fn(*W) -> P) { g(a).n = 1 }   /// @Error(TCE30002)
+fn callbackOverStorage(*a: P, g: fn(*W) -> P) { let w = { v: a }  g(w).n = 1 }   /// @Error(TCE30002)
+fn twoCallbacks(*a: P, g1: fn(*P) -> W, g2: fn(*W) -> P) { g2(g1(a)).xs.push(1) }   /// @Error(TCE30002)
+fn callbackGivesAFunction(*a: P, g: fn(*P) -> fn() -> P) { let h = g(a)  h().n = 1 }   /// @Error(TCE30002)
+fn interfaceResultIsAPart(*a: P, m: Sel) { let w = { v: a }  m.first(w).n = 1 }   /// @Error(TCE30002)
+fn externResultIsAPart(*a: P) { let w = { v: a }  lib.first(w).n = 1 }   /// @Error(TCE30002)
+/// @Error(TCE30019)
+fn externResultHolds(a: P) { let w = lib.wrap(a)  w.v.n = 1 }                               /// @Error(TCE30002)
+fn awaitedChildGivesItBack(*a: P) { let h = spawn same(a)  let (v, st) = h.await()  if st == ProcessStatus.Ok { v.n = 1 } }   /// @Error(TCE30002)
+type G = struct { get: fn() -> P }
+type Q = struct { m: int }
+fn lambdaInTheArgument(a: P, g: fn(G) -> P) { let k: G = { get: fn() -> P = a }  g(k).n = 1 }       /// @Error(TCE30002)
+fn lambdaAsTheArgument(a: P, g: fn(fn() -> P) -> P) { g(fn() -> P = a).xs.push(1) }                 /// @Error(TCE30002)
+fn resultOfAnotherType(*a: P, g: fn(*P) -> Q) -> int { let q = g(a)  q.m = 1  return q.m }            /// @NoError
+fn callbackOnOwnData(a: P, g: fn(*P) -> W) -> int { let own: P = { xs: [], n: 0 }  let w = g(own)  w.v.n = 1  return a.n }   /// @NoError
+
+// ---- a lambda, a nested function and a coroutine ----------------------------------------------
+
+fn run(f: fn() -> void) { f() }
+fn inALambda(a: P) { run(fn() -> void { let w = { v: a }  w.v.n = 1 }) }                    /// @Error(TCE30002)
+fn lambdaParameter() { let f = fn(a: P) -> void { let w = { v: a }  w.v.n = 1 }  f({ xs: [], n: 0 }) }   /// @Error(TCE30002)
+cfn coroutine(a: P) -> int { let w = { v: a }  w.v.n = 1  yield 1  return 2 }               /// @Error(TCE30002)
+
+// ---- allowed ----------------------------------------------------------------------------------
+
+fn keepsIt(*a: P, mut r: Reg) { r.items.push(a) }                                            /// @NoError
+fn givesItBack(*a: P) -> W { let w = { v: a }  return w }                                    /// @NoError
+fn listOfThem(*a: P, *b: P) -> P[] { let l: P[] = []  l.push(a)  l.push(b)  return l }        /// @NoError
+fn readsOnly(a: P) -> int { let w = { v: a }  return w.v.xs.length as int }                 /// @NoError
+fn ownField(a: P) -> int { let s = { cfg: a, count: 0 }  s.count = 5  return s.count }      /// @NoError
+fn ownData(a: P) -> int { let own: P = { xs: [], n: 0 }  let w = { v: own, u: a }  w.v.n = 1  return w.u.n }   /// @NoError
+fn marked(mut a: P) { let w = { v: a }  w.v.n = 1 }                                         /// @NoError
+fn awaited(h: Hs) { let k = { inner: h }  let (v, st) = k.inner.p.await()  if st == ProcessStatus.Ok { v.push(1) } }   /// @NoError
+fn filledByAFunctionValue(mut f: fn(mut W) -> void) { let w: W = { v: { xs: [], n: 0 } }  f(w)  w.v.n = 1 }   /// @NoError
+
+// ---- a function value of a parameter: what a call of it gives back is not the parameter's data --
+
+type Pk = interface { mut fn poke(mut w: W) -> void }
+extern lib2 from "lib" = {
+    fn poke(mut w: W) -> void
+}
+type Mk = fn() -> P
+type G2 = struct { get: fn() -> P, p: P }
+type Gp = struct { get: fn(*P) -> P }
+type Holder = class {
+    let cb: fn() -> P
+    mut fn init(*cb: fn() -> P) { this.cb = cb }
+}
+fn resultOfACallback(make: fn() -> P) -> int { let x = make()  x.n = 1  return x.n }        /// @NoError
+fn callbackFillsThenWrite(setup: fn(mut W) -> void) { let w: W = { v: { xs: [], n: 0 } }  setup(w)  w.v.n = 1 }   /// @NoError
+fn functionValuesOfTheParameter(k: G) -> int { let x = k.get()  x.n = 1  return x.n }       /// @NoError
+fn functionValueBesideData(k: G2) -> int { k.get().xs.push(1)  return k.p.n }               /// @NoError
+fn functionValueInAClass(h: Holder) { h.cb().n = 1 }                                        /// @NoError
+fn functionValuesInAnArray(cbs: Mk[]) { cbs[0u]().n = 1 }                                   /// @NoError
+fn aliasOfAFunctionType(make: Mk) { make().n = 5 }                                          /// @NoError
+fn nullableFunction(make: Mk?) { if make != null { make().n = 5 } }                         /// @NoError
+fn callbackGivenACallback(make: Mk, g: fn(Mk) -> P) { g(make).n = 1 }                       /// @NoError
+fn wrapperOfCallbacksGiven(k: G, g: fn(G) -> P) { g(k).n = 1 }                              /// @NoError
+fn callbackPassedOn(k: G, g: fn(Mk) -> P) { g(k.get).n = 1 }                                /// @NoError
+fn elementPassedOn(cbs: Mk[], g: fn(Mk) -> P) { g(cbs[0u]).n = 1 }                          /// @NoError
+fn predicateOverTheParameter(a: P, find: fn(fn(*P) -> bool) -> P) { let r = find(fn(x: P) -> bool = x.n == a.n)  r.n = 1 }   /// @NoError
+fn callbackResultsOnlyStored(xs: int[], g: fn(int) -> P) -> P[] { let out: P[] = []  foreach x in xs { out.push(g(x)) }  return out }   /// @NoError
+fn heldCallbackGivenData(*a: P, k: Gp) { k.get(a).n = 1 }                                    /// @Error(TCE30002)
+fn dataBesideTheCallback(*k: G2, g: fn(*G2) -> P) { g(k).n = 1 }                              /// @Error(TCE30002)
+
+// ---- a function value that gives out what a parameter gave, handed to code that is not known ---
+
+type Taker = interface { mut fn take(m: Mk) -> void }
+type Runner = interface { mut fn run(m: Mk) -> void }
+type Reader = interface { mut fn look(m: Mk) -> int }
+type Calls = class Runner {
+    mut fn init() { }
+    mut fn run(m: Mk) -> void { m().n = 1 }
+}
+type Looks = class Reader {
+    mut fn init() { }
+    fn look(m: Mk) -> int = m().n
+}
+type Wc = struct { v: const P }
+fn wrap(*m: Mk) -> G = { get: m }
+fn pass(f: fn(Mk) -> void, m: Mk) { f(m) }
+fn reads(m: Mk) -> int = m().n
+fn writesIt(m: Mk) { m().n = 1 }
+fn lambdaHanded(s: P, f: fn(Mk) -> void) { f(fn() -> P = s) }                               /// @Error(TCE30002)
+fn lambdaInAStructHanded(s: P, f: fn(G) -> void) { f({ get: fn() -> P = s }) }              /// @Error(TCE30002)
+fn lambdaInAClassHanded(s: P, f: fn(Holder) -> void) { f(new Holder(fn() -> P = s)) }       /// @Error(TCE30002)
+fn lambdaInAnArrayHanded(s: P, f: fn(Mk[]) -> void) { f([fn() -> P = s]) }                  /// @Error(TCE30002)
+fn lambdaKeptInALocalThenHanded(s: P, f: fn(Mk) -> void) { let c = fn() -> P = s  f(c) }    /// @Error(TCE30002)
+fn lambdaStoredThenHanded(*s: P, mut k: G, f: fn(G) -> void) { k.get = fn() -> P = s  f(k) }   /// @Error(TCE30002)
+fn lambdaWrappedByAFunction(s: P, f: fn(G) -> void) { f(wrap(fn() -> P = s)) }              /// @Error(TCE30002)
+fn lambdaRelayedByAFunction(s: P, f: fn(Mk) -> void) { pass(f, fn() -> P = s) }             /// @Error(TCE30002)
+fn lambdaToAnInterface(s: P, mut t: Taker) { t.take(fn() -> P = s) }                        /// @Error(TCE30002)
+fn lambdaToAWritingClass(s: P, mut r: Runner) { r.run(fn() -> P = s) }                      /// @Error(TCE30002)
+fn lambdaToAKnownWriter(s: P) { writesIt(fn() -> P = s) }                                   /// @Error(TCE30002)
+fn lambdaGivesAPart(s: W, f: fn(Mk) -> void) { f(fn() -> P = s.v) }                         /// @Error(TCE30002)
+fn lambdaGivesStorage(s: P, f: fn(fn() -> W) -> void) { f(fn() -> W = { v: s }) }           /// @Error(TCE30002)
+fn lambdaGivesALambda(s: P, f: fn(fn() -> Mk) -> void) { f(fn() -> Mk = fn() -> P = s) }    /// @Error(TCE30002)
+fn lambdaStoresIt(s: P, f: fn(fn(mut W) -> void) -> void) { f(fn(mut c: W) -> void { c.v = s }) }   /// @Error(TCE30002)
+fn lambdaOverStorage(s: P, f: fn(Mk) -> void) { let w = { v: s }  f(fn() -> P = w.v) }      /// @Error(TCE30002)
+fn lambdaWritesStorage(s: P, f: fn(fn() -> void) -> void) { let w = { v: s }  f(fn() -> void { w.v.n = 1 }) }   /// @Error(TCE30002)
+fn resultOfUnknownCodeHanded(*s: P, g: fn(*P) -> Mk, f: fn(Mk) -> void) { f(g(s)) }           /// @Error(TCE30002)
+type View = interface { fn get() -> P }
+type Task = struct { name: string, run: fn() -> void }
+fn interfaceResultHanded(*s: P, g: fn(*P) -> View, f: fn(View) -> void) { f(g(s)) }           /// @Error(TCE30002)
+fn taskResultHanded(*s: P, g: fn(*P) -> Task, f: fn(Task) -> void) { f(g(s)) }                /// @NoError // no writable result or mut argument: hidden retained state is outside the unmarked promise
+fn lambdaKeepsItThenWritten(*s: P, mut r: Reg, f: fn(fn() -> void) -> void) { f(fn() -> void { r.items.push(s) })  r.items[0u].n = 1 }   /// @Error(TCE30002)
+fn coroutineHanded(s: P, f: fn(coro() -> P) -> void) { let co = coro cfn() -> P { yield s  return s }  f(co) }   /// @Error(TCE30002)
+type Maybe = variant { Some(m: Mk), None() }
+type Bus = interface {
+    mut fn on(*m: Mk) -> void
+    mut fn emit() -> void
+}
+type Vault = class {
+    let v: P
+    mut fn init() { this.v = { xs: [], n: 0 } }
+    fn *get() -> P = this.v
+}
+fn lambdaPushedThenHanded(s: P, f: fn(Mk[]) -> void) { let cbs: Mk[] = []  cbs.push(fn() -> P = s)  f(cbs) }   /// @Error(TCE30002)
+fn lambdaInAVariantHanded(s: P, f: fn(Maybe) -> void) { f(Maybe.Some(fn() -> P = s)) }      /// @Error(TCE30002)
+fn nullableLambdaHanded(s: P, f: fn(Mk?) -> void) { let m: Mk? = fn() -> P = s  f(m) }      /// @Error(TCE30002)
+fn lambdaGivesAMethodResult(b: Vault, f: fn(Mk) -> void) { f(fn() -> P = b.get()) }         /// @Error(TCE30002)
+fn lambdaGivesAnInnerArray(s: P, f: fn(fn() -> int[]) -> void) { f(fn() -> int[] = s.xs) }  /// @Error(TCE30002)
+fn lambdaGivesStorageAsMut(s: P, g: fn(mut W) -> void, f: fn(fn() -> void) -> void) { let w = { v: s }  f(fn() -> void { g(w) }) }   /// @Error(TCE30002)
+fn handedInsideALambda(s: P, f: fn(Mk) -> void, run: fn(fn() -> void) -> void) { run(fn() -> void { f(fn() -> P = s) }) }   /// @Error(TCE30002)
+fn madeByAFunctionThenHanded(q: P, f: fn(Mk) -> void) { f(lambdaGivenBack(q)) }             /// @Error(TCE30002)
+fn busKeepsItThenEmits(*s: P, mut *w: W, mut b: Bus) { b.on(fn() -> P = w.v)  w.v = s  b.emit() }   /// @Error(TCE30002)
+fn busKeepsItNothingStored(s: P, mut *w: W, mut b: Bus) -> int { b.on(fn() -> P = w.v)  b.emit()  return s.n }   /// @NoError
+fn lambdaToASpawnedValue(*s: P, *f: fn(Mk) -> int) -> int { let h = spawn f(fn() -> P = s)  let (v, st) = h.await()  if st == ProcessStatus.Ok { return v }  return 0 }   /// @Error(TCE30002)
+// Hidden retention across ordinary callback invocations is outside the unmarked promise.
+// This grants neither freshness nor a no-retention guarantee. Explicit writable receivers,
+// mut arguments, coroutine instances and current writable callback outputs remain checked.
+fn lambdaThenStorageFilled(*s: P, mut w: W, f: fn(Mk) -> void, later: fn() -> void) {
+    f(fn() -> P = w.v)                                                                      /// @NoError
+    w.v = s
+    later()                                                                                 /// @NoError
+}
+fn factoryResultWritten(make: fn() -> W) -> int { let x = make()  x.v.n = 3  return x.v.n }   /// @NoError
+fn factoryResultFilled(*s: P, make: fn() -> W) -> W { let x = make()  x.v = s  return x } /// @Error(TCE30019)
+fn factoryResultFilledThenACall(s: P, make: fn() -> W, later: fn() -> void) { let x = make()  x.v = s  later() } /// @Error(TCE30019)
+fn factoryResultFilledThenGivenOn(*s: P, make: fn() -> W, emit: fn(*W) -> void) { let x = make()  x.v = s  emit(x) } /// @Error(TCE30019)
+fn factoryInALoop(*cfgs: P[], make: fn() -> W) -> W[] { let out: W[] = []  foreach c in cfgs { let x = make()  x.v = c  out.push(x) }  return out } /// @Error(TCE30019)
+fn argumentKeptThenACall(*s: P, g: fn(*P) -> void, later: fn() -> void) { g(s)  later() }    /// @NoError
+fn callbackRunForEachElement(*items: P[], visit: fn(*P) -> void) { foreach p in items { visit(p) } }   /// @NoError
+fn constCallbackForEachElement(items: P[], visit: fn(const P) -> void) { foreach p in items { visit(p) } }   /// @NoError
+fn storesThroughOneWritesTheOther(*s: P, mut a: W, mut b: W) { a.v = s  b.v.n = 1 }
+fn oneObjectForTwoMutParameters(*p: P, mut w: W) { storesThroughOneWritesTheOther(p, w, w) }   /// @Error(TCE30002)
+fn lambdaStoresIntoAMutArgument(s: P, f: fn(mut W, fn() -> void) -> void) { let box: W = { v: { xs: [], n: 0 } }  f(box, fn() -> void { box.v = s }) }   /// @Error(TCE30002)
+type Depot = class {
+    let ws: W[]
+    mut fn init() { this.ws = [] }
+}
+type Maker = interface {
+    mut fn make() -> W
+    mut fn poke() -> void
+}
+fn resultKeptInAMutArgument(*s: P, mut d: Depot, g: fn(mut Depot) -> W, h: fn(mut Depot) -> void) { /// @Error(TCE30019)
+    let r = g(d)
+    r.v = s
+    h(d)                                                                                    /// @Error(TCE30002)
+}
+/// @Error(TCE30019)
+fn resultKeptByTheReceiver(*s: P, mut m: Maker) { let r = m.make()  r.v = s  m.poke() }      /// @Error(TCE30002)
+fn resultNotFilled(s: P, mut d: Depot, g: fn(mut Depot) -> W, h: fn(mut Depot) -> void) -> int { let r = g(d)  h(d)  return s.n + r.v.n }   /// @NoError
+fn instanceKeepsAMutArgument(s: P, co: coro(mut W) -> int) -> int {
+    let box: W = { v: { xs: [], n: 0 } }
+    let other: W = { v: { xs: [], n: 0 } }
+    let a = co(box)
+    box.v = s
+    return a + co(other)                                                                    /// @Error(TCE30002)
+}
+fn instanceKeepsACallback(*s: P, mut w: W, co: coro(Mk) -> int) -> int {
+    let a = co(fn() -> P = w.v)
+    w.v = s
+    return a + co(fn() -> P = { xs: [], n: 0 })                                             /// @Error(TCE30002)
+}
+/// @Error(TCE30019)
+fn instanceGivenDataTwice(xs: P[], co: coro(*P) -> int) -> int { let n = 0  foreach x in xs { n = n + co(x) }  return n }   /// @Error(TCE30002)
+fn lambdaReads(s: P, f: fn(fn() -> int) -> void) { f(fn() -> int = s.n) }                   /// @NoError
+fn lambdaGivesNew(s: P, f: fn(Mk) -> void) { f(fn() -> P = { xs: [], n: s.n }) }            /// @NoError
+fn lambdaGivesConst(s: P, f: fn(fn() -> const P) -> void) { f(fn() -> const P = s) }        /// @NoError
+fn lambdaGivesItsArgument(s: P, f: fn(fn(*P) -> P) -> void) { f(fn(*x: P) -> P { if s.n > 0 { return x }  return x }) }   /// @NoError
+fn lambdaOverOwnData(s: P, f: fn(Mk) -> void) -> int { let own: P = { xs: [], n: 0 }  f(fn() -> P = own)  return s.n }   /// @NoError
+fn lambdaOverAMutParameter(mut s: P, f: fn(Mk) -> void) { f(fn() -> P = s) }                /// @NoError
+fn lambdaToAKnownReader(s: P) -> int = reads(fn() -> P = s)                                 /// @NoError
+fn lambdaToAReadingClass(s: P, mut r: Reader) -> int = r.look(fn() -> P = s)                /// @NoError
+fn lambdaKeepsIt(*s: P, mut r: Reg, f: fn(fn() -> void) -> void) { f(fn() -> void { r.items.push(s) }) }   /// @Error(TCE30002) // closure capture write
+fn lambdaGivenBack(*s: P) -> Mk = fn() -> P = s                                              /// @NoError
+fn coroutineReads(s: P, f: fn(coro() -> int) -> void) { let co = coro cfn() -> int { yield s.n  return 0 }  f(co) }   /// @NoError
+
+// ---- the caller of a function that writes what its callback gave back ---------------------------
+// No warning because the callback gives back what it captured. A warning where the same object is
+// also given by another route: for an unmarked parameter, or as data of the struct that holds the callback.
+
+fn usesTheResult(make: Mk) { make().n = 5 }                                                 /// @NoError
+fn usesAHeldCallback(k: G) { k.get().n = 5 }                                                /// @NoError
+fn usesBesideData(a: P, make: Mk) -> int { make().n = 5  return a.n }                       /// @NoError
+fn usesAHeldCallbackBesideData(k: G2) { k.get().n = 5 }                                     /// @NoError
+fn usesTwoCallbacks(m1: Mk, m2: Mk) { m1().n = 1  m2().n = 2 }                              /// @NoError
+fn callers() {
+    let pt: P = { xs: [], n: 0 }
+    let other: P = { xs: [], n: 0 }
+    usesTheResult(fn() -> P = pt)                                                           /// @NoWarn(TCW30802)
+    usesAHeldCallback({ get: fn() -> P = pt })                                              /// @NoWarn(TCW30802)
+    let held: G = { get: fn() -> P = pt }
+    usesAHeldCallback(held)                                                                 /// @NoWarn(TCW30802)
+    usesBesideData(other, fn() -> P = pt)                                                   /// @NoWarn(TCW30802)
+    usesBesideData(pt, fn() -> P = pt)                                                      /// @Warn(TCW30802)
+    usesAHeldCallbackBesideData({ get: fn() -> P = other, p: pt })                          /// @NoWarn(TCW30802)
+    usesAHeldCallbackBesideData({ get: fn() -> P = pt, p: pt })                             /// @Warn(TCW30802)
+    let mk: Mk = fn() -> P = pt
+    usesTwoCallbacks(mk, mk)                                                                /// @NoWarn(TCW30802)
+}
+
+// ---- a function that relays the call: the result is judged where the parameter is -------------
+
+fn relay(*a: P, g: fn(*P) -> P) -> P = g(a)
+fn relayStore(*a: P, g: fn(*P) -> P, mut out: P[]) { out.push(g(a)) }
+fn relayWrap(*a: P, g: fn(*P) -> P) -> W = { v: g(a) }
+fn relayTwice(*a: P, g: fn(*P) -> P) -> P = relay(a, g) /// @NoError
+fn relayed(*a: P, getter: fn(*P) -> P) { relay(a, getter).n = 1 }                             /// @Error(TCE30002)
+fn relayedThroughStorage(*a: P, getter: fn(*P) -> P) { let l: P[] = []  relayStore(a, getter, l)  l[0u].n = 1 }   /// @Error(TCE30002)
+fn relayedInAWrapper(*a: P, getter: fn(*P) -> P) { relayWrap(a, getter).v.n = 1 }             /// @Error(TCE30002)
+fn relayedTwice(*a: P, getter: fn(*P) -> P) { relayTwice(a, getter).n = 1 }                   /// @Error(TCE30002)
+fn relayedOwnData(a: P, getter: fn(*P) -> P) -> int { let own: P = { xs: [], n: 0 }  relay(own, getter).n = 1  return a.n }   /// @NoError
+
+// ---- storage that holds it, given to a `mut` parameter of code that is not known ---------------
+
+fn storageToACallback(a: P, mut g: fn(mut W) -> void) { let w = { v: a }  g(w) }           /// @Error(TCE30002)
+fn storageToAnExtern(a: P) { let w = { v: a }  lib2.poke(w) }                              /// @Error(TCE30002)
+fn storageToAnInterface(a: P, mut k: Pk) { let w = { v: a }  k.poke(w) }                   /// @Error(TCE30002)
+fn closureToAMutCallback(a: P, mut g: fn(mut cb: fn() -> P) -> void) { g(fn() -> P = a) }  /// @Error(TCE30002)
+fn ownStorageToACallback(a: P, mut g: fn(mut W) -> void) -> int { let own: P = { xs: [], n: 0 }  let w = { v: own }  g(w)  return a.n }   /// @NoError
+
+type Shelf = class {
+    let items: P[]
+    let slot: P
+    mut fn init() { this.items = []  this.slot = { xs: [], n: 0 } }
+}
+type Other = struct { m: int }
+type Sink = interface { mut fn add(*x: P) -> void }
+type Keeper = interface { mut fn keep(*x: P) -> void }
+type Bag = class Keeper {
+    let items: P[]
+    mut fn init() { this.items = [] }
+    mut fn keep(*x: P) -> void { this.items.push(x) }
+}
+extern nums from "lib" = {
+    fn decode(buf: byte[], mut out: uint[]) -> uint
+}
+fn partOfAMutParameterToACallback(*a: P, mut r: Shelf, mut g: fn(mut Shelf) -> void) { r.items.push(a)  g(r) }   /// @Error(TCE30002)
+fn fieldOfAMutParameterToACallback(*a: P, mut r: Shelf, mut g: fn(mut Shelf) -> void) { r.slot = a  g(r) }      /// @Error(TCE30002)
+fn interfaceNoClassAnswers(mut dst: Sink, *src: P[]) { foreach x in src { dst.add(x) } }                     /// @Error(TCE30002)
+fn interfaceAClassAnswers(mut dst: Keeper, *src: P[]) { foreach x in src { dst.keep(x) } }                   /// @NoError
+fn numberArrayCannotHoldIt(*buf: byte[], mut num: uint[]) -> uint { let n = nums.decode(buf, num)  return n + nums.decode(buf, num) }   /// @NoError
+fn keptThenAnUnrelatedCallback(*a: P, mut r: Shelf, mut g: fn(mut Other) -> void) -> int { r.items.push(a)  let q: Other = { m: 0 }  g(q)  return q.m }   /// @NoError
+
+// ---- a generic function: an open type is no function type; a use with one is judged at the use --
+
+namespace gen {
+    fn pipe<T, U, V>(*x: T, f: fn(*T) -> U, g: fn(*U) -> V) -> V = g(f(x))                     /// @NoError
+    fn twice<T>(*x: T, f: fn(*T) -> T) -> T = f(f(x))                                         /// @NoError
+    fn both<T, U, V>(*x: T, f: fn(*T) -> U, g: fn(*U) -> V) -> V = pipe<T, U, V>(x, f, g)      /// @NoError
+}
+fn chain<T, U, V>(*x: T, f: fn(*T) -> U, g: fn(*U) -> V) -> V = g(f(x))   /// @Error(TCE30002) // the copy checked for `chainWithAFunctionType`
+fn fold<T, U>(*arr: T[], *init: U, f: fn(*U, *T) -> U) -> U { let acc: U = f(init, arr[0u])  foreach i in 1u, arr.length { acc = f(acc, arr[i]) }  return acc }   /// @NoError
+fn genericWithData(p: P) -> int = gen.pipe<P, P, int>(p, fn(*q: P) -> P = q, fn(q: P) -> int = q.n)   /// @NoError
+fn genericTwice(p: P) -> int = gen.twice<P>(p, fn(*q: P) -> P = q).n                         /// @NoError
+fn foldWithData(ps: P[], zero: P) -> int = fold<P, P>(ps, zero, fn(acc: P, *el: P) -> P = el).n   /// @NoError
+type Step = fn(int) -> int
+fn composed(*steps: Step[]) -> Step = fold<Step, Step>(steps, fn(x: int) -> int = x, fn(*acc: Step, *el: Step) -> Step = fn(x: int) -> int = el(acc(x)))   /// @NoError
+fn genericWithAFunctionType() -> int { let own: P = { xs: [], n: 0 }  return gen.pipe<P, Mk, int>(own, fn(*q: P) -> Mk = fn() -> P = q, fn(m: Mk) -> int = m().n) }   /// @Error(TCE30002)
+fn genericThroughAnother() -> int { let own: P = { xs: [], n: 0 }  return gen.both<P, Mk, int>(own, fn(*q: P) -> Mk = fn() -> P = q, fn(m: Mk) -> int = m().n) }   /// @Error(TCE30002)
+fn chainWithAFunctionType() -> int { let own: P = { xs: [], n: 0 }  return chain<P, Mk, int>(own, fn(*q: P) -> Mk = fn() -> P = q, fn(m: Mk) -> int = m().n) }   /// @NoError
+
+// ---- code that is not known writes what its `mut` parameter reaches, up to a const part --------
+
+type Wm = struct { v: const P, u: P }
+type Cc = class {
+    let const v: P
+    mut fn init(*v: P) { this.v = v }
+}
+fn constFieldToACallback(a: P, g: fn(mut Wc) -> void) { let w: Wc = { v: a }  g(w) }        /// @NoError
+fn constAttributeToACallback(a: P, g: fn(mut Cc) -> void) { let w = new Cc(a)  g(w) }       /// @NoError
+fn openFieldBesideAConstOne(a: P, g: fn(mut Wm) -> void) { let w: Wm = { v: a, u: a }  g(w) }   /// @Error(TCE30002)
+
+// ---- refused though correct: what the analysis does not prove ---------------------------------
+
+type Opt = struct { p: P? }
+fn mixedCollection(a: P) -> int { let own: P = { xs: [], n: 0 }  let l = [a, own]  l[1u].n = 1  return own.n }   /// @Error(TCE30002) // refused though correct: the elements of a collection are not told apart
+fn nullStored(a: P) -> int { let m: Opt = { p: null }  m.p = a  m.p = null  let q = m.p  if q != null { q.n = 1  return 1 }  return 0 }   /// @NoError // null replaces the previous reference
+fn callbackGivesNew(*a: P, g: fn(*P) -> int[]) -> int { let l = g(a)  l.push(1)  return l.length as int }   /// @Error(TCE30002) // refused whatever `g` is: a callee whose body is not known may give back a part of its argument
+fn lambdaGivesAConstField(s: P, f: fn(fn() -> Wc) -> void) { f(fn() -> Wc = { v: s }) }   /// @NoError // the declared receiving/result type controls writable access
+fn relayOther(*a: P, g: fn(*P) -> Q) -> Q = g(a)
+fn relayedResultOfAnotherType(*a: P, g: fn(*P) -> Q) -> int { let q = relayOther(a, g)  q.m = 1  return q.m }   /// @NoError // the result type cannot expose any writable part of the argument type
+fn constViewOfTheCallee(s: P, f: fn(fn() -> const P) -> void) { f(fn() -> P = s) }   /// @NoError // the declared receiving/result type controls writable access
+fn storesIntoAConstPart(s: P, f: fn(fn(mut Wc) -> void) -> void) { f(fn(mut out: Wc) -> void { out.v = s }) }   /// @NoError // the declared receiving/result type controls writable access
+fn coroutineYieldsConst(s: P, f: fn(coro() -> const P) -> void) { let co = coro cfn() -> const P { yield s  return s }  f(co) }   /// @Error(TCE30002) // refused though correct: a coroutine instance is judged with no result type
+fn relayGet(k: G, g: fn(Mk) -> P) -> P = g(k.get)
+fn relayedCallbackOfTheParameter(k: G, g: fn(Mk) -> P) { relayGet(k, g).n = 1 }   /// @NoError // the declared receiving/result type controls writable access
+fn handlerMadeThenRun(*a: P, mk: fn(*P) -> Mk, run: fn(Mk) -> int) -> int = run(mk(a))   /// @Error(TCE30002) // refused whatever `mk` is: a callee whose body is not known may give back a function value that gives its argument out
+
+fn main() -> int {
+    let c = new C()
+    typeParameter<C>(c)
+    return 0
+}
+
+// A callable returned inside storage still grants its explicitly writable result.
+type TaskGetter = struct { run: fn() -> P }
+fn taskGetterResultHanded(*s: P, g: fn(*P) -> TaskGetter, f: fn(TaskGetter) -> void) {
+    f(g(s)) /// @Error(TCE30002)
+}

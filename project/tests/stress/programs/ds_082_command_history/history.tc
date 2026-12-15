@@ -1,0 +1,145 @@
+// history.tc — bounded command-history: a fixed-capacity ring buffer of
+// Command objects (the classic undo/redo "command pattern"), preallocated
+// with `new Command?[](capacity)`.
+//
+// Invariant maintained by every operation: at all times `pos <= size <=
+// capacity`, where the ring holds `size` recorded commands starting at
+// `head`, of which the first `pos` are currently "applied" (their effect is
+// folded into `state`) and the remaining `size - pos` are a redo tail
+// (previously undone, still recorded, replayable).
+//
+// - push(cmd): records+applies a new command. If a redo tail exists it is
+//   discarded first (the classic behaviour: a fresh edit after an undo
+//   invalidates old redo history). If the ring is already full, the OLDEST
+//   applied command is evicted to make room — so this history intentionally
+//   forgets the earliest edits once capacity is exceeded, exactly like a
+//   bounded editor undo buffer.
+// - undo()/redo(): walk pos backward/forward, replaying Command.undo /
+//   Command.execute against `state`; both return the touched Command (or
+//   null when there is nothing left to undo/redo).
+
+type Command = interface {
+    mut fn execute(state: int) -> int
+    mut fn undo(state: int) -> int
+    mut fn label() -> string
+}
+
+type InsertCmd = class Command {
+    let amount: int
+
+    mut fn init(amount: int) {
+        this.amount = amount
+    }
+
+    mut fn execute(state: int) -> int = state + this.amount
+    mut fn undo(state: int) -> int = state - this.amount
+    fn label() -> string = "insert(" + this.amount + ")"
+}
+
+type DeleteCmd = class Command {
+    let amount: int
+
+    mut fn init(amount: int) {
+        this.amount = amount
+    }
+
+    mut fn execute(state: int) -> int = state - this.amount
+    mut fn undo(state: int) -> int = state + this.amount
+    fn label() -> string = "delete(" + this.amount + ")"
+}
+
+// Replaces the whole state with a fixed value, remembering whatever the
+// state was so undo can restore it exactly — the one command here whose
+// undo is NOT a pure function of `state` alone.
+type ReplaceCmd = class Command {
+    let newValue: int
+    let savedOld: int
+
+    mut fn init(newValue: int) {
+        this.newValue = newValue
+        this.savedOld = 0
+    }
+
+    mut fn execute(state: int) -> int {
+        this.savedOld = state
+        return this.newValue
+    }
+
+    fn undo(state: int) -> int = this.savedOld
+    fn label() -> string = "replace(" + this.newValue + ")"
+}
+
+type History = class {
+    let buf: Command?[]
+    let capacity: uint
+    let size: uint
+    let head: uint
+    let pos: uint
+    let state: int
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.buf = new Command?[](capacity, null)
+        this.size = 0u
+        this.head = 0u
+        this.pos = 0u
+        this.state = 0
+    }
+
+    mut fn push(mut *cmd: Command) -> void {
+        // A new edit discards any redo tail left over from prior undo()s.
+        if this.pos < this.size {
+            this.size = this.pos
+        }
+        // Ring is full (and, per the invariant just restored above,
+        // size == pos here) — evict the oldest applied command.
+        if this.size == this.capacity {
+            this.head = (this.head + 1u) % this.capacity
+            this.size = this.size - 1u
+            this.pos = this.pos - 1u
+        }
+        let insertIndex: uint = (this.head + this.size) % this.capacity
+        this.buf[insertIndex] = cmd
+        this.size = this.size + 1u
+        this.pos = this.pos + 1u
+        this.state = cmd.execute(this.state)
+    }
+
+    mut fn *undo() -> Command? {
+        if this.pos == 0u {
+            return null
+        }
+        this.pos = this.pos - 1u
+        let idx: uint = (this.head + this.pos) % this.capacity
+        let slot = this.buf[idx]
+        if slot == null {
+            return null
+        }
+        let cmd = slot!
+        this.state = cmd.undo(this.state)
+        return cmd
+    }
+
+    mut fn *redo() -> Command? {
+        if this.pos == this.size {
+            return null
+        }
+        let idx: uint = (this.head + this.pos) % this.capacity
+        let slot = this.buf[idx]
+        if slot == null {
+            return null
+        }
+        let cmd = slot!
+        this.state = cmd.execute(this.state)
+        this.pos = this.pos + 1u
+        return cmd
+    }
+
+    fn canUndo() -> bool = this.pos > 0u
+    fn canRedo() -> bool = this.pos < this.size
+
+    fn getState() -> int = this.state
+    fn getCount() -> uint = this.size
+    fn getCapacity() -> uint = this.capacity
+    fn getBufferLength() -> uint = this.buf.length
+}

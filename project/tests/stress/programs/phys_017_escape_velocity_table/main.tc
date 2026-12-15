@@ -1,0 +1,93 @@
+//@exit 42
+// phys_017_escape_velocity_table -- a table of planetary escape velocities
+// (v_esc = sqrt(2*G*M/r)) built from real standard gravitational parameters,
+// cross-checked against the zero-specific-energy definition and its
+// inverse-square-root scaling laws, then confirmed dynamically: probes
+// launched radially under 1/r^2 gravity actually escape when faster than
+// v_esc and fall back when slower, matching the closed-form prediction.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from escape import Body, EscapeRow, Trajectory, escapeVelocity, buildEscapeTable, simulateAtFactor
+from std.math import absF, sqrt
+
+fn main() -> int {
+    // real standard gravitational parameters (mu = G*M, m^3/s^2) and mean
+    // radii (m), listed in increasing order of escape velocity
+    let moon: Body = {mu: 4.9048695e12, radius: 1.7374e6}
+    let mars: Body = {mu: 4.282837e13, radius: 3.3895e6}
+    let earth: Body = {mu: 3.986004418e14, radius: 6.371e6}
+    let bodies: Body[] = [moon, mars, earth]
+
+    let table = buildEscapeTable(bodies)
+
+    // check 1: one table row per body
+    if table.length != 3u { return 1 }
+
+    // check 2: every row satisfies its own defining identity vEsc^2 == 2*mu/r
+    foreach row in table {
+        if absF(row.vEsc * row.vEsc - 2.0 * row.mu / row.radius) > 1e-3 { return 2 }
+    }
+
+    // check 3: every row sits exactly on the zero-specific-energy boundary --
+    // a probe launched at exactly vEsc has kinetic energy == potential well depth
+    foreach row in table {
+        let e0 = 0.5 * row.vEsc * row.vEsc - row.mu / row.radius
+        if absF(e0) > 1e-3 { return 3 }
+    }
+
+    // check 4: table is sorted by strictly increasing v_esc (Moon < Mars <
+    // Earth is the well-known physical ordering)
+    foreach idx, row in table {
+        if idx > 0u {
+            if row.vEsc <= table[idx - 1u].vEsc { return 4 }
+        }
+    }
+
+    // check 5: known real-world magnitudes (m/s), loose tolerance
+    let moonRow = table[0u]
+    let marsRow = table[1u]
+    let earthRow = table[2u]
+    if absF(moonRow.vEsc - 2380.0) > 30.0 { return 5 }
+    if absF(marsRow.vEsc - 5027.0) > 30.0 { return 5 }
+    if absF(earthRow.vEsc - 11186.0) > 30.0 { return 5 }
+
+    // checks 6/7: inverse-square-root scaling laws, algebraically implied by
+    // v_esc = sqrt(2*mu/r) -- doubling mu, or halving r, both scale v_esc by sqrt(2)
+    let base = escapeVelocity(earth.mu, earth.radius)
+    let doubledMu = escapeVelocity(earth.mu * 2.0, earth.radius)
+    let halvedR = escapeVelocity(earth.mu, earth.radius / 2.0)
+    if absF(doubledMu - base * sqrt(2.0)) > 1e-3 { return 6 }
+    if absF(halvedR - base * sqrt(2.0)) > 1e-3 { return 7 }
+
+    // check 8: quadrupling mu exactly doubles v_esc
+    let quadMu = escapeVelocity(earth.mu * 4.0, earth.radius)
+    if absF(quadMu - base * 2.0) > 1e-3 { return 8 }
+
+    // --- dynamic confirmation: actually simulate radial trajectories for
+    // every body, at a fixed fraction above and below its own v_esc ---
+    foreach row in table {
+        let tau = row.radius / row.vEsc     // characteristic surface-crossing time
+        let dt = tau / 4000.0
+        let const steps: uint = 24000u       // up to 6 characteristic times
+
+        // 1.3x escape velocity: must climb without ever turning back, and
+        // must gain real altitude (closed-form: unbound, E > 0)
+        let fast = simulateAtFactor(row.mu, row.radius, 1.3, dt, steps)
+        if fast.turnedBack { return 9 }
+        if !fast.monotoneRise { return 10 }
+        if fast.maxR <= row.radius * 1.5 { return 11 }
+        if fast.finalV <= 0.0 { return 12 }
+
+        // 0.7x escape velocity: bound orbit (closed-form: E < 0) -- must
+        // turn around and start falling back within the simulated window
+        let slow = simulateAtFactor(row.mu, row.radius, 0.7, dt, steps)
+        if !slow.turnedBack { return 13 }
+        if slow.monotoneRise { return 14 }
+
+        // energy conservation: semi-implicit Euler should track the
+        // analytic specific energy closely over the simulated window
+        if absF(fast.energyEnd - fast.energyStart) / absF(fast.energyStart) > 0.05 { return 15 }
+        if absF(slow.energyEnd - slow.energyStart) / absF(slow.energyStart) > 0.05 { return 16 }
+    }
+
+    return 42
+}

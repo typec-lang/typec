@@ -1,0 +1,90 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Producers submit tasks (each carrying a priority and an id) onto a shared
+// channel. The coordinator first collects ALL tasks, then drains them in
+// strictly-descending priority order via a small selection-sort, recording the
+// processed-id sequence. Because the processed order is determined entirely by
+// priority (a total order over distinct priorities here), the result is
+// independent of arrival interleaving. Mix: processes/channels + structs (Task)
+// + classes (PriorityQueue) + arrays + closures (none).
+
+type Task = {
+    id: uint,
+    priority: uint,
+}
+
+type PriorityQueue = class {
+    let tasks: Task[]
+    mut fn init() {
+        this.tasks = []
+    }
+    mut fn add(mut *t: Task) -> void {
+        this.tasks.push(t)
+    }
+    // remove + return the highest-priority task (selection); 0 priority sentinel
+    mut fn *popMax() -> Task {
+        let bestIdx: uint = 0u
+        let bestPri: uint = 0u
+        let i: uint = 0u
+        while i < this.tasks.length {
+            if this.tasks[i].priority > bestPri {
+                bestPri = this.tasks[i].priority
+                bestIdx = i
+            }
+            i = i + 1u
+        }
+        let chosen: Task = this.tasks[bestIdx]
+        // swap-remove
+        let last: uint = this.tasks.length - 1u
+        this.tasks[bestIdx] = this.tasks[last]
+        this.tasks.pop()
+        return chosen
+    }
+    mut fn size() -> uint {
+        return this.tasks.length
+    }
+}
+
+fn submitter(out: channel<Task>, id: uint, pri: uint) -> void {
+    let t: Task = {id, priority: pri}
+    out.send(t)
+}
+
+fn t_priority_task_queue(mut rn: TestUnit) {
+    let out = channel<Task>(16)
+    // ids 1..5 with distinct priorities, submitted out of priority order
+    spawn submitter(out, 1u, 30u)
+    spawn submitter(out, 2u, 50u)
+    spawn submitter(out, 3u, 10u)
+    spawn submitter(out, 4u, 40u)
+    spawn submitter(out, 5u, 20u)
+
+    let pq = new PriorityQueue()
+    let got: uint = 0u
+    while got < 5u {
+        let (t, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        pq.add(t)
+        got = got + 1u
+    }
+
+    // drain highest-priority first -> id order should be 2,4,1,5,3
+    let order: uint[] = []
+    while pq.size() > 0u {
+        let t = pq.popMax()
+        order.push(t.id)
+    }
+    rn.assertEq(order[0u], 2u)
+    rn.assertEq(order[1u], 4u)
+    rn.assertEq(order[2u], 1u)
+    rn.assertEq(order[3u], 5u)
+    rn.assertEq(order[4u], 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("priority-task-queue", "tasks drained highest-priority first", t_priority_task_queue)
+    let set = new UnitSet("layer2/pipe_priority_task_queue", "pipe priority task queue", [t1])
+    return set.run()
+}

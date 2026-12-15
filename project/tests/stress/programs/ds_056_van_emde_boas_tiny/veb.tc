@@ -1,0 +1,216 @@
+// veb.tc — a "tiny" two-level van Emde Boas tree over a bounded integer
+// universe [0, universe). The textbook vEB recursively nests clusters of
+// clusters down to log-log(U) levels; this tiny version collapses that to a
+// single fixed level: `universe = clusterSize * numClusters` is split into
+// `numClusters` buckets of `clusterSize` bits each (a `Cluster` bitset per
+// bucket), plus one extra `Cluster` acting as the *summary* — a bitset over
+// which buckets are currently non-empty. That summary is exactly the vEB
+// trick: successor() never scans past an empty bucket, it consults the
+// summary to jump straight to the next non-empty one, giving O(sqrt(U))
+// queries instead of O(U).
+//
+// high(x) = x / clusterSize   -- which cluster x lives in
+// low(x)  = x % clusterSize   -- x's position within that cluster
+
+type Cluster = class {
+    let bits: bool[]
+    let size: uint
+
+    mut fn init(size: uint) {
+        this.size = size
+        this.bits = new bool[](size, false)
+        foreach i: uint in 0u, size {
+            this.bits[i] = false
+        }
+    }
+
+    fn contains(i: uint) -> bool = this.bits[i]
+
+    mut fn set(i: uint) -> void {
+        this.bits[i] = true
+    }
+
+    mut fn clear(i: uint) -> void {
+        this.bits[i] = false
+    }
+
+    fn isEmpty() -> bool {
+        foreach i: uint in 0u, this.size {
+            if this.bits[i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Smallest set index >= start, else null.
+    mut fn nextSet(start: uint) -> uint? {
+        let idx = start
+        while idx < this.size {
+            if this.bits[idx] {
+                return idx
+            }
+            idx = idx + 1u
+        }
+        return null
+    }
+
+    // Largest set index <= start, else null.
+    mut fn prevSet(start: uint) -> uint? {
+        let idx = start
+        let scanning = true
+        while scanning {
+            if idx < this.size && this.bits[idx] {
+                return idx
+            }
+            if idx == 0u {
+                scanning = false
+            } else {
+                idx = idx - 1u
+            }
+        }
+        return null
+    }
+}
+
+type VEB = interface {
+    mut fn insert(x: uint) -> bool
+    mut fn remove(x: uint) -> bool
+    fn member(x: uint) -> bool
+    fn size() -> uint
+    mut fn minimum() -> uint?
+    mut fn maximum() -> uint?
+    mut fn successor(x: uint) -> uint?
+}
+
+type TinyVEB = class VEB {
+    let clusterSize: uint
+    let numClusters: uint
+    let universe: uint
+    let count: uint
+    let clusters: Cluster[]
+    let summary: Cluster
+
+    mut fn init(clusterSize: uint, numClusters: uint) {
+        this.clusterSize = clusterSize
+        this.numClusters = numClusters
+        this.universe = clusterSize * numClusters
+        this.count = 0u
+        this.summary = new Cluster(numClusters)
+        this.clusters = new Cluster[](numClusters, new Cluster(0u))
+        foreach c: uint in 0u, numClusters {
+            this.clusters[c] = new Cluster(clusterSize)
+        }
+    }
+
+    fn high(x: uint) -> uint = x / this.clusterSize
+    fn low(x: uint) -> uint = x % this.clusterSize
+
+    fn member(x: uint) -> bool {
+        if x >= this.universe {
+            return false
+        }
+        return this.clusters[this.high(x)].contains(this.low(x))
+    }
+
+    fn size() -> uint = this.count
+
+    mut fn insert(x: uint) -> bool {
+        if x >= this.universe {
+            return false
+        }
+        if this.member(x) {
+            return false
+        }
+        let h = this.high(x)
+        let l = this.low(x)
+        this.clusters[h].set(l)
+        this.summary.set(h)
+        this.count = this.count + 1u
+        return true
+    }
+
+    mut fn remove(x: uint) -> bool {
+        if x >= this.universe {
+            return false
+        }
+        if !this.member(x) {
+            return false
+        }
+        let h = this.high(x)
+        let l = this.low(x)
+        this.clusters[h].clear(l)
+        if this.clusters[h].isEmpty() {
+            this.summary.clear(h)
+        }
+        this.count = this.count - 1u
+        return true
+    }
+
+    mut fn minimum() -> uint? {
+        let firstCluster = this.summary.nextSet(0u)
+        if firstCluster == null {
+            return null
+        }
+        let fc = firstCluster!
+        let lowInFirst = this.clusters[fc].nextSet(0u)
+        if lowInFirst == null {
+            return null
+        }
+        return fc * this.clusterSize + lowInFirst!
+    }
+
+    mut fn maximum() -> uint? {
+        let lastCluster = this.summary.prevSet(this.numClusters - 1u)
+        if lastCluster == null {
+            return null
+        }
+        let lc = lastCluster!
+        let lastLow = this.clusters[lc].prevSet(this.clusterSize - 1u)
+        if lastLow == null {
+            return null
+        }
+        return lc * this.clusterSize + lastLow!
+    }
+
+    // Smallest member strictly greater than x, else null. Checks the rest
+    // of x's own cluster first (via the summary-free `nextSet`), then falls
+    // back to the summary to find the next non-empty cluster after it.
+    mut fn successor(x: uint) -> uint? {
+        if x + 1u >= this.universe {
+            return null
+        }
+        let start = x + 1u
+        let h = this.high(start)
+        let l = this.low(start)
+        let within = this.clusters[h].nextSet(l)
+        if within != null {
+            return h * this.clusterSize + within!
+        }
+        let nextCluster = this.summary.nextSet(h + 1u)
+        if nextCluster == null {
+            return null
+        }
+        let nc = nextCluster!
+        let lowInNext = this.clusters[nc].nextSet(0u)
+        if lowInNext == null {
+            return null
+        }
+        return nc * this.clusterSize + lowInNext!
+    }
+}
+
+// Counts |a's members that are also in b|, walking `a` purely through its
+// public minimum()/successor() chain (never touching cluster internals).
+fn countCommon(a: TinyVEB, b: TinyVEB) -> uint {
+    let total: uint = 0u
+    let cur = a.minimum()
+    while cur != null {
+        let v = cur!
+        if b.member(v) {
+            total = total + 1u
+        }
+        cur = a.successor(v)
+    }
+    return total
+}

@@ -1,0 +1,43 @@
+from std.testing.test import TestUnit, UnitSet
+
+// An old object (allocated first, kept alive across churn so it tenures)
+// is later pointed at a freshly-allocated young object. The write barrier
+// must record the old->young edge so the young object survives minor GCs.
+// After heavy churn, read the young object's field through the old one.
+type Young = class {
+    let payload: uint
+    mut fn init(p: uint) { this.payload = p }
+}
+
+type Old = class {
+    let child: Young?
+    mut fn init() { this.child = null }
+    mut fn attach(*y: Young) { this.child = y }
+    mut fn read() -> uint {
+        if this.child != null { return this.child!.payload }
+        return 0u
+    }
+}
+
+fn t_barrier(mut rn: TestUnit) {
+    let old = new Old()
+    // age the old object with churn before the cross-generation write
+    foreach i: uint in 0, 30000, 1 {
+        let n = new Young(i)
+        n.payload = n.payload + 1u
+    }
+    // old -> young edge created AFTER old is tenured
+    old.attach(new Young(777u))
+    // more churn to provoke minor collections; young must be kept by barrier
+    foreach i: uint in 0, 30000, 1 {
+        let n = new Young(i)
+        n.payload = n.payload + 1u
+    }
+    rn.assertEq(old.read(), 777u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("write-barrier-old-young", "old->young edge survives minor GC", t_barrier)
+    let set = new UnitSet("layer2/gcsx_write_barrier_old_young", "write barrier old young", [t1])
+    return set.run()
+}

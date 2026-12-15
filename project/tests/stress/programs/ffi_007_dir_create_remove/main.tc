@@ -1,0 +1,165 @@
+//@exit 42
+// ffi_007_dir_create_remove — directory-tree lifecycle stress test: create
+// nested generations of directories via mkdir, a 3-level cache tree via
+// mkdirAll, rename a directory, round-trip a chdir, then tear every bit of
+// it back down in dependency order. Every expected count is re-derived
+// algebraically (triangular numbers, even/odd index splits) and the
+// generation count itself is DERIVED from std.time (fixed-instant
+// diffDays), not hard-coded. Cleans up unconditionally on success.
+//
+// Features: std.fs (mkdir/mkdirAll/writeText/readText/listDir/isDir/isFile/
+// exists/remove/rename), std.os (cwd/chdir round trip), std.time (fixed
+// Instant/diffDays/ISO-8601 round trip driving real control flow), sibling
+// library import, Result/Status variant matching, foreach ranges.
+
+from std.common import Result, Status
+from std.fs.fs import fs
+from std.os import os
+from dirtree import triangular, evenCountBelow, buildGenerations, pruneEven,
+    finishOdd, countEntries, buildCacheTree, teardownCacheTree, computeGenerations
+
+let const BASE: string = "./ffi007_scratch"
+
+fn main() -> int {
+    // Refuse to run against leftovers — every count below assumes a clean start.
+    if fs.exists(BASE) {
+        return 1
+    }
+    match fs.mkdir(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 2 }
+    }
+
+    // std.os: chdir into BASE and back, verifying cwd actually changes and
+    // is restored exactly before any relative-path fs call depends on it.
+    let originalCwd = os.cwd()
+    if originalCwd.length() == 0u {
+        return 3
+    }
+    match os.chdir(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 4 }
+    }
+    let insideCwd = os.cwd()
+    if insideCwd.length() <= originalCwd.length() {
+        return 5
+    }
+    match os.chdir("..") {
+        Status.Done() { }
+        Status.Failed(_) { return 6 }
+    }
+    if os.cwd() != originalCwd {
+        return 7
+    }
+
+    // std.time derives the generation count from a fixed calendar window —
+    // real logic feeding the tree shape, not a magic constant.
+    let generations: uint = 0u
+    match computeGenerations() {
+        Result.Ok(g) { generations = g }
+        Result.Err(_) { return 8 }
+    }
+    if generations == 0u {
+        return 9
+    }
+
+    let gensDir = BASE + "/gens"
+    match fs.mkdir(gensDir) {
+        Status.Done() { }
+        Status.Failed(_) { return 10 }
+    }
+
+    let totalFiles: uint = 0u
+    match buildGenerations(gensDir, generations) {
+        Result.Ok(v) { totalFiles = v }
+        Result.Err(_) { return 11 }
+    }
+    if totalFiles != triangular(generations) {
+        return 12
+    }
+
+    let countBeforePrune: uint = 0u
+    match countEntries(gensDir) {
+        Result.Ok(n) { countBeforePrune = n }
+        Result.Err(_) { return 13 }
+    }
+    if countBeforePrune != generations {
+        return 14
+    }
+
+    let removed: uint = 0u
+    match pruneEven(gensDir, generations) {
+        Result.Ok(v) { removed = v }
+        Result.Err(_) { return 15 }
+    }
+    if removed != evenCountBelow(generations) {
+        return 16
+    }
+
+    let countAfterPrune: uint = 0u
+    match countEntries(gensDir) {
+        Result.Ok(n) { countAfterPrune = n }
+        Result.Err(_) { return 17 }
+    }
+    if countAfterPrune != generations - removed {
+        return 18
+    }
+
+    match buildCacheTree(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 19 }
+    }
+    if !fs.isDir(BASE + "/cache/objects/tmp") || !fs.isFile(BASE + "/cache/objects/tmp/marker.txt") {
+        return 20
+    }
+
+    match fs.mkdir(BASE + "/keep") {
+        Status.Done() { }
+        Status.Failed(_) { return 21 }
+    }
+    match fs.rename(BASE + "/keep", BASE + "/kept") {
+        Status.Done() { }
+        Status.Failed(_) { return 22 }
+    }
+    if fs.exists(BASE + "/keep") || !fs.isDir(BASE + "/kept") {
+        return 23
+    }
+
+    // Structural invariant: exactly three top-level survivors — gens, cache, kept.
+    let topCount: uint = 0u
+    match countEntries(BASE) {
+        Result.Ok(n) { topCount = n }
+        Result.Err(_) { return 24 }
+    }
+    if topCount != 3u {
+        return 25
+    }
+
+    // Tear everything back down, deepest-first.
+    match finishOdd(gensDir, generations) {
+        Status.Done() { }
+        Status.Failed(_) { return 26 }
+    }
+    match fs.remove(gensDir) {
+        Status.Done() { }
+        Status.Failed(_) { return 27 }
+    }
+    match teardownCacheTree(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 28 }
+    }
+    match fs.remove(BASE + "/kept") {
+        Status.Done() { }
+        Status.Failed(_) { return 29 }
+    }
+    match fs.remove(BASE) {
+        Status.Done() { }
+        Status.Failed(_) { return 30 }
+    }
+
+    if fs.exists(BASE) {
+        return 31
+    }
+
+    return 42
+}

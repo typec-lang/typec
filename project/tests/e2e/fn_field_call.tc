@@ -1,0 +1,62 @@
+//@exit 42
+//@interp
+// Interpreter-only: this program necessarily uses function VALUES (FUNC_REF +
+// CALL_INDIRECT), and typev's x86 DynASM handler for FS_CALL_CL is broken upstream — the
+// JIT segfaults on any such program while the interpreter runs it correctly. Same
+// precedent as namespace_fns.tc and the removed lambda assertions in nullable_bnt_paths.tc.
+//
+// Regression guard: calling a function-typed FIELD — `this.f(x)` / `obj.f(x)` where `f` is
+// an attribute holding a function value, not a method. The member call
+// fell straight into method dispatch and emitted a call to `Class.f`, which has no lowering
+// target: TCE900 "call to unresolved function 'Bus.f'". Callback/handler fields in a class
+// are an ordinary idiom, so this blocked a whole shape of program.
+//
+// The detection has to be a POSITIVE test against the field table. An earlier cut asked
+// "did find_recv_method fail?" instead, which is NOT equivalent — methods surfaced through
+// impl bundles, joined interfaces and `prototype` blocks are invisible to that lookup, so
+// every one of those got diverted into a bogus indirect call. This file therefore also
+// keeps a same-named method next to a field to pin the precedence.
+type Op = fn(int) -> int
+
+fn double(x: int) -> int = x * 2
+fn negate(x: int) -> int = 0 - x
+fn addTwo(a: int, b: int) -> int = a + b
+
+type Bus = class {
+    let f: Op
+    let g: fn(int, int) -> int
+    mut fn init(*op: Op) {
+        this.f = op
+        this.g = addTwo
+    }
+    fn run(v: int) -> int = this.f(v)          // through `this`
+    fn run2(a: int, b: int) -> int = this.g(a, b)
+    mut fn swap(*op: Op) { this.f = op }            // the field is reassignable
+}
+
+type Holder = struct { cb: Op, n: int }
+
+fn callHolder(h: Holder, v: int) -> int = h.cb(v)   // struct field holding a function
+
+fn main() -> int {
+    let b = new Bus(double)
+    // call through `this` inside a method
+    if b.run(4) != 8 { return 1 }
+    // call the field directly on the object
+    if b.f(5) != 10 { return 2 }
+    // two-argument function field
+    if b.run2(3, 4) != 7 { return 3 }
+    if b.g(10, 5) != 15 { return 4 }
+    // reassigning the field changes the callee
+    b.swap(negate)
+    if b.run(4) != -4 { return 5 }
+    if b.f(6) != -6 { return 6 }
+    // a function field on a STRUCT
+    let h: Holder = {cb: double, n: 1}
+    if callHolder(h, 7) != 14 { return 7 }
+    if h.cb(8) != 16 { return 8 }
+    // passing a field's value on as a plain function value still works
+    let taken: Op = b.f
+    if taken(3) != -3 { return 9 }
+    return 42
+}

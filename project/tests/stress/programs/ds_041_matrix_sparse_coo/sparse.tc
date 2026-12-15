@@ -1,0 +1,158 @@
+// sparse.tc — COO (coordinate-list) sparse matrix.
+//
+// Entries are stored as parallel (row, col, value) arrays, preallocated with
+// new T[](n) up front. Lookup is a linear scan returning a nullable index
+// (uint?) so get()/set()/addAt() can share one "find or not found" primitive.
+
+type SparseMatrix = interface {
+    mut fn get(row: uint, col: uint) -> f64
+    mut fn numRows() -> uint
+    mut fn numCols() -> uint
+    mut fn nnzCount() -> uint
+}
+
+type COOMatrix = class SparseMatrix {
+    let numRowsVal: uint
+    let numColsVal: uint
+    let capacity: uint
+    let nnz: uint
+    let rowIdx: uint[]
+    let colIdx: uint[]
+    let vals: f64[]
+
+    mut fn init(rows: uint, cols: uint, cap: uint) {
+        this.numRowsVal = rows
+        this.numColsVal = cols
+        this.capacity = cap
+        this.nnz = 0u
+        this.rowIdx = new uint[](cap, 0u)
+        this.colIdx = new uint[](cap, 0u)
+        this.vals = new f64[](cap, 0.0)
+    }
+
+    fn numRows() -> uint = this.numRowsVal
+    fn numCols() -> uint = this.numColsVal
+    fn nnzCount() -> uint = this.nnz
+
+    // Linear scan for an explicit (row, col) entry. Returns its slot index,
+    // or null if the coordinate has no explicit entry (implicit zero).
+    mut fn findEntry(row: uint, col: uint) -> uint? {
+        let i: uint = 0u
+        while i < this.nnz {
+            if this.rowIdx[i] == row && this.colIdx[i] == col {
+                return i
+            }
+            i = i + 1u
+        }
+        return null
+    }
+
+    mut fn get(row: uint, col: uint) -> f64 {
+        let idx = this.findEntry(row, col)
+        if idx is null {
+            return 0.0
+        }
+        return this.vals[idx!]
+    }
+
+    // Set (row, col) to value, overwriting an existing entry or appending a
+    // new one. Returns false if the backing arrays are already full.
+    mut fn set(row: uint, col: uint, value: f64) -> bool {
+        let idx = this.findEntry(row, col)
+        if idx is null {
+            if this.nnz >= this.capacity {
+                return false
+            }
+            this.rowIdx[this.nnz] = row
+            this.colIdx[this.nnz] = col
+            this.vals[this.nnz] = value
+            this.nnz = this.nnz + 1u
+            return true
+        }
+        this.vals[idx!] = value
+        return true
+    }
+
+    // Accumulate delta into (row, col), creating the entry if absent.
+    mut fn addAt(row: uint, col: uint, delta: f64) -> bool {
+        let idx = this.findEntry(row, col)
+        if idx is null {
+            return this.set(row, col, delta)
+        }
+        this.vals[idx!] = this.vals[idx!] + delta
+        return true
+    }
+
+    // Dense mat-vec product: result[r] = sum_c this[r,c] * vec[c].
+    fn multiply(vec: f64[]) -> f64[] {
+        let result: f64[] = new f64[](this.numRowsVal, 0.0)
+        let i: uint = 0u
+        while i < this.numRowsVal {
+            result[i] = 0.0
+            i = i + 1u
+        }
+        i = 0u
+        while i < this.nnz {
+            let r: uint = this.rowIdx[i]
+            let c: uint = this.colIdx[i]
+            result[r] = result[r] + this.vals[i] * vec[c]
+            i = i + 1u
+        }
+        return result
+    }
+
+    fn transpose() -> COOMatrix {
+        let t = new COOMatrix(this.numColsVal, this.numRowsVal, this.nnz)
+        let i: uint = 0u
+        while i < this.nnz {
+            t.set(this.colIdx[i], this.rowIdx[i], this.vals[i])
+            i = i + 1u
+        }
+        return t
+    }
+
+    // Elementwise sum. Explicit entries from both operands are merged via
+    // addAt so coordinates present in both do not create duplicate slots.
+    fn add(other: COOMatrix) -> COOMatrix {
+        let cap: uint = this.nnz + other.nnz
+        let result = new COOMatrix(this.numRowsVal, this.numColsVal, cap)
+        let i: uint = 0u
+        while i < this.nnz {
+            result.addAt(this.rowIdx[i], this.colIdx[i], this.vals[i])
+            i = i + 1u
+        }
+        i = 0u
+        while i < other.nnz {
+            result.addAt(other.rowIdx[i], other.colIdx[i], other.vals[i])
+            i = i + 1u
+        }
+        return result
+    }
+}
+
+// Deterministic value at (r, c): nonzero on a checkerboard pattern, zero
+// elsewhere. Shared by the builder and by callers that verify reconstruction.
+fn patternValue(r: uint, c: uint, size: uint) -> f64 {
+    if (r + c) % 2u == 0u {
+        return (r * size + c + 1u) as f64
+    }
+    return 0.0
+}
+
+// Build a size x size COOMatrix following patternValue.
+fn buildPattern(size: uint) -> COOMatrix {
+    let m = new COOMatrix(size, size, size * size)
+    let r: uint = 0u
+    while r < size {
+        let c: uint = 0u
+        while c < size {
+            let v: f64 = patternValue(r, c, size)
+            if v != 0.0 {
+                m.set(r, c, v)
+            }
+            c = c + 1u
+        }
+        r = r + 1u
+    }
+    return m
+}

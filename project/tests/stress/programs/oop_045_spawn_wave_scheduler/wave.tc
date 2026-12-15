@@ -1,0 +1,263 @@
+// wave.tc -- an enemy-wave spawn scheduler for oop_045_spawn_wave_scheduler.
+//
+// Unit is the structural interface every combatant dispatches through. Two
+// impl bundles (Vital = hp/maxHp, Armored = armor) are reused VERBATIM by
+// three nominally distinct combatant classes (Grunt, Elite, Boss), each of
+// which composes both bundles into its own authored takeDamage() (mitigate
+// from Armored feeds applyDamage from Vital -- the actual mixin-composition
+// stress point). WaveScheduler is a static-only aggregator (no instance is
+// ever created) that greedily partitions a per-wave threat budget across the
+// three unit types using the canonical coin system {7, 3, 1}, which always
+// covers any remainder exactly -- an algebraic invariant main.tc checks
+// independently. Every combatant class also keeps its own spawn
+// counter.
+
+let const GRUNT_COST: uint = 1u
+let const ELITE_COST: uint = 3u
+let const BOSS_COST: uint = 7u
+
+let const GRUNT_HP: uint = 10u
+let const ELITE_HP: uint = 25u
+let const BOSS_HP: uint = 80u
+
+let const GRUNT_ARMOR: uint = 0u
+let const ELITE_ARMOR: uint = 3u
+let const BOSS_ARMOR: uint = 6u
+
+let const WAVE_BASE_BUDGET: uint = 3u
+let const WAVE_BUDGET_STEP: uint = 2u
+
+type Unit = interface {
+    fn name() -> string
+    fn isAlive() -> bool
+    fn threat() -> uint
+    fn currentHp() -> uint
+    fn hpCap() -> uint
+    fn armorRating() -> uint
+    mut fn takeDamage(dmg: uint) -> void
+    mut fn heal(amount: uint) -> void
+}
+
+// Hit-point tracking, reused verbatim by every combatant class below.
+type Vital = impl (hp: uint, maxHp: uint) {
+    mut fn applyDamage(dmg: uint) -> void {
+        if dmg >= this.hp {
+            this.hp = 0u
+        } else {
+            this.hp = this.hp - dmg
+        }
+    }
+
+    mut fn heal(amount: uint) -> void {
+        let healed = this.hp + amount
+        this.hp = if healed > this.maxHp => this.maxHp else healed
+    }
+
+    fn isAlive() -> bool = this.hp > 0u
+    fn currentHp() -> uint = this.hp
+    fn hpCap() -> uint = this.maxHp
+}
+
+// Flat damage reduction, reused verbatim by every combatant class below.
+type Armored = impl (armor: uint) {
+    mut fn mitigate(dmg: uint) -> uint = if dmg <= this.armor => 0u else dmg - this.armor
+    fn armorRating() -> uint = this.armor
+}
+
+// The running numbers kept for Grunt as a whole: main creates one and hands it to every Grunt.
+type GruntStats = class {
+    let spawned: uint = 0u
+}
+
+type Grunt = class Unit {
+    let hp: uint
+    let maxHp: uint
+    let armor: uint
+
+    impl Vital(hp, maxHp)
+    impl Armored(armor)
+
+    mut fn init(mut gruntStats: GruntStats) {
+        this.maxHp = GRUNT_HP
+        this.hp = GRUNT_HP
+        this.armor = GRUNT_ARMOR
+        gruntStats.spawned = gruntStats.spawned + 1u
+    }
+
+    fn name() -> string = "Grunt"
+    fn threat() -> uint = GRUNT_COST
+
+    // Composes TWO different mixins in one authored method: mitigate()
+    // comes from Armored, applyDamage() comes from Vital.
+    mut fn takeDamage(dmg: uint) -> void {
+        let mitigated = this.mitigate(dmg)
+        this.applyDamage(mitigated)
+    }
+}
+
+// The running numbers kept for Elite as a whole: main creates one and hands it to every Elite.
+type EliteStats = class {
+    let spawned: uint = 0u
+}
+
+type Elite = class Unit {
+    let hp: uint
+    let maxHp: uint
+    let armor: uint
+
+    impl Vital(hp, maxHp)
+    impl Armored(armor)
+
+    mut fn init(mut eliteStats: EliteStats) {
+        this.maxHp = ELITE_HP
+        this.hp = ELITE_HP
+        this.armor = ELITE_ARMOR
+        eliteStats.spawned = eliteStats.spawned + 1u
+    }
+
+    fn name() -> string = "Elite"
+    fn threat() -> uint = ELITE_COST
+
+    mut fn takeDamage(dmg: uint) -> void {
+        let mitigated = this.mitigate(dmg)
+        this.applyDamage(mitigated)
+    }
+}
+
+// The running numbers kept for Boss as a whole: main creates one and hands it to every Boss.
+type BossStats = class {
+    let spawned: uint = 0u
+}
+
+type Boss = class Unit {
+    let hp: uint
+    let maxHp: uint
+    let armor: uint
+
+    impl Vital(hp, maxHp)
+    impl Armored(armor)
+
+    mut fn init(mut bossStats: BossStats) {
+        this.maxHp = BOSS_HP
+        this.hp = BOSS_HP
+        this.armor = BOSS_ARMOR
+        bossStats.spawned = bossStats.spawned + 1u
+    }
+
+    fn name() -> string = "Boss"
+    fn threat() -> uint = BOSS_COST
+
+    mut fn takeDamage(dmg: uint) -> void {
+        let mitigated = this.mitigate(dmg)
+        this.applyDamage(mitigated)
+    }
+}
+
+// The running numbers kept for WaveScheduler as a whole: main creates one and hands it to the code that uses it.
+type WaveSchedulerStats = class {
+    let wavesBuilt: uint = 0u
+    let totalUnitsSpawned: uint = 0u
+    let totalThreatSpent: uint = 0u
+}
+
+// Static-only aggregator: no instance is ever created, only its static
+// methods are used; its numbers live in the stats object they are handed
+// (mirrors a real wave-spawn director tallying what it has released).
+type WaveScheduler = class {
+    mut fn init() { }
+
+    static fn budgetFor(waveNumber: uint) -> uint = WAVE_BASE_BUDGET + waveNumber * WAVE_BUDGET_STEP
+
+    // Greedily fills the wave's threat budget highest-cost-first (7, then 3,
+    // then 1). Because the grunt cost is 1, the partition always spends the
+    // budget EXACTLY, with zero left over -- the invariant main.tc verifies.
+    static fn buildWave(mut gruntStats: GruntStats, mut eliteStats: EliteStats, mut bossStats: BossStats, mut waveSchedulerStats: WaveSchedulerStats, waveNumber: uint) -> Unit[] {
+        let budget = WaveScheduler.budgetFor(waveNumber)
+        let units: Unit[] = []
+
+        let bossN = budget / BOSS_COST
+        let afterBoss = budget - bossN * BOSS_COST
+        foreach i: uint in 0u, bossN {
+            units.push(new Boss(bossStats))
+        }
+
+        let eliteN = afterBoss / ELITE_COST
+        let afterElite = afterBoss - eliteN * ELITE_COST
+        foreach i: uint in 0u, eliteN {
+            units.push(new Elite(eliteStats))
+        }
+
+        let gruntN = afterElite
+        foreach i: uint in 0u, gruntN {
+            units.push(new Grunt(gruntStats))
+        }
+
+        waveSchedulerStats.wavesBuilt = waveSchedulerStats.wavesBuilt + 1u
+        waveSchedulerStats.totalUnitsSpawned = waveSchedulerStats.totalUnitsSpawned + units.length
+        waveSchedulerStats.totalThreatSpent = waveSchedulerStats.totalThreatSpent + budget
+
+        return units
+    }
+}
+
+// -- reusable helpers operating purely through the Unit interface --
+
+fn applyDamageAll(mut units: Unit[], dmg: uint) -> void {
+    foreach u in units {
+        u.takeDamage(dmg)
+    }
+}
+
+fn healAll(mut units: Unit[], amount: uint) -> void {
+    foreach u in units {
+        u.heal(amount)
+    }
+}
+
+fn totalThreat(units: Unit[]) -> uint {
+    let sum = 0u
+    foreach u in units {
+        sum = sum + u.threat()
+    }
+    return sum
+}
+
+fn aliveCount(units: Unit[]) -> uint {
+    let n = 0u
+    foreach u in units {
+        if u.isAlive() {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn countBosses(units: Unit[]) -> uint {
+    let n = 0u
+    foreach u in units {
+        if u is Boss {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn countElites(units: Unit[]) -> uint {
+    let n = 0u
+    foreach u in units {
+        if u is Elite {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn countGrunts(units: Unit[]) -> uint {
+    let n = 0u
+    foreach u in units {
+        if u is Grunt {
+            n = n + 1u
+        }
+    }
+    return n
+}

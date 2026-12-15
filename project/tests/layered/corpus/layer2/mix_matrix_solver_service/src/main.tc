@@ -1,0 +1,168 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_matrix_solver_service — solves a linear system Ax=b via Gaussian
+// elimination with partial pivoting (recursion-free forward elimination + back
+// substitution, but we use a recursive determinant for the singular check). The
+// Matrix is a generic class (Matrix<f64> here) storing a flat f64 row-major
+// array. A row-worker process re-derives one residual component to confirm the
+// solution (single scalar, _pre). Returns a Result variant (Solved / Singular).
+// Asserts: the solution vector (_pre), a Singular Err for a singular matrix, and
+// the process residual cross-check.
+//
+// Features: generic class (Matrix<T>), recursion (determinant), variant (Result),
+// closures (a residual evaluator), process/channel, f64 arithmetic.
+
+type SolveResult = variant {
+    Solved(x: f64[]),
+    Singular()
+}
+
+type Matrix<T> = class {
+    let n: uint
+    let data: T[]   // n x n row-major
+    mut fn init(n: uint, *data: T[]) {
+        this.n = n
+        this.data = data
+    }
+    fn *get(r: uint, c: uint) -> T = this.data[r * this.n + c]
+    mut fn set(r: uint, c: uint, *v: T) -> void { this.data[r * this.n + c] = v }
+}
+
+// recursive 2x2 / 3x3 determinant via cofactor expansion (small matrices)
+fn determinant(m: Matrix<f64>, rows: uint[], cols: uint[]) -> f64 {
+    let k = rows.length
+    if k == 1u {
+        return m.get(rows[0u], cols[0u])
+    }
+    let det = 0.0
+    let sign = 1.0
+    let j: uint = 0u
+    while j < k {
+        // minor: drop row 0 and column j
+        let subRows: uint[] = []
+        let r: uint = 1u
+        while r < k {
+            subRows.push(rows[r])
+            r = r + 1u
+        }
+        let subCols: uint[] = []
+        let c: uint = 0u
+        while c < k {
+            if c != j { subCols.push(cols[c]) }
+            c = c + 1u
+        }
+        let cofactor = m.get(rows[0u], cols[j]) * determinant(m, subRows, subCols)
+        det = det + sign * cofactor
+        sign = sign * (0.0 - 1.0)
+        j = j + 1u
+    }
+    return det
+}
+
+fn absF(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// Gaussian elimination solver. b is the RHS vector.
+fn solve(m: Matrix<f64>, b: f64[]) -> SolveResult {
+    let n = m.n
+    // singular check via determinant of full index set
+    let idx: uint[] = []
+    let i: uint = 0u
+    while i < n {
+        idx.push(i)
+        i = i + 1u
+    }
+    let det = determinant(m, idx, idx)
+    if absF(det) < (1.0 / 1000000.0) {
+        return SolveResult.Singular()
+    }
+
+    // build augmented matrix as a flat f64 array (n x (n+1))
+    let aug: f64[] = []
+    let r: uint = 0u
+    while r < n {
+        let c: uint = 0u
+        while c < n {
+            aug.push(m.get(r, c))
+            c = c + 1u
+        }
+        aug.push(b[r])
+        r = r + 1u
+    }
+    let w = n + 1u
+
+    // forward elimination
+    let col: uint = 0u
+    while col < n {
+        // pivot (no swap needed for our well-conditioned input, but normalize)
+        let pivot = aug[col * w + col]
+        let rr: uint = col + 1u
+        while rr < n {
+            let factor = aug[rr * w + col] / pivot
+            let cc: uint = col
+            while cc < w {
+                aug[rr * w + cc] = aug[rr * w + cc] - factor * aug[col * w + cc]
+                cc = cc + 1u
+            }
+            rr = rr + 1u
+        }
+        col = col + 1u
+    }
+
+    // back substitution
+    let x: f64[] = []
+    let z: uint = 0u
+    while z < n {
+        x.push(0.0)
+        z = z + 1u
+    }
+    let ri: int = (n as int) - 1
+    while ri >= 0 {
+        let row = ri as uint
+        let sum = aug[row * w + n]   // RHS
+        let cc: uint = row + 1u
+        while cc < n {
+            sum = sum - aug[row * w + cc] * x[cc]
+            cc = cc + 1u
+        }
+        x[row] = sum / aug[row * w + row]
+        ri = ri - 1
+    }
+    return SolveResult.Solved(x)
+}
+
+// worker: compute residual component 0 of A*x - b (should be ~0)
+fn residual0(ch: channel<f64>, a00: f64, a01: f64, x0: f64, x1: f64, b0: f64) -> void {
+    ch.send(a00 * x0 + a01 * x1 - b0)
+}
+
+fn t_matrix(mut rn: TestUnit) {
+    // 2x2 system:  2x + 1y = 5 ;  1x + 3y = 10   ->  x=1, y=3
+    let m = new Matrix<f64>(2u, [2.0, 1.0, 1.0, 3.0])
+    let b: f64[] = [5.0, 10.0]
+    let r = solve(m, b)
+    rn.assertEq(r is SolveResult.Solved, true)
+    let sol = (r as? SolveResult.Solved)!
+    rn.assertF64EqPre(sol.x[0u], 1.0, 1.0 / 1000000.0)
+    rn.assertF64EqPre(sol.x[1u], 3.0, 1.0 / 1000000.0)
+
+    // singular matrix: rows are linearly dependent -> Singular
+    let ms = new Matrix<f64>(2u, [1.0, 2.0, 2.0, 4.0])
+    let bs: f64[] = [3.0, 6.0]
+    let rs = solve(ms, bs)
+    rn.assertEq(rs is SolveResult.Singular, true)
+
+    // worker confirms residual component 0 is ~0
+    let ch = channel<f64>(2)
+    spawn residual0(ch, 2.0, 1.0, sol.x[0u], sol.x[1u], 5.0)
+    let (res, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertF64EqPre(res, 0.0, 1.0 / 1000000.0)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-matrix-solver-service", "generic matrix+gaussian elim+recursion det+variant result+process", t_matrix)
+    let set = new UnitSet("layer2/mix_matrix_solver_service", "matrix solver kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,146 @@
+// mylib.tc — an aircraft-turnaround-style checklist.
+//
+// Ground tasks (refuel, clean, catering, safety check) are independent
+// ChecklistItem instances. A Gate models a downstream milestone that only
+// unlocks once every one of its dependency items is done (boarding needs
+// all ground tasks; departure needs boarding). Everything is driven
+// through the structural ChecklistItem interface.
+
+type ChecklistItem = interface {
+    mut fn getName() -> string
+    mut fn isDone() -> bool
+    mut fn complete() -> void
+    mut fn weight() -> uint
+}
+
+// Shared attempt/completion bookkeeping. Bound field names match the host
+// class's own field names exactly (a workaround for renamed
+// impl-bundle fields).
+type TrackedOps = impl (attempts: uint, done: bool) {
+    mut fn recordAttempt() -> void { this.attempts = this.attempts + 1u }
+    mut fn markDone() -> void { this.done = true }
+}
+
+// Shared weight accessor, reused verbatim by both Task and Gate.
+type WeightedOps = impl (wt: uint) {
+    fn getWeight() -> uint = this.wt
+}
+
+// The running numbers kept for Task as a whole: main creates one and hands it to every Task.
+type TaskStats = class {
+    let totalTasks: uint = 0u
+    let completedTasks: uint = 0u
+}
+
+type Task = class ChecklistItem {
+    let label: string
+    let attempts: uint
+    let done: bool
+    let wt: uint
+    let taskStats: TaskStats
+
+    impl TrackedOps(attempts, done)
+    impl WeightedOps(wt)
+
+    mut fn init(mut *taskStats: TaskStats, label: string, wt: uint) {
+        this.taskStats = taskStats
+        this.label = label
+        this.attempts = 0u
+        this.done = false
+        this.wt = wt
+        taskStats.totalTasks = taskStats.totalTasks + 1u
+    }
+
+    fn getName() -> string = this.label
+    fn isDone() -> bool = this.done
+    mut fn weight() -> uint = this.getWeight()
+    fn attemptCount() -> uint = this.attempts
+
+    // Re-completing an already-done task still records an attempt (via
+    // TrackedOps) but must not double-count the completion tally.
+    mut fn complete() -> void {
+        this.recordAttempt()
+        if !this.done {
+            this.markDone()
+            this.taskStats.completedTasks = this.taskStats.completedTasks + 1u
+        }
+    }
+
+    static fn taskCount(taskStats: TaskStats) -> uint = taskStats.totalTasks
+    static fn doneCount(taskStats: TaskStats) -> uint = taskStats.completedTasks
+}
+
+// The running numbers kept for Gate as a whole: main creates one and hands it to every Gate.
+type GateStats = class {
+    let totalGates: uint = 0u
+    let completedGates: uint = 0u
+}
+
+type Gate = class ChecklistItem {
+    let label: string
+    let done: bool
+    let deps: ChecklistItem[]
+    let wt: uint
+    let gateStats: GateStats
+
+    impl WeightedOps(wt)
+
+    mut fn init(mut *gateStats: GateStats, label: string, mut *deps: ChecklistItem[], wt: uint) {
+        this.gateStats = gateStats
+        this.label = label
+        this.done = false
+        this.deps = deps
+        this.wt = wt
+        gateStats.totalGates = gateStats.totalGates + 1u
+    }
+
+    fn getName() -> string = this.label
+    fn isDone() -> bool = this.done
+    mut fn weight() -> uint = this.getWeight()
+
+    mut fn depsReady() -> bool {
+        foreach d in this.deps {
+            if !d.isDone() {
+                return false
+            }
+        }
+        return true
+    }
+
+    // No-ops (stays locked) while any dependency is outstanding.
+    mut fn complete() -> void {
+        if this.depsReady() && !this.done {
+            this.done = true
+            this.gateStats.completedGates = this.gateStats.completedGates + 1u
+        }
+    }
+
+    static fn gateCount(gateStats: GateStats) -> uint = gateStats.totalGates
+    static fn doneCount(gateStats: GateStats) -> uint = gateStats.completedGates
+}
+
+// Drives every item purely through the ChecklistItem interface. Callers
+// order the array so dependencies precede the gates that need them.
+fn runChecklist(mut items: ChecklistItem[]) -> void {
+    foreach item in items {
+        item.complete()
+    }
+}
+
+fn totalWeight(mut items: ChecklistItem[]) -> uint {
+    let sum: uint = 0u
+    foreach item in items {
+        sum = sum + item.weight()
+    }
+    return sum
+}
+
+fn completedWeight(mut items: ChecklistItem[]) -> uint {
+    let sum: uint = 0u
+    foreach item in items {
+        if item.isDone() {
+            sum = sum + item.weight()
+        }
+    }
+    return sum
+}

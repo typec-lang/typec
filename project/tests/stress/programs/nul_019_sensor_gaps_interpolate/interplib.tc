@@ -1,0 +1,162 @@
+// interplib.tc — linear interpolation across gaps in a sparse sensor series,
+// plus nullable per-reading quality/status metadata. Interior gaps get true
+// linear interpolation between their two flanking known values; a gap with
+// no left neighbor (leading) or no right neighbor (trailing) flat-fills from
+// whichever neighbor exists; an entirely gappy series has no anchor at all.
+
+type Tag = struct { qualityScore: int?, flagged: bool? }
+type SensorNode = struct { id: uint, reading: f64?, tag: Tag? }
+
+// Total number of gap (null) slots in the series.
+fn countGaps(readings: f64?[]) -> uint {
+    let n = 0u
+    foreach r in readings {
+        if r == null {
+            n = n + 1u
+        } else {
+            // present: not a gap
+        }
+    }
+    return n
+}
+
+// Lengths of each maximal run of consecutive gaps, in order of appearance.
+fn gapRuns(readings: f64?[]) -> uint[] {
+    let runs: uint[] = []
+    let cur = 0u
+    foreach r in readings {
+        if r == null {
+            cur = cur + 1u
+        } else {
+            if cur > 0u { runs.push(cur) }
+            cur = 0u
+        }
+    }
+    if cur > 0u { runs.push(cur) }
+    return runs
+}
+
+// Linear interpolation across gaps. Interior gaps interpolate between the
+// nearest known left and right values; edge gaps (missing one side) flat-
+// fill from the side that does exist; a run with neither side falls to 0.0.
+fn interpolateGaps(readings: f64?[]) -> f64[] {
+    let out: f64[] = []
+    let n = readings.length
+    let i = 0u
+    while i < n {
+        let r = readings[i]
+        if r == null {
+            let runStart = i
+            let j = i
+            while j < n {
+                if readings[j] == null {
+                    j = j + 1u
+                } else {
+                    break
+                }
+            }
+            let hasLeft = runStart > 0u
+            let hasRight = j < n
+            let runLen = j - runStart
+            if hasLeft && hasRight {
+                let leftVal = readings[runStart - 1u]!
+                let rightVal = readings[j]!
+                let step = (rightVal - leftVal) / ((runLen + 1u) as f64)
+                let k = 0u
+                while k < runLen {
+                    out.push(leftVal + step * ((k + 1u) as f64))
+                    k = k + 1u
+                }
+            } else {
+                if hasLeft {
+                    let leftVal = readings[runStart - 1u]!
+                    let k = 0u
+                    while k < runLen {
+                        out.push(leftVal)
+                        k = k + 1u
+                    }
+                } else {
+                    if hasRight {
+                        let rightVal = readings[j]!
+                        let k = 0u
+                        while k < runLen {
+                            out.push(rightVal)
+                            k = k + 1u
+                        }
+                    } else {
+                        let k = 0u
+                        while k < runLen {
+                            out.push(0.0)
+                            k = k + 1u
+                        }
+                    }
+                }
+            }
+            i = j
+        } else {
+            out.push(r!)
+            i = i + 1u
+        }
+    }
+    return out
+}
+
+// A missing quality score reads as "unknown"; otherwise bucket it.
+fn qualityLabel(score: int?) -> string {
+    if score == null {
+        return "unknown"
+    } else {
+        let s = score!
+        if s >= 80 {
+            return "high"
+        } else if s >= 50 {
+            return "medium"
+        } else {
+            return "low"
+        }
+    }
+}
+
+// Mean of the non-null scores, or null if every entry is unscored.
+fn averageQuality(scores: int?[]) -> int? {
+    let sum = 0
+    let count = 0u
+    foreach s in scores {
+        if s == null {
+            // unscored: excluded
+        } else {
+            sum = sum + s!
+            count = count + 1u
+        }
+    }
+    if count == 0u { return null }
+    return sum / (count as int)
+}
+
+// A missing online status is assumed still-online (optimistic carry of the
+// last known state); both branches of the null check matter.
+fn effectiveOnline(flag: bool?) -> bool {
+    if flag == null {
+        return true
+    } else {
+        return flag!
+    }
+}
+
+fn onlineCount(flags: bool?[]) -> uint {
+    let n = 0u
+    foreach f in flags {
+        if effectiveOnline(f) {
+            n = n + 1u
+        } else {
+            // offline: not counted
+        }
+    }
+    return n
+}
+
+prototype SensorNode {
+    fn effectiveValue(fallback: f64) -> f64 = this.reading ?? fallback
+    fn qualityOrDefault(fallbackScore: int) -> int = this.tag?.qualityScore ?? fallbackScore
+    fn isFlagged() -> bool = this.tag?.flagged ?? false
+}

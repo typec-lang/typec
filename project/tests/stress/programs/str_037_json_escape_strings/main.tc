@@ -1,0 +1,126 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Stresses a hand-rolled JSON string-escaping toolkit (jsonesc.tc): escape/
+// unescape round trips, a length invariant tying escaped length to the raw
+// escape-needing character count, quote/unquote of a full literal, literal
+// validation (accepting well-formed, rejecting a deliberately malformed
+// one), an array-of-strings JSON codec round trip, and a fixed-schema
+// JSON object codec used to round-trip "code|level|message" log records
+// whose message text itself carries quotes/backslashes/tabs/newlines.
+from jsonesc import escapeJsonString, unescapeJsonString, jsonQuote, jsonUnquote, isValidJsonStringLiteral, countCharsNeedingEscape, countChar, encodeJsonStringArray, decodeJsonStringArray, sameStringArray, parseRecord, encodeRecord, decodeStringField, decodeIntField
+
+fn main() -> int {
+    // --- escape/unescape round trip + length invariant -----------------------
+    // Every char escapeJsonString rewrites (" \ \n \t \r) becomes exactly one
+    // extra character (a single char -> a 2-char escape), so the escaped
+    // body's length is always raw length + escape-needing-char count.
+    let sample = "Tab:\tNewline:\nCR:\rQuote:\"Backslash:\\Slash:/End"
+    let escaped = escapeJsonString(sample)
+    if escaped.length() != sample.length() + countCharsNeedingEscape(sample) { return 1 }
+    if unescapeJsonString(escaped) != sample { return 2 }
+
+    // --- quote/unquote round trip ---------------------------------------------
+    let quoted = jsonQuote(sample)
+    let unquoted = jsonUnquote(quoted)
+    if unquoted is null { return 3 }
+    if unquoted != sample { return 3 }
+    if !isValidJsonStringLiteral(quoted) { return 4 }
+
+    // --- a deliberately malformed literal (raw, unescaped quote in the
+    //     middle) must be rejected -------------------------------------------
+    let badLiteral = "\"a".cat("\"").cat("b\"")
+    if isValidJsonStringLiteral(badLiteral) { return 5 }
+    // too-short strings are never valid literals
+    if isValidJsonStringLiteral("\"") { return 5 }
+
+    // --- plain text needs no escaping at all -----------------------------------
+    let plain = "just plain ascii text 123"
+    if escapeJsonString(plain) != plain { return 6 }
+    if countCharsNeedingEscape(plain) != 0u { return 7 }
+    if unescapeJsonString(plain) != plain { return 7 }
+
+    // --- adversarial round trip: a raw backslash immediately followed by
+    //     the letter 'u' and hex-looking digits must NOT be mistaken for a
+    //     real \uXXXX escape after a round trip ------------------------------
+    let tricky = "literal seq \\u0041 here"
+    let trickyEsc = escapeJsonString(tricky)
+    if countChar(trickyEsc, "\\") != 2u * countChar(tricky, "\\") { return 8 }
+    if unescapeJsonString(trickyEsc) != tricky { return 9 }
+
+    // --- JSON array-of-strings codec round trip --------------------------------
+    let messages: string[] = [
+        "He said \"hello\" to me",
+        "C:\\path\\to\\file",
+        "line1\nline2\tindented",
+        "no special chars here",
+        "trailing backslash test: \\",
+        ""
+    ]
+    let encodedArr = encodeJsonStringArray(messages)
+    let decodedArr = decodeJsonStringArray(encodedArr)
+    if !sameStringArray(decodedArr, messages) { return 10 }
+
+    // structural invariant: none of `messages` contains a raw comma, so the
+    // top-level comma count in the encoded array is exactly items - 1.
+    if countChar(encodedArr, ",") != messages.length - 1u { return 11 }
+
+    // structural invariant: encoded length is exactly "[" + "]" + every
+    // element's own jsonQuote length + one separating comma per gap.
+    let expectedLen = 2u
+    let mi = 0u
+    while mi < messages.length {
+        expectedLen = expectedLen + jsonQuote(messages[mi]).length()
+        if mi > 0u { expectedLen = expectedLen + 1u }
+        mi = mi + 1u
+    }
+    if encodedArr.length() != expectedLen { return 12 }
+
+    // --- fixed-schema JSON object codec: "code|level|message" round trip -----
+    let rawLogs: string[] = [
+        "200|INFO|Request \"GET /\" completed",
+        "-1|ERROR|Disk read failed: path=\"C:\\data\\file\"\nretry later",
+        "404|WARN|Not found:\tstill missing",
+        "0|DEBUG|plain message, no escapes"
+    ]
+    let codeSum = 0
+    let ri = 0u
+    while ri < rawLogs.length {
+        let (code, level, message) = parseRecord(rawLogs[ri])
+        let json = encodeRecord(code, level, message)
+
+        let decodedLevel = decodeStringField(json, "level")
+        if decodedLevel is null { return 13 }
+        if decodedLevel != level { return 13 }
+
+        let decodedMessage = decodeStringField(json, "message")
+        if decodedMessage is null { return 14 }
+        if decodedMessage != message { return 14 }
+
+        let (foundCode, decodedCode) = decodeIntField(json, "code")
+        if !foundCode { return 15 }
+        if decodedCode != code { return 15 }
+
+        // a field name that isn't present must report "not found"
+        if decodeStringField(json, "nope") != null { return 16 }
+        let (foundMissing, _) = decodeIntField(json, "nope")
+        if foundMissing { return 16 }
+
+        codeSum = codeSum + code
+        ri = ri + 1u
+    }
+    // independent cross-check: sum the same "code|..." prefixes again via a
+    // second, direct parseRecord pass and toInt() call chain.
+    let codeSum2 = 0
+    let rj = 0u
+    while rj < rawLogs.length {
+        // only the code is needed here, so both other slots are discarded
+        // with `_` — a repeated wildcard in one pattern binds nothing twice.
+        let (code2, _, _) = parseRecord(rawLogs[rj])
+        codeSum2 = codeSum2 + code2
+        rj = rj + 1u
+    }
+    if codeSum != codeSum2 { return 17 }
+    if codeSum != 200 + (-1) + 404 + 0 { return 18 }
+
+    return 42
+}

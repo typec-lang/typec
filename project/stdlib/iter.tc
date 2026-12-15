@@ -1,0 +1,284 @@
+// std.iter — the transform layer.
+//
+// Because transforms introduce fresh result types (`U`, `A`, `C`), they live
+// here as free generic functions over arrays and `Iterator<U, V>` — NOT as
+// collection methods. The no-method-level-generics rule applies only
+// to INTERFACE methods; free generic functions like `map<T, U>` are fine, and
+// the wrapper classes below carry their generics on the CLASS while keeping
+// their `hasNext`/`next` methods non-generic.
+//
+//     from std.iter import map, filter, reduce, collect
+//
+// The eager array forms cover the ~90% case (simple, monomorphized). The lazy
+// `Iterator` wrappers are the power tier: they compose without materializing,
+// so big/infinite sources stay cheap.
+
+from std.common import Result, Option
+from std.core import Iterator
+
+// --- Eager array transforms ----------------------------------------------
+
+// Apply `f` to every element, producing a new array of results.
+fn map<T, U>(*arr: T[], f: fn(*el: T) -> U) -> new U[] {
+    let out: U[] = []
+    foreach el in arr {
+        out.push(f(el))
+    }
+    return out
+}
+
+// Keep only the elements for which `pred` holds.
+fn filter<T>(*arr: T[], pred: fn(el: T) -> bool) -> new T[] {
+    let out: T[] = []
+    foreach el in arr {
+        if pred(el) {
+            out.push(el)
+        }
+    }
+    return out
+}
+
+// Left fold: thread `init` through `f` over every element.
+fn reduce<T, A>(*arr: T[], *init: A, f: fn(*acc: A, *el: T) -> A) -> A {
+    if arr.length == 0u {
+        return init
+    }
+    // Seed from the first element; subsequent calls receive the preceding result.
+    let acc: A = f(init, arr[0u])
+    foreach i in 1u, arr.length {
+        acc = f(acc, arr[i])
+    }
+    return acc
+}
+
+// Run `f` for its side effects over every element.
+fn forEach<T>(arr: T[], f: fn(el: T) -> void) -> void {
+    foreach el in arr {
+        f(el)
+    }
+}
+
+// First element satisfying `pred`, or None.
+fn find<T>(*arr: T[], pred: fn(el: T) -> bool) -> Option<T> {
+    foreach el in arr {
+        if pred(el) {
+            return Option.Some(el)
+        }
+    }
+    return Option.None()
+}
+
+// True if any element satisfies `pred`.
+fn any<T>(arr: T[], pred: fn(el: T) -> bool) -> bool {
+    foreach el in arr {
+        if pred(el) {
+            return true
+        }
+    }
+    return false
+}
+
+// True if all elements satisfy `pred` (vacuously true on empty).
+fn all<T>(arr: T[], pred: fn(el: T) -> bool) -> bool {
+    foreach el in arr {
+        if !pred(el) {
+            return false
+        }
+    }
+    return true
+}
+
+// Number of elements satisfying `pred`.
+fn count<T>(arr: T[], pred: fn(el: T) -> bool) -> uint {
+    let n: uint = 0u
+    foreach el in arr {
+        if pred(el) {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// Concatenate an array of arrays into a single flat array.
+fn flatten<T>(*arr: T[][]) -> new T[] {
+    let out: T[] = []
+    foreach inner in arr {
+        foreach el in inner {
+            out.push(el)
+        }
+    }
+    return out
+}
+
+// Map each element to an array and concatenate the results.
+fn flatMap<T, U>(*arr: T[], f: fn(*el: T) -> U[]) -> new U[] {
+    let out: U[] = []
+    foreach el in arr {
+        let part: U[] = f(el)
+        foreach inner in part {
+            out.push(inner)
+        }
+    }
+    return out
+}
+
+// A pair of values — structs can't have tuple fields, so zip yields these.
+type ZipPair<A, B> = struct {
+    first: A,
+    second: B
+}
+
+// Pair up elements of `a` and `b` positionally, stopping at the shorter length.
+fn zip<A, B>(*a: A[], *b: B[]) -> new ZipPair<A, B>[] {
+    let out: ZipPair<A, B>[] = []
+    let n: uint = if a.length < b.length => a.length else b.length
+    foreach i in 0u, n {
+        let pair: ZipPair<A, B> = {first: a[i], second: b[i]}
+        out.push(pair)
+    }
+    return out
+}
+
+// First `n` elements (or fewer, if the array is shorter).
+fn take<T>(*arr: T[], n: uint) -> new T[] {
+    let out: T[] = []
+    let limit: uint = if n < arr.length => n else arr.length
+    foreach i in 0u, limit {
+        out.push(arr[i])
+    }
+    return out
+}
+
+// All elements after the first `n` (empty if `n` exceeds the length).
+fn drop<T>(*arr: T[], n: uint) -> new T[] {
+    let out: T[] = []
+    if n >= arr.length {
+        return out
+    }
+    foreach i in n, arr.length {
+        out.push(arr[i])
+    }
+    return out
+}
+
+// A new array with the elements in reverse order.
+fn reverse<T>(*arr: T[]) -> new T[] {
+    let out: T[] = []
+    let len: uint = arr.length
+    foreach i in 0u, len {
+        out.push(arr[len - 1u - i])
+    }
+    return out
+}
+
+// --- Result / Option transforms ------------------------------------------
+//
+// Kept here (not in std.common) so std.common stays free of generics churn.
+
+// Map the Ok payload of a Result, leaving an Err untouched.
+fn mapResult<T, U, E>(*r: Result<T, E>, f: fn(*v: T) -> U) -> Result<U, E> {
+    return match r {
+        Result.Ok(value) => Result.Ok(f(value)),
+        Result.Err(error) => Result.Err(error)
+    }
+}
+
+// Map the Some payload of an Option, leaving a None untouched.
+fn mapOption<T, U>(*o: Option<T>, f: fn(*v: T) -> U) -> Option<U> {
+    return match o {
+        Option.Some(value) => Option.Some(f(value)),
+        Option.None() => Option.None()
+    }
+}
+
+// --- Lazy iterator wrappers ----------------------------------------------
+//
+// These wrap a source `Iterator<U, V>` and compose without materializing. The
+// CLASS carries the generics; its `hasNext`/`next` methods are non-generic, so
+// the no-method-level-generics-on-interfaces rule is respected.
+
+// Lazily maps the VALUE half of each (key, value) pair through `f`, preserving
+// the key. Pulls from the source one element at a time on demand.
+type MapIterator<U, V, W> = class Iterator<U, W> {
+    let source: Iterator<U, V>
+    let fn_: fn(*v: V) -> W
+
+    mut fn init(*source: Iterator<U, V>, *fn_: fn(*v: V) -> W) {
+        this.source = source
+        this.fn_ = fn_
+    }
+
+    mut fn *hasNext() -> bool = this.source.hasNext()
+
+    mut fn *next() -> (U, W) {
+        let (key, value) = this.source.next()
+        return (key, this.fn_(value))
+    }
+}
+
+// Lazily keeps only pairs whose VALUE satisfies `pred`. Uses one-element
+// lookahead: the next matching pair is buffered so `hasNext` can answer
+// truthfully without consuming it.
+type FilterIterator<U, V> = class Iterator<U, V> {
+    let source: Iterator<U, V>
+    let pred: fn(v: V) -> bool
+    let hasBuffered: bool
+    let bufKey: U?
+    let bufVal: V?
+
+    mut fn init(*source: Iterator<U, V>, *pred: fn(v: V) -> bool) {
+        this.source = source
+        this.pred = pred
+        this.hasBuffered = false
+    }
+
+    // Advance the source until a matching pair is found or it is exhausted,
+    // stashing the match in the buffer. Idempotent while a match is buffered.
+    mut fn *fill() -> void {
+        if this.hasBuffered {
+            return
+        }
+        while this.source.hasNext() {
+            let (key, value) = this.source.next()
+            if this.pred(value) {
+                this.bufKey = key
+                this.bufVal = value
+                this.hasBuffered = true
+                return
+            }
+        }
+    }
+
+    mut fn *hasNext() -> bool {
+        this.fill()
+        return this.hasBuffered
+    }
+
+    mut fn *next() -> (U, V) {
+        this.fill()
+        this.hasBuffered = false
+        return (this.bufKey!, this.bufVal!)
+    }
+}
+
+// Lazily map the value half of a source iterator. Composable: returns a new
+// Iterator that pulls on demand.
+fn iterMap<U, V, W>(*it: Iterator<U, V>, *f: fn(*v: V) -> W) -> Iterator<U, W> {
+    return new MapIterator<U, V, W>(it, f)
+}
+
+// Lazily filter a source iterator by its value half. Composable: returns a new
+// Iterator that pulls on demand.
+fn iterFilter<U, V>(*it: Iterator<U, V>, *pred: fn(v: V) -> bool) -> Iterator<U, V> {
+    return new FilterIterator<U, V>(it, pred)
+}
+
+// Drain an iterator into an array of its VALUES (the key half is dropped).
+fn collect<U, V>(mut *it: Iterator<U, V>) -> new V[] {
+    let out: V[] = []
+    while it.hasNext() {
+        let (_, value) = it.next()
+        out.push(value)
+    }
+    return out
+}

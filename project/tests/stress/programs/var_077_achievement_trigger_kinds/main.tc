@@ -1,0 +1,171 @@
+//@exit 42
+// Features: variants w/ payload ctors (Trigger, recursive via Composite),
+// match statement, match expression, is-checks, as! narrowing, sibling
+// import. Theme: achievement trigger kinds. Feeds a deterministic event
+// log through an Engine, builds individual Threshold/Streak/Tally triggers
+// (some deliberately invalid so they downgrade to Invalid), narrows each
+// valid ctor with `as!` and cross-checks its fields, evaluates them against
+// the engine, composes them into Composite triggers (checking validation
+// propagation + structural depth), then runs a mixed batch through
+// TriggerStats (match statement) and re-derives every tally from scratch
+// via independent is-checks / evaluate() calls — algebraic invariants
+// (partitions, recomputed sums) rather than hard-coded totals.
+from trigger import Trigger, EventRecord, Engine, TriggerStats, makeThreshold,
+    makeStreak, makeTally, makeComposite, isValid, depth, describe, evaluate,
+    MODE_AND, MODE_OR
+
+fn main() -> int {
+    let engine = new Engine()
+    let events: EventRecord[] = [
+        {name: "kill", amount: 1u},
+        {name: "kill", amount: 1u},
+        {name: "gold", amount: 50u},
+        {name: "kill", amount: 1u},
+        {name: "gold", amount: 100u},
+        {name: "kill", amount: 1u},
+        {name: "kill", amount: 1u},
+        {name: "boss", amount: 1u},
+        {name: "distance", amount: 20u},
+        {name: "kill", amount: 1u},
+        {name: "kill", amount: 1u},
+        {name: "kill", amount: 1u},
+        {name: "kill", amount: 1u}
+    ]
+    foreach ev in events {
+        engine.process(ev)
+    }
+
+    if engine.totalEvents() != events.length { return 1 }
+
+    // Recompute gold total independently of the engine and cross-check.
+    let goldAgain: uint = 0u
+    foreach ev in events {
+        if ev.name == "gold" { goldAgain = goldAgain + ev.amount }
+    }
+    if engine.statValue("gold") != goldAgain { return 2 }
+    if goldAgain != 150u { return 3 }
+
+    // Recompute kill occurrence count independently.
+    let killAgain: uint = 0u
+    foreach ev in events {
+        if ev.name == "kill" { killAgain = killAgain + 1u }
+    }
+    if engine.tallyCount("kill") != killAgain { return 4 }
+    if killAgain != 9u { return 5 }
+
+    if engine.currentStreak("kill") != 4u { return 6 }
+    if engine.statValue("boss") != 1u { return 7 }
+    if engine.statValue("distance") != 20u { return 8 }
+    if engine.statValue("unknown_stat") != 0u { return 9 }
+
+    // ---- Threshold triggers ----
+    let tGold150 = makeThreshold("gold", 150u)
+    if !(tGold150 is Trigger.Threshold) { return 10 }
+    let goldT = (tGold150 as? Trigger.Threshold)!
+    let goldTStat = goldT.stat
+    if goldTStat != "gold" { return 11 }
+    if !evaluate(tGold150, engine) { return 12 }
+
+    let tGold500 = makeThreshold("gold", 500u)
+    if evaluate(tGold500, engine) { return 13 }
+
+    // ---- Streak triggers ----
+    let tKillStreak4 = makeStreak("kill", 4u)
+    if !(tKillStreak4 is Trigger.Streak) { return 14 }
+    if !evaluate(tKillStreak4, engine) { return 15 }
+
+    let tKillStreak5 = makeStreak("kill", 5u)
+    if evaluate(tKillStreak5, engine) { return 16 }
+
+    // ---- Tally trigger ----
+    let tKillTally9 = makeTally("kill", 9u)
+    if !(tKillTally9 is Trigger.Tally) { return 17 }
+    let tallyN = (tKillTally9 as? Trigger.Tally)!
+    let tallyNCount = tallyN.count
+    if tallyNCount != 9u { return 18 }
+    if !evaluate(tKillTally9, engine) { return 19 }
+
+    // ---- Invalid downgrades ----
+    let tBadThreshold = makeThreshold("gold", 0u)
+    if !(tBadThreshold is Trigger.Invalid) { return 20 }
+    if isValid(tBadThreshold) { return 21 }
+
+    let tBadStreak = makeStreak("kill", 0u)
+    if !(tBadStreak is Trigger.Invalid) { return 22 }
+
+    let tBadTally = makeTally("kill", 0u)
+    if !(tBadTally is Trigger.Invalid) { return 23 }
+
+    // ---- Composite triggers ----
+    let tComp1 = makeComposite(tGold150, tKillStreak4, MODE_AND)
+    if !(tComp1 is Trigger.Composite) { return 24 }
+    if !evaluate(tComp1, engine) { return 25 }
+    if depth(tComp1) != 1u { return 26 }
+
+    let tComp2 = makeComposite(tGold500, tKillStreak4, MODE_OR)
+    if !evaluate(tComp2, engine) { return 27 }
+
+    let tComp2b = makeComposite(tGold500, tKillStreak5, MODE_OR)
+    if evaluate(tComp2b, engine) { return 28 }
+
+    // Validation propagates through composite children: an Invalid child
+    // makes the composite itself Invalid, not a Composite around garbage.
+    let tCompBad = makeComposite(tBadThreshold, tKillStreak4, MODE_AND)
+    if !(tCompBad is Trigger.Invalid) { return 29 }
+    if isValid(tCompBad) { return 30 }
+
+    // Nested composite: depth is one more than the deeper child.
+    let tCompDeep = makeComposite(tComp1, tKillTally9, MODE_OR)
+    if depth(tCompDeep) != 2u { return 31 }
+    if !evaluate(tCompDeep, engine) { return 32 }
+
+    if !describe(tComp1).contains("AND") { return 33 }
+    if !describe(tComp2).contains("OR") { return 34 }
+    if !describe(tBadThreshold).contains("Invalid") { return 35 }
+
+    // ---- batch: tally via match STATEMENT, then re-derive independently ----
+    let batch: Trigger[] = [
+        tGold150, tGold500, tKillStreak4, tKillStreak5, tKillTally9,
+        tBadThreshold, tBadStreak, tBadTally, tComp1, tComp2, tComp2b,
+        tCompBad, tCompDeep
+    ]
+
+    let stats = new TriggerStats()
+    foreach t in batch {
+        stats.classify(t)
+    }
+
+    // Invariant 1: per-kind counts partition the batch exactly.
+    if stats.total() != batch.length { return 36 }
+
+    // Invariant 2: invalid count re-derived from scratch via `is`.
+    let invalidAgain: uint = 0u
+    foreach t in batch {
+        if t is Trigger.Invalid { invalidAgain = invalidAgain + 1u }
+    }
+    if invalidAgain != stats.invalidCount { return 37 }
+
+    // Invariant 3: composite count re-derived from scratch via `is`.
+    let compositeAgain: uint = 0u
+    foreach t in batch {
+        if t is Trigger.Composite { compositeAgain = compositeAgain + 1u }
+    }
+    if compositeAgain != stats.compositeCount { return 38 }
+
+    // Invariant 4: valid-count derived via isValid() equals batch minus invalid.
+    let validAgain: uint = 0u
+    foreach t in batch {
+        if isValid(t) { validAgain = validAgain + 1u }
+    }
+    if validAgain != batch.length - stats.invalidCount { return 39 }
+
+    // Invariant 5: number of triggers that actually fire, re-derived via
+    // evaluate() over the whole batch.
+    let fireCount: uint = 0u
+    foreach t in batch {
+        if evaluate(t, engine) { fireCount = fireCount + 1u }
+    }
+    if fireCount != 6u { return 40 }
+
+    return 42
+}

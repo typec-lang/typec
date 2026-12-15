@@ -1,0 +1,168 @@
+// tcp.tc — a TCP connection state machine (RFC 793 subset).
+//
+// Active-open (client) path:
+//   CLOSED -> SYN_SENT -> ESTABLISHED -> FIN_WAIT_1 -> FIN_WAIT_2
+//          -> TIME_WAIT -> CLOSED
+// Passive-open (server) path:
+//   CLOSED -> LISTEN -> SYN_RECEIVED -> ESTABLISHED -> CLOSE_WAIT
+//          -> LAST_ACK -> CLOSED
+//
+// Established carries the negotiated sequence numbers so callers can verify
+// the handshake arithmetic (ack == iss + 1, rcvNxt == peer seq + 1).
+
+type TcpState = variant {
+    Closed(),
+    Listen(),
+    SynSent(iss: uint),
+    SynReceived(iss: uint, irs: uint),
+    Established(sndNxt: uint, rcvNxt: uint),
+    FinWait1(sndNxt: uint),
+    FinWait2(),
+    CloseWait(),
+    LastAck(),
+    TimeWait()
+}
+
+type TcpEvent = variant {
+    ActiveOpen(iss: uint),
+    PassiveOpen(),
+    RecvSyn(seq: uint),
+    RecvSynAck(seq: uint, ack: uint),
+    RecvAck(ack: uint),
+    RecvFin(),
+    AppClose(),
+    Timeout()
+}
+
+// One legal RFC-793 transition per (state, event) pair; any other event is a
+// stray/duplicate segment and is dropped — the connection stays put, it
+// never crashes.
+fn transition(*state: TcpState, event: TcpEvent) -> TcpState {
+    match state {
+        TcpState.Closed() {
+            match event {
+                TcpEvent.ActiveOpen(iss) { return TcpState.SynSent(iss) }
+                TcpEvent.PassiveOpen() { return TcpState.Listen() }
+                _ { return state }
+            }
+        }
+        TcpState.Listen() {
+            match event {
+                TcpEvent.RecvSyn(seq) { return TcpState.SynReceived(0u, seq) }
+                _ { return state }
+            }
+        }
+        TcpState.SynSent(iss) {
+            match event {
+                TcpEvent.RecvSynAck(seq, ack) {
+                    if ack == iss + 1u {
+                        return TcpState.Established(ack, seq + 1u)
+                    }
+                    return state
+                }
+                _ { return state }
+            }
+        }
+        TcpState.SynReceived(iss, irs) {
+            match event {
+                TcpEvent.RecvAck(ack) {
+                    if ack == iss + 1u {
+                        return TcpState.Established(ack, irs + 1u)
+                    }
+                    return state
+                }
+                _ { return state }
+            }
+        }
+        TcpState.Established(sndNxt, rcvNxt) {
+            match event {
+                TcpEvent.AppClose() { return TcpState.FinWait1(sndNxt) }
+                TcpEvent.RecvFin() { return TcpState.CloseWait() }
+                _ { return state }
+            }
+        }
+        TcpState.FinWait1(sndNxt) {
+            match event {
+                TcpEvent.RecvAck(ack) {
+                    if ack == sndNxt + 1u {
+                        return TcpState.FinWait2()
+                    }
+                    return state
+                }
+                _ { return state }
+            }
+        }
+        TcpState.FinWait2() {
+            match event {
+                TcpEvent.RecvFin() { return TcpState.TimeWait() }
+                _ { return state }
+            }
+        }
+        TcpState.CloseWait() {
+            match event {
+                TcpEvent.AppClose() { return TcpState.LastAck() }
+                _ { return state }
+            }
+        }
+        TcpState.LastAck() {
+            match event {
+                TcpEvent.RecvAck(_) { return TcpState.Closed() }
+                _ { return state }
+            }
+        }
+        TcpState.TimeWait() {
+            match event {
+                TcpEvent.Timeout() { return TcpState.Closed() }
+                _ { return state }
+            }
+        }
+    }
+}
+
+// Human-readable label — exercises the match EXPRESSION form.
+fn stateName(state: TcpState) -> string {
+    return match state {
+        TcpState.Closed() => "CLOSED",
+        TcpState.Listen() => "LISTEN",
+        TcpState.SynSent(_) => "SYN_SENT",
+        TcpState.SynReceived(_, _) => "SYN_RECEIVED",
+        TcpState.Established(_, _) => "ESTABLISHED",
+        TcpState.FinWait1(_) => "FIN_WAIT_1",
+        TcpState.FinWait2() => "FIN_WAIT_2",
+        TcpState.CloseWait() => "CLOSE_WAIT",
+        TcpState.LastAck() => "LAST_ACK",
+        TcpState.TimeWait() => "TIME_WAIT"
+    }
+}
+
+// Lifecycle bucket — exercises the match STATEMENT form (no `=>`).
+fn phase(state: TcpState) -> string {
+    let bucket: string = "TEARDOWN"
+    match state {
+        TcpState.Closed() { bucket = "IDLE" }
+        TcpState.Listen() { bucket = "IDLE" }
+        TcpState.SynSent(_) { bucket = "SETUP" }
+        TcpState.SynReceived(_, _) { bucket = "SETUP" }
+        TcpState.Established(_, _) { bucket = "ACTIVE" }
+        _ { bucket = "TEARDOWN" }
+    }
+    return bucket
+}
+
+fn isEstablished(state: const TcpState) -> bool = state is TcpState.Established
+fn isClosed(state: const TcpState) -> bool = state is TcpState.Closed
+
+type Connection = class {
+    let state: TcpState
+    let history: TcpState[]
+
+    mut fn init() {
+        this.state = TcpState.Closed()
+        this.history = [this.state]
+    }
+
+    mut fn apply(event: TcpEvent) -> void {
+        this.state = transition(this.state, event)
+        this.history.push(this.state)
+    }
+}

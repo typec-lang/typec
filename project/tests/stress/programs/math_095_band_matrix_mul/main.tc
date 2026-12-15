@@ -1,0 +1,102 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants (band-width theorem,
+//           identity multiply, matmul associativity, band/dense agreement).
+from bandmat import band_new, band_get, band_set, band_to_dense, dense_matmul,
+    dense_mat_vec_mul, band_mat_mul, band_mat_vec_mul, band_cell_count,
+    verify_band_roundtrip, max_abs_diff, max_abs_outside_band, diag_energy_f32,
+    identity_band, fabs
+
+// Deterministic, strictly positive generators for the two band matrices —
+// "positive everywhere" makes the in-band population trivially countable
+// (every in-band cell reads as > 0.0), which drives the int/uint mixing check.
+fn a_formula(i: uint, j: uint) -> f64 = 1.0 + (i as f64) + 0.5 * (j as f64)
+fn b_formula(i: uint, j: uint) -> f64 = 2.0 + 0.25 * (i as f64) + (j as f64)
+
+fn main() -> int {
+    let const n: uint = 6u
+    let const eps: f64 = 1e-9
+
+    // A: lower bandwidth 1, upper bandwidth 2. B: lower 2, upper 1.
+    let const kl1: uint = 1u
+    let const ku1: uint = 2u
+    let const kl2: uint = 2u
+    let const ku2: uint = 1u
+
+    let aBand = band_new(n, kl1, ku1)
+    let bBand = band_new(n, kl2, ku2)
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            band_set(aBand, n, kl1, ku1, i, j, a_formula(i, j))
+            band_set(bBand, n, kl2, ku2, i, j, b_formula(i, j))
+        }
+    }
+
+    // 1/2. int/uint mixing: count in-band cells by scanning (int accumulator,
+    // uint indices) and cross-check against the closed-form uint formula.
+    let nnzA: int = 0
+    let nnzB: int = 0
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            if band_get(aBand, n, kl1, ku1, i, j) > 0.0 { nnzA = nnzA + 1 }
+            if band_get(bBand, n, kl2, ku2, i, j) > 0.0 { nnzB = nnzB + 1 }
+        }
+    }
+    if nnzA != band_cell_count(n, kl1, ku1) as int { return 1 }
+    if nnzB != band_cell_count(n, kl2, ku2) as int { return 2 }
+
+    // 3/4. round-trip: every in-band cell reproduces its generator formula,
+    // every out-of-band cell reads back exactly 0.
+    if !verify_band_roundtrip(aBand, n, kl1, ku1, a_formula, eps) { return 3 }
+    if !verify_band_roundtrip(bBand, n, kl2, ku2, b_formula, eps) { return 4 }
+
+    let denseA = band_to_dense(aBand, n, kl1, ku1)
+    let denseB = band_to_dense(bBand, n, kl2, ku2)
+
+    // 5/6. structural shape: dense forms are exactly zero outside their band.
+    if max_abs_outside_band(denseA, n, kl1, ku1) > eps { return 5 }
+    if max_abs_outside_band(denseB, n, kl2, ku2) > eps { return 6 }
+
+    // 7. band-width theorem: product of a (kl1,ku1)-band and a (kl2,ku2)-band
+    // matrix is itself banded with lower kl1+kl2, upper ku1+ku2 — verified on
+    // the fully-dense reference product, independent of the banded multiply.
+    let const klr: uint = kl1 + kl2
+    let const kur: uint = ku1 + ku2
+    let denseProd = dense_matmul(denseA, denseB, n)
+    if max_abs_outside_band(denseProd, n, klr, kur) > eps { return 7 }
+
+    // 8. the banded multiply (which only ever touches in-band cells) must
+    // reproduce the same result as the dense reference multiply.
+    let bandProd = band_mat_mul(aBand, kl1, ku1, bBand, kl2, ku2, n)
+    let denseFromBandProd = band_to_dense(bandProd, n, klr, kur)
+    if max_abs_diff(denseProd, denseFromBandProd, n * n) > eps { return 8 }
+
+    // 9/10. identity is a two-sided multiplicative unit, even across bands.
+    let ident = identity_band(n)
+    let aTimesI = band_to_dense(band_mat_mul(aBand, kl1, ku1, ident, 0u, 0u, n), n, kl1, ku1)
+    let iTimesA = band_to_dense(band_mat_mul(ident, 0u, 0u, aBand, kl1, ku1, n), n, kl1, ku1)
+    if max_abs_diff(denseA, aTimesI, n * n) > eps { return 9 }
+    if max_abs_diff(denseA, iTimesA, n * n) > eps { return 10 }
+
+    // 11. banded mat-vec must agree with the plain dense mat-vec for the same
+    // matrix — two independently-coded accumulation paths, same answer.
+    let x: f64[] = [1.0, -0.5, 2.0, 0.25, -1.5, 3.0]
+    let viaBand = band_mat_vec_mul(aBand, n, kl1, ku1, x)
+    let viaDense = dense_mat_vec_mul(denseA, n, x)
+    if max_abs_diff(viaBand, viaDense, n) > eps { return 11 }
+
+    // 12. associativity: (A*B)*x == A*(B*x) — a pure algebraic invariant,
+    // no expected values hardcoded anywhere.
+    let lhs = dense_mat_vec_mul(denseProd, n, x)
+    let bx = dense_mat_vec_mul(denseB, n, x)
+    let rhs = dense_mat_vec_mul(denseA, n, bx)
+    if max_abs_diff(lhs, rhs, n) > eps { return 12 }
+
+    // 13. f32 cross-check: every diagonal entry of the product is a sum that
+    // includes A[i,i]*B[i,i] with both strictly positive (diagonals are
+    // always in-band), so the f32 diagonal energy must be strictly positive.
+    let energy: f32 = diag_energy_f32(denseProd, n)
+    if energy <= 0.0f { return 13 }
+
+    return 42
+}

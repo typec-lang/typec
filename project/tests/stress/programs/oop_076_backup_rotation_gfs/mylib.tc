@@ -1,0 +1,206 @@
+// mylib.tc — Grandfather-Father-Son (GFS) backup rotation engine.
+//
+// A `RetentionPolicy` interface lets the vault dispatch tier classification
+// and capacity rules through an interface-typed variable/field, regardless
+// of which concrete policy (Son/Father/Grandfather) backs it. The shared
+// "does this day's backup land on this tier's period boundary" arithmetic
+// is factored into one impl bundle (PeriodicOps) reused by all three policy
+// classes, and the tape label-formatting logic into a second impl bundle
+// (Describable) reused by Tape. Stats objects track per-policy instance
+// counts plus vault-wide backup/eviction totals.
+
+type RetentionPolicy = interface {
+    mut fn tierName() -> string
+    mut fn capacity() -> uint
+    mut fn period() -> uint
+    mut fn matches(day: uint) -> bool
+}
+
+// Shared periodicity rule: a day belongs to a tier iff it falls exactly on
+// that tier's period boundary. Reused by all three policy classes below.
+type PeriodicOps = impl (per: uint) {
+    mut fn matches(day: uint) -> bool = day % this.per == 0u
+}
+
+// Shared human-readable tape description. Reused by Tape.
+type Describable = impl (day: uint, tier: string) {
+    fn describe() -> string = "day=" + (this.day as int) + " tier=" + this.tier
+}
+
+// The running numbers kept for SonPolicy as a whole: main creates one and hands it to every SonPolicy.
+type SonPolicyStats = class {
+    let instances: uint = 0u
+}
+
+// Daily tier: every day matches (period 1), so it is the fallback tier
+// whenever neither Father nor Grandfather claims the day. Keeps the 6 most
+// recently created tapes.
+type SonPolicy = class RetentionPolicy {
+    let per: uint
+    let cap: uint
+
+    impl PeriodicOps(per)
+
+    mut fn init(mut sonPolicyStats: SonPolicyStats) {
+        this.per = 1u
+        this.cap = 6u
+        sonPolicyStats.instances = sonPolicyStats.instances + 1u
+    }
+
+    fn tierName() -> string = "Son"
+    fn capacity() -> uint = this.cap
+    fn period() -> uint = this.per
+    static fn getInstances(sonPolicyStats: SonPolicyStats) -> uint = sonPolicyStats.instances
+}
+
+// The running numbers kept for FatherPolicy as a whole: main creates one and hands it to every FatherPolicy.
+type FatherPolicyStats = class {
+    let instances: uint = 0u
+}
+
+// Weekly tier: every 7th day. Keeps the 4 most recent tapes.
+type FatherPolicy = class RetentionPolicy {
+    let per: uint
+    let cap: uint
+
+    impl PeriodicOps(per)
+
+    mut fn init(mut fatherPolicyStats: FatherPolicyStats) {
+        this.per = 7u
+        this.cap = 4u
+        fatherPolicyStats.instances = fatherPolicyStats.instances + 1u
+    }
+
+    fn tierName() -> string = "Father"
+    fn capacity() -> uint = this.cap
+    fn period() -> uint = this.per
+    static fn getInstances(fatherPolicyStats: FatherPolicyStats) -> uint = fatherPolicyStats.instances
+}
+
+// The running numbers kept for GrandfatherPolicy as a whole: main creates one and hands it to every GrandfatherPolicy.
+type GrandfatherPolicyStats = class {
+    let instances: uint = 0u
+}
+
+// Monthly tier: every 28th day. Keeps the 3 most recent tapes.
+type GrandfatherPolicy = class RetentionPolicy {
+    let per: uint
+    let cap: uint
+
+    impl PeriodicOps(per)
+
+    mut fn init(mut grandfatherPolicyStats: GrandfatherPolicyStats) {
+        this.per = 28u
+        this.cap = 3u
+        grandfatherPolicyStats.instances = grandfatherPolicyStats.instances + 1u
+    }
+
+    fn tierName() -> string = "Grandfather"
+    fn capacity() -> uint = this.cap
+    fn period() -> uint = this.per
+    static fn getInstances(grandfatherPolicyStats: GrandfatherPolicyStats) -> uint = grandfatherPolicyStats.instances
+}
+
+// The running numbers kept for Tape as a whole: main creates one and hands it to every Tape.
+type TapeStats = class {
+    let created: uint = 0u
+}
+
+// A single labeled backup tape/slot.
+type Tape = class {
+    let label: string
+    let day: uint
+    let tier: string
+
+    impl Describable(day, tier)
+
+    mut fn init(mut tapeStats: TapeStats, label: string, day: uint, tier: string) {
+        this.label = label
+        this.day = day
+        this.tier = tier
+        tapeStats.created = tapeStats.created + 1u
+    }
+
+    static fn getCreated(tapeStats: TapeStats) -> uint = tapeStats.created
+}
+
+// The running numbers kept for Vault as a whole: main creates one and hands it to every Vault.
+type VaultStats = class {
+    let totalBackups: uint = 0u
+    let totalEvictions: uint = 0u
+}
+
+// The vault ties three RetentionPolicy-typed slots (Grandfather/Father/Son)
+// to three FIFO tape queues. Each simulated day is routed to exactly ONE
+// tier — Grandfather takes priority over Father over Son — via interface
+// dispatch through the policy fields, and the winning tier's array acts as
+// a capacity-bounded ring buffer (oldest tape evicted first on overflow).
+type Vault = class {
+    let grandPolicy: RetentionPolicy
+    let fatherPolicy: RetentionPolicy
+    let sonPolicy: RetentionPolicy
+    let grandTapes: Tape[]
+    let fatherTapes: Tape[]
+    let sonTapes: Tape[]
+    let tapeStats: TapeStats
+    let vaultStats: VaultStats
+
+    mut fn init(mut *tapeStats: TapeStats, mut *vaultStats: VaultStats, *grand: RetentionPolicy, *father: RetentionPolicy, *son: RetentionPolicy) {
+        this.tapeStats = tapeStats
+        this.vaultStats = vaultStats
+        this.grandPolicy = grand
+        this.fatherPolicy = father
+        this.sonPolicy = son
+        this.grandTapes = []
+        this.fatherTapes = []
+        this.sonTapes = []
+    }
+
+    // Records one day's backup, routing it to the highest-priority matching
+    // tier and evicting that tier's oldest tape on overflow. Returns the
+    // tier name the day was assigned to.
+    mut fn runDay(day: uint) -> string {
+        let label = "backup-" + (day as int)
+        if this.grandPolicy.matches(day) {
+            this.grandTapes.push(new Tape(this.tapeStats, label, day, this.grandPolicy.tierName()))
+            if this.grandTapes.length > this.grandPolicy.capacity() {
+                this.grandTapes.remove(0u)
+                this.vaultStats.totalEvictions = this.vaultStats.totalEvictions + 1u
+            }
+            this.vaultStats.totalBackups = this.vaultStats.totalBackups + 1u
+            return this.grandPolicy.tierName()
+        }
+        if this.fatherPolicy.matches(day) {
+            this.fatherTapes.push(new Tape(this.tapeStats, label, day, this.fatherPolicy.tierName()))
+            if this.fatherTapes.length > this.fatherPolicy.capacity() {
+                this.fatherTapes.remove(0u)
+                this.vaultStats.totalEvictions = this.vaultStats.totalEvictions + 1u
+            }
+            this.vaultStats.totalBackups = this.vaultStats.totalBackups + 1u
+            return this.fatherPolicy.tierName()
+        }
+        this.sonTapes.push(new Tape(this.tapeStats, label, day, this.sonPolicy.tierName()))
+        if this.sonTapes.length > this.sonPolicy.capacity() {
+            this.sonTapes.remove(0u)
+            this.vaultStats.totalEvictions = this.vaultStats.totalEvictions + 1u
+        }
+        this.vaultStats.totalBackups = this.vaultStats.totalBackups + 1u
+        return this.sonPolicy.tierName()
+    }
+
+    fn grandCount() -> uint = this.grandTapes.length
+    fn fatherCount() -> uint = this.fatherTapes.length
+    fn sonCount() -> uint = this.sonTapes.length
+
+    fn oldestGrandDay() -> uint = this.grandTapes[0u].day
+    fn newestGrandDay() -> uint = this.grandTapes[-1u].day
+    fn oldestFatherDay() -> uint = this.fatherTapes[0u].day
+    fn newestFatherDay() -> uint = this.fatherTapes[-1u].day
+    fn oldestSonDay() -> uint = this.sonTapes[0u].day
+    fn newestSonDay() -> uint = this.sonTapes[-1u].day
+
+    fn *newestGrandTape() -> Tape = this.grandTapes[-1u]
+
+    static fn getTotalBackups(vaultStats: VaultStats) -> uint = vaultStats.totalBackups
+    static fn getTotalEvictions(vaultStats: VaultStats) -> uint = vaultStats.totalEvictions
+}

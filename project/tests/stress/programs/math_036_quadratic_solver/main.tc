@@ -1,0 +1,111 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants
+// Theme: quadratic_solver — ax^2+bx+c=0 via the quadratic formula, checked
+// against independently derived facts (Vieta's formulas, discriminant sign
+// vs. real-root existence, factored-form re-expansion, an exact-integer
+// solver's own honesty contract) rather than hardcoded numeric answers.
+from quad import Quadratic, Quadratic32, IQuadratic, solveReal, solveReal32, solveIntExact, absF64, absF32
+
+local fn approx64(a: f64, b: f64, tol: f64) -> bool = absF64(a - b) < tol
+local fn approx32(a: f32, b: f32, tol: f32) -> bool = absF32(a - b) < tol
+
+fn main() -> int {
+    let const iters: uint = 40u
+
+    // 1. A batch of real-rooted f64 quadratics: each must satisfy
+    //    evaluate(root) ~= 0 for BOTH roots the solver returns, and must
+    //    obey Vieta's formulas and a discriminant re-expansion identity —
+    //    all derived independently from a,b,c, never from a hardcoded
+    //    expected root.
+    let qs: Quadratic[] = [
+        {a: 1.0, b: -5.0, c: 6.0},
+        {a: 1.0, b: -3.0, c: -4.0},
+        {a: 2.0, b: -7.0, c: 3.0},
+        {a: 3.0, b: 5.0, c: -2.0},
+        {a: 1.0, b: 0.0, c: -9.0}
+    ]
+    foreach q in qs {
+        let (r1, r2, hasReal) = solveReal(q, iters)
+        if !hasReal { return 1 }
+        if !approx64(q.evaluate(r1), 0.0, 1e-7) { return 2 }
+        if !approx64(q.evaluate(r2), 0.0, 1e-7) { return 3 }
+
+        // Vieta: sum = -b/a, product = c/a
+        if !approx64(r1 + r2, 0.0 - q.b / q.a, 1e-7) { return 4 }
+        if !approx64(r1 * r2, q.c / q.a, 1e-7) { return 5 }
+
+        // re-expansion: a^2*(r1-r2)^2 must reproduce b^2-4ac
+        let diff = r1 - r2
+        if !approx64(q.a * q.a * diff * diff, q.discriminant(), 1e-6) { return 6 }
+    }
+
+    // 2. discriminant < 0 => no real roots, and the parabola never
+    //    touches zero: sample many x and confirm evaluate(x) keeps the
+    //    sign of `a` throughout (vertex value = -discriminant/(4a) > 0
+    //    when a>0 and discriminant<0)
+    let const noReal: Quadratic = {a: 1.0, b: 1.0, c: 5.0}
+    if noReal.discriminant() >= 0.0 { return 7 }
+    let (nrX1, nrX2, nrHas) = solveReal(noReal, iters)
+    if nrHas { return 8 }
+    foreach k: uint in 0u, 41u {
+        let x = (k as f64) * 0.5 - 10.0
+        if noReal.evaluate(x) <= 0.0 { return 9 }
+    }
+
+    // 3. exact double root: b^2 - 4ac == 0 => both roots coincide and
+    //    evaluate there is (near-exactly) zero
+    let const dbl: Quadratic = {a: 1.0, b: -4.0, c: 4.0}
+    if !approx64(dbl.discriminant(), 0.0, 1e-12) { return 10 }
+    let (dr1, dr2, dHas) = solveReal(dbl, iters)
+    if !dHas { return 11 }
+    if !approx64(dr1, dr2, 1e-6) { return 12 }
+    if !approx64(dbl.evaluate(dr1), 0.0, 1e-9) { return 13 }
+
+    // 4. f32 path: same Vieta identities at f32 precision
+    let const q32: Quadratic32 = {a: 1.0f, b: -1.0f, c: -6.0f}
+    let (s1, s2, has32) = solveReal32(q32, 24u)
+    if !has32 { return 14 }
+    if !approx32(q32.evaluate(s1), 0.0f, 1e-3f) { return 15 }
+    if !approx32(q32.evaluate(s2), 0.0f, 1e-3f) { return 16 }
+    if !approx32(s1 + s2, 0.0f - q32.b / q32.a, 1e-3f) { return 17 }
+    if !approx32(s1 * s2, q32.c / q32.a, 1e-3f) { return 18 }
+
+    // 5. cross-precision agreement: the f32 solve should land near the
+    //    f64 solve of the same equation, within f32 rounding tolerance
+    let const q64same: Quadratic = {a: 1.0, b: -1.0, c: -6.0}
+    let (t1, t2, hasSame) = solveReal(q64same, iters)
+    if !hasSame { return 19 }
+    let bigF = if s1 > s2 => s1 else s2
+    let bigD = if t1 > t2 => t1 else t2
+    if !approx64(bigF as f64, bigD, 1e-2) { return 20 }
+
+    // 6. exact integer path: perfect-square-discriminant quadratics
+    //    (constructed as a*(x-p)(x-q) so the roots are guaranteed integer)
+    //    solved without any floating point — int/uint mixing lives inside
+    //    solveIntExact's own isqrtU call. Verified with exact Vieta
+    //    identities multiplied through by `a` to stay in integers.
+    let iqs: IQuadratic[] = [
+        {a: 1, b: -7, c: 12},
+        {a: 1, b: -1, c: -12},
+        {a: 2, b: -14, c: 24},
+        {a: 1, b: 3, c: -10}
+    ]
+    foreach q in iqs {
+        let (r1, r2, ok) = solveIntExact(q)
+        if !ok { return 21 }
+        if q.evaluate(r1) != 0 { return 22 }
+        if q.evaluate(r2) != 0 { return 23 }
+        if (r1 + r2) * q.a != 0 - q.b { return 24 }
+        if (r1 * r2) * q.a != q.c { return 25 }
+    }
+
+    // 7. non-perfect-square discriminant must be honestly reported as
+    //    inexact by the integer solver, not silently truncated
+    let const irr: IQuadratic = {a: 1, b: -1, c: -1}
+    let (irrR1, irrR2, irrOk) = solveIntExact(irr)
+    if irrOk { return 26 }
+    if irrR1 != 0 || irrR2 != 0 { return 27 }
+
+    return 42
+}

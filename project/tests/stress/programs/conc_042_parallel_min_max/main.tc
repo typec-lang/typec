@@ -1,0 +1,117 @@
+//@exit 42
+// Features: spawn/await (two independent worker pools), channel send/recv
+// with status, select-based fan-in over two channels of the same struct
+// type, deterministic range-vs-residue partitioning of the same parallel
+// min/max reduction cross-checked against a serial oracle.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from mmlib import ChunkReport, genArray, serialMinMax, rangeWorker, residueWorker
+
+fn main() -> int {
+    let const N: uint = 37u
+    let const BOUNDS: uint[] = [0u, 8u, 15u, 22u, 30u, 37u]
+    let const K: uint = BOUNDS.length - 1u
+    let const M: uint = 4u
+
+    let arr: int[] = genArray(N)
+    if arr.length != N { return 1 }
+
+    // Serial oracle: the independent ground truth every parallel worker
+    // is checked against.
+    let (oracleMin, oracleMax) = serialMinMax(arr)
+
+    let rangeChan: channel<ChunkReport> = channel<ChunkReport>(K)
+    let residueChan: channel<ChunkReport> = channel<ChunkReport>(M)
+
+    let rangeWorkers: process<int>[] = []
+    foreach i: uint in 0u, K {
+        rangeWorkers.push(spawn rangeWorker(arr, BOUNDS[i], BOUNDS[i + 1u], i, rangeChan))
+    }
+    let residueWorkers: process<int>[] = []
+    foreach w: uint in 0u, M {
+        residueWorkers.push(spawn residueWorker(arr, w, M, w, residueChan))
+    }
+
+    // Fan-in via select: drain both channels until every worker of both
+    // pools has reported once. Min/max reduction is commutative and
+    // associative, so arrival order across the two channels doesn't matter.
+    let received: uint = 0u
+    let haveRange: bool = false
+    let rangeMin: int = 0
+    let rangeMax: int = 0
+    let haveResidue: bool = false
+    let residueMin: int = 0
+    let residueMax: int = 0
+    let seenRange: bool[] = []
+    foreach i: uint in 0u, K { seenRange.push(false) }
+    let seenResidue: bool[] = []
+    foreach w: uint in 0u, M { seenResidue.push(false) }
+
+    while received < K + M {
+        select {
+            rc << rangeChan {
+                if rc.id >= K { return 2 }
+                if seenRange[rc.id] { return 3 }
+                seenRange[rc.id] = true
+                rangeMin = if haveRange && rangeMin < rc.minV => rangeMin else rc.minV
+                rangeMax = if haveRange && rangeMax > rc.maxV => rangeMax else rc.maxV
+                haveRange = true
+                received = received + 1u
+            }
+            sc << residueChan {
+                if sc.id >= M { return 4 }
+                if seenResidue[sc.id] { return 5 }
+                seenResidue[sc.id] = true
+                residueMin = if haveResidue && residueMin < sc.minV => residueMin else sc.minV
+                residueMax = if haveResidue && residueMax > sc.maxV => residueMax else sc.maxV
+                haveResidue = true
+                received = received + 1u
+            }
+        }
+    }
+
+    foreach s in seenRange {
+        if !s { return 6 }
+    }
+    foreach s in seenResidue {
+        if !s { return 7 }
+    }
+
+    if rangeMin != oracleMin { return 8 }
+    if rangeMax != oracleMax { return 9 }
+    if residueMin != oracleMin { return 10 }
+    if residueMax != oracleMax { return 11 }
+
+    // Independent cross-check via spawn/await: each worker's directly
+    // returned min value (a separate return path from the channel send)
+    // must also fold down to the oracle minimum.
+    let awaitedRangeMin: int = 0
+    let haveAwaitedRange: bool = false
+    foreach p in rangeWorkers {
+        let (mn, status) = p.await()
+        if status != ProcessStatus.Ok { return 12 }
+        awaitedRangeMin = if haveAwaitedRange && awaitedRangeMin < mn => awaitedRangeMin else mn
+        haveAwaitedRange = true
+    }
+    if awaitedRangeMin != oracleMin { return 13 }
+
+    let awaitedResidueMin: int = 0
+    let haveAwaitedResidue: bool = false
+    foreach p in residueWorkers {
+        let (mn, status) = p.await()
+        if status != ProcessStatus.Ok { return 14 }
+        awaitedResidueMin = if haveAwaitedResidue && awaitedResidueMin < mn => awaitedResidueMin else mn
+        haveAwaitedResidue = true
+    }
+    if awaitedResidueMin != oracleMin { return 15 }
+
+    // Explicit recv-with-status: after close, recv on a drained channel
+    // must report Closed.
+    rangeChan.close()
+    residueChan.close()
+    let (_, rangeDrainStatus) = rangeChan.recv()
+    if rangeDrainStatus != ChannelStatus.Closed { return 16 }
+    let (_, residueDrainStatus) = residueChan.recv()
+    if residueDrainStatus != ChannelStatus.Closed { return 17 }
+
+    return 42
+}

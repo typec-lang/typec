@@ -1,0 +1,190 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_http_router_mock — a tiny HTTP router. Routes are stored in a path-segment
+// trie (class) keyed by string segment; each terminal route holds a handler
+// closure (fn(uint)->uint that "processes" a request body). Middleware is an
+// interface (Middleware.before) that mutates a shared counter; two middleware
+// impls run in a chain before each handler. A Result variant models 404 (route
+// not found). A worker process replays a batch of requests and reduces the sum
+// of handler outputs (order-independent). Asserts: handler hit results, the
+// middleware invocation tally, a 404 Err, and the process-reduced total.
+//
+// Features: trie class, closures (handlers), interface + impls (middleware),
+// variant (Result/Route), recursion (trie walk), process/channel, BNT (trie
+// children), generics (the Router stores fn-typed handlers via a wrapper).
+
+type RouteResult = variant {
+    Found(value: uint),
+    NotFound()
+}
+
+// trie node: children keyed by path-segment string (parallel arrays), optional
+// handler closure on terminal nodes.
+type RouteNode = class {
+    let segs: string[]
+    let kids: RouteNode[]
+    let hasHandler: bool
+    let handler: fn(uint) -> uint
+    mut fn init() {
+        this.segs = []
+        this.kids = []
+        this.hasHandler = false
+        // default handler (overwritten when a route is registered)
+        this.handler = fn(x: uint) -> uint { return x }
+    }
+    mut fn childIndex(seg: string) -> int {
+        let i: uint = 0u
+        while i < this.segs.length {
+            if this.segs[i] == seg { return i as int }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn *childFor(seg: string) -> RouteNode {
+        let idx = this.childIndex(seg)
+        if idx >= 0 {
+            return this.kids[idx as uint]
+        }
+        let n = new RouteNode()
+        this.segs.push(seg)
+        this.kids.push(n)
+        return n
+    }
+}
+
+type Router = class {
+    let root: RouteNode
+    let routeCount: uint
+    mut fn init() {
+        this.root = new RouteNode()
+        this.routeCount = 0u
+    }
+    // path given as a pre-split array of segments
+    mut fn add(path: string[], *h: fn(uint) -> uint) -> void {
+        let cur = this.root
+        let i: uint = 0u
+        while i < path.length {
+            cur = cur.childFor(path[i])
+            i = i + 1u
+        }
+        if !cur.hasHandler {
+            this.routeCount = this.routeCount + 1u
+        }
+        cur.hasHandler = true
+        cur.handler = h
+    }
+    // dispatch a request: walk segments; if a terminal handler exists, run it.
+    fn dispatch(path: string[], body: uint) -> RouteResult {
+        let cur = this.root
+        let i: uint = 0u
+        while i < path.length {
+            let idx = cur.childIndex(path[i])
+            if idx < 0 {
+                return RouteResult.NotFound()
+            }
+            cur = cur.kids[idx as uint]
+            i = i + 1u
+        }
+        if cur.hasHandler {
+            let r = cur.handler(body)
+            return RouteResult.Found(r)
+        }
+        return RouteResult.NotFound()
+    }
+}
+
+// middleware interface — mutates a shared call-count box
+type CountBox = class {
+    let n: uint
+    mut fn init() { this.n = 0u }
+    mut fn bump() -> void { this.n = this.n + 1u }
+}
+
+type Middleware = interface {
+    fn before(mut box: CountBox) -> void
+}
+
+type Logger = class Middleware {
+    mut fn init() {}
+    fn before(mut box: CountBox) -> void { box.bump() }
+}
+
+type Auth = class Middleware {
+    mut fn init() {}
+    fn before(mut box: CountBox) -> void { box.bump() }
+}
+
+// run the full middleware chain before dispatch
+fn runChain(mws: Middleware[], mut box: CountBox) -> void {
+    let i: uint = 0u
+    while i < mws.length {
+        mws[i].before(box)
+        i = i + 1u
+    }
+}
+
+// worker process: sums a batch of handler outputs for already-resolved values
+fn replaySum(ch: channel<uint>, a: uint, b: uint, c: uint) -> void {
+    ch.send(a + b + c)
+}
+
+fn t_router(mut rn: TestUnit) {
+    let router = new Router()
+    // GET /users -> body*2 ; GET /users/count -> body+100 ; GET /health -> 7
+    router.add(["users"], fn(x: uint) -> uint { return x * 2u })
+    router.add(["users", "count"], fn(x: uint) -> uint { return x + 100u })
+    router.add(["health"], fn(x: uint) -> uint { return 7u })
+    rn.assertEq(router.routeCount, 3u)
+
+    // middleware chain
+    let box = new CountBox()
+    let mws: Middleware[] = [new Logger(), new Auth()]
+
+    // request 1: /users body=5 -> 10 (chain runs: +2)
+    runChain(mws, box)
+    let r1 = router.dispatch(["users"], 5u)
+    rn.assertEq(r1 is RouteResult.Found, true)
+    let f1 = (r1 as? RouteResult.Found)!
+    rn.assertEq(f1.value, 10u)
+
+    // request 2: /users/count body=20 -> 120 (chain runs: +2)
+    runChain(mws, box)
+    let r2 = router.dispatch(["users", "count"], 20u)
+    rn.assertEq(r2 is RouteResult.Found, true)
+    let f2 = (r2 as? RouteResult.Found)!
+    rn.assertEq(f2.value, 120u)
+
+    // request 3: /health body=0 -> 7 (chain runs: +2)
+    runChain(mws, box)
+    let r3 = router.dispatch(["health"], 0u)
+    rn.assertEq(r3 is RouteResult.Found, true)
+    let f3 = (r3 as? RouteResult.Found)!
+    rn.assertEq(f3.value, 7u)
+
+    // request 4: /missing -> 404
+    runChain(mws, box)
+    let r4 = router.dispatch(["missing"], 1u)
+    rn.assertEq(r4 is RouteResult.NotFound, true)
+
+    // 5: partial path /users/missing -> 404
+    let r5 = router.dispatch(["users", "missing"], 1u)
+    rn.assertEq(r5 is RouteResult.NotFound, true)
+
+    // middleware ran 4 times across 2 middlewares = 8 bumps
+    rn.assertEq(box.n, 8u)
+
+    // worker reduces handler outputs of the three Found results
+    let ch = channel<uint>(2)
+    spawn replaySum(ch, f1.value, f2.value, f3.value)
+    let (total, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 137u)   // 10 + 120 + 7
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-http-router-mock", "trie router+closures+middleware iface+variant 404+process", t_router)
+    let set = new UnitSet("layer2/mix_http_router_mock", "http router kitchen sink", [t1])
+    return set.run()
+}

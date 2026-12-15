@@ -1,0 +1,171 @@
+// tokenizer.tc — a finite-state-machine tokenizer for a tiny expression
+// language: identifiers, integer literals, the four arithmetic operators,
+// and parentheses. A three-state FSM (Start / InNumber / InIdent) drives
+// the character-by-character scan; unrecognized characters become a
+// `Token.Bad` payload rather than aborting the scan.
+
+type Token = variant {
+    Num(value: int),
+    Ident(name: string),
+    Plus(),
+    Minus(),
+    Star(),
+    Slash(),
+    LParen(),
+    RParen(),
+    Bad(pos: uint, ch: string)
+}
+
+type LexState = enum as byte {
+    Start = 0,
+    InNumber = 1,
+    InIdent = 2
+}
+
+fn isDigitCode(code: uint) -> bool = code >= 48u && code <= 57u
+fn isAlphaCode(code: uint) -> bool = (code >= 65u && code <= 90u) || (code >= 97u && code <= 122u) || code == 95u
+fn isAlnumCode(code: uint) -> bool = isAlphaCode(code) || isDigitCode(code)
+fn isSpaceCode(code: uint) -> bool = code == 32u || code == 9u
+
+// Classifies a single non-identifier, non-digit, non-space character into
+// an operator/paren token, or a `Bad` token carrying its position.
+fn classifySymbol(code: uint, ch: string, pos: uint) -> Token = match code {
+    43u => Token.Plus(),
+    45u => Token.Minus(),
+    42u => Token.Star(),
+    47u => Token.Slash(),
+    40u => Token.LParen(),
+    41u => Token.RParen(),
+    _ => Token.Bad(pos, ch)
+}
+
+// Renders a token back to source text — used by the round-trip check.
+fn tokenText(t: Token) -> string = match t {
+    Token.Num(value) => "" + value,
+    Token.Ident(name) => name,
+    Token.Plus() => "+",
+    Token.Minus() => "-",
+    Token.Star() => "*",
+    Token.Slash() => "/",
+    Token.LParen() => "(",
+    Token.RParen() => ")",
+    Token.Bad(_, ch) => ch
+}
+
+// Structural equality between two tokens (constructor + payload). Used to
+// compare a token stream against a re-lexed round trip.
+fn sameToken(a: Token, b: Token) -> bool = match a {
+    Token.Num(value) => b is Token.Num && (b as? Token.Num)!.value == value,
+    Token.Ident(name) => b is Token.Ident && (b as? Token.Ident)!.name == name,
+    Token.Plus() => b is Token.Plus,
+    Token.Minus() => b is Token.Minus,
+    Token.Star() => b is Token.Star,
+    Token.Slash() => b is Token.Slash,
+    Token.LParen() => b is Token.LParen,
+    Token.RParen() => b is Token.RParen,
+    Token.Bad(_, ch) => b is Token.Bad && (b as? Token.Bad)!.ch == ch
+}
+
+type Lexer = class {
+    let src: string
+    let pos: uint
+    let len: uint
+    let tokens: Token[]
+    let badCount: uint
+
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+        this.len = src.length()
+        this.tokens = []
+        this.badCount = 0u
+    }
+
+    mut fn emit(*t: Token) -> void {
+        if t is Token.Bad {
+            this.badCount = this.badCount + 1u
+        }
+        this.tokens.push(t)
+    }
+
+    // Runs the FSM to completion, filling `this.tokens`. Every character
+    // is consumed exactly once, so `this.pos == this.len` on return.
+    mut fn run() -> void {
+        let state = LexState.Start
+        let start = 0u
+        while this.pos < this.len {
+            let code = this.src.charCodeAt(this.pos)
+            match state {
+                LexState.Start {
+                    if isSpaceCode(code) {
+                        this.pos = this.pos + 1u
+                    } else if isDigitCode(code) {
+                        start = this.pos
+                        state = LexState.InNumber
+                        this.pos = this.pos + 1u
+                    } else if isAlphaCode(code) {
+                        start = this.pos
+                        state = LexState.InIdent
+                        this.pos = this.pos + 1u
+                    } else {
+                        let ch = this.src.substring(this.pos, this.pos + 1u)
+                        this.emit(classifySymbol(code, ch, this.pos))
+                        this.pos = this.pos + 1u
+                    }
+                }
+                LexState.InNumber {
+                    if isDigitCode(code) {
+                        this.pos = this.pos + 1u
+                    } else {
+                        let text = this.src.substring(start, this.pos)
+                        this.emit(Token.Num(text.toInt()))
+                        state = LexState.Start
+                    }
+                }
+                LexState.InIdent {
+                    if isAlnumCode(code) {
+                        this.pos = this.pos + 1u
+                    } else {
+                        let text = this.src.substring(start, this.pos)
+                        this.emit(Token.Ident(text))
+                        state = LexState.Start
+                    }
+                }
+            }
+        }
+        // Flush whatever run was still open when the input ended.
+        if state == LexState.InNumber {
+            let text = this.src.substring(start, this.pos)
+            this.emit(Token.Num(text.toInt()))
+        } else if state == LexState.InIdent {
+            let text = this.src.substring(start, this.pos)
+            this.emit(Token.Ident(text))
+        }
+    }
+}
+
+// Concatenates a token stream back into source text, tokens separated by
+// single spaces — paired with a re-lex, this checks the FSM round-trips.
+fn renderTokens(tokens: Token[]) -> string {
+    let out = ""
+    foreach i, t in tokens {
+        if i > 0u {
+            out = out + " "
+        }
+        out = out + tokenText(t)
+    }
+    return out
+}
+
+// Sums the payload of every Num token — an algebraic invariant a caller
+// can check against a hand-computed total instead of a magic constant.
+fn sumNumbers(tokens: Token[]) -> int {
+    let total = 0
+    foreach t in tokens {
+        if t is Token.Num {
+            let n = (t as? Token.Num)!
+            total = total + n.value
+        }
+    }
+    return total
+}

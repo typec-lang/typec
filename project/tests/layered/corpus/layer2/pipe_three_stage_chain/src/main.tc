@@ -1,0 +1,65 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// source -> transform -> sink, three processes connected by channels carrying
+// a struct payload. Sink total is order-defined (single linear chain) but the
+// assertion is on the aggregate sum, which is order-independent regardless.
+type Item = {
+    id: uint,
+    value: uint,
+}
+
+fn source(out: channel<Item>) -> void {
+    let i: uint = 1u
+    while i <= 6u {
+        let it: Item = {id: i, value: i * 3u}
+        out.send(it)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn transform(inp: channel<Item>, out: channel<Item>) -> void {
+    let done: bool = false
+    while !done {
+        let (it, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            let next: Item = {id: it.id, value: it.value + 1u}
+            out.send(next)
+        }
+    }
+    out.close()
+}
+
+fn t_three_stage_chain(mut rn: TestUnit) {
+    let a = channel<Item>(4)
+    let b = channel<Item>(4)
+    spawn source(a)
+    spawn transform(a, b)
+
+    let total: uint = 0u
+    let count: uint = 0u
+    let done: bool = false
+    while !done {
+        let (it, st) = b.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + it.value
+            count = count + 1u
+        }
+    }
+    // values 3,6,9,12,15,18 -> +1 each -> 4,7,10,13,16,19 = 69
+    rn.assertEq(count, 6u)
+    rn.assertEq(total, 69u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("three-stage-chain", "source -> transform -> sink struct payload", t_three_stage_chain)
+    let set = new UnitSet("layer2/pipe_three_stage_chain", "pipe three stage chain", [t1])
+    return set.run()
+}

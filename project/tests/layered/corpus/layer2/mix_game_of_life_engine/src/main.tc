@@ -1,0 +1,235 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_game_of_life_engine — Grid<bool> generic class + Steppable interface +
+// closure birth/survive rules + two worker processes counting region populations
+// + a history ring buffer of past generations.
+//
+// We run Conway's Life on a fixed 5x5 grid seeded as a blinker (period 2). The
+// Grid<bool> stores cells in a flat array (manual indexing — no nested patterns).
+// Stepping uses two injected closures: a survive rule and a birth rule. Two
+// worker processes each count the live cells in their row half (deterministic
+// partition) and report a flat scalar; the sum is the population. A ring buffer
+// keeps the last K populations. Asserts: hand-derived population over the
+// oscillation + the ring buffer's retained values.
+
+type Grid<T> = class {
+    let w: uint
+    let h: uint
+    let cells: T[]
+    mut fn init(w: uint, h: uint, *fill: T) {
+        this.w = w
+        this.h = h
+        this.cells = []
+        let i: uint = 0u
+        while i < w * h {
+            this.cells.push(fill)
+            i = i + 1u
+        }
+    }
+    fn *at(x: uint, y: uint) -> T = this.cells[y * this.w + x]
+    mut fn put(x: uint, y: uint, *v: T) -> void {
+        this.cells[y * this.w + x] = v
+    }
+    fn width() -> uint = this.w
+    fn height() -> uint = this.h
+}
+
+type Steppable = interface {
+    mut fn step() -> void
+    mut fn population() -> uint
+}
+
+// count live neighbors of (x,y) with bounded (non-toroidal) edges
+fn liveNeighbors(g: Grid<bool>, x: uint, y: uint) -> uint {
+    let count: uint = 0u
+    // iterate dx,dy in {-1,0,1} via int offsets
+    let dy: int = -1
+    while dy <= 1 {
+        let dx: int = -1
+        while dx <= 1 {
+            if !(dx == 0 && dy == 0) {
+                let nx: int = (x as int) + dx
+                let ny: int = (y as int) + dy
+                if nx >= 0 && ny >= 0 && nx < (g.width() as int) && ny < (g.height() as int) {
+                    if g.at(nx as uint, ny as uint) {
+                        count = count + 1u
+                    }
+                }
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+    return count
+}
+
+type Life = class Steppable {
+    let g: Grid<bool>
+    let survive: fn(uint) -> bool
+    let birth: fn(uint) -> bool
+    mut fn init(*g: Grid<bool>, *survive: fn(uint) -> bool, *birth: fn(uint) -> bool) {
+        this.g = g
+        this.survive = survive
+        this.birth = birth
+    }
+    mut fn step() -> void {
+        let w = this.g.width()
+        let h = this.g.height()
+        let next: bool[] = []
+        let y: uint = 0u
+        while y < h {
+            let x: uint = 0u
+            while x < w {
+                let n = liveNeighbors(this.g, x, y)
+                let alive = this.g.at(x, y)
+                let nv = if alive => this.survive(n) else this.birth(n)
+                next.push(nv)
+                x = x + 1u
+            }
+            y = y + 1u
+        }
+        // write back
+        y = 0u
+        while y < h {
+            let x: uint = 0u
+            while x < w {
+                this.g.put(x, y, next[y * w + x])
+                x = x + 1u
+            }
+            y = y + 1u
+        }
+    }
+    mut fn population() -> uint {
+        let p: uint = 0u
+        let i: uint = 0u
+        while i < this.g.width() * this.g.height() {
+            if this.g.cells[i] { p = p + 1u }
+            i = i + 1u
+        }
+        return p
+    }
+    fn *grid() -> Grid<bool> = this.g
+}
+
+// worker process: count live cells in rows [y0, y1) of a 5-wide grid (cells flat)
+fn countRegion(flat: bool[], w: uint, y0: uint, y1: uint) -> uint {
+    let c: uint = 0u
+    let y: uint = y0
+    while y < y1 {
+        let x: uint = 0u
+        while x < w {
+            if flat[y * w + x] { c = c + 1u }
+            x = x + 1u
+        }
+        y = y + 1u
+    }
+    return c
+}
+
+// ring buffer of uint populations
+type Ring = class {
+    let buf: uint[]
+    let cap: uint
+    let head: uint
+    let count: uint
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.head = 0u
+        this.count = 0u
+        this.buf = []
+        let i: uint = 0u
+        while i < cap {
+            this.buf.push(0u)
+            i = i + 1u
+        }
+    }
+    mut fn push(v: uint) -> void {
+        this.buf[this.head] = v
+        this.head = (this.head + 1u) % this.cap
+        if this.count < this.cap {
+            this.count = this.count + 1u
+        }
+    }
+    fn size() -> uint = this.count
+    // value k steps ago (0 = most recent)
+    mut fn ago(k: uint) -> uint {
+        let idx = (this.head + this.cap - 1u - k) % this.cap
+        return this.buf[idx]
+    }
+}
+
+fn parallelPopulation(g: Grid<bool>) -> uint {
+    let w = g.width()
+    let h = g.height()
+    // copy cells flat to pass to processes
+    let flat: bool[] = []
+    let i: uint = 0u
+    while i < w * h {
+        flat.push(g.cells[i])
+        i = i + 1u
+    }
+    let mid = h / 2u
+    let p1 = spawn countRegion(flat, w, 0u, mid)
+    let p2 = spawn countRegion(flat, w, mid, h)
+    let (c1, s1) = p1.await()
+    let (c2, s2) = p2.await()
+    if s1 != ProcessStatus.Ok || s2 != ProcessStatus.Ok { return 0u }
+    return c1 + c2
+}
+
+fn t_life(mut rn: TestUnit) {
+    // 5x5 grid, vertical blinker at column 2, rows 1,2,3
+    let g = new Grid<bool>(5u, 5u, false)
+    g.put(2u, 1u, true)
+    g.put(2u, 2u, true)
+    g.put(2u, 3u, true)
+
+    let survive = fn(n: uint) -> bool { return n == 2u || n == 3u }
+    let birth = fn(n: uint) -> bool { return n == 3u }
+    let life = new Life(g, survive, birth)
+
+    let ring = new Ring(4u)
+
+    // gen 0: vertical blinker, population 3
+    rn.assertEq(life.population(), 3u)
+    rn.assertEq(parallelPopulation(life.grid()), 3u)
+    ring.push(life.population())
+
+    // gen 1: becomes horizontal blinker, still 3 live
+    life.step()
+    rn.assertEq(life.population(), 3u)
+    // after step, the middle row (row 2) cols 1,2,3 should be alive
+    rn.assertEq(life.grid().at(1u, 2u), true)
+    rn.assertEq(life.grid().at(2u, 2u), true)
+    rn.assertEq(life.grid().at(3u, 2u), true)
+    rn.assertEq(life.grid().at(2u, 1u), false)
+    ring.push(life.population())
+
+    // gen 2: back to vertical blinker, population 3
+    life.step()
+    rn.assertEq(life.population(), 3u)
+    rn.assertEq(life.grid().at(2u, 1u), true)
+    rn.assertEq(parallelPopulation(life.grid()), 3u)
+    ring.push(life.population())
+
+    // gen 3: horizontal again
+    life.step()
+    rn.assertEq(life.population(), 3u)
+    ring.push(life.population())
+
+    // ring holds 4 generations, all population 3
+    rn.assertEq(ring.size(), 4u)
+    rn.assertEq(ring.ago(0u), 3u)
+    rn.assertEq(ring.ago(3u), 3u)
+
+    // Steppable polymorphism
+    let s: Steppable = life
+    rn.assertEq(s.population(), 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-game-of-life-engine", "Grid<bool>+Steppable iface+closure rules+region processes+ring buffer", t_life)
+    let set = new UnitSet("layer2/mix_game_of_life_engine", "game of life engine kitchen sink", [t1])
+    return set.run()
+}

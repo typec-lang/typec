@@ -1,0 +1,187 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json
+from std._ffi.json import stdjson
+
+// Witness: idx 0 is the root, not a sentinel.
+
+fn low_level() -> uint {
+    let h = stdjson.parse("{\"a\":1,\"b\":2}")
+    if h == null {
+        println("FAIL: parse null")
+        return 1u
+    }
+    let doc = h!
+    let (root, hasRoot) = stdjson.root(doc)
+    if !hasRoot {
+        println("FAIL: no root")
+        return 1u
+    }
+    if root != 0u {
+        println("FAIL: root is not idx 0, got " + root)
+        return 1u
+    }
+    // slot 0 is readable: it is the object itself
+    if stdjson.kind(doc, 0u) != 7 {
+        println("FAIL: idx 0 is not the object root")
+        return 1u
+    }
+    let (rootSize, rootSizeOk) = stdjson.node_size(doc, 0u)
+    if !rootSizeOk || (rootSize != 2) {
+        println("FAIL: root size")
+        return 1u
+    }
+
+    // present key
+    let (ai, aok) = stdjson.obj_get(doc, root, "a")
+    if !aok {
+        println("FAIL: key a absent")
+        return 1u
+    }
+    let (av, avok) = stdjson.as_uint(doc, ai)
+    if !avok || (av != 1u) {
+        println("FAIL: a != 1")
+        return 1u
+    }
+
+    // missing key: the value half is 0 — the same index as the root
+    let (mi, mok) = stdjson.obj_get(doc, root, "nope")
+    if mok {
+        println("FAIL: missing key reported present")
+        return 1u
+    }
+    if mi != 0u {
+        println("FAIL: absent obj_get did not return 0 in the value half")
+        return 1u
+    }
+    // and 0 still resolves to the root, proving 0 is no sentinel
+    if stdjson.kind(doc, mi) != 7 {
+        println("FAIL: idx 0 stopped being the root")
+        return 1u
+    }
+
+    // same shape on arrays
+    let ha = stdjson.parse("[9,8]")
+    if ha == null {
+        println("FAIL: arr parse null")
+        return 1u
+    }
+    let adoc = ha!
+    let (aroot, aHasRoot) = stdjson.root(adoc)
+    if !aHasRoot || (aroot != 0u) {
+        println("FAIL: array root is not idx 0")
+        return 1u
+    }
+    let (e0, e0ok) = stdjson.arr_get(adoc, aroot, 0)
+    if !e0ok || (e0 != 1u) {
+        println("FAIL: arr_get(0) should be pool slot 1")
+        return 1u
+    }
+    let (oob, oobok) = stdjson.arr_get(adoc, aroot, 99)
+    if oobok {
+        println("FAIL: out-of-range arr_get reported present")
+        return 1u
+    }
+    if oob != 0u {
+        println("FAIL: absent arr_get did not return 0 in the value half")
+        return 1u
+    }
+    if stdjson.kind(adoc, oob) != 6 {
+        println("FAIL: array idx 0 stopped being the root")
+        return 1u
+    }
+
+    // a scalar document: root is idx 0 and it is the whole value
+    let hs = stdjson.parse("42")
+    if hs == null {
+        println("FAIL: scalar parse null")
+        return 1u
+    }
+    let sdoc = hs!
+    let (sroot, sHasRoot) = stdjson.root(sdoc)
+    if !sHasRoot || (sroot != 0u) {
+        println("FAIL: scalar root is not idx 0")
+        return 1u
+    }
+    let (sv, svok) = stdjson.as_uint(sdoc, sroot)
+    if !svok || (sv != 42u) {
+        println("FAIL: scalar root value")
+        return 1u
+    }
+    // one past the only slot is absent
+    if stdjson.kind(sdoc, 1u) != -1 {
+        println("FAIL: scalar doc idx 1 accepted")
+        return 1u
+    }
+    return 0u
+}
+
+fn public_api() -> uint {
+    match parse("{\"a\":1,\"b\":2}") {
+        ParseResult.Ok(j) {
+            if !j.isObject() {
+                println("FAIL: root not object")
+                return 1u
+            }
+            if j.size() != 2 {
+                println("FAIL: size")
+                return 1u
+            }
+            let present = j.get("a")
+            if present == null {
+                println("FAIL: get(a) null")
+                return 1u
+            }
+            let pv = present!.asUint()
+            if pv == null {
+                println("FAIL: a not uint")
+                return 1u
+            }
+            if pv != 1u {
+                println("FAIL: a value")
+                return 1u
+            }
+            // absent is null, not "the root"
+            if j.get("nope") != null {
+                println("FAIL: get(nope) not null")
+                return 1u
+            }
+            if j.has("nope") {
+                println("FAIL: has(nope) true")
+                return 1u
+            }
+            if !j.has("b") {
+                println("FAIL: has(b) false")
+                return 1u
+            }
+            return 0u
+        }
+        ParseResult.Err(e) {
+            println("FAIL: parse: " + e.message)
+            return 1u
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL: OOM")
+            return 1u
+        }
+    }
+}
+
+fn run() -> uint {
+    let r1 = low_level()
+    if r1 != 0u { return r1 }
+    let r2 = public_api()
+    if r2 != 0u { return r2 }
+    println("OK")
+    return 0u
+}
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("idx-zero-root", "json-v2 idx-zero-root", t_run)
+    let set = new UnitSet("layer2/json_v2_idx_zero_root", "json-v2 idx-zero-root", [t1])
+    return set.run()
+}

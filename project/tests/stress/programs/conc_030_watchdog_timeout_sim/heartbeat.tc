@@ -1,0 +1,64 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One message on a worker's heartbeat channel: either a progress beat
+// (done == false, tick is the 1-based beat number) or the terminal
+// completion marker (done == true, tick == the worker's total workload).
+type Signal = struct {
+    workerId: uint,
+    tick: uint,
+    done: bool
+}
+
+// What a worker hands back through await() once it actually finishes --
+// independent of whatever the watchdog concluded from the channel.
+type WorkerOutcome = struct {
+    workerId: uint,
+    ticksSent: uint,
+    sendFailures: uint
+}
+
+// n-th triangular number: 1 + 2 + ... + n.
+fn triangular(n: uint) -> uint = n * (n + 1u) / 2u
+
+// Ground truth for the watchdog's verdict: a worker times out precisely
+// when its workload reaches (or exceeds) the shared tick budget, because
+// its completion marker would only ever arrive as read number
+// (workload + 1), one past the budget the watchdog is willing to spend.
+fn wouldTimeout(workload: uint, budget: uint) -> bool = workload >= budget
+
+// How many messages the watchdog must read off this worker's channel
+// before it reaches a verdict (either the completion marker, or the
+// budget being exhausted first).
+fn expectedReads(workload: uint, budget: uint) -> uint =
+    if workload < budget => workload + 1u else budget
+
+// Sum of the tick numbers on every progress beat the watchdog actually
+// reads before reaching its verdict. On the completed path every beat
+// from 1..workload is read (the terminal marker itself carries no tick
+// contribution); on the timed-out path only the first `budget` beats are
+// ever read.
+fn expectedTickSum(workload: uint, budget: uint) -> uint =
+    triangular(if workload < budget => workload else budget)
+
+// A monitored worker: streams `workload` progress beats (tick 1..workload)
+// followed by one completion marker, then returns normally. It never
+// crashes -- a watchdog "timeout" here is a supervisory classification
+// based on tick budget, never an actual process fault.
+fn worker(id: uint, workload: uint, out: sender<Signal>) -> WorkerOutcome {
+    let sendFailures: uint = 0u
+
+    foreach i: uint in 0u, workload {
+        let tick: uint = i + 1u
+        let st: ChannelStatus = out.send({workerId: id, tick: tick, done: false})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+    }
+
+    let doneStatus: ChannelStatus = out.send({workerId: id, tick: workload, done: true})
+    if doneStatus != ChannelStatus.Ok {
+        sendFailures = sendFailures + 1u
+    }
+
+    return {workerId: id, ticksSent: workload, sendFailures: sendFailures}
+}

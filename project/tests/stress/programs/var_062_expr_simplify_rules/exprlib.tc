@@ -1,0 +1,132 @@
+// exprlib.tc — a tiny arithmetic-expression variant + an algebraic
+// simplifier built from independent per-shape rewrite rules:
+//   Add(0, x) -> x            Add(x, 0) -> x            Add(c1, c2) -> fold
+//   Mul(0, x) -> 0            Mul(x, 0) -> 0
+//   Mul(1, x) -> x            Mul(x, 1) -> x            Mul(c1, c2) -> fold
+//   Neg(Neg(x)) -> x          Neg(c) -> fold
+// simplify() walks bottom-up (children simplified before the node itself),
+// so a rewrite rule only ever needs to consider already-simplified operands.
+
+type Expr = variant {
+    Const(value: int),
+    Var(name: string),
+    Add(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr),
+    Neg(operand: Expr)
+}
+
+// Evaluate the expression, substituting `varVal` for every Var leaf
+// (the test programs only ever use a single logical variable per tree).
+fn evalExpr(e: Expr, varVal: int) -> int {
+    return match e {
+        Expr.Const(v) => v,
+        Expr.Var(_n) => varVal,
+        Expr.Add(l, r) => evalExpr(l, varVal) + evalExpr(r, varVal),
+        Expr.Mul(l, r) => evalExpr(l, varVal) * evalExpr(r, varVal),
+        Expr.Neg(o) => -evalExpr(o, varVal)
+    }
+}
+
+// Structural size, used to check that simplification never grows the tree.
+fn countExprNodes(e: Expr) -> uint {
+    return match e {
+        Expr.Const(_v) => 1u,
+        Expr.Var(_n) => 1u,
+        Expr.Add(l, r) => 1u + countExprNodes(l) + countExprNodes(r),
+        Expr.Mul(l, r) => 1u + countExprNodes(l) + countExprNodes(r),
+        Expr.Neg(o) => 1u + countExprNodes(o)
+    }
+}
+
+local fn simplifyNeg(*o: Expr) -> Expr {
+    if o is Expr.Neg {
+        let inner = (o as? Expr.Neg)!
+        return inner.operand
+    }
+    if o is Expr.Const {
+        let c = (o as? Expr.Const)!
+        return Expr.Const(-c.value)
+    }
+    return Expr.Neg(o)
+}
+
+local fn simplifyAdd(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Const {
+        let lc = (l as? Expr.Const)!
+        if lc.value == 0 {
+            return r
+        }
+        if r is Expr.Const {
+            let rc = (r as? Expr.Const)!
+            return Expr.Const(lc.value + rc.value)
+        }
+    }
+    if r is Expr.Const {
+        let rc = (r as? Expr.Const)!
+        if rc.value == 0 {
+            return l
+        }
+    }
+    return Expr.Add(l, r)
+}
+
+local fn simplifyMul(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Const {
+        let lc = (l as? Expr.Const)!
+        if lc.value == 0 {
+            return Expr.Const(0)
+        }
+        if lc.value == 1 {
+            return r
+        }
+        if r is Expr.Const {
+            let rc = (r as? Expr.Const)!
+            return Expr.Const(lc.value * rc.value)
+        }
+    }
+    if r is Expr.Const {
+        let rc = (r as? Expr.Const)!
+        if rc.value == 0 {
+            return Expr.Const(0)
+        }
+        if rc.value == 1 {
+            return l
+        }
+    }
+    return Expr.Mul(l, r)
+}
+
+// Bottom-up rewrite: simplify children first, then apply the node's own rule.
+fn simplifyExpr(e: Expr) -> Expr {
+    return match e {
+        Expr.Const(v) => Expr.Const(v),
+        Expr.Var(n) => Expr.Var(n),
+        Expr.Neg(o) => simplifyNeg(simplifyExpr(o)),
+        Expr.Add(l, r) => simplifyAdd(simplifyExpr(l), simplifyExpr(r)),
+        Expr.Mul(l, r) => simplifyMul(simplifyExpr(l), simplifyExpr(r))
+    }
+}
+
+// Shape label via a match STATEMENT (block bodies, no `=>`) mutating a
+// local accumulator rather than feeding a match expression directly.
+fn classifyExpr(e: Expr) -> string {
+    let label: string = "unknown"
+    match e {
+        Expr.Const(_v) {
+            label = "const"
+        }
+        Expr.Var(_n) {
+            label = "var"
+        }
+        Expr.Add(la, ra) {
+            label = "add"
+        }
+        Expr.Mul(lm, rm) {
+            label = "mul"
+        }
+        Expr.Neg(_o) {
+            label = "neg"
+        }
+    }
+    return label
+}

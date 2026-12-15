@@ -1,0 +1,182 @@
+// yamllib.tc — a tiny indentation-based key/value document parser
+// ("YAML indent-lite"): flattens nested "key: value" lines into dotted
+// paths using a depth stack, the way a minimal YAML reader would.
+
+type YamlEntry = struct {
+    path: string,
+    value: string,
+    depth: uint
+}
+
+// Count leading space characters and derive a nesting depth (2 spaces/level).
+fn indentLevel(line: string) -> uint {
+    let n: uint = line.length()
+    let i: uint = 0u
+    while i < n {
+        let c = line.charAt(i)
+        if c != " " {
+            break
+        }
+        i = i + 1u
+    }
+    return i / 2u
+}
+
+// Drop leading spaces from a line, keeping the rest untouched.
+fn stripIndent(line: string) -> string {
+    let n: uint = line.length()
+    let i: uint = 0u
+    while i < n {
+        let c = line.charAt(i)
+        if c != " " {
+            break
+        }
+        i = i + 1u
+    }
+    return line.substring(i, n)
+}
+
+// Split a de-indented "key: value" line on the first colon.
+// A line with no colon yields (line, "").
+fn parseLine(line: string) -> (string, string) {
+    let content = stripIndent(line)
+    let colonIdx = content.indexOf(":")
+    if colonIdx >= content.length() {
+        return (content, "")
+    }
+    let key = content.substring(0u, colonIdx)
+    let rest = content.substring(colonIdx + 1u, content.length())
+    let value = stripIndent(rest)
+    return (key, value)
+}
+
+// Join a stack of keys into a dotted path: ["a","b","c"] -> "a.b.c"
+fn buildPath(stack: string[]) -> string {
+    let result = ""
+    let i: uint = 0u
+    while i < stack.length {
+        if i > 0u {
+            result = result.cat(".")
+        }
+        result = result.cat(stack[i])
+        i = i + 1u
+    }
+    return result
+}
+
+// Parse a whole document (one logical line per array element) into a flat
+// list of entries, each carrying its full dotted path and nesting depth.
+// A shallower or equal-depth line closes every deeper key currently open.
+fn parseDocument(lines: string[]) -> YamlEntry[] {
+    let entries: YamlEntry[] = []
+    let stack: string[] = []
+    let depths: uint[] = []
+
+    let i: uint = 0u
+    while i < lines.length {
+        let line = lines[i]
+        if line.isEmpty() {
+            i = i + 1u
+            continue
+        }
+
+        let depth = indentLevel(line)
+        let (key, value) = parseLine(line)
+
+        while stack.length > 0u && depths[depths.length - 1u] >= depth {
+            stack.pop()
+            depths.pop()
+        }
+
+        stack.push(key)
+        depths.push(depth)
+
+        let path = buildPath(stack)
+        let entry: YamlEntry = {path: path, value: value, depth: depth}
+        entries.push(entry)
+
+        i = i + 1u
+    }
+
+    return entries
+}
+
+// Look up an entry's value by its full dotted path.
+// Returns (value, found) rather than a nullable so callers don't need
+// to denull anything.
+fn findValue(entries: YamlEntry[], path: string) -> (string, bool) {
+    let i: uint = 0u
+    while i < entries.length {
+        if entries[i].path == path {
+            return (entries[i].value, true)
+        }
+        i = i + 1u
+    }
+    return ("", false)
+}
+
+// Count how many entries sit at an exact nesting depth.
+fn countAtDepth(entries: YamlEntry[], depth: uint) -> uint {
+    let count: uint = 0u
+    let i: uint = 0u
+    while i < entries.length {
+        if entries[i].depth == depth {
+            count = count + 1u
+        }
+        i = i + 1u
+    }
+    return count
+}
+
+// Sum every leaf value that is a bare integer (skips list-shaped values).
+fn sumNumericValues(entries: YamlEntry[]) -> int {
+    let total: int = 0
+    let i: uint = 0u
+    while i < entries.length {
+        let v = entries[i].value
+        if v.isNumeric() {
+            total = total + v.toInt()
+        }
+        i = i + 1u
+    }
+    return total
+}
+
+// Treat a comma-separated scalar value ("10,20,30") as an inline list and
+// sum its numeric elements.
+fn sumList(value: string) -> int {
+    let parts = value.split(",")
+    let total: int = 0
+    let i: uint = 0u
+    while i < parts.length {
+        let p = parts[i]
+        if p.isNumeric() {
+            total = total + p.toInt()
+        }
+        i = i + 1u
+    }
+    return total
+}
+
+// Count how many entries are direct children of a given parent path, i.e.
+// their path starts with "parent." and has exactly one more segment.
+fn countChildren(entries: YamlEntry[], parentPath: string) -> uint {
+    let prefix = parentPath.cat(".")
+    let prefixLen: uint = prefix.length()
+    let count: uint = 0u
+    let i: uint = 0u
+    while i < entries.length {
+        let p = entries[i].path
+        if p.length() > prefixLen {
+            let head = p.substring(0u, prefixLen)
+            if head == prefix {
+                let tail = p.substring(prefixLen, p.length())
+                if tail.indexOf(".") >= tail.length() {
+                    count = count + 1u
+                }
+            }
+        }
+        i = i + 1u
+    }
+    return count
+}

@@ -1,0 +1,161 @@
+// cfold.tc — a small constant-folding optimizer over an arithmetic
+// expression AST. `fold` rewrites an Expr bottom-up: fully-constant
+// subtrees collapse to a literal Num, and algebraic identities (x*0, 0*x,
+// x+0, 0+x, x*1, 1*x, double negation) simplify even when a Var operand's
+// concrete value is unknown at fold time.
+//
+// Expr is a recursive variant (self-referential payload fields — a node,
+// not an expansion, per the interned-type model).
+
+type Expr = variant {
+    Num(value: int),
+    Var(name: string),
+    Add(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr),
+    Neg(inner: Expr)
+}
+
+// A single-variable binding, used to give ground-truth semantics to a tree
+// that may still contain one free variable.
+type Env = struct {
+    name: string,
+    value: int
+}
+
+// Per-constructor node tally, built by `countNodes` (a match STATEMENT that
+// mutates this struct in place — structs are reference-assigned, so no
+// explicit passing-back is needed, only the `mut` parameter annotation).
+type Stats = struct {
+    numCount: uint,
+    varCount: uint,
+    addCount: uint,
+    mulCount: uint,
+    negCount: uint
+}
+
+fn newStats() -> Stats = {numCount: 0u, varCount: 0u, addCount: 0u, mulCount: 0u, negCount: 0u}
+
+fn statsTotal(s: Stats) -> uint = s.numCount + s.varCount + s.addCount + s.mulCount + s.negCount
+
+// Structural node count via a match EXPRESSION — independent implementation
+// of `countNodes` below, used to cross-check it.
+fn size(e: Expr) -> uint {
+    return match e {
+        Expr.Num(_) => 1u,
+        Expr.Var(_) => 1u,
+        Expr.Add(l, r) => 1u + size(l) + size(r),
+        Expr.Mul(l, r) => 1u + size(l) + size(r),
+        Expr.Neg(inner) => 1u + size(inner)
+    }
+}
+
+// Same count via a match STATEMENT mutating a shared accumulator — must
+// agree with `size` above (two independent codepaths, one invariant).
+fn countNodes(e: Expr, mut stats: Stats) -> void {
+    match e {
+        Expr.Num(_) {
+            stats.numCount = stats.numCount + 1u
+        }
+        Expr.Var(_) {
+            stats.varCount = stats.varCount + 1u
+        }
+        Expr.Add(l, r) {
+            stats.addCount = stats.addCount + 1u
+            countNodes(l, stats)
+            countNodes(r, stats)
+        }
+        Expr.Mul(l, r) {
+            stats.mulCount = stats.mulCount + 1u
+            countNodes(l, stats)
+            countNodes(r, stats)
+        }
+        Expr.Neg(inner) {
+            stats.negCount = stats.negCount + 1u
+            countNodes(inner, stats)
+        }
+    }
+}
+
+// Ground-truth evaluator under a (possibly irrelevant) variable binding.
+fn evalWithEnv(e: Expr, env: Env) -> int {
+    return match e {
+        Expr.Num(n) => n,
+        Expr.Var(name) => if name == env.name => env.value else 0,
+        Expr.Add(l, r) => evalWithEnv(l, env) + evalWithEnv(r, env),
+        Expr.Mul(l, r) => evalWithEnv(l, env) * evalWithEnv(r, env),
+        Expr.Neg(inner) => -evalWithEnv(inner, env)
+    }
+}
+
+fn isConstant(e: Expr) -> bool = e is Expr.Num
+
+// -- constant-folding helpers: is-check both operands, as!-narrow (bound to
+//    a let before field access) to read the payload, then either combine or
+//    rebuild the node unchanged. --
+
+local fn foldNeg(*inner: Expr) -> Expr {
+    if inner is Expr.Num {
+        let n = (inner as? Expr.Num)!
+        return Expr.Num(-n.value)
+    }
+    return Expr.Neg(inner)
+}
+
+local fn foldAdd(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Num && r is Expr.Num {
+        let nl = (l as? Expr.Num)!
+        let nr = (r as? Expr.Num)!
+        return Expr.Num(nl.value + nr.value)
+    }
+    if l is Expr.Num {
+        let nl = (l as? Expr.Num)!
+        if nl.value == 0 {
+            return r
+        }
+    }
+    if r is Expr.Num {
+        let nr = (r as? Expr.Num)!
+        if nr.value == 0 {
+            return l
+        }
+    }
+    return Expr.Add(l, r)
+}
+
+local fn foldMul(*l: Expr, *r: Expr) -> Expr {
+    if l is Expr.Num && r is Expr.Num {
+        let nl = (l as? Expr.Num)!
+        let nr = (r as? Expr.Num)!
+        return Expr.Num(nl.value * nr.value)
+    }
+    if l is Expr.Num {
+        let nl = (l as? Expr.Num)!
+        if nl.value == 0 {
+            return Expr.Num(0)
+        }
+        if nl.value == 1 {
+            return r
+        }
+    }
+    if r is Expr.Num {
+        let nr = (r as? Expr.Num)!
+        if nr.value == 0 {
+            return Expr.Num(0)
+        }
+        if nr.value == 1 {
+            return l
+        }
+    }
+    return Expr.Mul(l, r)
+}
+
+// Bottom-up constant fold: recurse first, then simplify the folded operands.
+fn fold(e: Expr) -> Expr {
+    return match e {
+        Expr.Num(n) => Expr.Num(n),
+        Expr.Var(name) => Expr.Var(name),
+        Expr.Add(l, r) => foldAdd(fold(l), fold(r)),
+        Expr.Mul(l, r) => foldMul(fold(l), fold(r)),
+        Expr.Neg(inner) => foldNeg(fold(inner))
+    }
+}

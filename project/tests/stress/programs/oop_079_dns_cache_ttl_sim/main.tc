@@ -1,0 +1,80 @@
+//@exit 42
+// Features: classes (DnsRecord, DnsCache), an interface (Expirable)
+// dispatched through interface-typed local variables (`e`, `e2`, `e3`) and
+// through an Expirable[] array (countExpired), stats objects (DnsRecord's
+// per-class `created` counter; DnsCache's inserts/hits/misses/evictions
+// ledger), and an impl bundle (TtlOps, mixed into DnsRecord) shared between
+// the interface's isExpired/timeLeft methods. A virtual `now: uint` clock
+// stands in for wall time, so the whole TTL simulation is deterministic.
+from mylib import Expirable, DnsRecord, DnsCache, countExpired, DnsRecordStats, DnsCacheStats
+
+fn main() -> int {
+    let dnsRecordStats = new DnsRecordStats()
+    let dnsCacheStats = new DnsCacheStats()
+    let cache = new DnsCache(dnsRecordStats, dnsCacheStats)
+
+    cache.insert("a.com", "1.1.1.1", 100u, 0u)
+    cache.insert("b.com", "2.2.2.2", 50u, 0u)
+    cache.insert("c.com", "3.3.3.3", 10u, 0u)
+
+    // -- stats objects: creations vs. cache-level inserts agree so far --
+    if dnsRecordStats.created != 3u { return 1 }
+    if dnsCacheStats.inserts != 3u { return 2 }
+    if cache.size() != 3u { return 3 }
+    if cache.names.length != cache.records.length { return 4 }
+
+    // -- hit, well inside TTL, plus interface-dispatched timeLeft --
+    let rec1 = cache.lookup("a.com", 5u)
+    if rec1 is null { return 5 }
+    if rec1!.ip != "1.1.1.1" { return 6 }
+    if dnsCacheStats.hits != 1u { return 7 }
+    let e1: Expirable = rec1!
+    if e1.timeLeft(5u) != 95 { return 8 }
+
+    // -- miss: name never inserted --
+    let rec2 = cache.lookup("missing.com", 5u)
+    if rec2 != null { return 9 }
+    if dnsCacheStats.misses != 1u { return 10 }
+
+    // -- miss: name present but TTL elapsed -> lazily evicted --
+    let rec3 = cache.lookup("c.com", 20u)
+    if rec3 != null { return 11 }
+    if dnsCacheStats.evictions != 1u { return 12 }
+    if dnsCacheStats.misses != 2u { return 13 }
+    if cache.size() != 2u { return 14 }
+    if cache.names.length != cache.records.length { return 15 }
+
+    // -- structural invariant, checked purely through the interface: with
+    //    c.com gone, nothing left in the cache is expired yet --
+    if countExpired(cache.asExpirables(), 20u) != 0u { return 16 }
+
+    // -- refresh (not a fresh insert) resets b.com's clock and widens its
+    //    TTL; dnsRecordStats.created must NOT move, dnsCacheStats.inserts must --
+    cache.insert("b.com", "2.2.2.20", 80u, 45u)
+    if dnsRecordStats.created != 3u { return 17 }
+    if dnsCacheStats.inserts != 4u { return 18 }
+
+    // -- miss: a.com's TTL elapses at the exact boundary (now == expiry) --
+    let rec4 = cache.lookup("a.com", 100u)
+    if rec4 != null { return 19 }
+    if dnsCacheStats.evictions != 2u { return 20 }
+    if dnsCacheStats.misses != 3u { return 21 }
+    if cache.size() != 1u { return 22 }
+
+    // -- hit: b.com's refreshed TTL still covers now == 100 --
+    let rec5 = cache.lookup("b.com", 100u)
+    if rec5 is null { return 23 }
+    if rec5!.ip != "2.2.2.20" { return 24 }
+    if dnsCacheStats.hits != 2u { return 25 }
+    let e3: Expirable = rec5!
+    if e3.timeLeft(100u) != 25 { return 26 }
+
+    // -- final ledger: every lookup landed in exactly one bucket --
+    if dnsCacheStats.hits + dnsCacheStats.misses != 5u { return 27 }
+
+    // -- final structural check, again purely through the interface array:
+    //    only b.com remains, and it too is expired by now == 200 --
+    if countExpired(cache.asExpirables(), 200u) != 1u { return 28 }
+
+    return 42
+}

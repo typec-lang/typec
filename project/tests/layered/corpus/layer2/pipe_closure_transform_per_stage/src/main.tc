@@ -1,0 +1,64 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A three-stage pipeline where each stage process holds an injected closure
+// transform. Items flow source -> (+10) -> (*2) -> (-3) -> sink. A single source
+// produces an ordered stream, so the per-item transform composition is
+// deterministic; the sink sums the fully-transformed values. Mix:
+// processes/channels + closures (injected per-stage transforms) + a fn-typed
+// parameter + recursion (none) + structs (none).
+
+fn source(out: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        out.send(i)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn stage(inp: channel<uint>, out: channel<uint>, f: fn(uint) -> uint) -> void {
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(f(v))
+        }
+    }
+    out.close()
+}
+
+fn t_closure_transform_per_stage(mut rn: TestUnit) {
+    let c0 = channel<uint>(8)
+    let c1 = channel<uint>(8)
+    let c2 = channel<uint>(8)
+    let c3 = channel<uint>(8)
+
+    spawn source(c0, 5u)                                        // 1..5
+    spawn stage(c0, c1, fn(x: uint) -> uint { return x + 10u }) // +10
+    spawn stage(c1, c2, fn(x: uint) -> uint { return x * 2u })  // *2
+    spawn stage(c2, c3, fn(x: uint) -> uint { return x - 3u })  // -3
+
+    let total: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = c3.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + v
+        }
+    }
+    // for x in 1..5: ((x+10)*2)-3 => x=1->19, 2->21, 3->23, 4->25, 5->27 ; sum = 115
+    rn.assertEq(total, 115u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("closure-transform-per-stage", "each stage applies an injected closure", t_closure_transform_per_stage)
+    let set = new UnitSet("layer2/pipe_closure_transform_per_stage", "pipe closure transform per stage", [t1])
+    return set.run()
+}

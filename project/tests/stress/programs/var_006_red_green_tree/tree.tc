@@ -1,0 +1,94 @@
+// tree.tc — a Roslyn-style "red/green" syntax tree. GREEN is immutable and
+// position-free (kind + text, or kind + children); an edit makes a new
+// tree and never touches the original. RED is a position-aware facade,
+// rebuilt on demand by threading each child's width into the next one.
+
+type Green = variant {
+    Leaf(kind: string, text: string),
+    Branch(kind: string, children: Green[])
+}
+
+type Red = class {
+    let kind: string
+    let text: string
+    let position: uint
+    let width: uint
+    let children: Red[]
+    mut fn init(kind: string, text: string, position: uint, width: uint, *children: Red[]) {
+        this.kind = kind
+        this.text = text
+        this.position = position
+        this.width = width
+        this.children = children
+    }
+}
+
+// total source width of a subtree — match EXPRESSION
+fn widthOf(g: Green) -> uint {
+    return match g {
+        Green.Leaf(kind, text) => text.length(),
+        Green.Branch(kind, children) => sumWidths(children)
+    }
+}
+fn sumWidths(children: Green[]) -> uint {
+    let total = 0u
+    foreach c in children { total = total + widthOf(c) }
+    return total
+}
+// rebuild the positioned red facade below `position` — match STATEMENT
+fn buildRed(g: Green, position: uint) -> Red {
+    let kind = ""
+    let text = ""
+    let width = 0u
+    let children: Red[] = []
+    match g {
+        Green.Leaf(k, t) {
+            kind = k
+            text = t
+            width = t.length()
+        }
+        Green.Branch(k, kids) {
+            kind = k
+            let pos = position
+            foreach c in kids {
+                let rc = buildRed(c, pos)
+                children.push(rc)
+                pos = pos + rc.width
+            }
+            width = pos - position
+        }
+    }
+    return new Red(kind, text, position, width, children)
+}
+
+fn reconstructText(r: Red) -> string {
+    if r.children.length == 0u { return r.text }
+    let out = ""
+    foreach c in r.children { out = out + reconstructText(c) }
+    return out
+}
+
+// Full-fidelity: every red node's source slice equals its own reconstruction (also catches position/width drift).
+fn checkFullFidelity(r: Red, src: string) -> bool {
+    let slice = src.substring(r.position, r.position + r.width)
+    if slice != reconstructText(r) { return false }
+    foreach c in r.children {
+        if !checkFullFidelity(c, src) { return false }
+    }
+    return true
+}
+
+// New tree with every `targetKind` leaf renamed; `g` is never mutated. is-check + as! narrowing.
+fn replaceLeaf(*g: Green, targetKind: string, newText: string) -> Green {
+    if g is Green.Leaf {
+        let leaf = (g as? Green.Leaf)!
+        if leaf.kind == targetKind { return Green.Leaf(leaf.kind, newText) }
+        return g
+    }
+    let branch = (g as? Green.Branch)!
+    let newChildren: Green[] = []
+    foreach c in branch.children {
+        newChildren.push(replaceLeaf(c, targetKind, newText))
+    }
+    return Green.Branch(branch.kind, newChildren)
+}

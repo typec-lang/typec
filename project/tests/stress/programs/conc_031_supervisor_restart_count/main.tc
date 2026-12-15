@@ -1,0 +1,131 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select-based fan-in
+// for the initial concurrent attempt round, and a sequential one-restart-
+// at-a-time supervisor loop (Erlang-style one_for_one) tracking a per-slot
+// restart count against a bounded restart budget.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from restartlib import ChunkReport, SlotOutcome, foldRange, slotWorker
+
+fn main() -> int {
+    let const numSlots: uint = 3u
+    let const shardSize: uint = 6u
+    let const numChunks: uint = 2u
+    let const maxRestarts: uint = 3u
+    // Slot 0 is stable immediately; slot 1 needs exactly 2 restarts to
+    // stabilize; slot 2 would need 4 -- more than the budget allows -- so
+    // the supervisor must eventually give up on it.
+    let const requiredAttempt: uint[] = [0u, 2u, 4u]
+
+    let ch0: channel<ChunkReport> = channel<ChunkReport>(numChunks)
+    let ch1: channel<ChunkReport> = channel<ChunkReport>(numChunks)
+    let ch2: channel<ChunkReport> = channel<ChunkReport>(numChunks)
+
+    // Phase 1: initial attempt (attempt 0) for all three slots, concurrent.
+    let p0 = spawn slotWorker(0u, 0u, requiredAttempt[0u], 0u, shardSize, numChunks, ch0.getSender())
+    let p1 = spawn slotWorker(1u, 0u, requiredAttempt[1u], shardSize, shardSize, numChunks, ch1.getSender())
+    let p2 = spawn slotWorker(2u, 0u, requiredAttempt[2u], shardSize * 2u, shardSize, numChunks, ch2.getSender())
+
+    // Fan-in via select: every worker streams numChunks reports before
+    // returning or throwing, so this always drains numSlots*numChunks
+    // messages regardless of arrival order -- checksum addition is
+    // commutative and associative.
+    let const totalMessages: uint = numSlots * numChunks
+    let received: uint = 0u
+    let checksumSum: uint = 0u
+    let countByChunk: uint[] = [0u, 0u, 0u]
+    while received < totalMessages {
+        select {
+            c0 << ch0 {
+                checksumSum = checksumSum + c0.checksum
+                countByChunk[0u] = countByChunk[0u] + 1u
+                received = received + 1u
+            }
+            c1 << ch1 {
+                checksumSum = checksumSum + c1.checksum
+                countByChunk[1u] = countByChunk[1u] + 1u
+                received = received + 1u
+            }
+            c2 << ch2 {
+                checksumSum = checksumSum + c2.checksum
+                countByChunk[2u] = countByChunk[2u] + 1u
+                received = received + 1u
+            }
+        }
+    }
+    if countByChunk[0u] != numChunks || countByChunk[1u] != numChunks || countByChunk[2u] != numChunks {
+        return 1
+    }
+    let const totalDomain: uint = numSlots * shardSize
+    let const expectedChecksumSum: uint = (totalDomain - 1u) * totalDomain / 2u
+    if checksumSum != expectedChecksumSum { return 2 }
+
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    // A result is read only under its own Ok status: a slot that threw on
+    // attempt 0 has no result, and the supervisor restarts it below.
+    let firstTotal: uint[] = [0u, 0u, 0u]
+    if st0 == ProcessStatus.Ok { firstTotal[0u] = r0.total }
+    if st1 == ProcessStatus.Ok { firstTotal[1u] = r1.total }
+    if st2 == ProcessStatus.Ok { firstTotal[2u] = r2.total }
+    let statuses: ProcessStatus[] = [st0, st1, st2]
+
+    // Phase 2: one_for_one supervisor loop -- any slot not Ok on attempt 0
+    // gets restarted, one attempt at a time, until Ok or budget exhausted.
+    let restartCount: uint[] = [0u, 0u, 0u]
+    let outcome: SlotOutcome[] = [SlotOutcome.Stable, SlotOutcome.Stable, SlotOutcome.Stable]
+    let finalTotal: uint[] = [0u, 0u, 0u]
+    foreach i: uint in 0u, numSlots {
+        if statuses[i] == ProcessStatus.Ok {
+            finalTotal[i] = firstTotal[i]
+        } else {
+            let recovered: bool = false
+            while restartCount[i] < maxRestarts && !recovered {
+                restartCount[i] = restartCount[i] + 1u
+                let attempt: uint = restartCount[i]
+                let base: uint = i * shardSize
+                let rch: channel<ChunkReport> = channel<ChunkReport>(numChunks)
+                let rp = spawn slotWorker(i, attempt, requiredAttempt[i], base, shardSize, numChunks, rch.getSender())
+                foreach c: uint in 0u, numChunks {
+                    let (_, rst) = rch.recv()
+                    if rst != ChannelStatus.Ok { return 3 }
+                }
+                let (rres, rstatus) = rp.await()
+                if rstatus == ProcessStatus.Ok {
+                    recovered = true
+                    finalTotal[i] = rres.total
+                }
+            }
+            outcome[i] = if recovered => SlotOutcome.Recovered else SlotOutcome.Exhausted
+        }
+    }
+
+    // Per-slot invariant tying restart count + outcome back to the
+    // (requiredAttempt, maxRestarts) config -- no hardcoded expectations.
+    foreach i: uint in 0u, numSlots {
+        let shardTotal: uint = foldRange(i * shardSize, i * shardSize + shardSize)
+        if outcome[i] == SlotOutcome.Stable {
+            if requiredAttempt[i] != 0u { return 4 }
+            if restartCount[i] != 0u { return 5 }
+            if finalTotal[i] != shardTotal { return 6 }
+        } else if outcome[i] == SlotOutcome.Recovered {
+            if requiredAttempt[i] == 0u || requiredAttempt[i] > maxRestarts { return 7 }
+            if restartCount[i] != requiredAttempt[i] { return 8 }
+            if finalTotal[i] != shardTotal { return 9 }
+        } else {
+            if requiredAttempt[i] <= maxRestarts { return 10 }
+            if restartCount[i] != maxRestarts { return 11 }
+            if finalTotal[i] != 0u { return 12 }
+        }
+    }
+
+    // Independent cross-check: the two slots that stabilize cover a
+    // contiguous sub-domain, so their totals must sum to its fold.
+    if finalTotal[0u] + finalTotal[1u] != foldRange(0u, shardSize * 2u) { return 13 }
+
+    // Total restarts spent stays within budget and is strictly positive.
+    let const totalRestarts: uint = restartCount[0u] + restartCount[1u] + restartCount[2u]
+    if totalRestarts > numSlots * maxRestarts || totalRestarts == 0u { return 14 }
+
+    return 42
+}

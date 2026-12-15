@@ -1,0 +1,112 @@
+// spin.tc — angular momentum conservation across three regimes: a body
+// orbiting under a central (radial) force, a rigid rotor whose moment of
+// inertia changes (the "figure skater" effect), and a perfectly inelastic
+// rotational collision between two spinning disks bolted onto a common
+// axle.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import sqrt, absF
+
+type Body2D = struct {
+    m: f64,
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64
+}
+
+type Disk = struct {
+    inertia: f64,
+    omega: f64
+}
+
+type Orbit = struct {
+    minR: f64,
+    maxR: f64,
+    lFinal: f64
+}
+
+fn fabs(x: f64) -> f64 = absF(x)
+
+fn makeBody(m: f64, x: f64, y: f64, vx: f64, vy: f64) -> Body2D = {m, x, y, vx, vy}
+
+fn radius(b: Body2D) -> f64 = sqrt(b.x * b.x + b.y * b.y)
+
+// Angular momentum about the origin: L = m * (x*vy - y*vx)
+fn angularMomentum(b: Body2D) -> f64 = b.m * (b.x * b.vy - b.y * b.vx)
+
+fn totalAngularMomentum(bs: Body2D[]) -> f64 {
+    let l = 0.0
+    foreach b in bs { l = l + angularMomentum(b) }
+    return l
+}
+
+fn kineticEnergy(b: Body2D) -> f64 = 0.5 * b.m * (b.vx * b.vx + b.vy * b.vy)
+
+// One semi-implicit-Euler ("symplectic Euler") step under an inverse-square
+// central force of parameter mu = G*M, centred at the origin: velocity is
+// advanced first from the force at the CURRENT position, then position is
+// advanced using the NEW velocity. Because the force is purely radial, the
+// cross terms that would otherwise leak angular momentum cancel exactly at
+// every step (an algebraic identity, independent of step size) — this
+// integrator conserves L about the origin to floating-point rounding only,
+// even though it does not conserve energy exactly.
+fn stepGravity(b: Body2D, dt: f64, mu: f64) -> Body2D {
+    let r = radius(b)
+    let r3 = r * r * r
+    let ax = 0.0 - mu * b.x / r3
+    let ay = 0.0 - mu * b.y / r3
+    let nvx = b.vx + dt * ax
+    let nvy = b.vy + dt * ay
+    let nx = b.x + dt * nvx
+    let ny = b.y + dt * nvy
+    return {m: b.m, x: nx, y: ny, vx: nvx, vy: nvy}
+}
+
+// Run a single body forward `steps` ticks, tracking the min/max radius
+// reached (evidence of genuine, non-degenerate — non-circular — orbital
+// motion) and the final angular momentum.
+fn orbitRun(start: Body2D, dt: f64, mu: f64, steps: uint) -> Orbit {
+    let b = { ...start }
+    let lo = radius(b)
+    let hi = lo
+    foreach k: uint in 0u, steps {
+        b = stepGravity(b, dt, mu)
+        let r = radius(b)
+        if r < lo { lo = r }
+        if r > hi { hi = r }
+    }
+    return {minR: lo, maxR: hi, lFinal: angularMomentum(b)}
+}
+
+// Advance a whole flock of (mutually non-interacting) bodies one tick each
+// under the same central attractor.
+fn stepAllGravity(bs: Body2D[], dt: f64, mu: f64) -> Body2D[] {
+    let next: Body2D[] = []
+    foreach b in bs { next.push(stepGravity(b, dt, mu)) }
+    return next
+}
+
+// Precondition: steps >= 1 (both call sites in this test hold that).
+fn simulateAll(bs: Body2D[], dt: f64, mu: f64, steps: uint) -> Body2D[] {
+    let cur = stepAllGravity(bs, dt, mu)
+    foreach k: uint in 1u, steps { cur = stepAllGravity(cur, dt, mu) }
+    return cur
+}
+
+// --- Rigid-rotor angular momentum ---
+
+fn spinL(d: Disk) -> f64 = d.inertia * d.omega
+fn spinKE(d: Disk) -> f64 = 0.5 * d.inertia * d.omega * d.omega
+
+// Figure-skater effect: angular momentum I*omega is conserved as the
+// moment of inertia changes (arms pulled in or out), so the new spin rate
+// follows directly from the old one and the new inertia.
+fn retuck(d: Disk, newInertia: f64) -> Disk = {inertia: newInertia, omega: d.inertia * d.omega / newInertia}
+
+// Perfectly inelastic rotational collision: two spinning disks lock
+// together on a common axle. Angular momentum is conserved; kinetic
+// energy is not (it can only decrease, dissipated as heat/sound).
+fn mergeDisks(a: Disk, b: Disk) -> Disk {
+    let iTot = a.inertia + b.inertia
+    return {inertia: iTot, omega: (a.inertia * a.omega + b.inertia * b.omega) / iTot}
+}

@@ -1,0 +1,97 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Deep-clone a World (a class holding an array of struct components). Because struct
+// elements are value-copied when pushed into a fresh array, the clone is independent:
+// mutating the clone's components must NOT affect the original. We assert both worlds
+// diverge correctly after a system runs on the clone only. Mix: class (World), struct
+// (Particle), explicit deep clone method, closures (the divergence checker), interface
+// (System) + impl applied to the clone. Deterministic by construction.
+
+type Particle = struct {
+    x: int,
+    y: int,
+    hp: int
+}
+
+type System = interface {
+    mut fn apply(mut w: World) -> void
+}
+
+type World = class {
+    let particles: Particle[]
+    let tag: int
+    mut fn init(tag: int) {
+        this.particles = []
+        this.tag = tag
+    }
+    mut fn add(mut *p: Particle) -> void {
+        this.particles.push(p)
+    }
+    // deep clone: copy struct values into a brand-new backing array
+    fn clone() -> World {
+        let w = new World(this.tag)
+        for let i: uint = 0; i < this.particles.length; i += 1 {
+            let src = this.particles[i]
+            w.add({x: src.x, y: src.y, hp: src.hp})
+        }
+        return w
+    }
+    mut fn totalHp() -> int {
+        let s: int = 0
+        for let i: uint = 0; i < this.particles.length; i += 1 {
+            s += this.particles[i].hp
+        }
+        return s
+    }
+}
+
+// system: every particle moves +1 in x and loses 10 hp
+type Tick = class System {
+    mut fn init() {}
+    fn apply(mut w: World) -> void {
+        for let i: uint = 0; i < w.particles.length; i += 1 {
+            let p = w.particles[i]
+            w.particles[i] = {x: p.x + 1, y: p.y, hp: p.hp - 10}
+        }
+    }
+}
+
+fn t_clone(mut rn: TestUnit) {
+    let original = new World(7)
+    original.add({x: 0, y: 0, hp: 100})
+    original.add({x: 5, y: 5, hp: 80})
+    original.add({x: -3, y: 2, hp: 60})
+
+    let originalHpBefore = original.totalHp()   // 240
+    rn.assertEq(originalHpBefore, 240)
+
+    // clone, then run the tick system on the clone ONLY
+    let clone = original.clone()
+    let sys: System = new Tick()
+    sys.apply(clone)
+    sys.apply(clone)   // two ticks on the clone
+
+    // clone diverged: each of 3 particles lost 20 hp -> 240 - 60 = 180, x += 2
+    rn.assertEq(clone.totalHp(), 180)
+    rn.assertEq(clone.particles[0u].x, 2)
+    rn.assertEq(clone.particles[0u].hp, 80)
+
+    // original is UNCHANGED
+    rn.assertEq(original.totalHp(), 240)
+    rn.assertEq(original.particles[0u].x, 0)
+    rn.assertEq(original.particles[0u].hp, 100)
+    rn.assertEq(original.particles[1u].x, 5)
+    rn.assertEq(original.particles[1u].hp, 80)
+
+    // closure: the two worlds share the same tag but differ in hp
+    let diverged = fn() -> bool {
+        return original.tag == clone.tag && original.totalHp() != clone.totalHp()
+    }
+    rn.assertEq(diverged(), true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_clone_world_independence", "deep-clone world independence", t_clone)
+    let set = new UnitSet("layer2/ecs_clone_world_independence", "ECS clone world independence", [t1])
+    return set.run()
+}

@@ -1,0 +1,248 @@
+// checkers.tc — capture-move validation for an 8x8 English-draughts board.
+//
+// `Piece` is the interface both concrete piece kinds (`Man`, `King`) satisfy;
+// callers (the free functions below, and main.tc) dispatch through it, never
+// through the concrete classes. The two classes are NOMINALLY distinct even
+// though they share every field (owner/row/col) and reuse the exact same
+// `Position` impl bundle for coordinate storage — only their `isKing()` /
+// `describe()` implementations differ, which is what the capture rules key
+// off of (a King ignores the forward-direction restriction a Man is bound
+// by). A second impl bundle (`Counter`) backs `MoveCounter`, an unrelated
+// bookkeeping class used twice with fully independent state.
+//
+// `performCapture` is the single entry point that combines legality
+// checking, board mutation, and back-rank promotion (Man -> King) into one
+// call: it returns the resulting `Piece` on success, or `null` if the move
+// is illegal — and on `null` it must leave the board byte-for-byte
+// unchanged (several checks in main.tc verify exactly that).
+
+type Piece = interface {
+    fn owner() -> string
+    fn isKing() -> bool
+    fn atRow() -> uint
+    fn atCol() -> uint
+    mut fn setPosition(newRow: uint, newCol: uint) -> void
+    fn describe() -> string
+}
+
+// Shared coordinate storage + accessors, bound to whatever host class
+// supplies fields literally named `row` and `col`.
+type Position = impl (row: uint, col: uint) {
+    fn atRow() -> uint = this.row
+    fn atCol() -> uint = this.col
+
+    mut fn setPosition(newRow: uint, newCol: uint) -> void {
+        this.row = newRow
+        this.col = newCol
+    }
+}
+
+// A tiny reusable tally, bound to a host field literally named `count`.
+type Counter = impl (count: uint) {
+    mut fn bump() -> uint {
+        this.count = this.count + 1u
+        return this.count
+    }
+
+    fn value() -> uint = this.count
+}
+
+// The running numbers kept for Man as a whole: main creates one and hands it to every Man.
+type ManStats = class {
+    let created: uint = 0u
+}
+
+type Man = class Piece {
+    let ownerColor: string
+    let row: uint
+    let col: uint
+
+    impl Position(row, col)
+
+    mut fn init(mut manStats: ManStats, ownerColor: string, row: uint, col: uint) {
+        this.ownerColor = ownerColor
+        this.row = row
+        this.col = col
+        manStats.created = manStats.created + 1u
+    }
+
+    fn owner() -> string = this.ownerColor
+    fn isKing() -> bool = false
+    fn describe() -> string = this.ownerColor + " man@(" + this.row + "," + this.col + ")"
+}
+
+// The running numbers kept for King as a whole: main creates one and hands it to every King.
+type KingStats = class {
+    let created: uint = 0u
+}
+
+type King = class Piece {
+    let ownerColor: string
+    let row: uint
+    let col: uint
+
+    impl Position(row, col)
+
+    mut fn init(mut kingStats: KingStats, ownerColor: string, row: uint, col: uint) {
+        this.ownerColor = ownerColor
+        this.row = row
+        this.col = col
+        kingStats.created = kingStats.created + 1u
+    }
+
+    fn owner() -> string = this.ownerColor
+    fn isKing() -> bool = true
+    fn describe() -> string = this.ownerColor + " king@(" + this.row + "," + this.col + ")"
+}
+
+// The running numbers kept for MoveCounter as a whole: main creates one and hands it to every MoveCounter.
+type MoveCounterStats = class {
+    let instancesCreated: uint = 0u
+}
+
+type MoveCounter = class {
+    let count: uint
+
+    impl Counter(count)
+
+    mut fn init(mut moveCounterStats: MoveCounterStats) {
+        this.count = 0u
+        moveCounterStats.instancesCreated = moveCounterStats.instancesCreated + 1u
+    }
+}
+
+// The running numbers kept for Board as a whole: main creates one and hands it to every Board.
+type BoardStats = class {
+    let boardsCreated: uint = 0u
+}
+
+type Board = class {
+    let squares: Piece?[]
+
+    mut fn init(mut boardStats: BoardStats) {
+        this.squares = new Piece?[](64u, null)
+        boardStats.boardsCreated = boardStats.boardsCreated + 1u
+    }
+
+    fn *get(row: uint, col: uint) -> Piece? = this.squares[row * 8u + col]
+
+    mut fn set(row: uint, col: uint, *p: Piece?) -> void {
+        this.squares[row * 8u + col] = p
+    }
+
+    mut fn place(*p: Piece) -> void {
+        this.set(p.atRow(), p.atCol(), p)
+    }
+}
+
+fn absInt(x: int) -> int = if x < 0 => -x else x
+
+// Standard English-draughts direction: BLACK advances toward increasing
+// rows, RED toward decreasing rows. A non-king may only capture along its
+// own forward diagonal; a king may capture along any diagonal.
+fn isCaptureMove(board: Board, mover: Piece, toRow: int, toCol: int) -> bool {
+    let fromRow = mover.atRow() as int
+    let fromCol = mover.atCol() as int
+    let dRow = toRow - fromRow
+    let dCol = toCol - fromCol
+
+    if absInt(dRow) != 2 || absInt(dCol) != 2 {
+        return false
+    }
+    if toRow < 0 || toRow > 7 || toCol < 0 || toCol > 7 {
+        return false
+    }
+    if board.get(toRow as uint, toCol as uint) != null {
+        return false
+    }
+    if !mover.isKing() {
+        let forwardDir = if mover.owner() == "RED" => -1 else 1
+        if dRow != 2 * forwardDir {
+            return false
+        }
+    }
+
+    let midRow = (fromRow + toRow) / 2
+    let midCol = (fromCol + toCol) / 2
+    let midPiece = board.get(midRow as uint, midCol as uint)
+    if midPiece == null {
+        return false
+    }
+    if midPiece!.owner() == mover.owner() {
+        return false
+    }
+    return true
+}
+
+// Promotes a Man that has just landed on the opponent's back rank into a
+// freshly-minted King occupying the same square. Already-kinged pieces (and
+// pieces not on a back rank) pass through unchanged.
+fn maybePromote(mut kingStats: KingStats, mut board: Board, *p: Piece) -> Piece {
+    if p.isKing() {
+        return p
+    }
+    let r = p.atRow()
+    let c = p.atCol()
+    let reachedBackRank = (p.owner() == "RED" && r == 0u) || (p.owner() == "BLACK" && r == 7u)
+    if !reachedBackRank {
+        return p
+    }
+    let king = new King(kingStats, p.owner(), r, c)
+    board.set(r, c, king)
+    return king
+}
+
+// The one entry point: validates, then (only on success) removes the
+// captured piece, relocates the mover, and applies promotion. Returns null
+// — leaving the board completely untouched — for any illegal move.
+fn performCapture(mut kingStats: KingStats, mut board: Board, mut *mover: Piece, toRow: int, toCol: int) -> Piece? {
+    if !isCaptureMove(board, mover, toRow, toCol) {
+        return null
+    }
+
+    let fromRow = mover.atRow()
+    let fromCol = mover.atCol()
+    let midRow = ((fromRow as int) + toRow) / 2
+    let midCol = ((fromCol as int) + toCol) / 2
+
+    board.set(midRow as uint, midCol as uint, null)
+    board.set(fromRow, fromCol, null)
+    mover.setPosition(toRow as uint, toCol as uint)
+    board.set(toRow as uint, toCol as uint, mover)
+
+    return maybePromote(kingStats, board, mover)
+}
+
+fn countPieces(board: Board, ownerColor: string) -> uint {
+    let n = 0u
+    let r = 0u
+    while r < 8u {
+        let c = 0u
+        while c < 8u {
+            let p = board.get(r, c)
+            if p != null && p!.owner() == ownerColor {
+                n = n + 1u
+            }
+            c = c + 1u
+        }
+        r = r + 1u
+    }
+    return n
+}
+
+fn totalKings(board: Board, ownerColor: string) -> uint {
+    let n = 0u
+    let r = 0u
+    while r < 8u {
+        let c = 0u
+        while c < 8u {
+            let p = board.get(r, c)
+            if p != null && p!.owner() == ownerColor && p!.isKing() {
+                n = n + 1u
+            }
+            c = c + 1u
+        }
+        r = r + 1u
+    }
+    return n
+}

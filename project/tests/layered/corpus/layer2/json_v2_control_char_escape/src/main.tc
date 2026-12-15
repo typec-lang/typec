@@ -1,0 +1,83 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, stringify, ParseResult, Json, JsonValue
+
+// Control-character escape coverage. _jsonEscape encodes:
+//   - the seven shortcut escapes (\" \\ \b \f \n \r \t)
+//   - any other C0 control character (U+0000-U+001F) as \u00XX
+// Most other tests build JSON via parse() + literal strings, which
+// never exercises the generic-control branch (parse strips escapes
+// during the parse, and the on-the-wire bytes parse() sees are
+// already escape-encoded). Here we go through stringify(JsonValue)
+// with raw-control-char source strings.
+
+fn check(label: string, raw: string, expected: string) -> uint {
+    let v: JsonValue = JsonValue.Str(raw)
+    let out = stringify(v, false)
+    if out != expected {
+        println("FAIL " + label + ":")
+        println("  expected=" + expected)
+        println("  actual  =" + out)
+        return 1
+    }
+    println(label + " ok")
+    return 0
+}
+
+fn run() -> uint {
+    // Shortcut escapes — each isolated. The string holds the raw control
+    // byte (backspace and formfeed written as \u{...}), which _jsonEscape
+    // must re-emit as the JSON-side shortcut.
+    if check("backspace", "\u{8}", "\"\\b\"")  != 0 { return 1 }
+    if check("formfeed",  "\u{C}", "\"\\f\"")  != 0 { return 1 }
+    if check("newline",   "\n", "\"\\n\"")  != 0 { return 1 }
+    if check("cr",        "\r", "\"\\r\"")  != 0 { return 1 }
+    if check("tab",       "\t", "\"\\t\"")  != 0 { return 1 }
+
+    // Generic \u00XX branch — codepoints < 0x20 that aren't shortcut.
+    // Type-C \u{..} for the raw byte; _jsonEscape emits \u00XX.
+    if check("soh",       "\u{1}", "\"\\u0001\"") != 0 { return 1 }
+    if check("stx",       "\u{2}", "\"\\u0002\"") != 0 { return 1 }
+    if check("vt",        "\u{B}", "\"\\u000b\"") != 0 { return 1 }
+    if check("so",        "\u{E}", "\"\\u000e\"") != 0 { return 1 }
+    if check("us",        "\u{1F}", "\"\\u001f\"") != 0 { return 1 }
+
+    // Mixed: shortcut + generic + plain ASCII.
+    if check("mixed", "a\u{1}b\nc", "\"a\\u0001b\\nc\"") != 0 { return 1 }
+
+    // Round-trip: stringify-with-controls → parse → re-extract → match raw.
+    let v: JsonValue = JsonValue.Str("x\u{1}\u{8}y")
+    let s = stringify(v, false)
+    match parse(s) {
+        ParseResult.Ok(j) {
+            let back = j.asString() ?? "FAILED"
+            if back != "x\u{1}\u{8}y" {
+                println("FAIL roundtrip: lost control chars")
+                return 1
+            }
+            println("roundtrip ok")
+        }
+        ParseResult.Err(e) {
+            println("FAIL roundtrip parse: " + e.message)
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL roundtrip OOM")
+            return 1
+        }
+    }
+
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("control-char-escape", "json-v2 control-char-escape", t_run)
+    let set = new UnitSet("layer2/json_v2_control_char_escape", "json-v2 control-char-escape", [t1])
+    return set.run()
+}

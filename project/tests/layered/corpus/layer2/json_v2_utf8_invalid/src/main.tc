@@ -1,0 +1,119 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult
+
+// Secure default — defense in depth. Two layers protect
+// against malformed UTF-8 reaching downstream consumers:
+//
+//   1. The Type-C string literal layer auto-encodes \xHH and \u{}
+//      escapes into Unicode codepoints (per
+//      tc-value-converter.ts:39-69 → String.fromCodePoint /
+//      String.fromCharCode), which then UTF-8-serialize into
+//      tv_string. So `"\x80"` becomes U+0080 (UTF-8: 0xC2 0x80),
+//      not a raw 0x80 byte. Invalid raw UTF-8 byte sequences are
+//      not constructible from a Type-C string literal.
+//
+//   2. yyjson's NOFLAG read mode (set in ffi_json.c:116) validates
+//      UTF-8 on input. We never set YYJSON_READ_ALLOW_INVALID_UNICODE.
+//      Backstop for any future code path that bypasses layer 1.
+//
+// Layer 1 makes the failure case unreachable from Type-C user code,
+// which is itself the property we want. This test verifies what we
+// CAN exercise: ASCII + JSON \uXXXX escape decoding round-trips,
+// and malformed JSON (non-UTF-8) syntax rejects cleanly.
+
+fn check_round_trip(label: string, jsonText: string, expected: string) -> uint {
+    match parse(jsonText) {
+        ParseResult.Ok(j) {
+            let got = j.get("k")
+            if got == null {
+                println("FAIL: " + label + ": no key")
+                return 1
+            }
+            let s = got!.asString()
+            if s == null {
+                println("FAIL: " + label + ": not string")
+                return 1
+            }
+            if s == expected {
+                println(label + ": ok")
+                return 0
+            }
+            println("FAIL: " + label + ": got=" + s + " expected=" + expected)
+            return 1
+        }
+        ParseResult.Err(e) {
+            println("FAIL: " + label + ": " + e.message)
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL: " + label + ": OOM")
+            return 1
+        }
+    }
+}
+
+fn check_rejected(label: string, jsonText: string) -> uint {
+    match parse(jsonText) {
+        ParseResult.Ok(j) {
+            println("FAIL: " + label + ": malformed accepted")
+            return 1
+        }
+        ParseResult.Err(e) {
+            println(label + ": rejected")
+            return 0
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL: " + label + ": OOM")
+            return 1
+        }
+    }
+}
+
+fn run() -> uint {
+    // === ASCII passthrough ===
+    let r1 = check_round_trip("ascii", "{\"k\":\"abc\"}", "abc")
+    if r1 != 0 { return r1 }
+
+    // === JSON \uXXXX escape decodes to a real character ===
+    // \u0041 → 'A' (ASCII). yyjson decodes the JSON escape into the
+    // codepoint and emits UTF-8 bytes; tv_string carries those bytes.
+    let r2 = check_round_trip("uescape-ascii", "{\"k\":\"\\u0041\"}", "A")
+    if r2 != 0 { return r2 }
+
+    // \u00e9 → é. The Type-C side `"\u{e9}"` encodes the same
+    // codepoint into the comparison literal.
+    let r3 = check_round_trip("uescape-latin1", "{\"k\":\"\\u00e9\"}", "\u{e9}")
+    if r3 != 0 { return r3 }
+
+    // \u2603 → ☃ (snowman). 3-byte UTF-8 sequence in tv_string.
+    let r4 = check_round_trip("uescape-bmp", "{\"k\":\"\\u2603\"}", "\u{2603}")
+    if r4 != 0 { return r4 }
+
+    // === Malformed JSON — yyjson must reject ===
+    // Truncated \u escape sequence (only 2 hex digits, needs 4).
+    let r5 = check_rejected("bad-uescape", "{\"k\":\"\\u00\"}")
+    if r5 != 0 { return r5 }
+
+    // Unterminated string.
+    let r6 = check_rejected("unterminated", "{\"k\":\"abc")
+    if r6 != 0 { return r6 }
+
+    // Lone backslash at end of input.
+    let r7 = check_rejected("lone-bs", "{\"k\":\"\\")
+    if r7 != 0 { return r7 }
+
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("utf8-invalid", "json-v2 utf8-invalid", t_run)
+    let set = new UnitSet("layer2/json_v2_utf8_invalid", "json-v2 utf8-invalid", [t1])
+    return set.run()
+}

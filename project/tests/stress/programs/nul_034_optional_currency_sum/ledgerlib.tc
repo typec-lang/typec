@@ -1,0 +1,173 @@
+// ledgerlib.tc -- a tiny multi-currency ledger where money can genuinely be
+// *unknown* rather than zero. Entry.amount (f64?) is missing when a receipt
+// was never scanned; Entry.quantity (int?) defaults to a single unit when
+// absent; Entry.cleared (bool?) is a tri-state settlement flag (null =
+// pending verification, true = cleared, false = reversed). Account.rate
+// (f64?) is an unknown FX rate when a currency desk hasn't reported yet, and
+// Account.creditLimit (int?) means "unlimited" when absent.
+
+type Owner = struct {
+    name: string,
+    vip: bool?
+}
+
+type Account = struct {
+    name: string,
+    rate: f64?,
+    creditLimit: int?,
+    owner: Owner?
+}
+
+type Entry = struct {
+    id: uint,
+    amount: f64?,
+    quantity: int?,
+    cleared: bool?
+}
+
+// lineTotal: amount * quantity, in the entry's native currency. A missing
+// amount makes the whole line unknown; a missing quantity defaults to 1.
+fn lineTotal(e: Entry) -> f64? {
+    if e.amount == null {
+        return null
+    } else {
+        let q = e.quantity ?? 1
+        return e.amount! * (q as f64)
+    }
+}
+
+// convertToBase: lineTotal converted through the account's FX rate. Unknown
+// at either stage (missing amount OR missing rate) makes the result unknown.
+fn convertToBase(e: Entry, acc: Account) -> f64? {
+    let lt = lineTotal(e)
+    if lt == null {
+        return null
+    } else {
+        if acc.rate == null {
+            return null
+        } else {
+            return lt! * acc.rate!
+        }
+    }
+}
+
+// sumKnown: total of every entry with a known conversion, plus how many
+// were known vs. unknown. Tuple return -- always unpacked by callers.
+fn sumKnown(entries: Entry[], acc: Account) -> (f64, uint, uint) {
+    let total = 0.0
+    let known: uint = 0u
+    let missing: uint = 0u
+    foreach e in entries {
+        let conv = convertToBase(e, acc)
+        if conv == null {
+            missing = missing + 1u
+        } else {
+            total = total + conv!
+            known = known + 1u
+        }
+    }
+    return (total, known, missing)
+}
+
+// bucketTotal: sum of known conversions for entries whose `cleared` field
+// equals `want` (a plain, non-null bool). Entries whose status doesn't
+// match, or whose amount/rate is unknown, are skipped. Undefined (null)
+// when nothing in the bucket had a known amount at all.
+fn bucketTotal(entries: Entry[], acc: Account, want: bool) -> f64? {
+    let total = 0.0
+    let count: uint = 0u
+    foreach e in entries {
+        if e.cleared != null {
+            if e.cleared! == want {
+                let conv = convertToBase(e, acc)
+                if conv == null {
+                    // status known, amount/rate unknown -> skip
+                } else {
+                    total = total + conv!
+                    count = count + 1u
+                }
+            }
+        }
+    }
+    if count == 0u {
+        return null
+    } else {
+        return total
+    }
+}
+
+// pendingTotal: same shape as bucketTotal but for the null (unverified)
+// status bucket, which bucketTotal can't express since it only matches a
+// concrete bool.
+fn pendingTotal(entries: Entry[], acc: Account) -> f64? {
+    let total = 0.0
+    let count: uint = 0u
+    foreach e in entries {
+        if e.cleared == null {
+            let conv = convertToBase(e, acc)
+            if conv == null {
+                // pending and unknown amount -> skip
+            } else {
+                total = total + conv!
+                count = count + 1u
+            }
+        }
+    }
+    if count == 0u {
+        return null
+    } else {
+        return total
+    }
+}
+
+fn describeStatus(cleared: bool?) -> string {
+    if cleared == null {
+        return "pending"
+    } else {
+        if cleared! {
+            return "cleared"
+        } else {
+            return "reversed"
+        }
+    }
+}
+
+// withinCreditLimit: null means "no limit configured" (not applicable),
+// distinct from a definite true/false verdict.
+fn withinCreditLimit(acc: Account, owedBase: f64) -> bool? {
+    if acc.creditLimit == null {
+        return null
+    } else {
+        return owedBase <= (acc.creditLimit! as f64)
+    }
+}
+
+fn vipDiscount(acc: Account) -> f64 {
+    let vip = acc.owner?.vip ?? false
+    if vip {
+        return 0.9
+    } else {
+        return 1.0
+    }
+}
+
+// effectiveRate: the account's FX rate shaded by its owner's VIP discount.
+// Unknown rate stays unknown -- a discount can't invent a rate.
+fn effectiveRate(acc: Account) -> f64? {
+    if acc.rate == null {
+        return null
+    } else {
+        return acc.rate! * vipDiscount(acc)
+    }
+}
+
+// rateOrDefault: a 1-hop `?.` chain through an Account?[] slot -- the chain
+// collapses to `fallback` whether the *slot* is null or the *field* is null.
+fn rateOrDefault(accounts: Account?[], idx: uint, fallback: f64) -> f64 {
+    return accounts[idx]?.rate ?? fallback
+}
+
+// ownerNameOrDefault: a 2-hop `?.` chain (slot -> owner -> name).
+fn ownerNameOrDefault(accounts: Account?[], idx: uint) -> string {
+    return accounts[idx]?.owner?.name ?? "unknown"
+}

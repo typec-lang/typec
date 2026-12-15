@@ -1,0 +1,227 @@
+// path.tc — waypoint path-following library for oop_046_pathfollow_waypoints.
+//
+// Point is a plain structural struct with a distanceTo() prototype method.
+// Two impl bundles are the reusable "mixins":
+//   MoveTowards(posX, posY) — the straight-line stepping arithmetic, bound
+//     directly to a host's own position fields.
+//   Odometer(distanceTraveled, waypointsReached) — bookkeeping bound to a
+//     host's own tally fields.
+// Both bundles are reused VERBATIM by two nominally unrelated classes:
+//   DirectFollower — walks the waypoint list once and stops at the end.
+//   LoopFollower   — walks the (implicitly closed) waypoint loop for a
+//     fixed number of laps.
+// Both implement the structural Follower interface, so library helpers
+// below operate purely through Follower-typed values/arrays.
+
+from std.math import sqrt
+
+type Point = struct {
+    x: f64,
+    y: f64
+}
+
+prototype Point {
+    mut fn distanceTo(other: Point) -> f64 {
+        let dx = other.x - this.x
+        let dy = other.y - this.y
+        return sqrt(dx * dx + dy * dy)
+    }
+}
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = a - b
+    return (if diff < 0.0 => -diff else diff) < eps
+}
+
+type Follower = interface {
+    fn position() -> Point
+    fn isFinished() -> bool
+    mut fn step() -> f64
+    fn totalDistance() -> f64
+    fn reachedWaypoints() -> uint
+}
+
+// Straight-line stepping toward (tx, ty), clamped to maxStep per call.
+// Snaps exactly onto the target when within reach (no floating overshoot).
+type MoveTowards = impl (posX: f64, posY: f64) {
+    mut fn moveToward(tx: f64, ty: f64, maxStep: f64) -> f64 {
+        let dx = tx - this.posX
+        let dy = ty - this.posY
+        let dist = sqrt(dx * dx + dy * dy)
+        if dist <= maxStep {
+            this.posX = tx
+            this.posY = ty
+            return dist
+        }
+        let ratio = maxStep / dist
+        this.posX = this.posX + dx * ratio
+        this.posY = this.posY + dy * ratio
+        return maxStep
+    }
+}
+
+// Distance/waypoint bookkeeping shared by every follower class.
+type Odometer = impl (distanceTraveled: f64, waypointsReached: uint) {
+    mut fn recordStep(d: f64) -> void {
+        this.distanceTraveled = this.distanceTraveled + d
+    }
+
+    mut fn recordWaypoint() -> void {
+        this.waypointsReached = this.waypointsReached + 1u
+    }
+
+    fn totalDistance() -> f64 = this.distanceTraveled
+
+    fn reachedWaypoints() -> uint = this.waypointsReached
+}
+
+// The running numbers kept for DirectFollower as a whole: main creates one and hands it to every DirectFollower.
+type DirectFollowerStats = class {
+    let created: uint = 0u
+    let callCount: uint = 0u
+}
+
+// Walks waypoints[0] -> waypoints[1] -> ... -> waypoints[n-1] once, then stops.
+type DirectFollower = class Follower {
+    let waypoints: Point[]
+    let speed: f64
+    let posX: f64
+    let posY: f64
+    let nextIndex: uint
+    let distanceTraveled: f64
+    let waypointsReached: uint
+    let directFollowerStats: DirectFollowerStats
+
+    impl MoveTowards(posX, posY)
+    impl Odometer(distanceTraveled, waypointsReached)
+
+    mut fn init(mut *directFollowerStats: DirectFollowerStats, *waypoints: Point[], speed: f64) {
+        this.directFollowerStats = directFollowerStats
+        this.waypoints = waypoints
+        this.speed = speed
+        this.posX = waypoints[0u].x
+        this.posY = waypoints[0u].y
+        this.nextIndex = 1u
+        this.distanceTraveled = 0.0
+        this.waypointsReached = 0u
+        directFollowerStats.created = directFollowerStats.created + 1u
+    }
+
+    mut fn step() -> f64 {
+        this.directFollowerStats.callCount = this.directFollowerStats.callCount + 1u
+        if this.isFinished() {
+            return 0.0
+        }
+        let target = this.waypoints[this.nextIndex]
+        let moved = this.moveToward(target.x, target.y, this.speed)
+        this.recordStep(moved)
+        if this.posX == target.x && this.posY == target.y {
+            this.recordWaypoint()
+            this.nextIndex = this.nextIndex + 1u
+        }
+        return moved
+    }
+
+    fn isFinished() -> bool = this.nextIndex >= this.waypoints.length
+
+    fn position() -> Point = {x: this.posX, y: this.posY}
+}
+
+// The running numbers kept for LoopFollower as a whole: main creates one and hands it to every LoopFollower.
+type LoopFollowerStats = class {
+    let created: uint = 0u
+    let callCount: uint = 0u
+}
+
+// Walks the CLOSED loop waypoints[0] -> ... -> waypoints[n-1] -> waypoints[0]
+// repeatedly, finishing after exactly maxLaps full laps.
+type LoopFollower = class Follower {
+    let waypoints: Point[]
+    let speed: f64
+    let maxLaps: uint
+    let posX: f64
+    let posY: f64
+    let nextIndex: uint
+    let distanceTraveled: f64
+    let waypointsReached: uint
+    let loopFollowerStats: LoopFollowerStats
+
+    impl MoveTowards(posX, posY)
+    impl Odometer(distanceTraveled, waypointsReached)
+
+    mut fn init(mut *loopFollowerStats: LoopFollowerStats, *waypoints: Point[], speed: f64, maxLaps: uint) {
+        this.loopFollowerStats = loopFollowerStats
+        this.waypoints = waypoints
+        this.speed = speed
+        this.maxLaps = maxLaps
+        this.posX = waypoints[0u].x
+        this.posY = waypoints[0u].y
+        this.nextIndex = 1u
+        this.distanceTraveled = 0.0
+        this.waypointsReached = 0u
+        loopFollowerStats.created = loopFollowerStats.created + 1u
+    }
+
+    mut fn step() -> f64 {
+        this.loopFollowerStats.callCount = this.loopFollowerStats.callCount + 1u
+        if this.isFinished() {
+            return 0.0
+        }
+        let n = this.waypoints.length
+        let target = this.waypoints[this.nextIndex]
+        let moved = this.moveToward(target.x, target.y, this.speed)
+        this.recordStep(moved)
+        if this.posX == target.x && this.posY == target.y {
+            this.recordWaypoint()
+            this.nextIndex = (this.nextIndex + 1u) % n
+        }
+        return moved
+    }
+
+    fn isFinished() -> bool = this.waypointsReached >= this.maxLaps * this.waypoints.length
+
+    fn position() -> Point = {x: this.posX, y: this.posY}
+}
+
+// -- library helpers operating purely through the Follower interface --
+
+fn allFinished(fs: Follower[]) -> bool {
+    foreach f in fs {
+        if !f.isFinished() {
+            return false
+        }
+    }
+    return true
+}
+
+fn sumDistances(fs: Follower[]) -> f64 {
+    let total = 0.0
+    foreach f in fs {
+        total = total + f.totalDistance()
+    }
+    return total
+}
+
+fn sumReached(fs: Follower[]) -> uint {
+    let total = 0u
+    foreach f in fs {
+        total = total + f.reachedWaypoints()
+    }
+    return total
+}
+
+// Sum of consecutive edge lengths across an OPEN path (n-1 edges).
+fn pathLength(points: Point[]) -> f64 {
+    let total = 0.0
+    let n = points.length
+    foreach i: uint in 0u, n - 1u {
+        total = total + points[i].distanceTo(points[i + 1u])
+    }
+    return total
+}
+
+// pathLength plus the implicit closing edge back to points[0] (n edges).
+fn perimeterLength(points: Point[]) -> f64 {
+    let n = points.length
+    return pathLength(points) + points[n - 1u].distanceTo(points[0u])
+}

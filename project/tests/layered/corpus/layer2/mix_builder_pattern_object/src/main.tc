@@ -1,0 +1,126 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_builder_pattern_object — a fluent PizzaBuilder (class, methods return Self)
+// assembles an order from variant Parts (Base/Topping/Size). A validation closure
+// checks the partial config; build() returns a Result variant (Ok(Pizza) /
+// Err(reason)). A worker process re-computes the expected total price from the
+// built pizza's fields (single scalar). Asserts: a successfully-built pizza's
+// price + topping count, a validation Err on an invalid build, and the process
+// cross-check.
+//
+// Features: fluent builder class (Self), variant (Part + Result), closures
+// (validator), generics (a Box<T> returned-value wrapper), process/channel.
+
+type Part = variant {
+    Base(name: string),
+    Topping(name: string, cost: int),
+    Size(diameter: int)
+}
+
+type Pizza = struct {
+    base: string,
+    diameter: int,
+    toppingCount: int,
+    price: int
+}
+
+type BuildResult = variant {
+    Ok(pizza: Pizza),
+    Err(reason: string)
+}
+
+type PizzaBuilder = class {
+    let base: string
+    let diameter: int
+    let toppingCost: int
+    let toppingCount: int
+    let validate: fn(int, int) -> bool   // (diameter, toppingCount) -> ok?
+    mut fn init(*validate: fn(int, int) -> bool) {
+        this.base = ""
+        this.diameter = 0
+        this.toppingCost = 0
+        this.toppingCount = 0
+        this.validate = validate
+    }
+    mut fn *add(p: Part) -> Self {
+        if p is Part.Base {
+            let b = (p as? Part.Base)!
+            this.base = b.name
+        } else if p is Part.Topping {
+            let t = (p as? Part.Topping)!
+            this.toppingCost = this.toppingCost + t.cost
+            this.toppingCount = this.toppingCount + 1
+        } else {
+            let s = (p as? Part.Size)!
+            this.diameter = s.diameter
+        }
+        return this
+    }
+    fn build() -> BuildResult {
+        if this.base == "" {
+            return BuildResult.Err("no base")
+        }
+        if !this.validate(this.diameter, this.toppingCount) {
+            return BuildResult.Err("invalid config")
+        }
+        // base price = diameter, plus toppings
+        let price = this.diameter + this.toppingCost
+        let pizza: Pizza = {base: this.base, diameter: this.diameter, toppingCount: this.toppingCount, price: price}
+        return BuildResult.Ok(pizza)
+    }
+}
+
+fn checkPrice(ch: channel<int>, p: int) -> void {
+    ch.send(p)
+}
+
+fn t_builder(mut rn: TestUnit) {
+    // validator: diameter in [8, 20] and at most 5 toppings
+    let validator = fn(d: int, tc: int) -> bool {
+        return d >= 8 && d <= 20 && tc <= 5
+    }
+
+    // valid build: base "thin", size 12, toppings cheese(3)+ham(5)+olive(2)
+    let pb = new PizzaBuilder(validator)
+    let r = pb.add(Part.Base("thin"))
+              .add(Part.Size(12))
+              .add(Part.Topping("cheese", 3))
+              .add(Part.Topping("ham", 5))
+              .add(Part.Topping("olive", 2))
+              .build()
+    rn.assertEq(r is BuildResult.Ok, true)
+    let ok = (r as? BuildResult.Ok)!
+    // price = 12 + (3+5+2) = 22
+    rn.assertEq(ok.pizza.price, 22)
+    rn.assertEq(ok.pizza.toppingCount, 3)
+    rn.assertEq(ok.pizza.base, "thin")
+
+    // invalid build: diameter 4 (too small) -> Err
+    let pb2 = new PizzaBuilder(validator)
+    let r2 = pb2.add(Part.Base("thick")).add(Part.Size(4)).build()
+    rn.assertEq(r2 is BuildResult.Err, true)
+    let err = (r2 as? BuildResult.Err)!
+    rn.assertEq(err.reason, "invalid config")
+
+    // missing base -> Err
+    let pb3 = new PizzaBuilder(validator)
+    let r3 = pb3.add(Part.Size(12)).build()
+    rn.assertEq(r3 is BuildResult.Err, true)
+    let err3 = (r3 as? BuildResult.Err)!
+    rn.assertEq(err3.reason, "no base")
+
+    // worker confirms price
+    let ch = channel<int>(2)
+    spawn checkPrice(ch, ok.pizza.price)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 22)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-builder-pattern-object", "fluent builder Self+variant parts+validation closure+Result+process", t_builder)
+    let set = new UnitSet("layer2/mix_builder_pattern_object", "builder pattern kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,215 @@
+// metaphonelib.tc — a small ("tiny") Metaphone-style phonetic encoder, plus a
+// phonetic search index built on top of it.
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+//
+// Simplifications vs. classic Metaphone (deliberate — "tiny" means a smaller,
+// fully self-consistent rule set, not a drop-in replacement):
+//   - No "silent B after M at word end" rule (MB stays as-is).
+//   - GH always hardens to G (real Metaphone silences it in many positions).
+//   - Y is always kept as a consonant letter; it never behaves like a vowel.
+//   - The output alphabet is plain uppercase letters (no digit codes).
+// The engine is still "real": initial-letter silencing, two-letter digraph
+// folding, context-sensitive C/G, doubled-consonant collapsing, first-vowel-
+// only retention, and configurable output-length capping all apply.
+
+let const UPPER: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+let const LOWER: string = "abcdefghijklmnopqrstuvwxyz"
+let const VOWELS: string = "AEIOU"
+
+// Parallel tables: two-letter input digraph -> single-letter output code.
+let const DIGRAPH_KEYS: string[] = ["TH", "PH", "CK", "SH", "CH", "GH", "WH", "QU"]
+let const DIGRAPH_VALS: string[] = ["T", "F", "K", "X", "X", "G", "W", "K"]
+
+// Uppercases a single-character string via table lookup; anything not a
+// lowercase letter (already-upper, digits, punctuation) passes through.
+fn toUpperChar(c: string) -> string {
+    let idx = LOWER.indexOf(c)
+    if idx >= LOWER.length() { return c }
+    return UPPER.charAt(idx)
+}
+
+fn isVowelStr(c: string) -> bool = VOWELS.indexOf(c) < VOWELS.length()
+
+// Uppercases every character of `word`.
+fn normalizeWord(word: string) -> string {
+    let out = ""
+    let i = 0u
+    while i < word.length() {
+        out = out.cat(toUpperChar(word.charAt(i)))
+        i = i + 1u
+    }
+    return out
+}
+
+// Initial-position silencing, applied to an already-uppercased word:
+//   KN, GN, PN, WR, AE -> drop the first letter
+//   WH                 -> drop just the H, keep W
+//   X (alone)           -> replace with S
+fn applyInitialRule(word: string) -> string {
+    let n = word.length()
+    if n >= 2u {
+        let two = word.substring(0u, 2u)
+        if two == "KN" || two == "GN" || two == "PN" || two == "WR" || two == "AE" {
+            return word.substring(1u, n)
+        }
+        if two == "WH" {
+            return "W".cat(word.substring(2u, n))
+        }
+    }
+    if n >= 1u && word.charAt(0u) == "X" {
+        return "S".cat(word.substring(1u, n))
+    }
+    return word
+}
+
+// The tiny-Metaphone code for `word`, capped to at most `maxLen` characters.
+// Empty input yields "". Pipeline: uppercase -> initial-rule silencing ->
+// per-letter scan (skip doubled consonants, fold two-letter digraphs, keep
+// only the first vowel encountered, apply context-sensitive C/G, map the
+// remaining consonants) -> truncate to maxLen.
+fn metaphoneCode(word: string, maxLen: uint) -> string {
+    let up = normalizeWord(word)
+    let adj = applyInitialRule(up)
+    let n = adj.length()
+    if n == 0u { return "" }
+
+    let code = ""
+    let i = 0u
+    let firstVowelUsed = false
+    let prevChar = ""
+
+    while i < n {
+        let c = adj.charAt(i)
+
+        // Doubled consonants collapse to one (vowels never collapse here —
+        // repeated vowels are handled by the first-vowel-only rule below).
+        if i > 0u && c == prevChar && !isVowelStr(c) {
+            i = i + 1u
+            continue
+        }
+
+        let two = if i + 1u < n => adj.substring(i, i + 2u) else ""
+        let digIdx = DIGRAPH_KEYS.indexOf(two)
+        if digIdx < DIGRAPH_KEYS.length {
+            code = code.cat(DIGRAPH_VALS[digIdx])
+            prevChar = adj.charAt(i + 1u)
+            i = i + 2u
+            continue
+        }
+
+        if isVowelStr(c) {
+            if !firstVowelUsed {
+                code = code.cat(c)
+                firstVowelUsed = true
+            }
+            prevChar = c
+            i = i + 1u
+            continue
+        }
+
+        if c == "C" {
+            let nxt = if i + 1u < n => adj.charAt(i + 1u) else ""
+            if nxt == "E" || nxt == "I" || nxt == "Y" { code = code.cat("S") } else { code = code.cat("K") }
+        } else if c == "G" {
+            let nxt = if i + 1u < n => adj.charAt(i + 1u) else ""
+            if nxt == "E" || nxt == "I" || nxt == "Y" { code = code.cat("J") } else { code = code.cat("G") }
+        } else if c == "Q" {
+            code = code.cat("K")
+        } else if c == "V" {
+            code = code.cat("F")
+        } else if c == "Z" {
+            code = code.cat("S")
+        } else if c == "X" {
+            code = code.cat("KS")
+        } else if c == "H" {
+            if i == 0u { code = code.cat("H") }
+            // else: mid-word H is silent
+        } else {
+            code = code.cat(c)
+        }
+
+        prevChar = c
+        i = i + 1u
+    }
+
+    if code.length() > maxLen {
+        code = code.substring(0u, maxLen)
+    }
+    return code
+}
+
+// Maps metaphoneCode() across an array of words, preserving order.
+fn metaphoneBatch(words: string[], maxLen: uint) -> string[] {
+    let out: string[] = []
+    let i = 0u
+    while i < words.length {
+        out.push(metaphoneCode(words[i], maxLen))
+        i = i + 1u
+    }
+    return out
+}
+
+// Do `a` and `b` sound alike, at the given output-length cap?
+fn sameCode(a: string, b: string, maxLen: uint) -> bool = metaphoneCode(a, maxLen) == metaphoneCode(b, maxLen)
+
+// Distinct codes among `words`, in first-seen order.
+fn uniqueCodes(words: string[], maxLen: uint) -> string[] {
+    let codes = metaphoneBatch(words, maxLen)
+    let out: string[] = []
+    let i = 0u
+    while i < codes.length {
+        if out.indexOf(codes[i]) >= out.length {
+            out.push(codes[i])
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+// How many entries of `words` produce the given `code`.
+fn countMatches(words: string[], code: string, maxLen: uint) -> uint {
+    let count = 0u
+    let i = 0u
+    while i < words.length {
+        if metaphoneCode(words[i], maxLen) == code { count = count + 1u }
+        i = i + 1u
+    }
+    return count
+}
+
+// All dictionary entries phonetically matching `query` (same code as
+// `query`, computed fresh — `query` need not itself be in `dictionary`).
+fn phoneticSearch(query: string, dictionary: string[], maxLen: uint) -> string[] {
+    let target = metaphoneCode(query, maxLen)
+    let out: string[] = []
+    let i = 0u
+    while i < dictionary.length {
+        if metaphoneCode(dictionary[i], maxLen) == target {
+            out.push(dictionary[i])
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+// Comma-separated word list -> array.
+fn parseWordList(csv: string) -> string[] = csv.split(",")
+
+// Joins words back into a comma-separated string (round-trip partner for
+// parseWordList).
+fn joinWords(words: string[]) -> string {
+    let out = ""
+    let i = 0u
+    while i < words.length {
+        if i > 0u { out = out.cat(",") }
+        out = out.cat(words[i])
+        i = i + 1u
+    }
+    return out
+}
+
+// Parses a "key=value" config string's numeric value, e.g. "maxlen=8" -> 8u.
+fn parseMaxLen(config: string) -> uint {
+    let parts = config.split("=")
+    return parts[1].toInt() as uint
+}

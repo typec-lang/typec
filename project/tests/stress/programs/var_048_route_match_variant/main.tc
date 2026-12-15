@@ -1,0 +1,77 @@
+//@exit 42
+// Features: variants with payload ctors (Segment, MatchResult), match
+// statement AND match expression, is-checks, as! narrowing.
+// Theme: a small HTTP-style path router. Verifies pattern parsing via an
+// independent tally of segment kinds, a type-guard predicate over the
+// Segment variant, full route matching (literal + param capture +
+// trailing wildcard) via is-checks + as! narrowing, rejection of paths
+// that are too short or that mismatch a literal segment, "most specific
+// route wins" resolution over a small route table, and the library's own
+// match-expression-based description string — all cross-checked against
+// independently recomputed expectations rather than hardcoded booleans
+// alone.
+from routelib import MatchResult, parsePattern, isParamSegment,
+    tallySegments, matchRoute, splitPath, buildRouteTable, resolveRoute,
+    paramsToString, describeMatch
+
+fn main() -> int {
+    // ---- pattern parsing: independent tally of segment kinds --------------
+    let pattern = "/users/:id/posts/*"
+    let segments = parsePattern(pattern)
+    let (lit, par, wild) = tallySegments(segments)
+    if lit != 2u || par != 1u || wild != 1u { return 1 }
+    if segments.length != lit + par + wild { return 1 }
+
+    // ---- type-guard predicate narrows correctly ----------------------------
+    if isParamSegment(segments[0u]) { return 2 }   // "users" is Literal, not Param
+    if !isParamSegment(segments[1u]) { return 2 }  // ":id" is Param
+
+    // ---- full match: literal + param capture + trailing wildcard ----------
+    // is-check + as! narrowing pulls the captured params back out of a
+    // MatchResult known only to be "some MatchResult" at this point.
+    let longPath = "/users/42/posts/2024/07"
+    let fullResult = matchRoute(segments, splitPath(longPath))
+    if !(fullResult is MatchResult.Matched) { return 3 }
+    let fullMatch = (fullResult as? MatchResult.Matched)!
+    if fullMatch.literalCount != 2u { return 3 }
+    if fullMatch.params.length != 1u { return 3 }
+    if fullMatch.params[0u].name != "id" { return 3 }
+    if fullMatch.params[0u].value != "42" { return 3 }
+
+    // ---- path too short: pattern needs a "posts" segment that never arrives
+    let shortPath = "/users/42"
+    let shortResult = matchRoute(segments, splitPath(shortPath))
+    if !(shortResult is MatchResult.NotMatched) { return 4 }
+
+    // ---- literal mismatch: "admin" where the pattern demands "users" ------
+    let idPattern = parsePattern("/users/:id")
+    let mismatchResult = matchRoute(idPattern, splitPath("/admin/42"))
+    if !(mismatchResult is MatchResult.NotMatched) { return 5 }
+
+    // ---- route table: "most specific route wins" --------------------------
+    // Three patterns can all match "/users/settings": the wildcard route
+    // (1 literal), the param route (1 literal), and the fully-literal
+    // route (2 literals). The literal route must win.
+    let table = buildRouteTable(["/users/*", "/users/:id", "/users/settings"])
+    if table.length != 3u { return 6 }
+    if table[0u].pattern != "/users/*" { return 6 }
+    if table[2u].pattern != "/users/settings" { return 6 }
+
+    let bestResult = resolveRoute(table, "/users/settings")
+    if !(bestResult is MatchResult.Matched) { return 7 }
+    let bestMatch = (bestResult as? MatchResult.Matched)!
+    if bestMatch.literalCount != 2u { return 7 }
+    if bestMatch.params.length != 0u { return 7 }
+
+    // ---- no route in the table matches this path ---------------------------
+    let missResult = resolveRoute(table, "/other/path")
+    if !(missResult is MatchResult.NotMatched) { return 8 }
+
+    // ---- match expression: description strings, cross-checked -------------
+    let describedFull = describeMatch(fullResult)
+    let expectedFull = "matched:" + fullMatch.literalCount + ":" + paramsToString(fullMatch.params)
+    if describedFull != expectedFull { return 9 }
+    if describeMatch(missResult) != "no-match" { return 9 }
+
+    return 42
+}

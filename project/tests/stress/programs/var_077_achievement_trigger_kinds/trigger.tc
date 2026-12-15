@@ -1,0 +1,211 @@
+// trigger.tc — achievement-trigger evaluation engine.
+//
+// Trigger is a variant with payload ctors for the trigger kinds a small
+// achievements system would need: Threshold (a stat crosses a value),
+// Streak (last N events all match), Tally (total occurrences of an event
+// reach a count), Composite (AND/OR of two sub-triggers, recursive via a
+// named variant reference), and Invalid (failed validation). Each `make*`
+// constructor validates its arguments and downgrades to Invalid on failure
+// instead of building a garbage trigger — the algebraic core of the theme.
+
+type Trigger = variant {
+    Threshold(stat: string, target: uint),
+    Streak(event: string, length: uint),
+    Tally(event: string, count: uint),
+    Composite(left: Trigger, right: Trigger, mode: byte),
+    Invalid(reason: string)
+}
+
+let const MODE_AND: byte = 0 as byte
+let const MODE_OR: byte = 1 as byte
+
+fn maxU(a: uint, b: uint) -> uint = if a > b => a else b
+
+fn makeThreshold(stat: string, target: uint) -> Trigger {
+    if target == 0u {
+        return Trigger.Invalid("threshold: target must be positive")
+    }
+    return Trigger.Threshold(stat, target)
+}
+
+fn makeStreak(event: string, length: uint) -> Trigger {
+    if length == 0u || length > 100u {
+        return Trigger.Invalid("streak: length out of range")
+    }
+    return Trigger.Streak(event, length)
+}
+
+fn makeTally(event: string, count: uint) -> Trigger {
+    if count == 0u {
+        return Trigger.Invalid("tally: count must be positive")
+    }
+    return Trigger.Tally(event, count)
+}
+
+fn makeComposite(*left: Trigger, *right: Trigger, mode: byte) -> Trigger {
+    if mode != MODE_AND && mode != MODE_OR {
+        return Trigger.Invalid("composite: unknown mode")
+    }
+    if !isValid(left) || !isValid(right) {
+        return Trigger.Invalid("composite: invalid child")
+    }
+    return Trigger.Composite(left, right, mode)
+}
+
+// Recursive match expression: a composite is valid only if both children
+// (recursively) are valid.
+fn isValid(t: Trigger) -> bool {
+    return match t {
+        Trigger.Invalid(_) => false,
+        Trigger.Composite(l, r, _) => isValid(l) && isValid(r),
+        _ => true
+    }
+}
+
+// Structural nesting depth: leaves are 0, a composite is one more than the
+// deeper of its two children.
+fn depth(t: Trigger) -> uint {
+    return match t {
+        Trigger.Composite(l, r, _) => 1u + maxU(depth(l), depth(r)),
+        _ => 0u
+    }
+}
+
+fn describe(t: Trigger) -> string {
+    return match t {
+        Trigger.Threshold(stat, target) => "Threshold(" + stat + ">=" + target + ")",
+        Trigger.Streak(event, length) => "Streak(" + event + " x" + length + ")",
+        Trigger.Tally(event, count) => "Tally(" + event + " *" + count + ")",
+        Trigger.Composite(l, r, mode) if mode == MODE_AND => "(" + describe(l) + " AND " + describe(r) + ")",
+        Trigger.Composite(l, r, _) => "(" + describe(l) + " OR " + describe(r) + ")",
+        Trigger.Invalid(reason) => "Invalid(" + reason + ")"
+    }
+}
+
+// One logged occurrence: an event named `name` contributing `amount` to
+// that name's running stat total.
+type EventRecord = struct { name: string, amount: uint }
+
+type StatEntry = struct { name: string, total: uint }
+
+// Engine folds an ordered event log into per-name running totals, and can
+// answer streak / tally questions over the raw log itself.
+type Engine = class {
+    let stats: StatEntry[]
+    let eventLog: string[]
+
+    mut fn init() {
+        this.stats = []
+        this.eventLog = []
+    }
+
+    mut fn indexOfStat(name: string) -> uint {
+        let i: uint = 0u
+        while i < this.stats.length {
+            if this.stats[i].name == name {
+                return i
+            }
+            i = i + 1u
+        }
+        return this.stats.length
+    }
+
+    mut fn process(ev: EventRecord) -> void {
+        let idx = this.indexOfStat(ev.name)
+        if idx == this.stats.length {
+            this.stats.push({name: ev.name, total: ev.amount})
+        } else {
+            let cur = this.stats[idx]
+            this.stats[idx] = {name: cur.name, total: cur.total + ev.amount}
+        }
+        this.eventLog.push(ev.name)
+    }
+
+    mut fn statValue(name: string) -> uint {
+        let idx = this.indexOfStat(name)
+        if idx == this.stats.length { return 0u }
+        return this.stats[idx].total
+    }
+
+    // Length of the trailing run of consecutive log entries equal to `name`.
+    mut fn currentStreak(name: string) -> uint {
+        let count: uint = 0u
+        let i: uint = this.eventLog.length
+        while i > 0u {
+            i = i - 1u
+            if this.eventLog[i] != name {
+                return count
+            }
+            count = count + 1u
+        }
+        return count
+    }
+
+    // Total occurrences of `name` anywhere in the log (order-independent).
+    mut fn tallyCount(name: string) -> uint {
+        let count: uint = 0u
+        foreach e in this.eventLog {
+            if e == name {
+                count = count + 1u
+            }
+        }
+        return count
+    }
+
+    fn totalEvents() -> uint = this.eventLog.length
+}
+
+// Recursive match expression: evaluates a trigger against engine state.
+fn evaluate(t: Trigger, engine: Engine) -> bool {
+    return match t {
+        Trigger.Threshold(stat, target) => engine.statValue(stat) >= target,
+        Trigger.Streak(event, length) => engine.currentStreak(event) >= length,
+        Trigger.Tally(event, count) => engine.tallyCount(event) >= count,
+        Trigger.Composite(l, r, mode) if mode == MODE_AND => evaluate(l, engine) && evaluate(r, engine),
+        Trigger.Composite(l, r, _) => evaluate(l, engine) || evaluate(r, engine),
+        Trigger.Invalid(_) => false
+    }
+}
+
+// Batch classifier, tallied via a match STATEMENT (mirrors evaluate()/
+// describe() which use match EXPRESSIONs).
+type TriggerStats = class {
+    let thresholdCount: uint
+    let streakCount: uint
+    let tallyCount: uint
+    let compositeCount: uint
+    let invalidCount: uint
+
+    mut fn init() {
+        this.thresholdCount = 0u
+        this.streakCount = 0u
+        this.tallyCount = 0u
+        this.compositeCount = 0u
+        this.invalidCount = 0u
+    }
+
+    mut fn classify(t: Trigger) -> void {
+        match t {
+            Trigger.Threshold(_, _) {
+                this.thresholdCount = this.thresholdCount + 1u
+            }
+            Trigger.Streak(_, _) {
+                this.streakCount = this.streakCount + 1u
+            }
+            Trigger.Tally(_, _) {
+                this.tallyCount = this.tallyCount + 1u
+            }
+            Trigger.Composite(_, _, _) {
+                this.compositeCount = this.compositeCount + 1u
+            }
+            Trigger.Invalid(_) {
+                this.invalidCount = this.invalidCount + 1u
+            }
+        }
+    }
+
+    mut fn total() -> uint {
+        return this.thresholdCount + this.streakCount + this.tallyCount +
+               this.compositeCount + this.invalidCount
+    }
+}

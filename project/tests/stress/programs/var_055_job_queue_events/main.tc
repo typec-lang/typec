@@ -1,0 +1,107 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+// Theme: a background job queue replaying a fixed JobEvent log. Every job
+// either finishes Done or Cancelled, so the queue-wide invariant "completed
+// + cancelled == total jobs" and the histogram partition invariant
+// "sum of per-tag event counts == total events" hold regardless of the
+// exact log contents, alongside concrete checks on the known replay.
+from jobqueue import JobEvent, JobState, JobQueue, stateName, isTerminalEvent, eventJobId, buildDemoLog
+
+fn main() -> int {
+    let queue = new JobQueue()
+    let log = buildDemoLog()
+
+    foreach evt in log {
+        queue.apply(evt)
+    }
+
+    // --- queue-wide counters against the known replay ---
+    if queue.jobCount() != 4u { return 1 }
+    if queue.eventCount() != 20u { return 2 }
+    if queue.completedCount != 3u { return 3 }
+    if queue.cancelledCount != 1u { return 4 }
+    if queue.failureCount != 3u { return 5 }
+    if queue.retryCount != 3u { return 6 }
+
+    // --- structural invariant: the six tags partition the log exactly ---
+    let enqTag = queue.countEventsByTag("enqueued")
+    let startTag = queue.countEventsByTag("started")
+    let doneTag = queue.countEventsByTag("completed")
+    let failTag = queue.countEventsByTag("failed")
+    let retryTag = queue.countEventsByTag("retried")
+    let cancelTag = queue.countEventsByTag("cancelled")
+    let tagSum = enqTag + startTag + doneTag + failTag + retryTag + cancelTag
+    if tagSum != queue.eventCount() { return 7 }
+
+    // --- structural invariant: every job in this demo reaches a terminal
+    // state, so completed + cancelled accounts for the whole roster ---
+    if queue.completedCount + queue.cancelledCount != queue.jobCount() { return 8 }
+
+    // --- structural invariant: the attempts counter tallies Started events ---
+    if queue.sumAttempts() != startTag { return 9 }
+
+    // --- aggregate checks against the known replay ---
+    if queue.sumDoneDurations() != 100u { return 10 }
+    if queue.sumEventJobIds() != 47u { return 11 }
+
+    // --- per-job final state: job 1 fails once, retries, then succeeds ---
+    let job1 = queue.getJob(1u)
+    if job1.state != JobState.Done { return 12 }
+    if job1.attempts != 2u { return 13 }
+    if job1.totalDurationMs != 50u { return 14 }
+
+    // --- job 2 sails through cleanly on its first attempt ---
+    let job2 = queue.getJob(2u)
+    if job2.state != JobState.Done { return 15 }
+    if job2.attempts != 1u { return 16 }
+    if job2.totalDurationMs != 30u { return 17 }
+
+    // --- job 3 fails twice, retries twice, then succeeds ---
+    let job3 = queue.getJob(3u)
+    if job3.state != JobState.Done { return 18 }
+    if job3.attempts != 3u { return 19 }
+    if job3.totalDurationMs != 20u { return 20 }
+
+    // --- job 4 is cancelled while still idle: never started ---
+    let job4 = queue.getJob(4u)
+    if job4.state != JobState.Cancelled { return 21 }
+    if job4.attempts != 0u { return 22 }
+    if job4.totalDurationMs != 0u { return 23 }
+
+    // --- match-expression labels ---
+    if stateName(job1.state) != "done" { return 24 }
+    if stateName(job4.state) != "cancelled" { return 25 }
+
+    // --- is-checks directly on logged events ---
+    if !(log[5u] is JobEvent.Failed) { return 26 }
+    if !(log[0u] is JobEvent.Enqueued) { return 27 }
+    if !(log[19u] is JobEvent.Cancelled) { return 28 }
+
+    // --- isTerminalEvent (is-check helper) on a terminal vs. non-terminal
+    // event ---
+    if !isTerminalEvent(log[8u]) { return 29 }
+    if isTerminalEvent(log[4u]) { return 30 }
+
+    // --- as! narrowing: bind the cast to a let first, then read fields ---
+    if log[5u] is JobEvent.Failed {
+        let f5 = (log[5u] as? JobEvent.Failed)!
+        if f5.jobId != 1u || f5.reason != "timeout" { return 31 }
+    } else {
+        return 31
+    }
+
+    if log[18u] is JobEvent.Completed {
+        let c18 = (log[18u] as? JobEvent.Completed)!
+        if c18.jobId != 3u || c18.durationMs != 20u { return 32 }
+    } else {
+        return 32
+    }
+
+    // --- generic jobId extraction (is-check + as! per payload shape,
+    // exercised directly on a Failed-shaped event whose jobId sits at a
+    // different payload position than Enqueued/Cancelled) ---
+    if eventJobId(log[12u]) != 3u { return 33 }
+
+    return 42
+}

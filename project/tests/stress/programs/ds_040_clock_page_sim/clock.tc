@@ -1,0 +1,118 @@
+// clock.tc — CLOCK (a.k.a. second-chance) page-replacement simulator.
+//
+// A fixed set of physical frames sits in a circular buffer swept by a
+// single "hand". Each frame holds a PageEntry or is free (null). On a
+// miss:
+//   - if a frame is still free, the page lands there (no eviction);
+//   - otherwise the hand sweeps forward: a frame whose reference bit is
+//     set gets a second chance (bit cleared, hand advances past it); the
+//     first frame found with a CLEAR bit is the victim — it is evicted
+//     and the new page takes its place, hand left just past it.
+// A hit just sets the resident page's reference bit and never evicts.
+//
+// Textbook guarantee: a full sweep can clear every bit at most once
+// before a victim must exist, so at most `capacity + 1` steps are ever
+// needed. `access()` bounds its sweep at `2*capacity + 1` as a generous
+// safety margin — the trailing `return null` after the loop is therefore
+// dead code in a correct implementation, and doubles as a self-check:
+// if it were ever reached for real, an expected eviction would silently
+// come back as "no eviction", which the caller's invariants below catch.
+
+type PageEntry = class {
+    let pageId: int
+    let referenced: bool
+
+    mut fn init(pageId: int) {
+        this.pageId = pageId
+        this.referenced = true
+    }
+}
+
+type PageReplacer = interface {
+    mut fn *access(pageId: int) -> PageEntry?
+    mut fn hitCount() -> uint
+    mut fn missCount() -> uint
+    mut fn evictionCount() -> uint
+    mut fn occupied() -> uint
+    mut fn capacity() -> uint
+}
+
+type ClockCache = class PageReplacer {
+    let frames: PageEntry?[]
+    let cap: uint
+    let hand: uint
+    let filled: uint
+    let hits: uint
+    let misses: uint
+    let evictions: uint
+
+    mut fn init(capacity: uint) {
+        let c = if capacity == 0u => 1u else capacity
+        this.cap = c
+        this.frames = new PageEntry?[](c, null)
+        this.hand = 0u
+        this.filled = 0u
+        this.hits = 0u
+        this.misses = 0u
+        this.evictions = 0u
+    }
+
+    fn hitCount() -> uint = this.hits
+    fn missCount() -> uint = this.misses
+    fn evictionCount() -> uint = this.evictions
+    fn occupied() -> uint = this.filled
+    fn capacity() -> uint = this.cap
+
+    // Linear scan for a resident page. Returns the frame index, or
+    // `this.cap` itself as the "not found" sentinel (mirrors the
+    // array.indexOf-vs-length convention) so callers never touch a
+    // nullable primitive.
+    mut fn findResident(pageId: int) -> uint {
+        foreach i: uint in 0u, this.cap {
+            let slot = this.frames[i]
+            if slot != null {
+                let entry = slot!
+                if entry.pageId == pageId {
+                    return i
+                }
+            }
+        }
+        return this.cap
+    }
+
+    mut fn *access(pageId: int) -> PageEntry? {
+        let idx = this.findResident(pageId)
+        if idx != this.cap {
+            let entry = this.frames[idx]!
+            entry.referenced = true
+            this.hits = this.hits + 1u
+            return null
+        }
+        this.misses = this.misses + 1u
+
+        if this.filled < this.cap {
+            let slot = this.filled
+            this.frames[slot] = new PageEntry(pageId)
+            this.filled = this.filled + 1u
+            return null
+        }
+
+        let bound = this.cap * 2u + 1u
+        let step: uint = 0u
+        while step < bound {
+            let i = this.hand
+            this.hand = (this.hand + 1u) % this.cap
+            step = step + 1u
+            let occ = this.frames[i]!
+            if occ.referenced {
+                occ.referenced = false
+            } else {
+                let victim = this.frames[i]
+                this.frames[i] = new PageEntry(pageId)
+                this.evictions = this.evictions + 1u
+                return victim
+            }
+        }
+        return null
+    }
+}

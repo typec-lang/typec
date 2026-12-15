@@ -1,0 +1,52 @@
+//@exit 43
+// Features: spawn in a loop into one array, process.awaitAll with the status check at each index,
+// the write of the shared array after the wait, a crashed worker's zero slot, a generic fan-out
+// used with a value result and with void, cross-checked against a serial oracle.
+from std.concurrent.primitives import ProcessStatus
+from pool import Span, sumSquares, spans, countOk, runAll
+
+fn serial(xs: int[]) -> int {
+    let t = 0
+    foreach x in xs { t = t + x * x }
+    return t
+}
+
+fn parallel(*xs: int[], parts: uint) -> (int, uint) {
+    let hs: process<int>[] = []
+    foreach s in spans(xs.length, parts) { hs.push(spawn sumSquares(xs, s)) }
+    let (sums, statuses) = process.awaitAll(hs)
+    let total = 0
+    let i = 0u
+    while i < statuses.length {
+        if statuses[i] == ProcessStatus.Ok { total = total + sums[i] }
+        i = i + 1u
+    }
+    return (total, countOk(statuses))
+}
+
+fn quiet() -> void { }
+fn loud() -> void { throw "loud" }
+
+fn main() -> int {
+    let xs: int[] = []
+    foreach i in 0, 120 { xs.push(i % 13 + 1) }
+    let want = serial(xs)
+
+    let (got, ok) = parallel(xs, 6u)
+    if ok != 6u { return 1 }
+    if got != want { return 2 }
+
+    xs.push(3)
+    let (got2, ok2) = parallel(xs, 4u)
+    if ok2 != 4u || got2 != want + 9 { return 3 }
+
+    xs[0u] = -1
+    let (got3, ok3) = parallel(xs, 5u)
+    if ok3 != 4u { return 4 }
+    let firstPart = sumSquares(xs, { from: 24u, to: 24u }) + serial(xs.slice(0u, 24u))
+    if got3 != serial(xs) - firstPart { return 5 }
+
+    if runAll<int>([fn() -> int = 1, fn() -> int = 2, fn() -> int = 3]) != 3u { return 6 }
+    if runAll<void>([quiet, loud, quiet]) != 2u { return 7 }
+    return 43
+}

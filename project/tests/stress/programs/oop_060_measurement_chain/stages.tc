@@ -1,0 +1,130 @@
+// stages.tc — a measurement chain: pluggable Stage-interface processing
+// steps (calibration, clamp, smoothing) run in sequence by MeasurementChain.
+
+type Stage = interface {
+    mut fn process(value: f64) -> f64
+    mut fn label() -> string
+}
+
+// Shared range-clamping behavior bound onto any host with (min, max) fields.
+type RangeOps = impl (min: f64, max: f64) {
+    mut fn inRange(v: f64) -> bool = v >= this.min && v <= this.max
+    mut fn clampValue(v: f64) -> f64 = if v < this.min => this.min else if v > this.max => this.max else v
+}
+
+// The running numbers kept for CalibrationStage as a whole: main creates one and hands it to every CalibrationStage.
+type CalibrationStageStats = class {
+    let count: uint = 0u
+}
+
+// y = x * scale + offset
+type CalibrationStage = class Stage {
+    let scale: f64
+    let offset: f64
+
+    mut fn init(mut calibrationStageStats: CalibrationStageStats, scale: f64, offset: f64) {
+        this.scale = scale
+        this.offset = offset
+        calibrationStageStats.count = calibrationStageStats.count + 1u
+    }
+
+    mut fn process(value: f64) -> f64 = value * this.scale + this.offset
+    fn label() -> string = "calibration"
+    static fn instances(calibrationStageStats: CalibrationStageStats) -> uint = calibrationStageStats.count
+}
+
+// The running numbers kept for ClampStage as a whole: main creates one and hands it to every ClampStage.
+type ClampStageStats = class {
+    let count: uint = 0u
+}
+
+// Clamps into [min, max] via the RangeOps impl bundle.
+type ClampStage = class Stage {
+    let min: f64
+    let max: f64
+    impl RangeOps(min, max)
+
+    mut fn init(mut clampStageStats: ClampStageStats, min: f64, max: f64) {
+        this.min = min
+        this.max = max
+        clampStageStats.count = clampStageStats.count + 1u
+    }
+
+    mut fn process(value: f64) -> f64 = this.clampValue(value)
+    fn label() -> string = "clamp"
+    static fn instances(clampStageStats: ClampStageStats) -> uint = clampStageStats.count
+}
+
+// The running numbers kept for SmoothingStage as a whole: main creates one and hands it to every SmoothingStage.
+type SmoothingStageStats = class {
+    let count: uint = 0u
+}
+
+// Exponential moving average: first sample seeds the state untouched,
+// later samples blend toward it by `alpha`.
+type SmoothingStage = class Stage {
+    let alpha: f64
+    let state: f64
+    let hasState: bool
+
+    mut fn init(mut smoothingStageStats: SmoothingStageStats, alpha: f64) {
+        this.alpha = alpha
+        this.state = 0.0
+        this.hasState = false
+        smoothingStageStats.count = smoothingStageStats.count + 1u
+    }
+
+    mut fn process(value: f64) -> f64 {
+        if this.hasState {
+            this.state = this.alpha * value + (1.0 - this.alpha) * this.state
+        } else {
+            this.state = value
+            this.hasState = true
+        }
+        return this.state
+    }
+
+    fn label() -> string = "smoothing"
+    static fn instances(smoothingStageStats: SmoothingStageStats) -> uint = smoothingStageStats.count
+}
+
+// The running numbers kept for MeasurementChain as a whole: main creates one and hands it to every MeasurementChain.
+type MeasurementChainStats = class {
+    let chainCount: uint = 0u
+    let totalProcessed: uint = 0u
+}
+
+// Owns an ordered list of interface-typed stages and runs a value through
+// all of them, tallying chains built and measurements processed overall.
+type MeasurementChain = class {
+    let stages: Stage[]
+    let chainName: string
+    let measurementChainStats: MeasurementChainStats
+
+    mut fn init(mut *measurementChainStats: MeasurementChainStats, chainName: string, mut *stages: Stage[]) {
+        this.measurementChainStats = measurementChainStats
+        this.chainName = chainName
+        this.stages = stages
+        measurementChainStats.chainCount = measurementChainStats.chainCount + 1u
+    }
+
+    mut fn run(input: f64) -> f64 {
+        let value = input
+        foreach stage in this.stages {
+            value = stage.process(value)
+        }
+        this.measurementChainStats.totalProcessed = this.measurementChainStats.totalProcessed + 1u
+        return value
+    }
+
+    mut fn stageLabels() -> string[] {
+        let labels: string[] = []
+        foreach stage in this.stages {
+            labels.push(stage.label())
+        }
+        return labels
+    }
+
+    static fn chains(measurementChainStats: MeasurementChainStats) -> uint = measurementChainStats.chainCount
+    static fn processed(measurementChainStats: MeasurementChainStats) -> uint = measurementChainStats.totalProcessed
+}

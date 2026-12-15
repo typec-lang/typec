@@ -1,0 +1,4287 @@
+/*
+** Type-V VM ARM64 DynASM interpreter.
+** Hand-written ARM64 assembly for maximum dispatch speed.
+**
+** C equivalent: typev.c (tv_core_run)
+** Reference: LuaJIT vm_arm64.dasc
+**
+** Build: minilua dynasm.lua -D APPLE -o vm_arm64_gen.h vm_arm64.dasc
+*/
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+|.arch arm64
+|.actionlist build_actionlist
+|.globals GLOB_
+|.globalnames globnames
+|.externnames extnames
+
+/*
+** =====================================================================
+** Register Assignment (ARM64 AAPCS64)
+** =====================================================================
+**
+** Callee-saved (x19-x28): pinned VM state — survive C calls
+** Caller-saved (x0-x18): temporaries, C call args/returns
+**
+** The key insight: by pinning hot VM state to callee-saved registers,
+** we avoid load/store on every dispatch. C calls preserve these for free.
+*/
+
+|// VM state — callee-saved, pinned for entire interpreter execution
+|.define PC,     x19    // Bytecode program counter (*pc++)
+|.define REGS,   x20    // Register file base (core->fregs = frame->regs)
+|.define CORE,   x21    // tv_core* — main VM state
+|.define KBASE,  x22    // Constant base (frame->base, for base[-offset])
+|.define GC,    x23    // tv_gc* — garbage collector (pinned, callee-saved)
+|.define PROG,   x24    // tv_loaded_program*
+|.define DISP,   x25    // Dispatch table base (256 × 8-byte entries)
+|
+|// Pinned frame index — callee-saved, avoids load/store on every CALL/RET
+|.define BASE,   x26    // base_index (current frame offset into regfile)
+|.define BASEw,  w26
+|
+|// Decoded instruction fields — callee-saved to survive across ins_NEXT
+|.define RA,     x27    // Decoded A field (8-bit, reg index)
+|.define RAw,    w27
+|
+|// Temporaries — caller-saved, not preserved across C calls
+|.define INS,    x16    // Current instruction (32-bit, zero-extended)
+|.define INSw,   w16
+|.define RB,     x17    // Decoded B field (temp)
+|.define RBw,    w17
+|.define RC,     x28    // Decoded C field (callee-saved for use after decode)
+|.define RCw,    w28
+|.define TMP0,   x8
+|.define TMP0w,  w8
+|.define TMP1,   x9
+|.define TMP1w,  w9
+|.define TMP2,   x10
+|.define TMP2w,  w10
+|.define TMP3,   x11
+|.define TMP3w,  w11
+|.define TMP4,   x12
+|.define TMP4w,  w12
+|
+|// C calling convention
+|.define CARG1,  x0
+|.define CARG1w, w0
+|.define CARG2,  x1
+|.define CARG2w, w1
+|.define CARG3,  x2
+|.define CARG3w, w2
+|.define CARG4,  x3
+|.define CARG4w, w3
+|.define CRET1,  x0
+|.define CRET1w, w0
+|
+|.define FARG1,  d0
+|.define FARG2,  d1
+
+/*
+** =====================================================================
+** Struct Type Declarations
+** =====================================================================
+**
+** All struct member accesses use DynASM .type — offsets are derived
+** directly from C struct definitions at compile time via offsetof().
+** No hardcoded constants; no drift between .dasc and host structs.
+** =====================================================================
+*/
+
+|// DynASM .type declarations — member access uses actual C struct offsets
+|.type TVARR,    tv_array,   TMP0
+|.type TVSTRUCT, tv_struct,  TMP0
+|.type TVCLS,    tv_class,   TMP0
+|.type TVCORE,   tv_core,    CORE
+|.type TVRF,     tv_regfile, TMP0
+|.type TVRF3,    tv_regfile, TMP3
+|.type TVPROG,  tv_loaded_program,  PROG
+|.type TVFUNC,  tv_loaded_function, TMP2
+|.type TVFUNC0, tv_loaded_function, TMP0
+|.type TVFFI,   tv_ffi_entry,       TMP0
+|.type TVPROC,  tv_process,         TMP1
+|.type TVPROC0, tv_process,         TMP0    // TMP0 holds process ptr in PROC_SELF/SET_ARG
+|.type TVWRAP,  tv_proc_wrapper,    TMP0    // TMP0 holds wrapper ptr in PROC_GET_RET
+|.type TVCORO,  tv_coroutine,       RC      // RC=x28 holds coro ptr in CORO handlers
+|.type TVUOBJ0, tv_uobj,            TMP0
+|.type TVUOBJ1, tv_uobj,            TMP1
+// TVFRAME/TVFRAME2 types retired — tv_frame deleted (Phase-3 flat-stack migration)
+|
+|// Dispatch table helper offsets (after 256 opcode slots × 8 bytes = 2048)
+|.define DISP_SAFEPOINT,      2056
+|.define DISP_FALLBACK,       2064
+|.define DISP_MESSAGE,        2072
+|.define DISP_REGFILE_GROW,   2080
+|.define DISP_FS_RET,         2088
+|.define DISP_WRITE_BARRIER,  2096
+|.define DISP_GUARD_PUSH,     2104
+|.define DISP_CLASS_ALLOC,    2128
+|.define DISP_STRUCT_ALLOC,   2136
+|// bytes 2048 are a reserved slot nothing writes or reads;
+|// 2112 (fmodf) and 2120 (fmod) are filled by vm_asm.c for x86-64 only
+
+/*
+** =====================================================================
+** Bytecode Decode Macros
+** =====================================================================
+**
+** Instruction format: 32 bits
+**   ABC: [B:8|C:8|A:8|OP:8]  — bits 24-31, 16-23, 8-15, 0-7
+**   AD:  [D:16|A:8|OP:8]     — bits 16-31, 8-15, 0-7
+**   AJ:  [J:16|A:8|OP:8]     — J is biased by BCBIAS_J (0x8000)
+*/
+
+|.macro decode_RA, dst, ins
+|  ubfx dst, ins, #8, #8
+|.endmacro
+
+|.macro decode_RB, dst, ins
+|  ubfx dst, ins, #24, #8
+|.endmacro
+
+|.macro decode_RC, dst, ins
+|  ubfx dst, ins, #16, #8
+|.endmacro
+
+|.macro decode_RC_signed, dst, ins
+|  sbfx dst, ins, #16, #8
+|.endmacro
+
+|.macro decode_RD, dst, ins
+|  ubfx dst, ins, #16, #16
+|.endmacro
+
+|.macro decode_RD_signed, dst, ins
+|  sbfx dst, ins, #16, #16
+|.endmacro
+
+/*
+** =====================================================================
+** Dispatch: Fetch next instruction and jump to handler
+** =====================================================================
+**
+** This is THE hot path. Every bytecode instruction ends with ins_NEXT.
+** On Apple M-series, this sequence takes ~2-3 cycles when predicted.
+**
+** Replicated dispatch: each handler has its own copy of ins_NEXT.
+** This gives the branch predictor a different PC for each handler's
+** indirect branch, dramatically improving prediction accuracy.
+*/
+
+|.macro ins_NEXT
+|  ldr INSw, [PC], #4               // INS = *PC++ (32-bit load, post-incr)
+|  and TMP0w, INSw, #0xFF           // op = INS & 0xFF (opcode)
+|  decode_RA RAw, INSw                // RA = (INS >> 8) & 0xFF
+|  ldr TMP0, [DISP, TMP0, lsl #3]   // handler = dispatch[op*8]
+|  br TMP0                           // jump to handler
+|.endmacro
+
+/*
+** =====================================================================
+** Save/Restore VM state for C calls
+** =====================================================================
+**
+** Before calling into C, we save PC and frame pointers to tv_core.
+** After return, we reload in case the C code modified frame state
+** (e.g., GC moved objects, frame changed).
+**
+** Callee-saved registers (REGS, CORE, KBASE, PROG, DISP, RA)
+** are automatically preserved by the C calling convention.
+*/
+
+|.macro save_state
+|  str PC, TVCORE->resume_pc
+|.endmacro
+
+/*
+** =====================================================================
+** Frame save/restore macros
+** =====================================================================
+*/
+
+|// Sync pinned regs back to tv_core (before C calls).
+|// With register-only state, REGS/KBASE are authoritative —
+|// core fields are only updated here and at exit.
+|.macro sync_frame_to_core
+|  str REGS, TVCORE->base
+|  str KBASE, TVCORE->const_base
+|.endmacro
+
+|// Load frame state from tv_core (after C calls)
+|// Derives BASE (slot index) from REGS - rf->regs
+|.macro load_frame_from_core
+|  ldr REGS, TVCORE->base
+|  ldr KBASE, TVCORE->const_base
+|  // Derive BASE = (REGS - rf->regs) / 8
+|  ldr TMP0, TVCORE->active_regfile
+|  ldr TMP0, TVRF->regs
+|  sub BASE, REGS, TMP0
+|  lsr BASEw, BASEw, #3
+|.endmacro
+
+
+/*
+** =====================================================================
+** Interpreter Entry / Exit
+** =====================================================================
+*/
+
+|.section code_op
+
+/*
+** vm_entry: Main interpreter entry point.
+**   x0 = tv_core* core
+**   x1 = uint32_t* pc (start address)
+**   x2 = void** dispatch_table (256 entries)
+**   Returns: int (TV_RUN_OK, TV_RUN_ERROR, TV_PREEMPT, TV_BLOCKED)
+*/
+static void build_vm(dasm_State** Dst) {
+
+  /* ---- Entry point ---- */
+  |->vm_entry:
+  |
+  |  // Save callee-saved registers (AAPCS64)
+  |  stp x29, x30, [sp, #-16]!    // frame pointer + link register
+  |  mov x29, sp
+  |  stp x19, x20, [sp, #-16]!
+  |  stp x21, x22, [sp, #-16]!
+  |  stp x23, x24, [sp, #-16]!
+  |  stp x25, x26, [sp, #-16]!
+  |  stp x27, x28, [sp, #-16]!
+  |
+  |  // Pin VM state to registers
+  |  mov CORE, x0                  // CORE = tv_core* (arg0)
+  |  mov PC, x1                    // PC = start pc (arg1)
+  |  mov DISP, x2                  // DISP = dispatch table (arg2)
+  |
+  |  // Load cached frame state
+  |  ldr REGS, TVCORE->base               // R = core->base (current frame ptr)
+  |  ldr KBASE, TVCORE->const_base        // KBASE = core->const_base
+  |  // Derive BASE (slot index) = (REGS - rf->regs) / 8
+  |  ldr TMP0, TVCORE->active_regfile     // TMP0 = rf* (TVRF base = TMP0)
+  |  ldr TMP0, TVRF->regs                 // TMP0 = rf->regs
+  |  sub BASE, REGS, TMP0                 // BASE = byte offset
+  |  lsr BASEw, BASEw, #3                // BASE = slot index
+  |  ldr PROG, TVCORE->program            // PROG = core->program
+  |  ldr GC, TVCORE->gc                     // GC = core->gc
+  |
+  |  // Start dispatching
+  |  ins_NEXT
+
+  /* ---- Exit: return to C caller ---- */
+  |->vm_exit:
+  |  // Sync pinned REGS back to core->base before leaving interpreter
+  |  str REGS, TVCORE->base
+  |->vm_exit_nosync:
+  |  // w0 already has return code
+  |  // Restore callee-saved registers
+  |  ldp x27, x28, [sp], #16
+  |  ldp x25, x26, [sp], #16
+  |  ldp x23, x24, [sp], #16
+  |  ldp x21, x22, [sp], #16
+  |  ldp x19, x20, [sp], #16
+  |  ldp x29, x30, [sp], #16
+  |  ret
+
+  |->vm_exit_ok:
+  |  mov w0, #0                    // TV_RUN_OK
+  |  b ->vm_exit
+
+  |->vm_exit_error:
+  |  mvn w0, wzr                   // TV_RUN_ERROR (-1)
+  |  b ->vm_exit
+
+  /*
+  ** Division/modulo by zero: set proc->error_code = TV_ERR_DIV_BY_ZERO
+  ** (=2), then fall through to vm_exit_error. C handler does the same
+  ** (typev.c:790). Without this, T05a/T08b in completeness_test fail
+  ** on ARM64 with error_code=0 but pass on TV_NO_ASM=1 — silent
+  ** wrong error reporting on the production path.
+  */
+  |->vm_exit_div_by_zero:
+  |  ldr TMP0, TVCORE->owner_process
+  |  cbz TMP0, ->vm_exit_error      // standalone mode: no proc to update
+  |  mov TMP1w, #2                  // TV_ERR_DIV_BY_ZERO
+  |  strb TMP1w, TVPROC0->error_code
+  |  b ->vm_exit_error
+
+  /* Register-file growth refused the request. The C interpreter names the
+  ** two kinds apart; without this the assembler reports neither. */
+  |->vm_exit_stack_overflow:
+  |  ldr TMP0, TVCORE->owner_process
+  |  cbz TMP0, ->vm_exit_error
+  |  mov TMP1w, #5                  // TV_ERR_STACK_OVERFLOW
+  |  strb TMP1w, TVPROC0->error_code
+  |  b ->vm_exit_error
+
+  |->vm_exit_preempt:
+  |  str PC, TVCORE->resume_pc
+  |  sync_frame_to_core
+  |  mov w0, #1                    // TV_PREEMPT
+  |  b ->vm_exit
+
+  /*
+  ** ==================================================================
+  ** C fallback: for opcodes not yet implemented in assembly.
+  ** Saves state, calls tv_asm_fallback_op(core, inst, &pc), restores.
+  ** ==================================================================
+  */
+  |->vm_fallback:
+  |  // Save PC back to a temp location; the fallback needs it
+  |  // PC currently points PAST the instruction (post-increment in ins_NEXT)
+  |  sub TMP0, PC, #4              // point back to current instruction
+  |  str TMP0, TVCORE->resume_pc
+  |  sync_frame_to_core
+  |
+  |  // Call C fallback: int tv_asm_fallback(tv_core* core)
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_FALLBACK]
+  |  blr TMP0
+  |
+  |  // Check return code
+  |  // NOTE: do NOT branch to vm_exit_preempt here. It does
+  |  // `str PC, TVCORE->resume_pc`, which would overwrite the
+  |  // correct resume_pc already set by the C fallback (e.g. CHAN_CH_PREFIX
+  |  // sets resume_pc past both instruction words before blocking; the stale
+  |  // ASM PC register only points past word 1).  Go directly to vm_exit.
+  |  cmp CRET1w, #0
+  |  blt ->vm_exit_error           // < 0 = error
+  |  cmp CRET1w, #1
+  |  beq >1                        // 1 = preempt (resume_pc already correct)
+  |  cmp CRET1w, #2
+  |  beq >2                        // 2 = blocked (resume_pc already correct)
+  |  cmp CRET1w, #3
+  |  beq >4                        // 3 = clean exit (root-frame return ran in C)
+  |  b >3                          // 0 = single-step complete, reload frame and continue
+  |1:
+  |  // C fallback's core values are authoritative — do not write back stale
+  |  // pinned registers.
+  |  mov w0, #1
+  |  b ->vm_exit_nosync
+  |2:
+  |  mov w0, #2
+  |  b ->vm_exit_nosync
+  |4:
+  |  // A root-frame FS_RET_N exited the process inside the C fallback: the
+  |  // result is captured, there is no next instruction. Continuing here ran
+  |  // off the end of the function and stamped a bogus NULL_DEREF on a child
+  |  // that had finished cleanly. Report TV_RUN_OK; core state already synced.
+  |  mov w0, #0
+  |  b ->vm_exit_nosync
+  |3:
+  |  // rc==0: single-step completed successfully — reload frame and continue ASM
+  |  load_frame_from_core
+  |  ldr PC, TVCORE->resume_pc
+  |  mov TMP0, #0
+  |  str TMP0, TVCORE->resume_pc        // clear resume_pc
+  |
+  |  // Continue dispatching
+  |  ins_NEXT
+
+  /*
+  ** ==================================================================
+  ** OPCODE HANDLERS
+  ** ==================================================================
+  **
+  ** Each handler is a global label ->BC_<name>.
+  ** The dispatch table maps opcode numbers to these labels.
+  **
+  ** Convention:
+  **   INS  = full 32-bit instruction (already fetched)
+  **   RA   = decoded A field (already decoded by ins_NEXT)
+  **   PC   = points to NEXT instruction (post-increment)
+  **   REGS = register file base
+  **   KBASE = const base
+  */
+
+  /* ================================================================
+  ** Move Operations
+  ** ================================================================ */
+
+  /* 0: MOV_RR — R[A] = R[B] (scalar) */
+
+  |->BC_MOV_RR:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]     // TMP0 = R[B]
+  |  str TMP0, [REGS, RA, lsl #3]     // R[A] = TMP0
+  |  ins_NEXT
+
+  /* 2: MOV_RI — R[A] = (int64_t)(int16_t)D */
+
+  |->BC_MOV_RI:
+  |  decode_RD_signed TMP0, INS         // D = sign-extended 16-bit immediate
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 3: MOV_RK_32 — R[A] = const_base[-D] (32-bit) */
+
+  |->BC_MOV_RK_32:
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0                    // negate for negative index
+  |  ldr TMP1w, [KBASE, TMP0, lsl #2] // 32-bit load from base[-D]
+  |  str TMP1, [REGS, RA, lsl #3]     // zero-extend to 64
+  |  ins_NEXT
+
+  /* 4: MOV_RK_64 — R[A] = 64-bit constant from two 32-bit pool slots */
+
+  |->BC_MOV_RK_64:
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0                    // -D
+  |  add TMP0, KBASE, TMP0, lsl #2    // &base[-D] (lo word)
+  |  ldr TMP1, [TMP0, #-4]            // 64-bit load from &base[-D-1]: LE gives (lo<<32)|hi
+  |  ror TMP1, TMP1, #32              // swap halves: (hi<<32)|lo
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 5: MOV_RG — R[A] = G[D] (unified globals table) */
+
+  |->BC_MOV_RG:
+  |  decode_RD TMP0w, INSw
+  |  ldr TMP1, TVCORE->G
+  |  ldr TMP2, [TMP1, TMP0, lsl #3]
+  |  str TMP2, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 7: MOV_GR — G[D] = R[A]; pointer globals take the C publish path */
+
+  |->BC_MOV_GR:
+  |  decode_RD TMP0w, INSw
+  |  ldrh TMP3w, TVCORE->n_ptr_globals
+  |  cmp TMP0w, TMP3w
+  |  blo >1                                      // ptr global -> C publish path
+  |  ldr TMP1, TVCORE->G
+  |  ldr TMP2, [REGS, RA, lsl #3]
+  |  str TMP2, [TMP1, TMP0, lsl #3]
+  |  ins_NEXT
+  |1:
+  |  b ->vm_fallback
+
+  /* 9: MOV_NULL — R[A] = 0 */
+
+  |->BC_MOV_NULL:
+  |  str xzr, [REGS, RA, lsl #3]
+
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Comparison Operations (28-58)
+  ** Pattern: if (condition) pc++ (skip next instruction)
+  ** ================================================================ */
+
+  /* 28: LT_I — if R[A].i64 < R[B].i64 then pc++ */
+
+  |->BC_LT_I:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bge >1
+  |  add PC, PC, #4                    // skip next instruction
+  |1:
+  |  ins_NEXT
+
+  /* 29: LT_U — if R[A].u64 < R[B].u64 then pc++ */
+
+  |->BC_LT_U:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bhs >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 30: LT_F — float compare.
+   * NaN handling: ARM fcmp leaves NZCV=0011 when unordered (one or both
+   * operands NaN). Plain `bge` checks N==V which is false for NaN
+   * (N=0, V=1), so `bge >1` falls through and PC advances — i.e. ASM
+   * reports LT-with-NaN as TRUE, but IEEE 754 says all NaN comparisons
+   * are false. `bhs` (C==1) correctly groups GE-and-unordered together,
+   * skipping the PC advance for both. */
+
+  |->BC_LT_F:
+  |  decode_RB RBw, INSw
+  |  add TMP1, REGS, RA, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s1, [TMP1]
+  |  fcmp s0, s1
+  |  bhs >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 31: LT_D — double compare. Same NaN-handling fix as LT_F. */
+
+  |->BC_LT_D:
+  |  decode_RB RBw, INSw
+  |  ldr d0, [REGS, RA, lsl #3]
+  |  ldr d1, [REGS, RB, lsl #3]
+  |  fcmp d0, d1
+  |  bhs >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 32-35: GE — if R[A] >= R[B] then pc++ */
+
+  |->BC_GE_I:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  blt >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_GE_U:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  blo >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_GE_F:
+  |  decode_RB RBw, INSw
+  |  add TMP1, REGS, RA, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s1, [TMP1]
+  |  fcmp s0, s1
+  |  blt >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_GE_D:
+  |  decode_RB RBw, INSw
+  |  ldr d0, [REGS, RA, lsl #3]
+  |  ldr d1, [REGS, RB, lsl #3]
+  |  fcmp d0, d1
+  |  blt >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 36-39: LE */
+
+  |->BC_LE_I:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bgt >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_LE_U:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bhi >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  /* LE_F — same NaN-handling fix as LT_F. `bgt` checks Z==0 && N==V,
+   * which is false for NaN (Z=0 ok, N==V is 0==1 false). Replace with
+   * `bhi` (C==1 && Z==0) which groups GT-and-unordered together,
+   * correctly skipping the PC advance for NaN. */
+
+  |->BC_LE_F:
+  |  decode_RB RBw, INSw
+  |  add TMP1, REGS, RA, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s1, [TMP1]
+  |  fcmp s0, s1
+  |  bhi >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_LE_D:
+  |  decode_RB RBw, INSw
+  |  ldr d0, [REGS, RA, lsl #3]
+  |  ldr d1, [REGS, RB, lsl #3]
+  |  fcmp d0, d1
+  |  bhi >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 40-43: GT */
+
+  |->BC_GT_I:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  ble >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_GT_U:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bls >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_GT_F:
+  |  decode_RB RBw, INSw
+  |  add TMP1, REGS, RA, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s1, [TMP1]
+  |  fcmp s0, s1
+  |  ble >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_GT_D:
+  |  decode_RB RBw, INSw
+  |  ldr d0, [REGS, RA, lsl #3]
+  |  ldr d1, [REGS, RB, lsl #3]
+  |  fcmp d0, d1
+  |  ble >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 44: EQ_IU */
+
+  |->BC_EQ_IU:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bne >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 45: EQ_F */
+
+  |->BC_EQ_F:
+  |  decode_RB RBw, INSw
+  |  add TMP1, REGS, RA, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s1, [TMP1]
+  |  fcmp s0, s1
+  |  bne >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 46: EQ_D */
+
+  |->BC_EQ_D:
+  |  decode_RB RBw, INSw
+  |  ldr d0, [REGS, RA, lsl #3]
+  |  ldr d1, [REGS, RB, lsl #3]
+  |  fcmp d0, d1
+  |  bne >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 48-51: NE */
+
+  |->BC_NE_IU:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  cmp TMP0, TMP1
+  |  beq >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_NE_F:
+  |  decode_RB RBw, INSw
+  |  add TMP1, REGS, RA, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s1, [TMP1]
+  |  fcmp s0, s1
+  |  beq >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  |->BC_NE_D:
+  |  decode_RB RBw, INSw
+  |  ldr d0, [REGS, RA, lsl #3]
+  |  ldr d1, [REGS, RB, lsl #3]
+  |  fcmp d0, d1
+  |  beq >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+
+  /* 52: EQ_S — string equality with length fast path */
+
+  |->BC_EQ_S:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = sa = R[A].ptr
+  |  ldr TMP1, [REGS, RB, lsl #3]      // TMP1 = sb = R[B].ptr
+  |  cbz TMP0, >1                       // NULL -> not equal
+  |  cbz TMP1, >1
+  |  cmp TMP0, TMP1                     // pointer equality -> equal
+  |  beq >2
+  |  ldr TMP2, [TMP0, #8]              // sa->len (offset 8 past header)
+  |  ldr TMP3, [TMP1, #8]              // sb->len
+  |  cmp TMP2, TMP3
+  |  bne >1                             // lengths differ -> not equal
+  |  // Same length — inline NEON memcmp.
+  |  cbz TMP2, >2                       // length 0 -> equal
+  |  ldr TMP0, [TMP0, #24]             // data_a = sa->data (offset 24)
+  |  ldr TMP1, [TMP1, #24]             // data_b = sb->data
+  |  // 16-byte NEON comparison loop
+  |3:
+  |  cmp TMP2, #16
+  |  blo >4                             // < 16 bytes remaining -> scalar tail
+  |  ld1 {v0.16b}, [TMP0], #16
+  |  ld1 {v1.16b}, [TMP1], #16
+  |  cmeq v0.16b, v0.16b, v1.16b
+  |  uminv b2, v0.16b
+  |  umov TMP3w, v2.b[0]
+  |  cmp TMP3w, #0xFF
+  |  bne >1                             // mismatch -> not equal
+  |  sub TMP2, TMP2, #16
+  |  cbnz TMP2, <3                      // more bytes -> loop
+  |  b >2                               // all matched -> equal
+  |4: // Scalar tail: 1-15 bytes using 8/4/2/1-byte chunks
+  |  tbz TMP2, #3, >5                   // bit 3 clear -> skip 8-byte chunk
+  |  ldr TMP3, [TMP0], #8
+  |  ldr TMP4, [TMP1], #8
+  |  cmp TMP3, TMP4
+  |  bne >1
+  |5:
+  |  tbz TMP2, #2, >6                   // bit 2 clear -> skip 4-byte chunk
+  |  ldr TMP3w, [TMP0], #4
+  |  ldr TMP4w, [TMP1], #4
+  |  cmp TMP3w, TMP4w
+  |  bne >1
+  |6:
+  |  tbz TMP2, #1, >7                   // bit 1 clear -> skip 2-byte chunk
+  |  ldrh TMP3w, [TMP0], #2
+  |  ldrh TMP4w, [TMP1], #2
+  |  cmp TMP3w, TMP4w
+  |  bne >1
+  |7:
+  |  tbz TMP2, #0, >2                   // bit 0 clear -> no more bytes, equal
+  |  ldrb TMP3w, [TMP0]
+  |  ldrb TMP4w, [TMP1]
+  |  cmp TMP3w, TMP4w
+  |  bne >1
+  |2:  // equal -> pc++
+  |  add PC, PC, #4
+  |1:  // not equal
+  |  ins_NEXT
+
+  /* 53: NE_S — string inequality with length fast path */
+
+  |->BC_NE_S:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = sa = R[A].ptr
+  |  ldr TMP1, [REGS, RB, lsl #3]      // TMP1 = sb = R[B].ptr
+  |  cbz TMP0, >2                       // NULL -> not equal -> pc++
+  |  cbz TMP1, >2
+  |  cmp TMP0, TMP1                     // pointer equality -> equal, no skip
+  |  beq >1
+  |  ldr TMP2, [TMP0, #8]              // sa->len
+  |  ldr TMP3, [TMP1, #8]              // sb->len
+  |  cmp TMP2, TMP3
+  |  bne >2                             // lengths differ -> not equal -> pc++
+  |  // Same length — inline NEON memcmp.
+  |  cbz TMP2, >1                       // length 0 -> equal, no skip
+  |  ldr TMP0, [TMP0, #24]             // data_a = sa->data (offset 24)
+  |  ldr TMP1, [TMP1, #24]             // data_b = sb->data
+  |  // 16-byte NEON comparison loop
+  |3:
+  |  cmp TMP2, #16
+  |  blo >4                             // < 16 bytes remaining -> scalar tail
+  |  ld1 {v0.16b}, [TMP0], #16
+  |  ld1 {v1.16b}, [TMP1], #16
+  |  cmeq v0.16b, v0.16b, v1.16b
+  |  uminv b2, v0.16b
+  |  umov TMP3w, v2.b[0]
+  |  cmp TMP3w, #0xFF
+  |  bne >2                             // mismatch -> not equal -> pc++
+  |  sub TMP2, TMP2, #16
+  |  cbnz TMP2, <3                      // more bytes -> loop
+  |  b >1                               // all matched -> equal, no skip
+  |4: // Scalar tail: 1-15 bytes using 8/4/2/1-byte chunks
+  |  tbz TMP2, #3, >5                   // bit 3 clear -> skip 8-byte chunk
+  |  ldr TMP3, [TMP0], #8
+  |  ldr TMP4, [TMP1], #8
+  |  cmp TMP3, TMP4
+  |  bne >2
+  |5:
+  |  tbz TMP2, #2, >6                   // bit 2 clear -> skip 4-byte chunk
+  |  ldr TMP3w, [TMP0], #4
+  |  ldr TMP4w, [TMP1], #4
+  |  cmp TMP3w, TMP4w
+  |  bne >2
+  |6:
+  |  tbz TMP2, #1, >7                   // bit 1 clear -> skip 2-byte chunk
+  |  ldrh TMP3w, [TMP0], #2
+  |  ldrh TMP4w, [TMP1], #2
+  |  cmp TMP3w, TMP4w
+  |  bne >2
+  |7:
+  |  tbz TMP2, #0, >1                   // bit 0 clear -> no more bytes, equal
+  |  ldrb TMP3w, [TMP0]
+  |  ldrb TMP4w, [TMP1]
+  |  cmp TMP3w, TMP4w
+  |  bne >2
+  |1:  // equal, no skip
+  |  ins_NEXT
+  |2:  // not equal -> pc++
+  |  add PC, PC, #4
+  |  ins_NEXT
+
+  /* 55: ISTRUE — if R[A] != 0 then pc++ */
+
+  |->BC_ISTRUE:
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cbz TMP0, >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 56: ISFALSE — if R[A] == 0 then pc++ */
+
+  |->BC_ISFALSE:
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cbnz TMP0, >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 57: ISTC — if R[B] truthy: R[A] = R[B], pc++ */
+
+  |->BC_ISTC:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  cbz TMP0, >1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* 58: ISFC — if R[B] falsy: R[A] = R[B], pc++ */
+
+  |->BC_ISFC:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  cbnz TMP0, >1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Comparison register-immediate — skip-next on result.
+  ** C = sign-extended 8-bit immediate (decode_RC_signed). Reverse
+  ** branch condition skips the `add PC,#4`. _U variants use unsigned
+  ** condition codes (hs/lo/hi/ls); the immediate is sign-extended for
+  ** raw-bits parity with MOV_RI then unsigned-compared.
+  ** ================================================================ */
+
+  |->BC_LT_I_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bge >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_LT_U_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bhs >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GE_I_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  blt >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GE_U_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  blo >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_LE_I_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bgt >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_LE_U_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bhi >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GT_I_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  ble >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GT_U_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bls >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_EQ_IU_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  bne >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  |->BC_NE_IU_RI:
+  |  decode_RC_signed TMP1, INS
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  cmp TMP0, TMP1
+  |  beq >1
+  |  add PC, PC, #4
+  |1:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Unary Operations (59-62)
+  ** ================================================================ */
+
+  /* 59: NOT — R[A] = !R[B] */
+
+  |->BC_NOT:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  cmp TMP0, #0
+  |  cset TMP0, eq                     // TMP0 = (R[B] == 0) ? 1 : 0
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 60: NEG_I — R[A] = -R[B] */
+
+  |->BC_NEG_I:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  neg TMP0, TMP0
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 61: NEG_F — R[A] = -R[B] */
+
+  |->BC_NEG_F:
+  |  decode_RB RBw, INSw
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  fneg s0, s0
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+  /* 62: NEG_D — R[A] = -R[B] */
+
+  |->BC_NEG_D:
+  |  decode_RB RBw, INSw
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  fneg d0, d0
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Arithmetic Operations (63-96)
+  ** Pattern: R[A] = R[B] op R[C]  or  R[A] = R[B] op C(imm)
+  ** ================================================================ */
+
+  /* 63: ADD_IU_RR — R[A] = R[B] + R[C] (integer/unsigned) */
+
+  |->BC_ADD_IU_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  add TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 64: ADD_IU_RI — R[A] = R[B] + sign_ext(C) */
+
+  |->BC_ADD_IU_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS   // sign-extended 8-bit immediate
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  add TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 65: ADD_F_RR */
+
+  |->BC_ADD_F_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RC, lsl #3
+  |  ldr s1, [TMP1]
+  |  fadd s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+  /* 66: ADD_F_RI — R[A] = R[B] + (float)sign_ext(C) */
+
+  |->BC_ADD_F_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  scvtf s1, TMP0w
+  |  fadd s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+  /* 67: ADD_D_RR */
+
+  |->BC_ADD_D_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  ldr d1, [REGS, RC, lsl #3]
+  |  fadd d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 68: ADD_D_RI — R[A] = R[B] + (double)sign_ext(C) */
+
+  |->BC_ADD_D_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr d0, [TMP1]
+  |  scvtf d1, TMP0w
+  |  fadd d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 69: SUB_IU_RR */
+
+  |->BC_SUB_IU_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  sub TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 70: SUB_IU_RI — R[A] = R[B] - sign_ext(C) */
+
+  |->BC_SUB_IU_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  sub TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 71-74: SUB float/double */
+
+  |->BC_SUB_F_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RC, lsl #3
+  |  ldr s1, [TMP1]
+  |  fsub s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+  /* 72: SUB_F_RI — R[A] = R[B] - (float)sign_ext(C) */
+
+  |->BC_SUB_F_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  scvtf s1, TMP0w
+  |  fsub s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+
+  |->BC_SUB_D_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  ldr d1, [REGS, RC, lsl #3]
+  |  fsub d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 74: SUB_D_RI — R[A] = R[B] - (double)sign_ext(C) */
+
+  |->BC_SUB_D_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  scvtf d1, TMP0w
+  |  fsub d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 75-80: MUL */
+
+  |->BC_MUL_IU_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  mul TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 76: MUL_IU_RI — R[A] = R[B] * sign_ext(C) */
+
+  |->BC_MUL_IU_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  mul TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_MUL_F_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RC, lsl #3
+  |  ldr s1, [TMP1]
+  |  fmul s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+  /* 78: MUL_F_RI — R[A] = R[B] * (float)sign_ext(C) */
+
+  |->BC_MUL_F_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  scvtf s1, TMP0w
+  |  fmul s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+
+  |->BC_MUL_D_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  ldr d1, [REGS, RC, lsl #3]
+  |  fmul d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 80: MUL_D_RI — R[A] = R[B] * (double)sign_ext(C) */
+
+  |->BC_MUL_D_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  scvtf d1, TMP0w
+  |  fmul d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 81-88: DIV */
+
+  |->BC_DIV_I_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  cbz TMP1, ->vm_exit_div_by_zero    // was ->vm_exit_error
+  |  // sdiv wraps INT64_MIN/-1 to INT64_MIN natively — the defined semantics
+  |  // (msub in the MOD handlers likewise yields 0). Do NOT add a -1 guard.
+  |  sdiv TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 82: DIV_I_RI — R[A] = R[B] / sign_ext(C) */
+
+  |->BC_DIV_I_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  cbz TMP0, ->vm_exit_div_by_zero    // imm-form check
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  sdiv TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_DIV_U_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  cbz TMP1, ->vm_exit_div_by_zero    // was ->vm_exit_error
+  |  udiv TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 84: DIV_U_RI — R[A] = R[B] / (uint8_t)C */
+
+  |->BC_DIV_U_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC TMP0w, INSw         // unsigned 8-bit (zero-extended via w-reg)
+  |  cbz TMP0, ->vm_exit_div_by_zero    // imm-form check
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  udiv TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_DIV_F_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  add TMP1, REGS, RC, lsl #3
+  |  ldr s1, [TMP1]
+  |  fdiv s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+  /* 86: DIV_F_RI — R[A] = R[B] / (float)sign_ext(C) */
+
+  |->BC_DIV_F_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  add TMP1, REGS, RB, lsl #3
+  |  ldr s0, [TMP1]
+  |  scvtf s1, TMP0w
+  |  fdiv s0, s0, s1
+  |  add TMP1, REGS, RA, lsl #3
+  |  str s0, [TMP1]
+  |  ins_NEXT
+
+
+  |->BC_DIV_D_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  ldr d1, [REGS, RC, lsl #3]
+  |  fdiv d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 88: DIV_D_RI — R[A] = R[B] / (double)sign_ext(C) */
+
+  |->BC_DIV_D_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr d0, [REGS, RB, lsl #3]
+  |  scvtf d1, TMP0w
+  |  fdiv d0, d0, d1
+  |  str d0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 89-96: MOD — fallback to C for integer mod (msub pattern) */
+
+  |->BC_MOD_I_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  cbz TMP1, ->vm_exit_div_by_zero    // was ->vm_exit_error
+  |  sdiv TMP2, TMP0, TMP1
+  |  msub TMP0, TMP2, TMP1, TMP0
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 90: MOD_I_RI — R[A] = R[B] % sign_ext(C) */
+
+  |->BC_MOD_I_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  cbz TMP0, ->vm_exit_div_by_zero    // imm-form check
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  sdiv TMP2, TMP1, TMP0
+  |  msub TMP1, TMP2, TMP0, TMP1
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_MOD_U_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  cbz TMP1, ->vm_exit_div_by_zero    // was ->vm_exit_error
+  |  udiv TMP2, TMP0, TMP1
+  |  msub TMP0, TMP2, TMP1, TMP0
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 92: MOD_U_RI — R[A] = R[B] % (uint8_t)C */
+
+  |->BC_MOD_U_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC TMP0w, INSw         // unsigned 8-bit
+  |  cbz TMP0, ->vm_exit_div_by_zero    // imm-form check
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  udiv TMP2, TMP1, TMP0
+  |  msub TMP1, TMP2, TMP0, TMP1
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_MOD_F_RR:
+  |  b ->vm_fallback
+
+  |->BC_MOD_F_RI:
+  |  b ->vm_fallback
+
+  |->BC_MOD_D_RR:
+  |  b ->vm_fallback
+
+  |->BC_MOD_D_RI:
+  |  b ->vm_fallback
+
+  /* ================================================================
+  ** Bit Operations (97-114)
+  ** ================================================================ */
+
+  /* 97: SHL_RR */
+
+  |->BC_SHL_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  lsl TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 98: SHL_RI — R[A] = R[B] << C */
+
+  |->BC_SHL_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC TMP0w, INSw         // unsigned 8-bit shift amount
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  lsl TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 99: SHR_I_RR (arithmetic) */
+
+  |->BC_SHR_I_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  asr TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 100: SHR_I_RI — R[A] = R[B] >> C (arithmetic) */
+
+  |->BC_SHR_I_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC TMP0w, INSw
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  asr TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 101: SHR_U_RR (logical) */
+
+  |->BC_SHR_U_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  lsr TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 102: SHR_U_RI — R[A] = R[B] >> C (logical) */
+
+  |->BC_SHR_U_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC TMP0w, INSw
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  lsr TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 103: AND_RR (logical) */
+
+  |->BC_AND_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  // Logical AND: both non-zero → 1, else 0
+  |  cmp TMP0, #0
+  |  cset TMP0, ne                    // TMP0 = (TMP0 != 0) ? 1 : 0
+  |  cmp TMP1, #0
+  |  cset TMP1, ne                    // TMP1 = (TMP1 != 0) ? 1 : 0
+  |  and TMP0, TMP0, TMP1            // 1 if both non-zero
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 104: OR_RR (logical) */
+
+  |->BC_OR_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  orr TMP0, TMP0, TMP1
+  |  cmp TMP0, #0
+  |  cset TMP0, ne
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 105-114: Bitwise operations */
+
+  |->BC_BAND_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  and TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 108: BAND_RI — R[A] = R[B] & sign_ext(C) */
+
+  |->BC_BAND_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  and TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* BAND_RK — R[A] &= zero_ext(const_base[-D]) */
+
+  |->BC_BAND_RK:
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0                           // negate for negative index
+  |  ldr TMP0w, [KBASE, TMP0, lsl #2]         // TMP0w = const (32-bit, zero-extended)
+  |  ldr TMP1, [REGS, RA, lsl #3]             // TMP1 = R[a] (64-bit)
+  |  and TMP1, TMP1, TMP0                     // R[a] &= const (TMP0 zero-extended)
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_BOR_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  orr TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 110: BOR_RI — R[A] = R[B] | sign_ext(C) */
+
+  |->BC_BOR_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  orr TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* BOR_RK — R[A] |= zero_ext(const_base[-D]) */
+
+  |->BC_BOR_RK:
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0
+  |  ldr TMP0w, [KBASE, TMP0, lsl #2]
+  |  ldr TMP1, [REGS, RA, lsl #3]
+  |  orr TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_BXOR_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  eor TMP0, TMP0, TMP1
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 112: BXOR_RI — R[A] = R[B] ^ sign_ext(C) */
+
+  |->BC_BXOR_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC_signed TMP0, INS
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  eor TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* BXOR_RK — R[A] ^= zero_ext(const_base[-D]) */
+
+  |->BC_BXOR_RK:
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0
+  |  ldr TMP0w, [KBASE, TMP0, lsl #2]
+  |  ldr TMP1, [REGS, RA, lsl #3]
+  |  eor TMP1, TMP1, TMP0
+  |  str TMP1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 114: BNOT */
+
+  |->BC_BNOT:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  mvn TMP0, TMP0
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Cast Operations — A=dest, B=source, C=sub-op
+  ** Sub-op dispatch shim + 12 native sub-handlers
+  ** ================================================================ */
+
+  |->BC_CAST:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  cmp RCw, #11
+  |  bhi ->vm_fallback                       // unknown sub-op -> fallback
+  |  adr TMP0, >1
+  |  add TMP0, TMP0, RC, lsl #2             // 4 bytes per entry (1 branch instruction)
+  |  br TMP0
+  |1:
+  |  b ->BC_CAST_I_F                         // 0: i64 = (int64_t)f32
+  |  b ->BC_CAST_F_I                         // 1: f32 = (float)i64
+  |  b ->BC_CAST_U_F                         // 2: u64 = (uint64_t)f32
+  |  b ->BC_CAST_F_U                         // 3: f32 = (float)u64
+  |  b ->BC_CAST_I_D                         // 4: i64 = (int64_t)f64
+  |  b ->BC_CAST_D_I                         // 5: f64 = (double)i64
+  |  b ->BC_CAST_U_D                         // 6: u64 = (uint64_t)f64
+  |  b ->BC_CAST_D_U                         // 7: f64 = (double)u64
+  |  b ->BC_CAST_I_U                         // 8: u64 = (uint64_t)i64
+  |  b ->BC_CAST_U_I                         // 9: i64 = (int64_t)u64
+  |  b ->BC_CAST_F_D                         // 10: f64 = (double)f32
+  |  b ->BC_CAST_D_F                         // 11: f32 = (float)f64
+
+  /* Sub-op 0: I_F — R[A].i64 = (int64_t)R[B].f32 */
+
+  |->BC_CAST_I_F:
+  |  add TMP1, REGS, RB, lsl #3             // &R[B]
+  |  ldr s0, [TMP1]                          // s0 = R[B].f32
+  |  fcvtzs TMP0, s0                         // TMP0 = (int64_t)s0
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A].i64 = result
+  |  ins_NEXT
+
+  /* Sub-op 1: F_I — R[A].f32 = (float)R[B].i64 */
+
+  |->BC_CAST_F_I:
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = R[B].i64
+  |  scvtf s0, TMP0                          // s0 = (float)TMP0
+  |  add TMP1, REGS, RA, lsl #3             // &R[A]
+  |  str s0, [TMP1]                          // R[A].f32 = result
+  |  ins_NEXT
+
+  /* Sub-op 2: U_F — R[A].u64 = (uint64_t)R[B].f32 */
+
+  |->BC_CAST_U_F:
+  |  add TMP1, REGS, RB, lsl #3             // &R[B]
+  |  ldr s0, [TMP1]                          // s0 = R[B].f32
+  |  fcvtzu TMP0, s0                         // TMP0 = (uint64_t)s0
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A].u64 = result
+  |  ins_NEXT
+
+  /* Sub-op 3: F_U — R[A].f32 = (float)R[B].u64 */
+
+  |->BC_CAST_F_U:
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = R[B].u64
+  |  ucvtf s0, TMP0                          // s0 = (float)TMP0
+  |  add TMP1, REGS, RA, lsl #3             // &R[A]
+  |  str s0, [TMP1]                          // R[A].f32 = result
+  |  ins_NEXT
+
+  /* Sub-op 4: I_D — R[A].i64 = (int64_t)R[B].f64 */
+
+  |->BC_CAST_I_D:
+  |  ldr d0, [REGS, RB, lsl #3]             // d0 = R[B].f64
+  |  fcvtzs TMP0, d0                         // TMP0 = (int64_t)d0
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A].i64 = result
+  |  ins_NEXT
+
+  /* Sub-op 5: D_I — R[A].f64 = (double)R[B].i64 */
+
+  |->BC_CAST_D_I:
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = R[B].i64
+  |  scvtf d0, TMP0                          // d0 = (double)TMP0
+  |  str d0, [REGS, RA, lsl #3]             // R[A].f64 = result
+  |  ins_NEXT
+
+  /* Sub-op 6: U_D — R[A].u64 = (uint64_t)R[B].f64 */
+
+  |->BC_CAST_U_D:
+  |  ldr d0, [REGS, RB, lsl #3]             // d0 = R[B].f64
+  |  fcvtzu TMP0, d0                         // TMP0 = (uint64_t)d0
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A].u64 = result
+  |  ins_NEXT
+
+  /* Sub-op 7: D_U — R[A].f64 = (double)R[B].u64 */
+
+  |->BC_CAST_D_U:
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = R[B].u64
+  |  ucvtf d0, TMP0                          // d0 = (double)TMP0
+  |  str d0, [REGS, RA, lsl #3]             // R[A].f64 = result
+  |  ins_NEXT
+
+  /* Sub-op 8: I_U — R[A].u64 = (uint64_t)R[B].i64 (copy, A may != B) */
+
+  |->BC_CAST_I_U:
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* Sub-op 9: U_I — R[A].i64 = (int64_t)R[B].u64 (copy, A may != B) */
+
+  |->BC_CAST_U_I:
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* Sub-op 10: F_D — R[A].f64 = (double)R[B].f32 */
+
+  |->BC_CAST_F_D:
+  |  add TMP1, REGS, RB, lsl #3             // &R[B]
+  |  ldr s0, [TMP1]                          // s0 = R[B].f32
+  |  fcvt d0, s0                              // d0 = (double)s0
+  |  str d0, [REGS, RA, lsl #3]             // R[A].f64 = result
+  |  ins_NEXT
+
+  /* Sub-op 11: D_F — R[A].f32 = (float)R[B].f64 */
+
+  |->BC_CAST_D_F:
+  |  ldr d0, [REGS, RB, lsl #3]             // d0 = R[B].f64
+  |  fcvt s0, d0                              // s0 = (float)d0
+  |  add TMP1, REGS, RA, lsl #3             // &R[A]
+  |  str s0, [TMP1]                          // R[A].f32 = result
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Control Flow (105-109)
+  ** ================================================================ */
+
+  /* FORI/FORL family (epoch v0): ascending-only, strict `<`, wrapping 64-bit
+  ** induction add, NO step-direction test — see the contract note in tvbc.h.
+  ** R[A]=iter, R[A+1]=limit, R[A+2]=step. */
+
+  /* 105: FORII — signed loop entry: skip loop if !((i64)iter < (i64)limit) */
+
+  |->BC_FORII:
+  |  decode_RD TMP0w, INSw
+  |  ldr TMP1, [REGS, RA, lsl #3]           // R[A] = counter (iter)
+  |  add TMP2, RA, #1
+  |  ldr TMP3, [REGS, TMP2, lsl #3]         // R[A+1] = limit
+  |  cmp TMP1, TMP3
+  |  blt >1                                  // (signed) iter < limit -> enter loop
+  |  sub TMP0w, TMP0w, #0x8000              // unbias J: D - BCBIAS_J
+  |  sbfm TMP0, TMP0, #0, #15               // sign-extend 16→64
+  |  add PC, PC, TMP0, lsl #2               // PC += offset * 4 (skip loop)
+  |1:
+  |  ins_NEXT
+
+  /* 106: FORIU — unsigned loop entry: skip loop if !((u64)iter < (u64)limit) */
+
+  |->BC_FORIU:
+  |  decode_RD TMP0w, INSw
+  |  ldr TMP1, [REGS, RA, lsl #3]           // R[A] = counter (iter)
+  |  add TMP2, RA, #1
+  |  ldr TMP3, [REGS, TMP2, lsl #3]         // R[A+1] = limit
+  |  cmp TMP1, TMP3
+  |  blo >1                                  // (unsigned) iter < limit -> enter loop
+  |  sub TMP0w, TMP0w, #0x8000              // unbias J: D - BCBIAS_J
+  |  sbfm TMP0, TMP0, #0, #15               // sign-extend 16→64
+  |  add PC, PC, TMP0, lsl #2               // PC += offset * 4 (skip loop)
+  |1:
+  |  ins_NEXT
+
+  /* 107: FORLI — signed loop back-edge: iter += step; continue if (i64)iter < (i64)limit */
+
+  |->BC_FORLI:
+  |  ldr TMP0, [REGS, RA, lsl #3]           // counter
+  |  add TMP1, RA, #2
+  |  ldr TMP2, [REGS, TMP1, lsl #3]         // step
+  |  add TMP0, TMP0, TMP2                    // counter += step (wrapping)
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A] = new counter
+  |  add TMP1, RA, #1
+  |  ldr TMP3, [REGS, TMP1, lsl #3]         // limit
+  |  cmp TMP0, TMP3
+  |  bge >2                                  // (signed) !(iter < limit) -> loop done
+  |  // Continue: jump back (loop body)
+  |  decode_RD TMP0w, INSw
+  |  sub TMP0w, TMP0w, #0x8000
+  |  sbfm TMP0, TMP0, #0, #15
+  |  add PC, PC, TMP0, lsl #2
+  |  // Safepoint check on backward jump
+  |  ldr TMP1w, TVCORE->safepoint_counter
+  |  subs TMP1w, TMP1w, #1
+  |  str TMP1w, TVCORE->safepoint_counter
+  |  bgt >2
+  |  // Safepoint slow path
+  |  sync_frame_to_core                        // flush REGS/KBASE/BASE to core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_SAFEPOINT]
+  |  blr TMP0
+  |  cmp CRET1w, #1                           // TV_PREEMPT?
+  |  beq ->vm_exit_preempt
+  |  cmn CRET1w, #1                           // TV_RUN_ERROR?
+  |  beq ->vm_exit_error
+  |  load_frame_from_core
+  |  // Counter already reset by tv_safepoint_slow
+  |2:
+  |  ins_NEXT
+
+  /* 108: FORLU — unsigned loop back-edge: iter += step; continue if (u64)iter < (u64)limit */
+
+  |->BC_FORLU:
+  |  ldr TMP0, [REGS, RA, lsl #3]           // counter
+  |  add TMP1, RA, #2
+  |  ldr TMP2, [REGS, TMP1, lsl #3]         // step
+  |  add TMP0, TMP0, TMP2                    // counter += step (wrapping)
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A] = new counter
+  |  add TMP1, RA, #1
+  |  ldr TMP3, [REGS, TMP1, lsl #3]         // limit
+  |  cmp TMP0, TMP3
+  |  bhs >2                                  // (unsigned) !(iter < limit) -> loop done
+  |  // Continue: jump back (loop body)
+  |  decode_RD TMP0w, INSw
+  |  sub TMP0w, TMP0w, #0x8000
+  |  sbfm TMP0, TMP0, #0, #15
+  |  add PC, PC, TMP0, lsl #2
+  |  // Safepoint check on backward jump
+  |  ldr TMP1w, TVCORE->safepoint_counter
+  |  subs TMP1w, TMP1w, #1
+  |  str TMP1w, TVCORE->safepoint_counter
+  |  bgt >2
+  |  // Safepoint slow path
+  |  sync_frame_to_core                        // flush REGS/KBASE/BASE to core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_SAFEPOINT]
+  |  blr TMP0
+  |  cmp CRET1w, #1                           // TV_PREEMPT?
+  |  beq ->vm_exit_preempt
+  |  cmn CRET1w, #1                           // TV_RUN_ERROR?
+  |  beq ->vm_exit_error
+  |  load_frame_from_core
+  |  // Counter already reset by tv_safepoint_slow
+  |2:
+  |  ins_NEXT
+
+  /* 109: JMP — unconditional jump with safepoint on backward */
+
+  |->BC_JMP:
+  |  decode_RD TMP0w, INSw
+  |  sub TMP0w, TMP0w, #0x8000               // unbias
+  |  sbfm TMP0, TMP0, #0, #15                         // sign-extend
+  |  add PC, PC, TMP0, lsl #2                // PC += offset * 4
+  |  // Safepoint on backward jump (offset < 0)
+  |  tbz TMP0, #63, >1                        // if offset >= 0, skip safepoint
+  |  ldr TMP1w, TVCORE->safepoint_counter
+  |  subs TMP1w, TMP1w, #1
+  |  str TMP1w, TVCORE->safepoint_counter
+  |  bgt >2
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_SAFEPOINT]
+  |  blr TMP0
+  |  cmp CRET1w, #1
+  |  beq ->vm_exit_preempt
+  |  cmn CRET1w, #1
+  |  beq ->vm_exit_error
+  |  load_frame_from_core
+  |2:
+  |1:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Object Operations — struct/class alloc + K variants — fallback to C
+  ** ================================================================ */
+
+  |->BC_STRUCT_ALLOC_I:
+
+  |->BC_STRUCT_ALLOC_R:
+  |  b ->struct_alloc_native
+
+  /* ================================================================
+  ** STRUCT_GET_R — native: R[A] = struct(R[B]).data[R[C]]
+  ** A=dest, B=struct reg, C=reg containing field index
+  ** ================================================================ */
+
+  |->BC_STRUCT_GET_R:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]              // TMP0 = struct ptr
+  |  ldr TMP2, [REGS, RC, lsl #3]              // TMP2 = R[C] = field index
+  |  ldr TMP1, TVSTRUCT->data                    // TMP1 = s->data (uint64_t*)
+  |  ldr TMP0, [TMP1, TMP2, lsl #3]             // value = data[field_index]
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* ================================================================
+  ** STRUCT_GET_I — native: R[A] = struct(R[B]).data[C]
+  ** A=dest, B=struct reg, C=immediate field index
+  ** ================================================================ */
+
+  |->BC_STRUCT_GET_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]              // TMP0 = struct ptr
+  |  ldr TMP1, TVSTRUCT->data                    // TMP1 = s->data (uint64_t*)
+  |  ldr TMP0, [TMP1, RC, lsl #3]               // value = data[field_index]
+  |  str TMP0, [REGS, RA, lsl #3]               // R[A] = value
+  |  ins_NEXT
+
+  /* ================================================================
+  ** STRUCT_SET_R — native: struct(R[B]).data[R[C]] = R[A]
+  ** A=value reg, B=struct reg, C=reg containing field index
+  ** Non-pointer field: no write barrier needed
+  ** ================================================================ */
+
+  |->BC_STRUCT_SET_R:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]              // TMP0 = struct ptr
+  |  ldr TMP2, [REGS, RC, lsl #3]              // TMP2 = R[C] = field index
+  |  ldr TMP3, TVSTRUCT->data                    // TMP3 = s->data (uint64_t*)
+  |  ldr TMP1, [REGS, RA, lsl #3]               // TMP1 = value
+  |  str TMP1, [TMP3, TMP2, lsl #3]             // data[field_index] = value
+  |  ins_NEXT
+
+  /* ================================================================
+  ** STRUCT_SET_I — native: struct(R[B]).data[C] = R[A]
+  ** A=value reg, B=struct reg, C=immediate field index
+  ** Non-pointer field: no write barrier needed (compiler uses STRUCT_SET_PTR_RI for ptrs)
+  ** ================================================================ */
+
+  |->BC_STRUCT_SET_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]              // TMP0 = struct ptr
+  |  ldr TMP3, TVSTRUCT->data                    // TMP3 = s->data (uint64_t*)
+  |  ldr TMP1, [REGS, RA, lsl #3]               // TMP1 = value
+  |  str TMP1, [TMP3, RC, lsl #3]               // data[field_index] = value
+  |  ins_NEXT
+
+  |->BC_CLASS_ALLOC:
+  |  // R[A] = class_alloc(const_base[-D]) — was an EMPTY LABEL falling to vm_fallback:
+  |  // 7.36M C round-trips/run on binary_trees (18% of wall). C-call with GC-visible roots.
+  |  sync_frame_to_core                        // roots visible (GC may run)
+  |  sub TMP1, PC, #4
+  |  str TMP1, TVCORE->gc_saved_pc             // GC-map anchor for the top-frame precise scan
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0
+  |  ldr CARG2w, [KBASE, TMP0, lsl #2]         // shape_id = const_base[-D]
+  |  mov CARG1, CORE
+  |  ldr TMP4, [DISP, #DISP_CLASS_ALLOC]
+  |  blr TMP4                                  // tv_op_class_alloc(core, shape_id)
+  |  cbz CRET1, ->vm_fallback                  // alloc failure -> C error path (re-runs the op)
+  |  load_frame_from_core                      // rederive REGS/KBASE/BASE (clobbers TMP0)
+  |  str CRET1, [REGS, RA, lsl #3]             // R[A] = obj (RA/x27 callee-saved across the bl)
+  |  ins_NEXT
+
+  |->BC_OP_INTERFACE_IS_C_I:
+
+  |->BC_OP_I_HAS_M_I:
+
+  |->BC_CLASS_GET_METHOD_R:
+
+  |->BC_CLASS_GET_METHOD_I:
+
+  |->BC_ARRAY_ALLOC:
+
+  |->BC_ARRAY_EXTEND_R:
+
+  |->BC_ARRAY_EXTEND_I:
+
+  |->BC_ARRAY_SLICE:
+
+  |->BC_ARRAY_EXTEND_FROM:
+  |  b ->vm_fallback
+
+  /* CLASS_GET_I — R[A] = *(uint64_t*)(cls->data + cls->foffset[C]) */
+
+  |->BC_CLASS_GET_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]              // TMP0 = cls ptr (TVCLS base)
+  |  ldr TMP1, TVCLS->foffset                  // TMP1 = cls->foffset (uint16_t*)
+  |  ldrh TMP1w, [TMP1, RC, lsl #1]            // TMP1w = foffset[C] (byte offset)
+  |  ldr TMP2, TVCLS->data                     // TMP2 = cls->data (uint8_t*)
+  |  add TMP1, TMP2, TMP1                      // TMP1 = &cls->data[foffset[C]]
+  |  ldr TMP1, [TMP1]                          // load 8 bytes
+  |  str TMP1, [REGS, RA, lsl #3]              // R[A] = value
+  |  ins_NEXT
+
+  /* CLASS_GET_R — R[A] = *(uint64_t*)(cls->data + cls->foffset[R[C]]) */
+
+  |->BC_CLASS_GET_R:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]              // TMP0 = cls ptr (TVCLS base)
+  |  ldr TMP2, [REGS, RC, lsl #3]              // TMP2 = R[C] = field index
+  |  ldr TMP1, TVCLS->foffset                  // TMP1 = cls->foffset (uint16_t*)
+  |  ldrh TMP1w, [TMP1, TMP2, lsl #1]          // TMP1w = foffset[fid] (byte offset)
+  |  ldr TMP2, TVCLS->data                     // TMP2 = cls->data (uint8_t*)
+  |  add TMP1, TMP2, TMP1                      // TMP1 = &cls->data[foffset[fid]]
+  |  ldr TMP1, [TMP1]                          // load 8 bytes
+  |  str TMP1, [REGS, RA, lsl #3]              // R[A] = value
+  |  ins_NEXT
+
+  /* CLASS_SET_I — *(uint64_t*)(cls->data + cls->foffset[C]) = R[A]
+  ** + ptrbm-conditional write barrier (SATB + generational) */
+
+  |->BC_CLASS_SET_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, TVCLS->foffset
+  |  ldrh TMP1w, [TMP1, RC, lsl #1]
+  |  ldr TMP2, TVCLS->data
+  |  add TMP1, TMP2, TMP1
+  |  ldr TMP3, [REGS, RA, lsl #3]
+  |  lsr TMP2w, RCw, #6
+  |  ldr TMP4, TVCLS->ptrbm
+  |  ldr TMP4, [TMP4, TMP2, lsl #3]
+  |  and TMP2w, RCw, #63
+  |  lsr TMP4, TMP4, TMP2
+  |  tbz TMP4, #0, >1
+  |  ldrb TMP2w, [TMP0]
+  |  tbz TMP2w, #4, >2
+  |1:
+  |  str TMP3, [TMP1]
+  |  ins_NEXT
+  |2:
+  |  tbz TMP2w, #6, >3
+  |  b ->vm_fallback
+  |3:
+  |  str TMP3, [TMP1]
+  |  b ->ref_barrier_t3
+  |  nop
+
+  /* CLASS_SET_R — *(uint64_t*)(cls->data + cls->foffset[R[C]]) = R[A]
+  ** + ptrbm-conditional write barrier (SATB + generational) */
+
+  |->BC_CLASS_SET_R:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr RC, [REGS, RC, lsl #3]
+  |  ldr TMP1, TVCLS->foffset
+  |  ldrh TMP1w, [TMP1, RC, lsl #1]
+  |  ldr TMP2, TVCLS->data
+  |  add TMP1, TMP2, TMP1
+  |  ldr TMP3, [REGS, RA, lsl #3]
+  |  lsr TMP2w, RCw, #6
+  |  ldr TMP4, TVCLS->ptrbm
+  |  ldr TMP4, [TMP4, TMP2, lsl #3]
+  |  and TMP2w, RCw, #63
+  |  lsr TMP4, TMP4, TMP2
+  |  tbz TMP4, #0, >1
+  |  ldrb TMP2w, [TMP0]
+  |  tbz TMP2w, #4, >2
+  |1:
+  |  str TMP3, [TMP1]
+  |  ins_NEXT
+  |2:
+  |  tbz TMP2w, #6, >3
+  |  b ->vm_fallback
+  |3:
+  |  str TMP3, [TMP1]
+  |  b ->ref_barrier_t3
+  |  nop
+
+  /* ================================================================
+  ** Array Length (native)
+  ** R[A] = arr->len;  B = arr register
+  ** ================================================================ */
+
+  |->BC_ARRAY_LENGTH:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]      // arr ptr = R[B]
+  |  ldr TMP1, TVARR->len              // arr->len (uint64_t)
+  |  str TMP1, [REGS, RA, lsl #3]      // R[A] = len
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Array GET/SET (native) — fused esize-aware, non-null. Element width
+  ** derived from arr->esize (1/2/4/8) at runtime, replacing the former
+  ** width-split BC_ARRAY_GET/SET_{8,32,64}_* handlers. The _NB variants
+  ** further down add nullbm tracking.
+  ** ================================================================ */
+
+
+  |->BC_ARRAY_GET_N_R:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]      // arr
+  |  ldr TMP1, [REGS, RC, lsl #3]      // idx
+  |  ldr TMP2, TVARR->len              // bounds check
+  |  cmp TMP1, TMP2
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP3, TVARR->data             // arr->data
+  |  ldrb TMP4w, TVARR->esize          // esize
+  |  str xzr, [REGS, RA, lsl #3]       // zero R[A] (sub-word zero-ext)
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  ldrb TMP2w, [TMP3, TMP1]          // esize 1
+  |  b >5
+  |2:
+  |  ldrh TMP2w, [TMP3, TMP1, lsl #1]  // esize 2
+  |  b >5
+  |3:
+  |  ldr TMP2w, [TMP3, TMP1, lsl #2]   // esize 4
+  |  b >5
+  |4:
+  |  ldr TMP2, [TMP3, TMP1, lsl #3]    // esize 8
+  |5:
+  |  str TMP2, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_ARRAY_GET_N_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw               // C = immediate index
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, TVARR->len              // bounds check
+  |  cmp RC, TMP1
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP3, TVARR->data
+  |  ldrb TMP4w, TVARR->esize
+  |  str xzr, [REGS, RA, lsl #3]
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  ldrb TMP2w, [TMP3, RC]            // esize 1
+  |  b >5
+  |2:
+  |  ldrh TMP2w, [TMP3, RC, lsl #1]    // esize 2
+  |  b >5
+  |3:
+  |  ldr TMP2w, [TMP3, RC, lsl #2]     // esize 4
+  |  b >5
+  |4:
+  |  ldr TMP2, [TMP3, RC, lsl #3]      // esize 8
+  |5:
+  |  str TMP2, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  |->BC_ARRAY_SET_N_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // arr = R[A]
+  |  ldr TMP1, [REGS, RB, lsl #3]      // idx = R[B]
+  |  ldr TMP4, TVARR->len              // bounds check
+  |  cmp TMP1, TMP4
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP2, [REGS, RC, lsl #3]      // val = R[C]
+  |  ldr TMP3, TVARR->data
+  |  ldrb TMP4w, TVARR->esize
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  strb TMP2w, [TMP3, TMP1]          // esize 1
+  |  b >5
+  |2:
+  |  strh TMP2w, [TMP3, TMP1, lsl #1]  // esize 2
+  |  b >5
+  |3:
+  |  str TMP2w, [TMP3, TMP1, lsl #2]   // esize 4
+  |  b >5
+  |4:
+  |  str TMP2, [TMP3, TMP1, lsl #3]    // esize 8
+  |5:
+  |  ins_NEXT
+
+
+  |->BC_ARRAY_SET_N_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw               // B = immediate index
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, TVARR->len              // bounds check
+  |  cmp RB, TMP1
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP2, [REGS, RC, lsl #3]      // val = R[C]
+  |  ldr TMP3, TVARR->data
+  |  ldrb TMP4w, TVARR->esize
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  strb TMP2w, [TMP3, RB]            // esize 1
+  |  b >5
+  |2:
+  |  strh TMP2w, [TMP3, RB, lsl #1]    // esize 2
+  |  b >5
+  |3:
+  |  str TMP2w, [TMP3, RB, lsl #2]     // esize 4
+  |  b >5
+  |4:
+  |  str TMP2, [TMP3, RB, lsl #3]      // esize 8
+  |5:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Array GET/SET K variants and other complex ops — fallback to C
+  ** ================================================================ */
+
+  /* ARRAY_SET_RK — fallback; the branch is load-bearing */
+  |->BC_ARRAY_SET_RK:
+  |  b ->vm_fallback
+
+  /* ARRAY_SET_IR — arr->data[R[B]] = (esize-cast) C
+  ** Format: ABC — A=array reg, B=index reg, C=immediate value (uint8_t)
+  ** Generic: dispatches on arr->esize (1/2/4/8) at runtime */
+
+  |->BC_ARRAY_SET_IR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = arr (tv_array*)
+  |  ldr TMP1, [REGS, RB, lsl #3]      // TMP1 = index = R[B]
+  |  ldr TMP2, TVARR->len              // bounds check (mirrors ARRAY_SET_N_* / C ARR_BOUNDS)
+  |  cmp TMP1, TMP2
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP3, TVARR->data             // TMP3 = arr->data
+  |  ldrb TMP4w, TVARR->esize          // TMP4w = esize
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  // esize == 1: store byte
+  |  strb RCw, [TMP3, TMP1]
+  |  ins_NEXT
+  |2: // esize == 2: store halfword
+  |  strh RCw, [TMP3, TMP1, lsl #1]
+  |  ins_NEXT
+  |3: // esize == 4: store word
+  |  str RCw, [TMP3, TMP1, lsl #2]
+  |  ins_NEXT
+  |4: // esize == 8: store doubleword (RC zero-extended to 64-bit)
+  |  str RC, [TMP3, TMP1, lsl #3]
+  |  ins_NEXT
+
+  /* ARRAY_SET_II — arr->data[B] = (esize-cast) C
+  ** Format: ABC — A=array reg, B=immediate index, C=immediate value (uint8_t)
+  ** Generic: dispatches on arr->esize (1/2/4/8) at runtime */
+
+  |->BC_ARRAY_SET_II:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = arr (tv_array*)
+  |  // B is the immediate index (0-255), already in RB zero-extended
+  |  ldr TMP1, TVARR->len              // bounds check (mirrors ARRAY_SET_N_* / C ARR_BOUNDS)
+  |  cmp RB, TMP1
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP3, TVARR->data             // TMP3 = arr->data
+  |  ldrb TMP4w, TVARR->esize          // TMP4w = esize
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  // esize == 1: store byte
+  |  strb RCw, [TMP3, RB]
+  |  ins_NEXT
+  |2: // esize == 2: store halfword
+  |  strh RCw, [TMP3, RB, lsl #1]
+  |  ins_NEXT
+  |3: // esize == 4: store word
+  |  str RCw, [TMP3, RB, lsl #2]
+  |  ins_NEXT
+  |4: // esize == 8: store doubleword (RC zero-extended to 64-bit)
+  |  str RC, [TMP3, RB, lsl #3]
+  |  ins_NEXT
+
+  /* ARRAY_SET_IK — arr->data[const_base[-B]] = (esize-cast) C
+  ** Format: ABC — A=array reg, B=constant pool index, C=immediate value (uint8_t)
+  ** Generic: dispatches on arr->esize (1/2/4/8) at runtime */
+
+  |->BC_ARRAY_SET_IK:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = arr (tv_array*)
+  |  neg TMP1, RB                       // TMP1 = -B
+  |  ldr TMP1w, [KBASE, TMP1, lsl #2]  // TMP1 = const_base[-B] (32-bit index)
+  |  ldr TMP2, TVARR->len              // bounds check (mirrors ARRAY_SET_N_* / C ARR_BOUNDS)
+  |  cmp TMP1, TMP2
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP3, TVARR->data             // TMP3 = arr->data
+  |  ldrb TMP4w, TVARR->esize          // TMP4w = esize
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  // esize == 1: store byte
+  |  strb RCw, [TMP3, TMP1]
+  |  ins_NEXT
+  |2: // esize == 2: store halfword
+  |  strh RCw, [TMP3, TMP1, lsl #1]
+  |  ins_NEXT
+  |3: // esize == 4: store word
+  |  str RCw, [TMP3, TMP1, lsl #2]
+  |  ins_NEXT
+  |4: // esize == 8: store doubleword (RC zero-extended to 64-bit)
+  |  str RC, [TMP3, TMP1, lsl #3]
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Closure / Coroutine ops — some native, others fallback to C
+  ** ================================================================ */
+
+  |->BC_CLOSURE_ALLOC:
+  |  b ->vm_fallback
+
+  /* CLOSURE_PUSH_ENV — cl->ups[cl->envcounter++] = R[B]
+  ** Format: AB — A=closure reg, B=value reg
+  ** Offsets: ups=8, envcounter=35 (matches FS_CALL_CL hardcoded offsets)
+  ** TCE176 lift: in BNT programs we fall back to C so the C handler can
+  ** capture the source's null bit into cl->upbm + cl->has_bnt_upvals.
+  ** Closure construction is cold-path (CLOSURE_PUSH_ENV called envsize
+  ** times per closure), so the fallback overhead is acceptable. */
+
+  |->BC_CLOSURE_PUSH_ENV:
+  |  // BNT-program check: if regfile has null_bits, fall back to C
+  |  ldr TMP4, TVCORE->bnt_null_bits_cache
+  |  cbnz TMP4, ->vm_fallback
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = cl (tv_closure*)
+  |  ldrb TMP1w, [TMP0, #35]           // TMP1w = cl->envcounter
+  |  ldr TMP2, [TMP0, #8]              // TMP2 = cl->ups (tv_reg*)
+  |  ldr TMP3, [REGS, RB, lsl #3]      // TMP3 = R[B].u64 (value)
+  |  str TMP3, [TMP2, TMP1, lsl #3]    // cl->ups[envcounter] = R[B]
+  |  add TMP1w, TMP1w, #1              // envcounter++
+  |  strb TMP1w, [TMP0, #35]           // store incremented envcounter
+  |  ins_NEXT
+
+
+  |->BC_CLOSURE_PUSH_ENV_PTR:
+
+  |->BC_CLOSURE_CALL:
+
+  |->BC_CORO_ALLOC:
+
+  |->BC_CORO_ALLOC_FROM:
+  |  b ->vm_fallback
+
+  /* CORO_STATE — R[A] = (uint8_t)coro->state, coro = R[B] */
+
+  |->BC_CORO_STATE:
+  |  decode_RB RBw, INSw
+  |  ldr RC, [REGS, RB, lsl #3]        // RC = R[B].ptr = tv_coroutine*
+  |  ldr TMP0w, TVCORO->state          // TMP0w = coro->state (enum, 32-bit)
+  |  and TMP0, TMP0, #0xFF             // zero-extend to uint8_t per C semantics
+  |  str TMP0, [REGS, RA, lsl #3]      // R[A].u64 = state
+  |  ins_NEXT
+
+  /* ================================================================
+  ** CORO_CALL — resume/call a coroutine (native fast path)
+  **
+  ** Format: A (coro ptr in R[A])
+  ** Fast path: state == SUSPENDED (2). Falls back to C for:
+  **   - CREATED (state == 0): needs closure env injection
+  **   - FINISHED (state == 3): error
+  ** RC (x28) = coro ptr (TVCORO base register, callee-saved so free here)
+  ** ================================================================ */
+
+  |->BC_CORO_CALL:
+  |  // Load coro ptr from R[RA] — REGS points to &rf->regs[base], RA is reg index
+  |  ldr RC, [REGS, RA, lsl #3]         // RC = R[RA].ptr = tv_coroutine*
+  |
+  |  // Check state — only handle SUSPENDED (2) fast; fallback for CREATED/FINISHED
+  |  ldr TMP0w, TVCORO->state           // TMP0 = coro->state
+  |  cmp TMP0w, #2                      // TV_COROUTINE_SUSPENDED == 2
+  |  bne ->vm_fallback                  // CREATED(0) or FINISHED(3) → C handler
+  |
+  |  // Mark coroutine as RUNNING (state = 1)
+  |  mov TMP0w, #1
+  |  str TMP0w, TVCORO->state           // coro->state = TV_COROUTINE_RUNNING
+  |
+  |  // core->activeCoroutine = coro
+  |  str RC, TVCORE->activeCoroutine
+  |
+  |  // --- Save caller's flat-stack state into coroutine ---
+  |  // coro->saved_caller_regfile = core->active_regfile
+  |  ldr TMP0, TVCORE->active_regfile
+  |  str TMP0, TVCORO->saved_caller_regfile
+  |
+  |  // coro->saved_caller_base_index = core->base_index (BASEw = w26, pinned)
+  |  str BASEw, TVCORO->saved_caller_base_index
+  |
+  |  // coro->saved_caller_max_reg = core->current_max_reg
+  |  ldrb TMP0w, TVCORE->current_max_reg
+  |  strb TMP0w, TVCORO->saved_caller_max_reg
+  |
+  |  // coro->saved_caller_func_idx = core->current_func_idx
+  |  ldrh TMP0w, TVCORE->current_func_idx
+  |  strh TMP0w, TVCORO->saved_caller_func_idx
+  |
+  |  // coro->saved_caller_pc = PC — caller's resume point (post-incremented).
+  |  // Phase-3: the tv_frame chain was retired; the caller is recovered entirely
+  |  // from coro->saved_caller_* on yield/return.
+  |  str PC, TVCORO->saved_caller_pc
+  |
+  |  // --- Switch to coroutine's regfile ---
+  |  // core->active_regfile = &coro->regfile (embedded at offset 16)
+  |  add TMP3, RC, #16                  // TMP3 = &coro->regfile (TVRF3 base)
+  |  str TMP3, TVCORE->active_regfile
+  |  // Mirror to ASM-visible null_bits cache (used by BNT scalar/struct handlers)
+  |  ldr TMP4, TVRF3->null_bits
+  |  str TMP4, TVCORE->bnt_null_bits_cache
+  |
+  |  // BASE = coro->base_index
+  |  ldr BASEw, TVCORO->base_index
+  |
+  |  // core->current_max_reg = coro->current_max_reg
+  |  ldrb TMP0w, TVCORO->current_max_reg
+  |  strb TMP0w, TVCORE->current_max_reg
+  |
+  |  // core->current_func_idx = coro->current_func_idx
+  |  ldrh TMP0w, TVCORO->current_func_idx
+  |  strh TMP0w, TVCORE->current_func_idx
+  |
+  |  // REGS = &coro->regfile.regs[base_index] = rf->regs + base*8
+  |  ldr REGS, TVRF3->regs              // REGS = coro->regfile.regs (ptr to array)
+  |  add REGS, REGS, BASE, lsl #3       // REGS = &regs[base_index]
+  |
+  |  // KBASE = coro->saved_kbase
+  |  ldr KBASE, TVCORO->saved_kbase
+  |
+  |  // PC = coro->ip (saved post-incremented PC from last yield)
+  |  ldr PC, TVCORO->ip
+  |
+  |  // Sync pinned regs to core (base_index dropped: only base ptr needed)
+  |  str REGS, TVCORE->base
+  |  str KBASE, TVCORE->const_base
+  |
+  |  ins_NEXT
+
+  /* ================================================================
+  ** CORO_YIELD — suspend the current coroutine, resume caller
+  **
+  ** Format: no operands used (A=return-value reg by caller convention)
+  ** RC (x28) is free (C field not used) — used for coro ptr temporarily.
+  ** ================================================================ */
+
+  |->BC_CORO_YIELD:
+  |  // The YIELDING coroutine is the one whose regfile is active — NOT activeCoroutine,
+  |  // which after a NESTED resume is left pointing at the inner coroutine (it is not
+  |  // restored on yield so CORO_GET_RET_R can read the inner's result). Using it here
+  |  // made an enclosing coroutine's yield operate on the stale inner coroutine and spin
+  |  // forever (nested-coroutine hang). regfile is embedded at offset 16, so the coro is
+  |  // container_of(active_regfile) = active_regfile - 16.
+  |  ldr RC, TVCORE->active_regfile     // RC = core->active_regfile
+  |  sub RC, RC, #16                    // RC = (tv_coroutine*)(active_regfile - offsetof regfile)
+  |
+  |  // coro->state = TV_COROUTINE_SUSPENDED (2)
+  |  mov TMP0w, #2
+  |  str TMP0w, TVCORO->state
+  |
+  |  // coro->ip = PC (post-incremented — resume point)
+  |  str PC, TVCORO->ip
+  |
+  |  // SUSPENSION BARRIER (see typev.c CORO_YIELD): while running, this
+  |  // regfile was the active root set; from here its slots are object
+  |  // payload reached only by traversing the coroutine. A coroutine
+  |  // blackened at an earlier yield is gen-skipped by every later minor,
+  |  // so locals written since — young by definition — get swept
+  |  // mid-suspension. Re-gray on every yield; SATB makes repeats free.
+  |  ldrb TMP0w, [RC]                   // coro header byte 0
+  |  tbnz TMP0w, #4, >7                 // already gray -> nothing to do
+  |  mov CARG1, GC
+  |  mov CARG2, RC                      // container = the coroutine
+  |  mov CARG3, xzr                     // target unused by the backward barrier
+  |  ldr TMP4, [DISP, #DISP_WRITE_BARRIER]
+  |  blr TMP4
+  |  ldr RC, TVCORE->active_regfile     // C call clobbered RC: re-derive coro
+  |  sub RC, RC, #16
+  |7:
+  |
+  |  // --- Save coroutine's flat-stack state ---
+  |  str BASEw, TVCORO->base_index
+  |  ldrb TMP0w, TVCORE->current_max_reg
+  |  strb TMP0w, TVCORO->current_max_reg
+  |  ldrh TMP0w, TVCORE->current_func_idx
+  |  strh TMP0w, TVCORO->current_func_idx
+  |  str KBASE, TVCORO->saved_kbase
+  |
+  |  // Phase-3: tv_frame chain retired — caller recovered from saved_caller_* below.
+  |
+  |  // --- Restore caller's flat-stack state ---
+  |  // BASE = coro->saved_caller_base_index
+  |  ldr BASEw, TVCORO->saved_caller_base_index
+  |
+  |  // core->current_max_reg = coro->saved_caller_max_reg
+  |  ldrb TMP0w, TVCORO->saved_caller_max_reg
+  |  strb TMP0w, TVCORE->current_max_reg
+  |
+  |  // core->current_func_idx = coro->saved_caller_func_idx (TMP0 kept for kbase index)
+  |  ldrh TMP0w, TVCORO->saved_caller_func_idx
+  |  strh TMP0w, TVCORE->current_func_idx
+  |
+  |  // core->active_regfile = coro->saved_caller_regfile
+  |  ldr TMP3, TVCORO->saved_caller_regfile      // TMP3 = caller regfile (TVRF3 base)
+  |  str TMP3, TVCORE->active_regfile
+  |  // Mirror to ASM-visible null_bits cache (used by BNT scalar/struct handlers)
+  |  ldr TMP4, TVRF3->null_bits
+  |  str TMP4, TVCORE->bnt_null_bits_cache
+  |
+  |  // REGS = &caller_rf->regs[base_index]
+  |  ldr REGS, TVRF3->regs
+  |  add REGS, REGS, BASE, lsl #3
+  |
+  |  // KBASE = functions[current_func_idx].base (per-fn blob: end-of-pool == code start)
+  |  // sizeof(tv_loaded_function) = 64, so: lsl #6.
+  |  ldr TMP2, TVPROG->functions        // TMP2 = prog->functions (TVFUNC base)
+  |  add TMP2, TMP2, TMP0, lsl #6      // TMP2 = &functions[func_idx] (64 bytes each)
+  |  ldr KBASE, TVFUNC->base           // KBASE = fn->base
+  |
+  |  // PC = coro->saved_caller_pc (was caller->saved_pc; RC still = coro)
+  |  ldr PC, TVCORO->saved_caller_pc
+  |
+  |  // Sync pinned regs to core (base_index dropped: only base ptr needed)
+  |  str REGS, TVCORE->base
+  |  str KBASE, TVCORE->const_base
+  |
+  |  // core->activeCoroutine = coro (the yielder) — CORO_GET_RET_R reads it next
+  |  str RC, TVCORE->activeCoroutine
+  |  ins_NEXT
+
+
+  |->BC_CORO_RETURN:
+
+  |->BC_CORO_RESET:
+
+  |->BC_CORO_FINISH:
+
+  |->BC_CORO_FN_ALLOC:
+  |  b ->vm_fallback
+
+  /* ================================================================
+  ** CORO_GET_RET_R — read return value from yielded/returned coroutine
+  **
+  ** Format: ABC — R[A] = coro->regfile.regs[current_max_reg - B]
+  ** B is offset-from-top of the coroutine's frame (0 = topmost result);
+  ** the absolute slot is resolved against the coroutine's own
+  ** current_max_reg at runtime. Mirrors the C handler in typev.c — keep
+  ** in lockstep.
+  ** RC (x28) = coro ptr (TVCORO is bound to RC)
+  ** ================================================================ */
+
+  |->BC_CORO_GET_RET_R:
+  |  // Decode B field from instruction (offset-from-top)
+  |  decode_RB RBw, INSw               // RB = B (offset from coro frame top)
+  |
+  |  // Load coro ptr into RC (TVCORO) so we can read current_max_reg
+  |  ldr RC, TVCORE->activeCoroutine   // RC = tv_coroutine*
+  |
+  |  // RB = current_max_reg - B  (absolute slot in coro's regfile)
+  |  ldrb TMP0w, TVCORO->current_max_reg // TMP0 = coro->current_max_reg
+  |  sub RBw, TMP0w, RBw               // RB = current_max_reg - B
+  |
+  |  // Load coro->regfile.regs (ptr to array, at offset 16 in tv_coroutine)
+  |  ldr TMP1, [RC, #16]              // TMP1 = coro->regfile.regs
+  |
+  |  // Load value: coro->regfile.regs[slot].u64 (8 bytes per reg)
+  |  ldr TMP2, [TMP1, RB, lsl #3]     // TMP2 = coro->regfile.regs[slot].u64
+  |
+  |  // Store to R[A]
+  |  str TMP2, [REGS, RA, lsl #3]     // R[A] = val
+  |  ins_NEXT
+
+  /* ================================================================
+  ** String Operations (184-198) — the two literal loads are inline (a
+  ** literal is one permanent object per program: prog->literals[K[-D]]);
+  ** the rest fall back to C.
+  ** ================================================================ */
+
+  |->BC_STR_EALLOC:
+  |  ldr TMP0, TVPROG->empty_literal
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  |->BC_STR_ALLOC:
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0
+  |  ldr TMP0w, [KBASE, TMP0, lsl #2]    // string index (zero-extends)
+  |  ldr TMP1, TVPROG->literals
+  |  ldr TMP0, [TMP1, TMP0, lsl #3]
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  |->BC_STR_BALLOC:
+
+  |->BC_STR_OP:
+
+  |->BC_STR_CAT_S_R:
+
+  |->BC_STR_CAT_S_K:
+
+  |->BC_STR_CAT_I_R:
+
+  |->BC_STR_CAT_I_K:
+
+  |->BC_STR_CAT_U_R:
+
+  |->BC_STR_CAT_U_K:
+
+  |->BC_STR_CAT_F_R:
+
+  |->BC_STR_CAT_F_K:
+
+  |->BC_STR_CAT_D_R:
+
+  |->BC_STR_CAT_D_K:
+
+  |->BC_STR_CAT_PTR_R:
+  |  b ->vm_fallback
+
+  /* ================================================================
+  ** FFI Operations — fallback to C
+  ** ================================================================ */
+
+  |->BC_FFI_CLOSE:
+  |  b ->vm_fallback
+
+
+  |->BC_THROW:
+  |  b ->vm_fallback
+
+
+  |->BC_EXIT:
+  |  b ->vm_fallback
+
+  /* ================================================================
+  ** STRUCT_SET_PTR_RI — native: struct(R[B]).data[C] = R[A]
+  ** Pointer field: always invoke GC write barrier
+  ** ================================================================ */
+
+  |->BC_STRUCT_SET_PTR_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP3, TVSTRUCT->data
+  |  ldr TMP1, [REGS, RA, lsl #3]
+  |  ldrb TMP2w, [TMP0]
+  |  tbz TMP2w, #4, >2
+  |  str TMP1, [TMP3, RC, lsl #3]
+  |  ins_NEXT
+  |2:
+  |  tbz TMP2w, #6, >3
+  |  b ->vm_fallback
+  |3:
+  |  str TMP1, [TMP3, RC, lsl #3]
+  |  b ->ref_barrier_t1
+  |  nop
+
+  /* ================================================================
+  ** STRUCT_SET_PTR_RR — native: struct(R[B]).data[R[C]] = R[A]
+  ** Pointer field: always invoke GC write barrier
+  ** ================================================================ */
+
+  |->BC_STRUCT_SET_PTR_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP2, [REGS, RC, lsl #3]
+  |  ldr TMP3, TVSTRUCT->data
+  |  ldr TMP1, [REGS, RA, lsl #3]
+  |  ldrb TMP4w, [TMP0]
+  |  tbz TMP4w, #4, >2
+  |  str TMP1, [TMP3, TMP2, lsl #3]
+  |  ins_NEXT
+  |2:
+  |  tbz TMP4w, #6, >3
+  |  b ->vm_fallback
+  |3:
+  |  str TMP1, [TMP3, TMP2, lsl #3]
+  |  b ->ref_barrier_t1
+  |  nop
+
+/* ================================================================
+  ** ARRAY_PUSH — append R[B] to the array R[A] when it has room
+  ** A = arr register, B = value register
+  ** A null array, a full array and an array with a null bitmap go to C,
+  ** which re-runs the instruction: nothing is written before the branch.
+  ** ================================================================ */
+
+  |->BC_ARRAY_PUSH:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // arr
+  |  cbz TMP0, ->vm_fallback           // null: C reports it
+  |  ldr TMP1, TVARR->len
+  |  ldr TMP4, TVARR->cap
+  |  cmp TMP1, TMP4
+  |  bhs ->push_full                   // no room: C grows the array, or the guard pushes
+  |  ldr TMP3, TVARR->nullbm
+  |  cbnz TMP3, ->vm_fallback          // nullable elements: C sets the bit
+  |  ldr TMP2, [REGS, RB, lsl #3]      // val
+  |  ldr TMP3, TVARR->data
+  |  ldrb TMP4w, TVARR->esize
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  strb TMP2w, [TMP3, TMP1]          // esize 1
+  |  b >5
+  |2:
+  |  strh TMP2w, [TMP3, TMP1, lsl #1]  // esize 2
+  |  b >5
+  |3:
+  |  str TMP2w, [TMP3, TMP1, lsl #2]   // esize 4
+  |  b >5
+  |4:
+  |  ldrb TMP4w, TVARR->isptr
+  |  cbz TMP4w, >7
+  |  ldrb TMP4w, [TMP0]
+  |  tbz TMP4w, #4, >6
+  |7:
+  |  str TMP2, [TMP3, TMP1, lsl #3]    // esize 8
+  |5:
+  |  add TMP1, TMP1, #1
+  |  str TMP1, TVARR->len
+  |  ins_NEXT
+  |6:
+  |  tbz TMP4w, #6, >8
+  |  b ->vm_fallback
+  |8:
+  |  b ->push_ref_slow
+  |  nop
+  |  nop
+
+/* ================================================================
+  ** ARRAY_SET_PTR_RR — store pointer into array + write barrier (native)
+  ** A = arr register, B = index register, C = value register
+  ** ================================================================ */
+
+  |->BC_ARRAY_SET_PTR_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, [REGS, RB, lsl #3]
+  |  ldr TMP4, TVARR->len
+  |  cmp TMP1, TMP4
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP2, [REGS, RC, lsl #3]
+  |  ldr TMP3, TVARR->data
+  |  ldrb TMP4w, [TMP0]
+  |  tbz TMP4w, #4, >2
+  |  str TMP2, [TMP3, TMP1, lsl #3]
+  |  ins_NEXT
+  |2:
+  |  tbz TMP4w, #6, >3
+  |  b ->vm_fallback
+  |3:
+  |  str TMP2, [TMP3, TMP1, lsl #3]
+  |  b ->ref_barrier_t2
+  |  nop
+
+  /* ================================================================
+  ** ARRAY_SET_PTR_RI — store pointer into array + write barrier (native)
+  ** A = arr register, B = immediate index, C = value register
+  ** ================================================================ */
+
+  |->BC_ARRAY_SET_PTR_RI:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]
+  |  ldr TMP1, TVARR->len
+  |  cmp RB, TMP1
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP2, [REGS, RC, lsl #3]
+  |  ldr TMP3, TVARR->data
+  |  ldrb TMP4w, [TMP0]
+  |  tbz TMP4w, #4, >2
+  |  str TMP2, [TMP3, RB, lsl #3]
+  |  ins_NEXT
+  |2:
+  |  tbz TMP4w, #6, >3
+  |  b ->vm_fallback
+  |3:
+  |  str TMP2, [TMP3, RB, lsl #3]
+  |  b ->ref_barrier_t2
+  |  nop
+
+  /* ================================================================
+  ** CORO_SET_ARG — write register into coroutine register file (native)
+  **
+  ** Format: ABC — A=coro reg, B=src reg, C=dst slot in coro's regfile
+  ** Mirrors CORO_GET_RET_R. No locking — coro is not running (SUSPENDED
+  ** or CREATED) when the caller sets arguments.
+  ** Bounds check omitted: trusts well-compiled bytecode (same as all
+  ** other native handlers). NOTE: unlike OOB reads (which produce garbage),
+  ** an OOB write here corrupts a GC-managed regfile — the GC may then follow
+  ** a corrupted pointer, causing a distant crash. This risk is accepted under
+  ** the assumption that well-compiled bytecode never emits an out-of-bounds C.
+  ** ================================================================ */
+
+  |->BC_CORO_SET_ARG:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]     // TMP0 = tv_coroutine* from R[A]
+  |  ldr TMP1, [TMP0, #16]             // TMP1 = coro->regfile.regs (offset 16)
+  |  ldr TMP2, [REGS, RB, lsl #3]     // TMP2 = R[B].u64
+  |  str TMP2, [TMP1, RC, lsl #3]     // coro->regfile.regs[C].u64 = R[B].u64
+  |  // ARGUMENT-DELIVERY BARRIER (see typev.c CORO_SET_ARG): the yield
+  |  // re-gray is consumed by the next traversal; an
+  |  // argument stored after that lands in a BLACK suspended coroutine
+  |  // that minors gen-skip. Re-gray; SATB makes repeats free. Nothing is
+  |  // needed after the call (ins_NEXT reloads from PC; REGS/PC/DISP are
+  |  // callee-saved -- same note as the CLASS_SET barrier tail).
+  |  ldrb TMP3w, [TMP0]                // coro header byte 0, _gc_gray
+  |  tbnz TMP3w, #4, >7                // already gray -> nothing to do
+  |  mov CARG2, TMP0                   // arg2 = container (the coroutine)
+  |  mov CARG1, GC                     // arg1 = gc
+  |  mov CARG3, xzr                    // arg3 = NULL (backward barrier ignores it)
+  |  ldr TMP4, [DISP, #DISP_WRITE_BARRIER]
+  |  blr TMP4
+  |7:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Keep in C — cold paths, complex state machine, or GC-heavy
+  ** ================================================================ */
+
+  |->BC_PROC_SPAWN:
+
+  |->BC_PROC_SPAWN_CL:
+
+  |->BC_PROC_SET_ARG_CHAN:
+
+  |->BC_PROC_START:
+
+  |->BC_PROC_AWAIT:
+
+  |->BC_PROC_KILL:
+  /* Channel data ops: chan_lock is opaque (os_unfair_lock / pthread_mutex);
+   * no inlineable fast path. Epoch-based wait-queue reclamation applies. */
+
+  |->BC_CHAN_NEW:
+
+  |->BC_CHAN_SEND:
+
+  |->BC_CHAN_RECV:
+
+  |->BC_CHAN_CLOSE:
+
+  |->BC_CHAN_TRY_RECV:
+
+  |->BC_CHAN_TRY_SEND:
+
+  |->BC_CHAN_CH_PREFIX:
+  /* Select: Dekker protocol requires seq_cst — never touch in ASM */
+
+  |->BC_SELECT_BEGIN:
+
+  |->BC_SELECT_ADD_SEND:
+
+  |->BC_SELECT_ADD_RECV:
+
+  |->BC_SELECT_WAIT:
+
+  |->BC_PROC_RUN_AWAIT:
+  /* error path: calls tv_string_new_copy */
+
+  |->BC_PROC_GET_ERR:
+  /* IO pool */
+
+  |->BC_REACTOR_WAIT:
+  |  b ->vm_fallback
+
+  /* ================================================================
+  ** PROC_SELF — R[A] = current process PID (native)
+  **
+  ** Format: AD — A=dest, D unused
+  ** Loads core->owner_process->public_pid. Returns 0 in standalone mode
+  ** (owner_process == NULL). PID is a uint32_t, stored zero-extended.
+  ** ================================================================ */
+
+  |->BC_PROC_SELF:
+  |  ldr TMP0, TVCORE->owner_process        // TMP0 = core->owner_process
+  |  cbz TMP0, >1                           // null → standalone mode
+  |  ldr TMP1, TVPROC0->public_pid          // TMP1 = proc->public_pid
+  |  str TMP1, [REGS, RA, lsl #3]          // R[A] = pid
+  |  ins_NEXT
+  |1:
+  |  str xzr, [REGS, RA, lsl #3]           // R[A] = 0 (standalone)
+  |  ins_NEXT
+
+  /* ================================================================
+  ** PROC_YIELD — voluntary process yield (native)
+  **
+  ** Format: A-only (A unused)
+  ** In process mode: saves PC, returns TV_PREEMPT via vm_exit_preempt.
+  ** In standalone mode: no-op (matches C handler behaviour).
+  ** ================================================================ */
+
+  |->BC_PROC_YIELD:
+  |  ldr TMP0, TVCORE->owner_process        // TMP0 = core->owner_process
+  |  cbz TMP0, >1                           // null → standalone, no-op
+  |  b ->vm_exit_preempt                    // saves PC + syncs frame + TV_PREEMPT
+  |1:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** PROC_GET_RET — R[A] = proc_wrapper->result  (scalar, native)
+  **
+  ** Format: ABC — A=dest, B=wrapper reg (C unused)
+  ** wrapper->result is stable once the child completes (copied by
+  ** tv_deliver_result before the COMPLETED release store). No state
+  ** guard needed — the wrapper is a GC object that outlives the process.
+  ** ================================================================ */
+
+  |->BC_PROC_GET_RET:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]          // TMP0 = R[B] = tv_proc_wrapper*
+  |  ldr TMP1, TVWRAP->result              // TMP1 = wrapper->result
+  |  str TMP1, [REGS, RA, lsl #3]          // R[A] = result
+  |  ins_NEXT
+
+  /* ================================================================
+  ** PROC_PID — R[A] = proc_wrapper->pid  (scalar, native)
+  **
+  ** Format: ABC — A=dest, B=wrapper reg (C unused)
+  ** wrapper->pid is set at spawn (wrapper init: wrapper->pid = child->pid)
+  ** and is stable for the wrapper's lifetime. pid is a uint32_t, stored
+  ** zero-extended (mirror PROC_SELF). NULL handle → pid 0.
+  ** ================================================================ */
+
+  |->BC_PROC_PID:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]          // TMP0 = R[B] = tv_proc_wrapper*
+  |  cbz TMP0, >1                           // null handle → pid 0
+  |  ldr TMP1, TVWRAP->public_pid           // TMP1 = wrapper->public_pid
+  |  str TMP1, [REGS, RA, lsl #3]          // R[A] = pid
+  |  ins_NEXT
+  |1:
+  |  str xzr, [REGS, RA, lsl #3]           // R[A] = 0 (null handle)
+  |  ins_NEXT
+
+  /* ================================================================
+  ** PROC_SET_ARG — set argument in child process register file (fast path)
+  **
+  ** Format: ABC — A=process reg, B=value reg, C=dest slot in child
+  ** Fast path: R[B] is a non-pointer (inline store to child's regfile).
+  ** Slow path: R[B] is a pointer → vm_fallback (requires tv_export_alloc
+  ** + tv_foreign_ref_add; too heavy for ASM).
+  ** ================================================================ */
+  /* PROC_SET_ARG — child->core.base[C] = R[B]
+  ** Format: ABC — A=child process reg, B=value reg, C=dest slot
+  ** core is NOT at process offset 0 (slab layout, tv_process.h) — the
+  ** typed field access is mandatory here, never a raw [ptr] load. */
+
+  |->BC_PROC_SET_ARG:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = child (tv_process*)
+  |  ldr TMP1, TVPROC0->core.base       // TMP1 = child->core.base (typed)
+  |  ldr TMP2, [REGS, RB, lsl #3]      // TMP2 = R[B].u64 (value)
+  |  str TMP2, [TMP1, RC, lsl #3]      // child->core.base[C] = R[B]
+  |  ins_NEXT
+
+  /* ================================================================
+  ** 185: FFI_CALL_D — Register-direct FFI call (AD format)
+  ** A = base register, D = ffi_table index
+  ** Hot path: ~15 instructions for non-blocking, no-IO calls.
+  ** Blocking/IO paths fall back to C interpreter.
+  ** ================================================================ */
+
+  |->BC_FFI_CALL_D:
+  |  decode_RD RCw, INSw               // RC = D (16-bit ffi_table index)
+  |  // GC-map anchor BEFORE the blocking test, so the vm_fallback path carries it too: the
+  |  // plugin allocates through the VM API, and a collection inside it maps this frame at
+  |  // gc_saved_pc -- without this store, at the LAST allocating opcode's pc, a different
+  |  // safepoint with a different live set (typev.c FFI_CALL_D; stress str_025 under GC stress).
+  |  sub TMP1, PC, #4
+  |  str TMP1, TVCORE->gc_saved_pc
+  |
+  |  // Load ffi_table base from program
+  |  ldr TMP0, TVPROG->ffi_table           // TMP0 = prog->ffi_table
+  |
+  |  // Bounds check: D < ffi_table_count
+  |  ldrh TMP1w, TVPROG->ffi_table_count
+  |  cmp RCw, TMP1w
+  |  bhs ->vm_exit_error              // out of range → error exit
+  |
+  |  // Index into ffi_table: entry = &ffi_table[D] (sizeof=32, _Static_assert in tvloader.h)
+  |  add TMP0, TMP0, RC, lsl #5       // TMP0 = &ffi_table[D * 32]
+  |
+  |  // Load entry fields
+  |  ldr TMP1, TVFFI->fn              // TMP1 = entry->fn
+  |  cbz TMP1, ->vm_exit_error        // NULL fn → error exit
+  |  ldrb TMP2w, TVFFI->flags              // TMP2 = entry->flags
+  |  ldrb TMP3w, TVFFI->nrets              // TMP3 = entry->nrets
+  |
+  |  // Check blocking flag → fall back to C for IO pool submit
+  |  tst TMP2w, #0x04                  // TVFFI_SIG_FLAG_BLOCKING = 0x04
+  |  bne ->vm_fallback                // blocking → C handles IO pool
+  |
+  |  // More results than arguments, or a window past register 255: the C
+  |  // fallback zeroes the extra result slots and refuses the overflow, as
+  |  // the C interpreter does; the fast path only runs the common shape.
+  |  ldrb TMP2w, TVFFI->nargs          // TMP2 = entry->nargs (flags no longer needed)
+  |  cmp TMP3w, TMP2w                  // nrets > nargs?
+  |  bhi  ->vm_fallback               // → C zeroes and calls
+  |  add TMP2w, TMP2w, RAw             // A + nargs (nargs >= nrets here)
+  |  cmp TMP2w, #256
+  |  bhi  ->vm_fallback               // window overflow → C refuses
+  |
+  |2:
+  |
+  |  // Store ffi_base = A on core
+  |  strb RAw, TVCORE->ffi_base
+  |
+  |  mov TMP4, TMP1                    // TMP4 = fn
+  |
+  |  // Save state for C call
+  |  save_state                        // store PC to core->resume_pc
+  |  sync_frame_to_core                // store REGS, KBASE
+  |
+  |  // Call: fn(core, &regs[A])
+  |  mov CARG1, CORE                   // arg 0: tv_core*
+  |  add CARG2, REGS, RA, lsl #3      // arg 1: &regs[A] (each reg = 8 bytes)
+  |  blr TMP4                          // call fn
+  |
+  |  // Restore state (C code may have triggered GC, changed frame)
+  |  load_frame_from_core              // reload REGS, KBASE
+  |
+  |  // Check io_request_pending → fall back to C for IO submit
+  |  ldrb TMP0w, TVCORE->io_request_pending
+  |  cbnz TMP0w, ->vm_fallback        // IO pending → C handles submit + state
+  |
+  |  // Hot path complete — dispatch next instruction
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Flat-Stack Call/Return (229-233)
+  ** ================================================================
+  **
+  ** FS_CALL: AD format — A=dest_reg, D=const_pool_index
+  ** Uses single shared regfile (tv_regfile) with frame links encoded
+  ** inline in register slots. No frame allocation on call path.
+  **
+  ** Register usage in FS_CALL:
+  **   TMP0 = scratch / rf->regs base
+  **   TMP1 = func_idx (preserved across grow)
+  **   TMP2 = &functions[func_idx] (preserved across grow)
+  **   TMP3 = rf (regfile pointer, preserved across grow)
+  **   TMP4 = base_index (caller's base)
+  **   RC   = current_max_reg
+  **   CARG1-CARG4 = scratch for frame link encode
+  ** ================================================================ */
+
+
+  |->BC_FS_CALL:
+  |  // Safepoint check on every call (ensures preemptability in pure recursion)
+  |  ldr TMP1w, TVCORE->safepoint_counter
+  |  subs TMP1w, TMP1w, #1
+  |  str TMP1w, TVCORE->safepoint_counter
+  |  ble >2
+  |1:
+  |  // 1. Resolve func_idx = const_base[-(int)D]
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0
+  |  ldr TMP1w, [KBASE, TMP0, lsl #2]       // TMP1 = func_idx
+  |
+  |  // 2. Load function pointer: fn = &prog->functions[func_idx * 64]
+  |  ldr TMP2, TVPROG->functions
+  |  add TMP2, TMP2, TMP1, lsl #6           // TMP2 = &functions[func_idx] (64 bytes each)
+  |
+  |  // 3. Derive regfile base pointer from pinned register (no memory dep chain!)
+  |  //    REGS = &rf->regs[BASE], so rf->regs = REGS - BASE*8
+  |  sub TMP0, REGS, BASE, lsl #3           // TMP0 = rf->regs
+  |  ldrb RCw, TVCORE->current_max_reg      // RC = mr
+  |  ldr TMP3, TVCORE->active_regfile       // TMP3 = rf (for capacity check)
+  |
+  |  // 4. Write frame link (2 slots): saved_PC, metadata
+  |  add CARG2w, BASEw, RCw                 // base + mr
+  |  add CARG2w, CARG2w, #1                 // base + mr + 1 (slot 1)
+  |  add CARG1, TMP0, CARG2, lsl #3         // &rf->regs[base+mr+1]
+  |
+  |  // Slot 1: saved_PC (kbase no longer stored — reconstructed on return)
+  |  str PC, [CARG1]                         // saved_pc
+  |
+  |  // Slot 2: metadata — dest(0), caller_mr(1), type(2), caller_fi(4-5)
+  |  ldrh CARG4w, TVCORE->current_func_idx  // caller_func_idx
+  |  mov TMP4, RA                            // dest_reg (byte 0)
+  |  orr TMP4, TMP4, RC, lsl #8             // | caller_mr (byte 1)
+  |  // type=0 (FRAME_TYPE_CALL) in byte 2 — already zero
+  |  orr TMP4, TMP4, CARG4, lsl #32         // | caller_func_idx (bytes 4-5)
+  |  str TMP4, [CARG1, #8]                  // store metadata at slot 2
+  |
+  |  // 5. Compute new_base = base + mr + 3 (CARG2w still holds base+mr+1)
+  |  add CARG2w, CARG2w, #2                 // new_base
+  |
+  |  // Capacity check
+  |  ldr CARG3w, TVFUNC->framesize
+  |  add CARG4w, CARG2w, CARG3w             // new_base + framesize
+  |  ldr CARG3w, TVRF3->capacity
+  |  cmp CARG4w, CARG3w
+  |  bhi >8                                // grow needed
+  |
+  |  // Hot path: TMP0=rf->regs still valid (no grow)
+  |  ldrb CARG4w, TVFUNC->max_reg
+  |
+  |5:
+  |  // 6. Update core + pinned registers
+  |  mov BASEw, CARG2w                       // BASE = new_base (pinned)
+  |  strb CARG4w, TVCORE->current_max_reg
+  |  strh TMP1w, TVCORE->current_func_idx
+  |
+  |  // 7. Update pinned registers only
+  |  add REGS, TMP0, CARG2, lsl #3          // REGS = &rf->regs[new_base]
+  |
+  |  ldr PC, TVFUNC->base                  // PC = callee entry (code region)
+  |  ldr KBASE, TVFUNC->base               // KBASE = fn->base (end-of-pool == code start)
+  |6:
+  |  ins_NEXT
+  |
+  |8:
+  |  // Slow path: stack growth — reload rf arrays after grow (may have moved)
+  |  stp TMP1, TMP2, [sp, #-48]!            // save TMP1 (func_idx!), TMP2
+  |  stp TMP3, CARG2, [sp, #16]             // save TMP3 (rf), CARG2 (new_base)
+  |  mov CARG1, TMP3                         // arg1: rf
+  |  mov CARG2w, CARG4w                      // arg2: needed capacity
+  |  ldr TMP0, [DISP, #DISP_REGFILE_GROW]
+  |  blr TMP0
+  |  cbnz CRET1w, >9                         // grow failed
+  |  ldp TMP1, TMP2, [sp]                    // restore TMP1 (func_idx), TMP2
+  |  ldp TMP3, CARG2, [sp, #16]             // restore TMP3 (rf), CARG2 (new_base)
+  |  add sp, sp, #48
+  |  // Reload rf arrays (grow may have reallocated)
+  |  ldr TMP0, TVRF3->regs
+  |  ldrb CARG4w, TVFUNC->max_reg
+  |  // Phase 10 fix: tv_regfile_grow may have realloc'd null_bits — refresh
+  |  // the ASM-visible cache to avoid use-after-free on the next BNT op.
+  |  ldr CARG3, TVRF3->null_bits
+  |  str CARG3, TVCORE->bnt_null_bits_cache
+  |  b <5                                    // continue at finalize
+  |9:
+  |  add sp, sp, #48
+  |  cmn CRET1w, #2                          // TV_ERR_STACK_OVF is -2
+  |  beq ->vm_exit_stack_overflow
+  |  b ->vm_exit_error
+  |2:
+  |  // Safepoint slow path for FS_CALL
+  |  // Back up PC to point AT the FS_CALL instruction (ins_NEXT already advanced it).
+  |  // This ensures preempt/resume re-executes the call, not skips it.
+  |  sub PC, PC, #4
+  |  // Must sync all pinned regs to core before C call — KBASE in particular
+  |  // is only in registers (never synced during normal FS_CALL/FS_RET).
+  |  sync_frame_to_core
+  |  save_state                             // stores resume_pc = FS_CALL address
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_SAFEPOINT]
+  |  blr TMP0
+  |  cmp CRET1w, #1
+  |  beq ->vm_exit_preempt                 // resume_pc already correct for re-execution
+  |  cmn CRET1w, #1
+  |  beq ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT                              // re-dispatch FS_CALL (PC already backed up)
+
+  /* 230: FS_CALL_R — indirect flat-stack call (func_idx from register) */
+
+  |->BC_FS_CALL_R:
+  |  // Safepoint check
+  |  ldr TMP1w, TVCORE->safepoint_counter
+  |  subs TMP1w, TMP1w, #1
+  |  str TMP1w, TVCORE->safepoint_counter
+  |  ble >2
+  |1:
+  |  // 1. Resolve func_idx = R[B].u32
+  |  decode_RB RBw, INSw
+  |  ldr TMP1, [REGS, RB, lsl #3]             // TMP1 = R[B] (func_idx as u64)
+  |
+  |  // 2. Bounds check: func_idx >= prog->num_functions → error
+  |  ldrh TMP3w, TVPROG->num_functions
+  |  cmp TMP1w, TMP3w                          // compare low 32-bits
+  |  bhs ->vm_exit_error                       // func_idx >= num_functions
+  |
+  |  // 3. Load function pointer: fn = &prog->functions[func_idx * 64]
+  |  ldr TMP2, TVPROG->functions
+  |  add TMP2, TMP2, TMP1, lsl #6             // TMP2 = &functions[func_idx] (64 bytes each)
+  |
+  |  // 4. Derive regfile base pointer
+  |  sub TMP0, REGS, BASE, lsl #3             // TMP0 = rf->regs
+  |  ldrb RCw, TVCORE->current_max_reg        // RC = mr
+  |  ldr TMP3, TVCORE->active_regfile         // TMP3 = rf
+  |
+  |  // 5. Write frame link (2 slots): saved_PC, metadata
+  |  add CARG2w, BASEw, RCw                   // base + mr
+  |  add CARG2w, CARG2w, #1                   // base + mr + 1
+  |  add CARG1, TMP0, CARG2, lsl #3           // &rf->regs[base+mr+1]
+  |
+  |  // Slot 1: saved_PC (kbase no longer stored — reconstructed on return)
+  |  str PC, [CARG1]                           // saved_pc
+  |
+  |  // Slot 2: metadata: dest(0), caller_mr(1), type=1 FRAME_TYPE_CALL_R (2), caller_fi(4-5)
+  |  ldrh CARG4w, TVCORE->current_func_idx
+  |  mov TMP4, RA                              // dest_reg (byte 0)
+  |  orr TMP4, TMP4, RC, lsl #8               // | caller_mr (byte 1)
+  |  orr TMP4, TMP4, #(1 << 16)               // | type=1 FRAME_TYPE_CALL_R (byte 2)
+  |  orr TMP4, TMP4, CARG4, lsl #32           // | caller_func_idx (bytes 4-5)
+  |  str TMP4, [CARG1, #8]                    // store metadata at slot 2
+  |
+  |  // 6. new_base = base + mr + 3
+  |  add CARG2w, CARG2w, #2                   // new_base
+  |
+  |  // Capacity check
+  |  ldr CARG3w, TVFUNC->framesize
+  |  add CARG4w, CARG2w, CARG3w
+  |  ldr CARG3w, TVRF3->capacity
+  |  cmp CARG4w, CARG3w
+  |  bhi >8
+  |
+  |  // Hot path: no grow needed
+  |  ldrb CARG4w, TVFUNC->max_reg
+  |
+  |5:
+  |  // Update core + pinned registers
+  |  mov BASEw, CARG2w
+  |  strb CARG4w, TVCORE->current_max_reg
+  |  strh TMP1w, TVCORE->current_func_idx
+  |
+  |  add REGS, TMP0, CARG2, lsl #3
+  |
+  |  ldr PC, TVFUNC->base                  // PC = callee entry (code region)
+  |  ldr KBASE, TVFUNC->base               // KBASE = fn->base (end-of-pool == code start)
+  |  ins_NEXT
+  |
+  |8:
+  |  // Slow path: stack growth
+  |  stp TMP1, TMP2, [sp, #-48]!            // save TMP1 (func_idx!), TMP2
+  |  stp TMP3, CARG2, [sp, #16]             // save TMP3 (rf), CARG2 (new_base)
+  |  mov CARG1, TMP3
+  |  mov CARG2w, CARG4w
+  |  ldr TMP0, [DISP, #DISP_REGFILE_GROW]
+  |  blr TMP0
+  |  cbnz CRET1w, >9
+  |  ldp TMP1, TMP2, [sp]                    // restore TMP1 (func_idx), TMP2
+  |  ldp TMP3, CARG2, [sp, #16]             // restore TMP3 (rf), CARG2 (new_base)
+  |  add sp, sp, #48
+  |  ldr TMP0, TVRF3->regs
+  |  ldrb CARG4w, TVFUNC->max_reg
+  |  // Phase 10 fix: refresh bnt_null_bits_cache after grow.
+  |  ldr CARG3, TVRF3->null_bits
+  |  str CARG3, TVCORE->bnt_null_bits_cache
+  |  b <5
+  |9:
+  |  add sp, sp, #48
+  |  cmn CRET1w, #2                          // TV_ERR_STACK_OVF is -2
+  |  beq ->vm_exit_stack_overflow
+  |  b ->vm_exit_error
+  |2:
+  |  // Safepoint slow path for FS_CALL_R
+  |  sub PC, PC, #4
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_SAFEPOINT]
+  |  blr TMP0
+  |  cmp CRET1w, #1
+  |  beq ->vm_exit_preempt
+  |  cmn CRET1w, #1
+  |  beq ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT
+
+  /* 231: FS_CALL_CL — flat-stack closure call */
+
+  |->BC_FS_CALL_CL:
+  |  // Safepoint check — expired: safepoint slow path (label 2)
+  |  ldr TMP1w, TVCORE->safepoint_counter
+  |  subs TMP1w, TMP1w, #1
+  |  str TMP1w, TVCORE->safepoint_counter
+  |  ble >2
+  |1:
+  |  // 1. Decode B=closure_reg, load closure pointer
+  |  //    RC (x28) is callee-saved — holds cl pointer across all blr calls
+  |  decode_RB RBw, INSw
+  |  ldr RC, [REGS, RB, lsl #3]            // RC (x28, callee-saved) = cl
+  |  // Phase 10 fix (Bug 1): TCE176 closures need the C handler's NB-clear
+  |  // loop on EVERY upvalue slot, not just when has_bnt_upvals is set.
+  |  // The callee frame's NB slots can carry stale 1-bits from a prior
+  |  // occupant; even closures with all non-nullable captures
+  |  // (has_bnt_upvals=0) must clear those slots so the body's BNT ops
+  |  // (e.g., IS_NOT_NULL on a nullable-typed upvalue holding non-null
+  |  // value) read fresh state. The C handler at typev.c:4889-4905 has
+  |  // an explicit comment requiring the loop to run unconditionally.
+  |  // Gate: fall back to C for any closure with upvalues in a BNT
+  |  // program (where bnt_null_bits_cache != NULL).
+  |  ldr TMP4, TVCORE->bnt_null_bits_cache
+  |  cbz TMP4, >7                          // non-BNT program: native is safe
+  |  ldrb TMP3w, [RC, #34]                 // envsize
+  |  cbnz TMP3w, ->vm_fallback              // BNT + has upvalues → C path
+  |7:
+  |  ldrh TMP1w, [RC, #32]                 // TMP1w = cl->func_index (TCL_OFS_FUNC_INDEX=32)
+  |
+  |  // 2. Load function descriptor: fn = &prog->functions[func_idx * 64]
+  |  ldr TMP2, TVPROG->functions
+  |  add TMP2, TMP2, TMP1, lsl #6          // TMP2 = &functions[func_idx] (64 bytes each)  (TVFUNC valid)
+  |
+  |  // 3. Derive regfile base pointer from pinned register
+  |  //    REGS = &rf->regs[BASE]
+  |  sub TMP0, REGS, BASE, lsl #3          // TMP0 = rf->regs
+  |  ldrb TMP4w, TVCORE->current_max_reg   // TMP4w = mr
+  |  ldr TMP3, TVCORE->active_regfile      // TMP3 = rf  (TVRF3 valid)
+  |
+  |  // 4. Write frame link (2 slots at base+mr+1, base+mr+2)
+  |  add CARG2w, BASEw, TMP4w              // base + mr
+  |  add CARG2w, CARG2w, #1               // base + mr + 1  (link slot 1 index)
+  |  add CARG1, TMP0, CARG2, lsl #3       // &rf->regs[base+mr+1]
+  |  // Slot 1: saved_PC (kbase no longer stored — reconstructed on return)
+  |  str PC, [CARG1]                       // slot1=saved_pc
+  |  // Slot 2: metadata: dest(byte0) | mr(byte1) | FRAME_TYPE_CLOSURE=2(byte2) | caller_fi(bytes4-5)
+  |  ldrh CARG4w, TVCORE->current_func_idx
+  |  mov CARG3, RA                         // CARG3 = dest (zero-extended from RA)
+  |  orr CARG3, CARG3, TMP4, lsl #8       // | mr (byte 1) — TMP4 still holds mr
+  |  orr CARG3, CARG3, #(2 << 16)         // | FRAME_TYPE_CLOSURE (byte 2)
+  |  orr CARG3, CARG3, CARG4, lsl #32     // | caller_func_idx (bytes 4-5)
+  |  str CARG3, [CARG1, #8]               // store metadata at slot 2
+  |
+  |  // 5. Compute new_base = base + mr + 3  (CARG2w = base+mr+1, +2 = base+mr+3)
+  |  add CARG2w, CARG2w, #2               // CARG2w = new_base
+  |
+  |  // 6. Capacity check: new_base + framesize <= rf->capacity?
+  |  ldr CARG3w, TVFUNC->framesize
+  |  add CARG4w, CARG2w, CARG3w           // new_base + framesize
+  |  ldr CARG3w, TVRF3->capacity
+  |  cmp CARG4w, CARG3w
+  |  bhi >8                               // grow needed -> slow path
+  |
+  |  // Hot path: TMP0=rf->regs valid (no grow)
+  |3:
+  |
+  |5:
+  |  // 7. Inject upvalues: for each i in [0, envsize):
+  |  //      regs[new_base + offset + i] = cl->ups[i]
+  |  //    TMP1w = func_idx (loaded at top, not clobbered by grow path since restored)
+  |  ldrb TMP4w, [RC, #34]               // TMP4w = cl->envsize  (loop bound)
+  |  cbz TMP4w, >4                       // no upvalues -> skip to finalize
+  |  ldrb TMP3w, [RC, #36]              // TMP3w = cl->offset
+  |  ldr CARG3, [RC, #8]                 // CARG3 = cl->ups  (TCL_OFS_UPS=8)
+  |  // Compute slot base address
+  |  add CARG1, TMP0, CARG2, lsl #3     // &rf->regs[new_base]
+  |  add CARG1, CARG1, TMP3, lsl #3    // + offset*8  ->  &regs[new_base+offset]
+  |  // Use TMP3 as loop counter i
+  |  mov TMP3w, #0                       // i = 0
+  |  // Save new_base (CARG2) and func_idx (TMP1) together
+  |  stp CARG2, TMP1, [sp, #-16]!       // [sp+0]=new_base, [sp+8]=func_idx
+  |  ldrb CARG2w, [RC, #34]             // CARG2w = envsize  (reload for loop bound)
+  |9:
+  |  ldr x8, [CARG3, TMP3, lsl #3]      // x8 = cl->ups[i]
+  |  str x8, [CARG1, TMP3, lsl #3]      // regs[new_base+offset+i] = ups[i]
+  |  add TMP3w, TMP3w, #1               // i++
+  |  cmp TMP3w, CARG2w                  // i < envsize?
+  |  blt <9
+  |  ldp CARG2, TMP1, [sp], #16         // restore new_base and func_idx
+  |4:
+  |  // 8. Reload TMP0=rf->regs (may have changed if grow path taken)
+  |  //    Also need max_reg for strb and func_idx for strh.
+  |  ldr TMP3, TVCORE->active_regfile
+  |  ldr TMP0, TVRF3->regs
+  |  ldrb CARG4w, TVFUNC->max_reg        // CARG4w = callee max_reg
+  |
+  |  // 9. Update core fields + pinned registers
+  |  mov BASEw, CARG2w                   // BASE = new_base
+  |  strb CARG4w, TVCORE->current_max_reg
+  |  strh TMP1w, TVCORE->current_func_idx // TMP1w = func_idx (loaded at step 1, not clobbered)
+  |  add REGS, TMP0, CARG2, lsl #3      // REGS = &rf->regs[new_base]
+  |
+  |  ldr PC, TVFUNC->base               // PC = callee entry (code region)
+  |  ldr KBASE, TVFUNC->base            // KBASE = fn->base (end-of-pool == code start)
+  |  ins_NEXT
+  |
+  |8:
+  |  // Slow path: stack growth — call tv_regfile_grow
+  |  stp TMP1, TMP2, [sp, #-48]!            // save TMP1 (func_idx!), TMP2
+  |  stp TMP3, CARG2, [sp, #16]             // save TMP3 (rf), CARG2 (new_base)
+  |  mov CARG1, TMP3                     // arg1: rf
+  |  mov CARG2w, CARG4w                  // arg2: needed capacity (new_base + framesize)
+  |  ldr TMP0, [DISP, #DISP_REGFILE_GROW]
+  |  blr TMP0
+  |  cbnz CRET1w, >9                     // grow failed -> error
+  |  ldp TMP1, TMP2, [sp]                    // restore TMP1 (func_idx), TMP2
+  |  ldp TMP3, CARG2, [sp, #16]             // restore TMP3 (rf), CARG2 (new_base)
+  |  add sp, sp, #48
+  |  // Reload rf arrays (grow may have reallocated)
+  |  ldr TMP0, TVRF3->regs
+  |  // Phase 10 fix: refresh bnt_null_bits_cache after grow (Bug 2).
+  |  ldr CARG4, TVRF3->null_bits
+  |  str CARG4, TVCORE->bnt_null_bits_cache
+  |  b <3                                // continue at upvalue injection
+  |9:
+  |  add sp, sp, #48
+  |  cmn CRET1w, #2                          // TV_ERR_STACK_OVF is -2
+  |  beq ->vm_exit_stack_overflow
+  |  b ->vm_exit_error
+  |2:
+  |  // Safepoint slow path for FS_CALL_CL
+  |  sub PC, PC, #4
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_SAFEPOINT]
+  |  blr TMP0
+  |  cmp CRET1w, #1
+  |  beq ->vm_exit_preempt
+  |  cmn CRET1w, #1
+  |  beq ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT
+
+  /* ================================================================
+  ** 232: FS_RET — flat-stack return
+  ** AD format: A=rbase (first return reg), D=nresults
+  ** ================================================================ */
+
+  |->BC_FS_RET:
+  |  // Decode: RA=rbase (already decoded by ins_NEXT), RB=nresults
+  |  decode_RD RBw, INSw                     // RB = nresults (D field)
+  |
+  |  // Check for root frame (BASE pinned in w26)
+  |  cbz BASEw, >8                           // base == 0 → process exit
+  |
+  |  // Mask out ptr flag (bit 15) before nresults comparison.
+  |  // Root-frame exit (label 8) uses the unmasked value.
+  |  and RBw, RBw, #0x7FFF                   // RB = actual nresults
+  |
+  |  // Multi-return (nresults > 1): delegate to C helper BEFORE inline frame restore.
+  |  // Bug fix: the inline path restores BASE to caller_base. If caller is root frame
+  |  // (caller_base=0), sync_frame_to_core writes base_index=0 and the C helper
+  |  // misidentifies it as root-frame exit. By branching early, the C helper sees the
+  |  // callee's base_index (non-zero) and handles the full FS_RET correctly.
+  |  cmp RBw, #1
+  |  bhi >9
+  |
+  |  // Derive regfile base pointer from pinned register (no memory dep chain!)
+  |  sub TMP2, REGS, BASE, lsl #3           // TMP2 = rf->regs
+  |
+  |  // Read frame link (2 slots before current BASE)
+  |  // Slot layout: [base-2]=saved_PC, [base-1]=metadata
+  |  sub CARG1w, BASEw, #2
+  |  add CARG1, TMP2, CARG1, lsl #3         // &rf->regs[base-2]
+  |  ldr PC, [CARG1]                         // PC=saved_pc (kbase not stored)
+  |
+  |  // Read metadata bytes: [0]=dest, [1]=caller_mr
+  |  ldr CARG2, [CARG1, #8]                 // metadata u64 from slot [base-1]
+  |  and CARG3w, CARG2w, #0xFF              // CARG3 = dest_reg (byte 0)
+  |  ubfx CARG4w, CARG2w, #8, #8            // CARG4 = caller_mr (byte 1)
+  |
+  |  // Save callee_base for return value copy and post-copy flag clearing
+  |  mov TMP4w, BASEw                         // TMP4 = callee_base (save before update)
+  |
+  |  // Derive caller_base = base - caller_mr - 3
+  |  sub RCw, BASEw, CARG4w                  // RC = base - caller_mr
+  |  sub RCw, RCw, #3                        // RC = caller_base
+  |
+  |  // Restore caller context (BASE updated to caller_base)
+  |  mov BASEw, RCw                          // BASE = caller_base (pinned)
+  |  strb CARG4w, TVCORE->current_max_reg
+  |  ubfx CARG1, CARG2, #32, #16            // CARG1 = caller_func_idx (bytes 4-5)
+  |  strh CARG1w, TVCORE->current_func_idx
+  |
+  |  // Update pinned registers
+  |  add REGS, TMP2, RC, lsl #3             // REGS = &rf->regs[caller_base]
+  |
+  |  // Reconstruct KBASE = functions[caller_func_idx].base (per-fn blob).
+  |  // TMP2 = rf->regs is still needed for the copy below, so use TMP0 for fn ptr.
+  |  ldr TMP0, TVPROG->functions             // TMP0 = prog->functions array
+  |  add TMP0, TMP0, CARG1, lsl #6          // TMP0 = &functions[caller_func_idx] (64B stride)
+  |  ldr KBASE, TVFUNC0->base               // KBASE = fn->base
+  |
+  |  // Copy return values: callee rbase upward -> caller dest_reg upward
+  |  cbz RBw, >5                             // nresults == 0: void
+  |
+  |  // nresults == 1 (only case remaining -- nresults > 1 branched to >9 above)
+  |  add CARG4w, TMP4w, RAw                  // callee_base + rbase
+  |  ldr CARG2, [TMP2, CARG4, lsl #3]       // val = rf->regs[callee_base + rbase]
+  |  str CARG2, [REGS, CARG3, lsl #3]       // R[dest_reg] = val
+  |  b >5
+  |
+  |9:
+  |  // Multi-return path: callee state is still live in pinned registers.
+  |  // PC points past the FS_RET instruction, so resume_pc[-1] = FS_RET opcode.
+  |  save_state                              // store PC → core->resume_pc
+  |  sync_frame_to_core                      // store callee's BASE/REGS/KBASE
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_FS_RET]
+  |  blr TMP0
+  |  cmp CRET1w, #0
+  |  blt ->vm_exit_error
+  |  bgt ->vm_exit_ok
+  |  load_frame_from_core
+  |  ldr PC, TVCORE->resume_pc
+  |  mov TMP0, #0
+  |  str TMP0, TVCORE->resume_pc
+  |  ins_NEXT
+  |
+  |5:
+  |  ins_NEXT
+  |
+  |8:
+  |  // Root-frame return — process exit.
+  |  // RBw = raw D field (bit 15 = result_is_ptr, bits 14:0 = nresults).
+  |  ldr TMP1, TVCORE->owner_process
+  |  cbz TMP1, ->vm_exit_ok
+  |
+  |  cbz RBw, ->vm_exit_ok                  // D == 0 → void return
+  |
+  |  ldr TMP3, [REGS, RA, lsl #3]           // R[rbase]
+  |  str TMP3, TVPROC->result
+  |
+  |  // Extract ptr flag from bit 15 and store result_is_ptr
+  |  ubfx TMP0w, RBw, #15, #1               // TMP0 = (D >> 15) & 1
+  |  strb TMP0w, TVPROC->result_is_ptr
+  |
+  |  // If ptr flag set, OR TV_FEAT_RESULT_IS_PTR into features
+  |  cbz TMP0w, ->vm_exit_ok
+  |  ldrh TMP3w, TVPROC->features
+  |  orr TMP3w, TMP3w, #16                  // TV_FEAT_RESULT_IS_PTR = 1<<4
+  |  strh TMP3w, TVPROC->features
+  |  b ->vm_exit_ok
+
+
+  /* ================================================================
+  ** BNT opcodes (211-230) — Nullable type support
+  ** ================================================================ */
+
+  /* 211: MOV_NULL (BNT) — R[A] = 0, set null bit at base+A */
+
+  |->BC_BNT_MOV_NULL:
+  |  str xzr, [REGS, RA, lsl #3]           // R[A] = 0
+  |  // Set null bit for slot base+A
+  |  add TMP1w, BASEw, RAw                  // abs_slot = base + A
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache  // TMP2 = null_bits (single load)
+  |  cbz TMP2, >1                           // no null_bits → skip
+  |  lsr TMP3, TMP1, #6                     // word_idx = abs_slot >> 6
+  |  and TMP4w, TMP1w, #63                  // bit_pos = abs_slot & 63
+  |  mov TMP0, #1
+  |  lsl TMP0, TMP0, TMP4                   // bit_mask = 1ULL << bit_pos
+  |  ldr TMP4, [TMP2, TMP3, lsl #3]        // word = null_bits[word_idx]
+  |  orr TMP4, TMP4, TMP0                   // word |= mask (SET)
+  |  str TMP4, [TMP2, TMP3, lsl #3]
+  |1:
+  |  ins_NEXT
+
+  /* 212: CLR_NULL — clear null bit at base+A */
+
+  |->BC_CLR_NULL:
+  |  add TMP1w, BASEw, RAw                  // abs_slot = base + A
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache  // single load (was active_regfile + null_bits)
+  |  cbz TMP2, >1
+  |  lsr TMP3, TMP1, #6                     // word_idx
+  |  and TMP4w, TMP1w, #63                  // bit_pos
+  |  mov TMP0, #1
+  |  lsl TMP0, TMP0, TMP4                   // bit_mask
+  |  ldr TMP4, [TMP2, TMP3, lsl #3]        // word
+  |  bic TMP4, TMP4, TMP0                   // word &= ~mask (CLR)
+  |  str TMP4, [TMP2, TMP3, lsl #3]
+  |1:
+  |  ins_NEXT
+
+  /* 213: MOV_RR_N — R[A] = R[B]; copy null bit from (base+B) to (base+A) */
+
+  |->BC_MOV_RR_N:
+  |  decode_RB RBw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = R[B]
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A] = R[B]
+  |  // Copy null bit from src to dst
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache   // single load
+  |  cbz TMP2, >2                            // no null_bits → skip
+  |  // Read source bit (base+B)
+  |  add TMP1w, BASEw, RBw                   // abs_src = base + B
+  |  lsr TMP3, TMP1, #6                      // src_word_idx
+  |  and TMP4w, TMP1w, #63                   // src_bit_pos
+  |  mov TMP0, #1
+  |  lsl TMP0, TMP0, TMP4                    // src_mask
+  |  ldr TMP4, [TMP2, TMP3, lsl #3]         // src_word
+  |  tst TMP4, TMP0                          // test src bit
+  |  // Compute dest bit (base+A)
+  |  add TMP1w, BASEw, RAw                   // abs_dst = base + A
+  |  lsr TMP3, TMP1, #6                      // dst_word_idx
+  |  and TMP4w, TMP1w, #63                   // dst_bit_pos
+  |  mov TMP1, #1
+  |  lsl TMP1, TMP1, TMP4                    // dst_mask
+  |  ldr TMP4, [TMP2, TMP3, lsl #3]         // dst_word
+  |  beq >1                                  // src bit was 0 → clear dst
+  |  // Set dst bit
+  |  orr TMP4, TMP4, TMP1
+  |  str TMP4, [TMP2, TMP3, lsl #3]
+  |  b >2
+  |1:
+  |  // Clear dst bit
+  |  bic TMP4, TMP4, TMP1
+  |  str TMP4, [TMP2, TMP3, lsl #3]
+  |2:
+  |  ins_NEXT
+
+  /* 214: IS_NULL — R[A] = (null_bit[base+B] ? 1 : 0) */
+
+  |->BC_IS_NULL:
+  |  decode_RB RBw, INSw
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache   // single load
+  |  cbz TMP2, >1                            // no null_bits → result = 0
+  |  add TMP1w, BASEw, RBw                   // abs_slot = base + B
+  |  lsr TMP3, TMP1, #6                      // word_idx
+  |  and TMP4w, TMP1w, #63                   // bit_pos
+  |  mov TMP0, #1
+  |  lsl TMP0, TMP0, TMP4                    // bit_mask
+  |  ldr TMP4, [TMP2, TMP3, lsl #3]         // word
+  |  tst TMP4, TMP0                          // test bit
+  |  cset TMP0, ne                           // TMP0 = bit ? 1 : 0
+  |  str TMP0, [REGS, RA, lsl #3]           // R[A] = result
+  |  ins_NEXT
+  |1:
+  |  str xzr, [REGS, RA, lsl #3]            // R[A] = 0 (no null_bits → not null)
+  |  ins_NEXT
+
+  /* 215: IS_NOT_NULL — if (!null_bit[base+A]) pc++ (skip-next) */
+
+  |->BC_IS_NOT_NULL:
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache   // single load
+  |  cbz TMP2, >2                            // no null_bits → not null → skip
+  |  add TMP1w, BASEw, RAw                   // abs_slot = base + A
+  |  lsr TMP3, TMP1, #6                      // word_idx
+  |  and TMP4w, TMP1w, #63                   // bit_pos
+  |  mov TMP0, #1
+  |  lsl TMP0, TMP0, TMP4                    // bit_mask
+  |  ldr TMP4, [TMP2, TMP3, lsl #3]         // word
+  |  tst TMP4, TMP0                          // test bit
+  |  bne >1                                  // bit set → is null → don't skip
+  |2:
+  |  add PC, PC, #4                          // skip next instruction
+  |1:
+  |  ins_NEXT
+
+  /* UOBJ_EQ — R[A] = native pointers of wrappers R[B] and R[C] equal; a null wrapper equals only null */
+  |->BC_UOBJ_EQ:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]
+  |  ldr TMP1, [REGS, RC, lsl #3]
+  |  cbz TMP0, >1
+  |  cbz TMP1, >1
+  |  ldr TMP0, TVUOBJ0->ptr
+  |  ldr TMP1, TVUOBJ1->ptr
+  |1:
+  |  cmp TMP0, TMP1
+  |  cset TMP0, eq
+  |  str TMP0, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+  /* 216: STRUCT_GET_N_I — R[A] = struct(R[B]).data[C] + copy struct nullbm→regfile */
+
+  |->BC_STRUCT_GET_NB_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = struct ptr (TVSTRUCT base)
+  |  ldr TMP1, TVSTRUCT->data               // TMP1 = s->data (uint64_t*)
+  |  ldr TMP2, [TMP1, RC, lsl #3]           // TMP2 = data[C] (value)
+  |  str TMP2, [REGS, RA, lsl #3]           // R[A] = value
+  |  // Compute struct nullbm address: data + nfields * 8
+  |  ldrb TMP2w, TVSTRUCT->nfields          // TMP2w = nfields
+  |  add TMP1, TMP1, TMP2, lsl #3           // TMP1 = data + nfields*8 = nullbm base (uint8_t*)
+  |  // Read struct nullbm bit C: byte = nullbm[C/8], bit = C & 7
+  |  lsr TMP3, RC, #3                        // TMP3 = C >> 3 (byte index)
+  |  ldrb TMP3w, [TMP1, TMP3]               // TMP3w = nullbm byte
+  |  and TMP4w, RCw, #7                      // TMP4w = C & 7
+  |  lsr TMP3w, TMP3w, TMP4w                // shift bit to position 0
+  |  and TMP3w, TMP3w, #1                    // isolate bit
+  |  // Now TMP3w = struct null bit (0 or 1)
+  |  // Access regfile null_bits via cache (single load instead of 2)
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache
+  |  cbz TMP2, >1                            // no null_bits → skip
+  |  add TMP1w, BASEw, RAw                   // abs_a = base + A
+  |  lsr TMP4, TMP1, #6                      // word_idx
+  |  and TMP1w, TMP1w, #63                   // bit_pos
+  |  mov TMP0, #1
+  |  lsl TMP0, TMP0, TMP1                    // rf_mask
+  |  ldr TMP1, [TMP2, TMP4, lsl #3]         // rf_word
+  |  cbz TMP3w, >3                           // struct bit=0 → clear rf bit
+  |  // Set rf bit
+  |  orr TMP1, TMP1, TMP0
+  |  str TMP1, [TMP2, TMP4, lsl #3]
+  |  b >1
+  |3:
+  |  // Clear rf bit
+  |  bic TMP1, TMP1, TMP0
+  |  str TMP1, [TMP2, TMP4, lsl #3]
+  |1:
+  |  ins_NEXT
+
+  /* 217: STRUCT_SET_N_I — struct(R[B]).data[C] = R[A] + copy regfile→struct nullbm */
+
+  |->BC_STRUCT_SET_NB_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = struct ptr (TVSTRUCT base)
+  |  ldr TMP3, TVSTRUCT->data               // TMP3 = s->data
+  |  ldr TMP1, [REGS, RA, lsl #3]           // TMP1 = R[A] (value)
+  |  str TMP1, [TMP3, RC, lsl #3]           // data[C] = R[A]
+  |  // Compute struct nullbm base: data + nfields * 8
+  |  ldrb TMP2w, TVSTRUCT->nfields          // TMP2w = nfields
+  |  add TMP3, TMP3, TMP2, lsl #3           // TMP3 = nullbm base
+  |  // Read regfile null bit for base+A via cache (single load)
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache
+  |  // Determine source bit: rf->null_bits && bit set?
+  |  mov TMP4w, #0                           // default: source bit = 0 (not null)
+  |  cbz TMP2, >4                            // no null_bits → treat as not null
+  |  add TMP1w, BASEw, RAw                   // abs_a = base + A
+  |  lsr TMP0, TMP1, #6                      // word_idx
+  |  and TMP1w, TMP1w, #63                   // bit_pos
+  |  mov TMP4, #1
+  |  lsl TMP4, TMP4, TMP1                    // rf_mask
+  |  ldr TMP1, [TMP2, TMP0, lsl #3]         // rf_word
+  |  tst TMP1, TMP4                          // test rf bit
+  |  cset TMP4w, ne                          // TMP4w = 1 if null, 0 if not
+  |4:
+  |  // Write struct nullbm bit C
+  |  lsr TMP0, RC, #3                        // byte_idx = C >> 3
+  |  ldrb TMP1w, [TMP3, TMP0]               // nullbm byte
+  |  and TMP2w, RCw, #7                      // bit_pos = C & 7
+  |  mov TMP0w, #1
+  |  lsl TMP0w, TMP0w, TMP2w                // struct_mask (8-bit)
+  |  cbz TMP4w, >5                           // source bit=0 → clear struct bit
+  |  // Set struct nullbm bit
+  |  orr TMP1w, TMP1w, TMP0w
+  |  lsr TMP2, RC, #3                        // re-compute byte_idx
+  |  strb TMP1w, [TMP3, TMP2]
+  |  b >1
+  |5:
+  |  // Clear struct nullbm bit
+  |  bic TMP1w, TMP1w, TMP0w
+  |  lsr TMP2, RC, #3
+  |  strb TMP1w, [TMP3, TMP2]
+  |1:
+  |  ins_NEXT
+
+  /* 218: CLASS_GET_N_I — R[A] = class field[C] + copy class nullbm→regfile */
+
+  |->BC_CLASS_GET_NB_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = cls ptr (TVCLS base)
+  |  ldr TMP1, TVCLS->foffset               // TMP1 = cls->foffset (uint16_t*)
+  |  ldrh TMP1w, [TMP1, RC, lsl #1]         // TMP1w = foffset[C] (byte offset)
+  |  ldr TMP2, TVCLS->data                  // TMP2 = cls->data (uint8_t*)
+  |  // Load value from cls->data + foffset[C]
+  |  add TMP1, TMP2, TMP1                   // TMP1 = &cls->data[foffset[C]]
+  |  ldr TMP1, [TMP1]                       // TMP1 = value (8 bytes)
+  |  str TMP1, [REGS, RA, lsl #3]           // R[A] = value
+  |  // Compute class nullbm: data + nfields * 8
+  |  ldrb TMP1w, TVCLS->nfields             // TMP1w = nfields
+  |  add TMP2, TMP2, TMP1, lsl #3           // TMP2 = nullbm base
+  |  // Read class nullbm bit C
+  |  lsr TMP3, RC, #3                        // byte_idx = C >> 3
+  |  ldrb TMP3w, [TMP2, TMP3]               // nullbm byte
+  |  and TMP4w, RCw, #7                      // bit_pos = C & 7
+  |  lsr TMP3w, TMP3w, TMP4w                // shift bit to position 0
+  |  and TMP3w, TMP3w, #1                    // isolate bit
+  |  // Transfer to regfile null_bits via cache (single load)
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache
+  |  cbz TMP2, >1                            // no null_bits → skip
+  |  add TMP1w, BASEw, RAw                   // abs_a = base + A
+  |  lsr TMP4, TMP1, #6                      // word_idx
+  |  and TMP1w, TMP1w, #63                   // bit_pos
+  |  mov TMP0, #1
+  |  lsl TMP0, TMP0, TMP1                    // rf_mask
+  |  ldr TMP1, [TMP2, TMP4, lsl #3]         // rf_word
+  |  cbz TMP3w, >3                           // class bit=0 → clear rf bit
+  |  orr TMP1, TMP1, TMP0
+  |  str TMP1, [TMP2, TMP4, lsl #3]
+  |  b >1
+  |3:
+  |  bic TMP1, TMP1, TMP0
+  |  str TMP1, [TMP2, TMP4, lsl #3]
+  |1:
+  |  ins_NEXT
+
+  /* 219: CLASS_SET_N_I — class field[C] = R[A] + copy regfile→class nullbm */
+
+  |->BC_CLASS_SET_NB_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = cls ptr (TVCLS base)
+  |  ldr TMP1, TVCLS->foffset               // TMP1 = cls->foffset
+  |  ldrh TMP1w, [TMP1, RC, lsl #1]         // TMP1w = foffset[C]
+  |  ldr TMP2, TVCLS->data                  // TMP2 = cls->data
+  |  // Store value: cls->data[foffset[C]] = R[A]
+  |  add TMP1, TMP2, TMP1                   // TMP1 = &cls->data[foffset[C]]
+  |  ldr TMP3, [REGS, RA, lsl #3]           // TMP3 = R[A]
+  |  str TMP3, [TMP1]                       // store value
+  |  // Compute class nullbm: data + nfields * 8
+  |  ldrb TMP1w, TVCLS->nfields             // TMP1w = nfields
+  |  add TMP3, TMP2, TMP1, lsl #3           // TMP3 = nullbm base (uint8_t*)
+  |  // Read regfile null bit for base+A via cache (single load)
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache
+  |  mov TMP4w, #0                           // default: source = not null
+  |  cbz TMP2, >4                            // no null_bits → treat as not null
+  |  add TMP1w, BASEw, RAw                   // abs_a = base + A
+  |  lsr TMP0, TMP1, #6                      // word_idx
+  |  and TMP1w, TMP1w, #63                   // bit_pos
+  |  mov TMP4, #1
+  |  lsl TMP4, TMP4, TMP1                    // rf_mask
+  |  ldr TMP1, [TMP2, TMP0, lsl #3]         // rf_word
+  |  tst TMP1, TMP4
+  |  cset TMP4w, ne                          // TMP4w = 1 if null
+  |4:
+  |  // Write class nullbm bit C
+  |  lsr TMP0, RC, #3                        // byte_idx = C >> 3
+  |  ldrb TMP1w, [TMP3, TMP0]               // nullbm byte
+  |  and TMP2w, RCw, #7                      // bit_pos = C & 7
+  |  mov TMP0w, #1
+  |  lsl TMP0w, TMP0w, TMP2w                // class_mask
+  |  cbz TMP4w, >5                           // source=0 → clear class bit
+  |  orr TMP1w, TMP1w, TMP0w
+  |  lsr TMP2, RC, #3
+  |  strb TMP1w, [TMP3, TMP2]
+  |  b >1
+  |5:
+  |  bic TMP1w, TMP1w, TMP0w
+  |  lsr TMP2, RC, #3
+  |  strb TMP1w, [TMP3, TMP2]
+  |1:
+  |  ins_NEXT
+
+  /* 228: STRUCT_SET_N_NN_I — struct(R[B]).data[C] = R[A] + clear struct nullbm[C]
+   * Phase 9 fusion of CLR_NULL + STRUCT_SET_N_I. Source known non-null, so skip
+   * the source NB read entirely and unconditionally clear the destination bit. */
+
+  |->BC_STRUCT_SET_NB_NN_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = struct ptr (TVSTRUCT base)
+  |  ldr TMP3, TVSTRUCT->data               // TMP3 = s->data
+  |  ldr TMP1, [REGS, RA, lsl #3]           // TMP1 = R[A] (value)
+  |  str TMP1, [TMP3, RC, lsl #3]           // data[C] = R[A]
+  |  // Clear struct nullbm bit C: nullbm = data + nfields*8
+  |  ldrb TMP2w, TVSTRUCT->nfields          // TMP2w = nfields
+  |  add TMP3, TMP3, TMP2, lsl #3           // TMP3 = nullbm base
+  |  lsr TMP0, RC, #3                        // byte_idx
+  |  ldrb TMP1w, [TMP3, TMP0]               // current byte
+  |  and TMP2w, RCw, #7                      // bit_pos
+  |  mov TMP4w, #1
+  |  lsl TMP4w, TMP4w, TMP2w                // mask
+  |  bic TMP1w, TMP1w, TMP4w                // clear bit
+  |  strb TMP1w, [TMP3, TMP0]
+  |  ins_NEXT
+
+  /* 229: CLASS_SET_N_NN_I — class field[C] = R[A] + clear class nullbm[C]
+   * Phase 9 fusion of CLR_NULL + CLASS_SET_N_I. */
+
+  |->BC_CLASS_SET_NB_NN_I:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]           // TMP0 = cls ptr (TVCLS base)
+  |  ldr TMP1, TVCLS->foffset               // TMP1 = cls->foffset
+  |  ldrh TMP1w, [TMP1, RC, lsl #1]         // TMP1w = foffset[C]
+  |  ldr TMP2, TVCLS->data                  // TMP2 = cls->data
+  |  add TMP1, TMP2, TMP1                   // TMP1 = &data[foffset[C]]
+  |  ldr TMP3, [REGS, RA, lsl #3]           // TMP3 = R[A] (value)
+  |  str TMP3, [TMP1]                       // store value
+  |  // Clear class nullbm bit C: nullbm = data + nfields*8
+  |  ldrb TMP1w, TVCLS->nfields             // TMP1w = nfields
+  |  add TMP3, TMP2, TMP1, lsl #3           // TMP3 = nullbm base
+  |  lsr TMP0, RC, #3                        // byte_idx
+  |  ldrb TMP1w, [TMP3, TMP0]               // current byte
+  |  and TMP2w, RCw, #7                      // bit_pos
+  |  mov TMP4w, #1
+  |  lsl TMP4w, TMP4w, TMP2w                // mask
+  |  bic TMP1w, TMP1w, TMP4w                // clear bit
+  |  strb TMP1w, [TMP3, TMP0]
+  |  ins_NEXT
+
+  /* 220: ARRAY_GET_N_R — R[A] = arr[R[C]] (esize-aware) + copy arr nullbm → rf null_bits
+   *
+   * ABC: A=dst reg, B=arr reg, C=idx reg
+   * Equivalent C: typev.c:5088 ARRAY_GET_N_R
+   *
+   * Native dispatch eliminates the fallback path (vm_fallback → asm_fallback_exec)
+   * that dominates BNT array_write benchmarks. Register layout:
+   *   TMP0=arr (later: rf), TMP1=idx, TMP2=val/null_bits, TMP3=arr->data/nullbm,
+   *   TMP4=esize/mask, RB=temp after decode.
+   */
+
+  |->BC_ARRAY_GET_NB_R:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RB, lsl #3]      // TMP0 = arr
+  |  ldr TMP1, [REGS, RC, lsl #3]      // TMP1 = idx
+  |  ldr TMP2, TVARR->len              // bounds check
+  |  cmp TMP1, TMP2
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP3, TVARR->data             // TMP3 = arr->data
+  |  ldrb TMP4w, TVARR->esize          // TMP4w = esize
+  |  // Zero R[A] first (zero-extension contract for sub-word loads)
+  |  str xzr, [REGS, RA, lsl #3]
+  |  // Branch on esize: 1, 2, 4, 8
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  // esize == 1: byte load
+  |  ldrb TMP2w, [TMP3, TMP1]
+  |  b >5
+  |2:
+  |  ldrh TMP2w, [TMP3, TMP1, lsl #1]  // esize == 2
+  |  b >5
+  |3:
+  |  ldr TMP2w, [TMP3, TMP1, lsl #2]   // esize == 4
+  |  b >5
+  |4:
+  |  ldr TMP2, [TMP3, TMP1, lsl #3]    // esize == 8
+  |5:
+  |  str TMP2, [REGS, RA, lsl #3]      // R[A] = value
+  |  // Bitmap copy: only if NB != NULL && arr->nullbm != NULL
+  |  ldr TMP3, TVARR->nullbm           // TMP3 = arr->nullbm
+  |  cbz TMP3, >9                      // no nullbm → done
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache  // single load (was active_regfile + null_bits)
+  |  cbz TMP2, >9                      // NB == NULL → done
+  |  // Read source bit from arr->nullbm[idx]
+  |  lsr TMP0, TMP1, #3                // byte_idx = idx / 8
+  |  ldrb TMP3w, [TMP3, TMP0]          // TMP3w = nullbm byte (clobbers nullbm ptr)
+  |  and TMP1w, TMP1w, #7              // bit_pos = idx & 7
+  |  lsr TMP3w, TMP3w, TMP1w           // shift bit to LSB
+  |  and TMP3w, TMP3w, #1              // TMP3w = source bit (0/1)
+  |  // Write to rf->null_bits[base + A]
+  |  add TMP0w, BASEw, RAw             // abs_a = base + A
+  |  lsr TMP1, TMP0, #6                // word_idx = abs_a >> 6
+  |  and TMP0w, TMP0w, #63             // bit_pos = abs_a & 63
+  |  mov TMP4, #1
+  |  lsl TMP4, TMP4, TMP0              // rf_mask = 1 << bit_pos
+  |  ldr TMP0, [TMP2, TMP1, lsl #3]    // rf_word
+  |  cbz TMP3w, >7                     // source = 0 → CLR
+  |  // SET rf bit
+  |  orr TMP0, TMP0, TMP4
+  |  str TMP0, [TMP2, TMP1, lsl #3]
+  |  b >9
+  |7:
+  |  // CLR rf bit
+  |  bic TMP0, TMP0, TMP4
+  |  str TMP0, [TMP2, TMP1, lsl #3]
+  |9:
+  |  ins_NEXT
+
+
+  /* 221: ARRAY_SET_N_RR — arr[R[B]] = R[C] (esize-aware) + copy rf null_bits → arr nullbm
+   *
+   * ABC: A=arr reg, B=idx reg, C=val reg
+   * Equivalent C: typev.c:5106 ARRAY_SET_N_RR
+   *
+   * The bitmap update happens whenever arr->nullbm exists, even if rf->null_bits
+   * is NULL — in that case the source bit is treated as 0 and the array bit is
+   * cleared (matches the C interpreter's `if (NB && NB_GET) SET; else CLR;`).
+   */
+
+  |->BC_ARRAY_SET_NB_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = arr
+  |  ldr TMP1, [REGS, RB, lsl #3]      // TMP1 = idx
+  |  ldr TMP4, TVARR->len              // bounds check
+  |  cmp TMP1, TMP4
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP2, [REGS, RC, lsl #3]      // TMP2 = val
+  |  ldr TMP3, TVARR->data             // TMP3 = arr->data
+  |  ldrb TMP4w, TVARR->esize          // TMP4w = esize
+  |  // Branch on esize: 1, 2, 4, 8
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  strb TMP2w, [TMP3, TMP1]          // esize == 1
+  |  b >5
+  |2:
+  |  strh TMP2w, [TMP3, TMP1, lsl #1]  // esize == 2
+  |  b >5
+  |3:
+  |  str TMP2w, [TMP3, TMP1, lsl #2]   // esize == 4
+  |  b >5
+  |4:
+  |  str TMP2, [TMP3, TMP1, lsl #3]    // esize == 8
+  |5:
+  |  // Bitmap update: only if arr->nullbm != NULL
+  |  ldr TMP3, TVARR->nullbm           // TMP3 = arr->nullbm (clobbers arr->data)
+  |  cbz TMP3, >9                      // no nullbm → done
+  |  // Read source bit from rf->null_bits[base + C], default 0 (single-load cache)
+  |  ldr TMP2, TVCORE->bnt_null_bits_cache
+  |  mov TMP4w, #0                     // default source = 0
+  |  cbz TMP2, >6                      // no null_bits → source = 0
+  |  add TMP0w, BASEw, RCw             // abs_c = base + C
+  |  lsr TMP4, TMP0, #6                // word_idx (overwrite default)
+  |  ldr TMP2, [TMP2, TMP4, lsl #3]    // rf_word (replaces null_bits ptr)
+  |  and TMP0w, TMP0w, #63             // bit_pos
+  |  lsr TMP2, TMP2, TMP0              // shift target bit to LSB
+  |  and TMP4, TMP2, #1                // TMP4 = source bit (0/1)
+  |6:
+  |  // Compute byte addr: nullbm + idx/8
+  |  lsr TMP0, TMP1, #3                // TMP0 = byte_idx = idx / 8
+  |  ldrb TMP2w, [TMP3, TMP0]          // TMP2w = current byte
+  |  // Compute 8-bit mask: 1 << (idx & 7)
+  |  and TMP1w, TMP1w, #7              // bit_pos within byte
+  |  mov RBw, #1                       // RB free after decode
+  |  lsl RBw, RBw, TMP1w               // RBw = mask (8-bit)
+  |  cbz TMP4, >7                      // source bit = 0 → CLR
+  |  // SET arr bit
+  |  orr TMP2w, TMP2w, RBw
+  |  strb TMP2w, [TMP3, TMP0]
+  |  b >9
+  |7:
+  |  // CLR arr bit
+  |  bic TMP2w, TMP2w, RBw
+  |  strb TMP2w, [TMP3, TMP0]
+  |9:
+  |  ins_NEXT
+
+  /* 222: FS_RET_N — fallback to C (FS_RET already complex; BNT adds null bit copy) */
+  /* 223-226: PROC_SET_ARG_N, PROC_GET_RET_N, CORO_SET_ARG_N, CORO_GET_RET_N — fallback */
+
+  /* ================================================================
+   * 227: ARRAY_SET_N_NN_RR — fused CLR_NULL + ARRAY_SET_N_RR.
+   * ABC: arr[R[B]] = R[C] (esize-aware), then clear arr->nullbm[idx].
+   * Source value is statically known non-null (compiler peephole),
+   * so we skip the source NB read entirely. Mirrors typev.c handler.
+   * ================================================================ */
+  |->BC_ARRAY_SET_NB_NN_RR:
+  |  decode_RB RBw, INSw
+  |  decode_RC RCw, INSw
+  |  ldr TMP0, [REGS, RA, lsl #3]      // TMP0 = arr
+  |  ldr TMP1, [REGS, RB, lsl #3]      // TMP1 = idx
+  |  ldr TMP4, TVARR->len              // bounds check
+  |  cmp TMP1, TMP4
+  |  bhs ->vm_exit_index_oob
+  |  ldr TMP2, [REGS, RC, lsl #3]      // TMP2 = val
+  |  ldr TMP3, TVARR->data             // TMP3 = arr->data
+  |  ldrb TMP4w, TVARR->esize          // TMP4w = esize
+  |  // Branch on esize: 1, 2, 4, 8
+  |  cmp TMP4w, #4
+  |  beq >3
+  |  bhi >4
+  |  cmp TMP4w, #2
+  |  beq >2
+  |  strb TMP2w, [TMP3, TMP1]          // esize == 1
+  |  b >5
+  |2:
+  |  strh TMP2w, [TMP3, TMP1, lsl #1]  // esize == 2
+  |  b >5
+  |3:
+  |  str TMP2w, [TMP3, TMP1, lsl #2]   // esize == 4
+  |  b >5
+  |4:
+  |  str TMP2, [TMP3, TMP1, lsl #3]    // esize == 8
+  |5:
+  |  // Always clear arr->nullbm[idx] (no source NB read).
+  |  ldr TMP3, TVARR->nullbm           // TMP3 = arr->nullbm
+  |  cbz TMP3, >9                      // no nullbm → done
+  |  // Compute byte addr: nullbm + idx/8 ; mask = ~(1 << (idx & 7))
+  |  lsr TMP0, TMP1, #3                // TMP0 = byte_idx
+  |  ldrb TMP2w, [TMP3, TMP0]          // TMP2w = current byte
+  |  and TMP1w, TMP1w, #7              // bit_pos within byte
+  |  mov TMP4w, #1
+  |  lsl TMP4w, TMP4w, TMP1w           // mask
+  |  bic TMP2w, TMP2w, TMP4w           // clear that bit
+  |  strb TMP2w, [TMP3, TMP0]
+  |9:
+  |  ins_NEXT
+
+  /* 234: PREFIX_F — aggregate float-load prefix (bytecode v18).
+  ** Zero-operand marker emitted before aggregate FLOAT loads. The native
+  ** interpreter is type-agnostic (the following *_GET copies the raw 64-bit
+  ** union, so the float bits load correctly), so this is a pure no-op skip:
+  ** ins_NEXT has already advanced PC past this 1-word instruction, so we
+  ** just dispatch the next instruction. The prefix exists for consumers
+  ** that need static type info from the bytecode stream. */
+
+  |->BC_PREFIX_F:
+  |  ins_NEXT
+
+  /* 235: TAILREC — self-tail-recursion (bytecode v19).
+  ** Reuse the CURRENT frame instead of growing it: the args were staged in the
+  ** overlap zone R[mr+3+j] (exactly as FS_CALL stages a callee's R[j]); copy
+  ** them DOWN onto this frame's param slots R[0..nargs-1] and jump back to the
+  ** function entry. No frame link, no base advance, no FS_RET — tail recursion
+  ** becomes an O(1)-space loop. RA = nargs (pre-decoded by ins_NEXT), D =
+  ** const-pool offset of the callee func index (== current func for self). */
+
+  |->BC_TAILREC:
+  |  // Safepoint: TAILREC is a loop back-edge — a tail-recursion loop never hits
+  |  // a forward call or FORL/JMP, so it must poll here to stay preemptible.
+  |  ldr TMP1w, TVCORE->safepoint_counter
+  |  subs TMP1w, TMP1w, #1
+  |  str TMP1w, TVCORE->safepoint_counter
+  |  ble >2
+  |1:
+  |  // Copy overlap args down: src = &R[mr+3], dst = &R[0], count = RA (nargs).
+  |  ldrb TMP3w, TVCORE->current_max_reg    // mr
+  |  add TMP3w, TMP3w, #3                    // mr+3
+  |  add CARG1, REGS, TMP3, lsl #3          // src = &R[mr+3]
+  |  mov CARG2, REGS                         // dst = &R[0]
+  |  mov TMP4, RA                            // count = nargs
+  |  cbz TMP4, >5
+  |3:
+  |  ldr TMP0, [CARG1], #8
+  |  str TMP0, [CARG2], #8
+  |  subs TMP4w, TMP4w, #1
+  |  bne <3
+  |5:
+  |  // Re-enter at function entry, reusing the current frame.
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0
+  |  ldr TMP1w, [KBASE, TMP0, lsl #2]       // func_idx = const_base[-D]
+  |  ldr TMP2, TVPROG->functions
+  |  add TMP2, TMP2, TMP1, lsl #6           // TMP2 = &functions[func_idx]
+  |  ldr PC, TVFUNC->base                  // PC = callee entry (code region)
+  |  ldr KBASE, TVFUNC->base               // KBASE = fn->base (end-of-pool == code start)
+  |8:
+  |  ins_NEXT
+  |2:
+  |  // Safepoint slow path (mirror FS_CALL): back up PC to re-execute TAILREC.
+  |  sub PC, PC, #4
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ldr TMP0, [DISP, #DISP_SAFEPOINT]
+  |  blr TMP0
+  |  cmp CRET1w, #1
+  |  beq ->vm_exit_preempt
+  |  cmn CRET1w, #1
+  |  beq ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT
+
+  /*
+  ** Illegal-access Phase 2 exit stub. Placed at the TAIL (not near the other
+  ** exit stubs) DELIBERATELY: it is reached only by the SIGSEGV handler
+  ** rewriting the faulting mcontext PC to its absolute address, never by a
+  ** fall-through or branch from a hot handler, so its position is free — and
+  ** keeping it out of the hot-handler region avoids shifting their addresses
+  ** (a matmul-class tight loop measured ~+1.4% purely from the alignment shift
+  ** when this lived up top). PC (x19) still holds the post-fetch bytecode
+  ** pointer (a faulting LOAD never writes x19); stash it for C-side
+  ** attribution, set error_code, exit like div-by-zero. Runs in NORMAL thread
+  ** context (post-sigreturn): callee-saved CORE/REGS intact, epilogue valid.
+  */
+  |->vm_exit_null_deref:
+  |  str PC, TVCORE->gc_saved_pc
+  |  ldr TMP0, TVCORE->owner_process
+  |  cbz TMP0, ->vm_exit_error
+  |  mov TMP1w, #3                   // TV_ERR_NULL_DEREF
+  |  strb TMP1w, TVPROC0->error_code
+  |  b ->vm_exit_error
+
+  /*
+  ** Illegal-access (bounds): reached by `bhs ->vm_exit_index_oob` from the
+  ** native array handlers (an OOB index — the load/store would corrupt or
+  ** read garbage; OOB can't use the null trap because it doesn't fault).
+  ** At the TAIL like null-deref (no hot-handler address shift); a b.cond
+  ** from any handler reaches it (image << 1MB). Sets error_code; the C
+  ** wrapper (tv_core_run_asm) formats the message. idx/len are not stashed —
+  ** the ASM message is function+pc; the C interpreter keeps the full
+  ** index/length text.
+  */
+  |->vm_exit_index_oob:
+  |  str PC, TVCORE->gc_saved_pc
+  |  ldr TMP0, TVCORE->owner_process
+  |  cbz TMP0, ->vm_exit_error
+  |  mov TMP1w, #4                   // TV_ERR_INDEX_OOB
+  |  strb TMP1w, TVPROC0->error_code
+  |  b ->vm_exit_error
+
+  /* C helpers are reached indirectly through dispatch-table slots
+  ** (DISP_SAFEPOINT, DISP_FALLBACK, DISP_REGFILE_GROW, DISP_FS_RET,
+  ** DISP_WRITE_BARRIER, DISP_CLASS_ALLOC). vm_asm.c fills them after
+  ** building the table.
+  */
+
+  /* Message boundaries are appended so existing native handler offsets stay
+   * unchanged. Ordinary allocation never enters this stub. */
+  |->BC_ARENA_BOUNDARY:
+  |  sync_frame_to_core
+  |  mov CARG1, CORE
+  |  mov CARG2w, INSw
+  |  ldr TMP4, [DISP, #DISP_MESSAGE]
+  |  blr TMP4
+  |  cbz CRET1w, ->vm_exit_error
+  |  load_frame_from_core
+  |  ldr GC, TVCORE->gc
+  |  ins_NEXT
+
+  /* The old shared handler is still one branch wide. Decode the two forms
+   * here, with GC-visible roots just like the existing CLASS_ALLOC helper. */
+  |->struct_alloc_native:
+  |  sync_frame_to_core
+  |  sub TMP1, PC, #4
+  |  str TMP1, TVCORE->gc_saved_pc
+  |  and TMP0w, INSw, #255
+  |  cmp TMP0w, #STRUCT_ALLOC_I
+  |  bne >1
+  |  decode_RD TMP0w, INSw
+  |  neg TMP0, TMP0
+  |  ldr CARG2w, [KBASE, TMP0, lsl #2]
+  |  b >2
+  |1:
+  |  decode_RB TMP0w, INSw
+  |  ldr CARG2, [REGS, TMP0, lsl #3]
+  |2:
+  |  mov CARG1, CORE
+  |  ldr TMP4, [DISP, #DISP_STRUCT_ALLOC]
+  |  blr TMP4
+  |  cbz CRET1, ->vm_fallback
+  |  load_frame_from_core
+  |  str CRET1, [REGS, RA, lsl #3]
+  |  ins_NEXT
+
+
+  /* A push found no room. A frozen array of numbers that nobody reads is pushed to by the guard
+   * (tv_guard_push_asm), the array still frozen; anything else goes to C. */
+  |->push_full:
+  |  ldrb TMP4w, [TMP0]
+  |  tbnz TMP4w, #6, >1                // _shared
+  |  b ->vm_fallback
+  |1:
+  |  mov CARG1, CORE
+  |  mov CARG2, TMP0
+  |  ldr CARG3, [REGS, RB, lsl #3]
+  |  ldr TMP3, [DISP, #DISP_GUARD_PUSH]
+  |  blr TMP3
+  |  cbnz CRET1w, >2
+  |  b ->vm_fallback
+  |2:
+  |  ins_NEXT
+
+  |->push_ref_slow:
+  |  str TMP2, [TMP3, TMP1, lsl #3]
+  |  add TMP1, TMP1, #1
+  |  str TMP1, TVARR->len
+  |->ref_barrier_t2:
+  |  mov CARG1, GC
+  |  mov CARG2, TMP0
+  |  mov CARG3, TMP2
+  |  ldr TMP3, [DISP, #DISP_WRITE_BARRIER]
+  |  blr TMP3
+  |  ins_NEXT
+
+  |->ref_barrier_t1:
+  |  mov CARG1, GC
+  |  mov CARG2, TMP0
+  |  mov CARG3, TMP1
+  |  ldr TMP3, [DISP, #DISP_WRITE_BARRIER]
+  |  blr TMP3
+  |  ins_NEXT
+
+  |->ref_barrier_t3:
+  |  mov CARG1, GC
+  |  mov CARG2, TMP0
+  |  mov CARG3, TMP3
+  |  ldr TMP4, [DISP, #DISP_WRITE_BARRIER]
+  |  blr TMP4
+  |  ins_NEXT
+
+} /* end build_vm */

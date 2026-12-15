@@ -1,0 +1,122 @@
+//@exit 42
+// Features: classes (ShelfBin, PalletBin, ColdBin, Warehouse), an
+// interface (Bin) dispatched through both a plain interface-typed local
+// (`handle`) and a `Bin[]` field inside Warehouse, per-class stats objects
+// (each bin class's `created` counter plus Warehouse's class-level
+// store/withdraw ledger), and two impl bundles (CapacityOps, LabelOps)
+// shared across all three bin classes — CapacityOps even supplies the
+// `Bin` interface's own `freeSpace()` method, so interface dispatch has to
+// reach a method no concrete class re-declares.
+from mylib import ShelfBin, PalletBin, ColdBin, Warehouse, Bin, ShelfBinStats, PalletBinStats, ColdBinStats, WarehouseStats
+
+fn main() -> int {
+    let shelfBinStats = new ShelfBinStats()
+    let palletBinStats = new PalletBinStats()
+    let coldBinStats = new ColdBinStats()
+    let warehouseStats = new WarehouseStats()
+    let shelfA = new ShelfBin(shelfBinStats, "A1", 100u)
+    let shelfB = new ShelfBin(shelfBinStats, "A2", 50u)
+    let palletA = new PalletBin(palletBinStats, "B1", 120u, 20u)
+    let coldA = new ColdBin(coldBinStats, "C1", 80u, 15u)
+
+    // -- stats objects: independent per-class creation counters --
+    if ShelfBin.getCreated(shelfBinStats) != 2u { return 1 }
+    if PalletBin.getCreated(palletBinStats) != 1u { return 2 }
+    if ColdBin.getCreated(coldBinStats) != 1u { return 3 }
+
+    // -- interface dispatch through a single Bin-typed local, before any
+    //    store/withdraw has happened. freeSpace() here resolves purely
+    //    through CapacityOps -- ShelfBin never declares it itself. --
+    let handle: Bin = shelfA
+    if handle.code() != "A1" { return 4 }
+    if handle.totalCapacity() != 100u { return 5 }
+    if handle.currentUsed() != 0u { return 6 }
+    if handle.freeSpace() != 100u { return 7 }
+
+    let warehouse = new Warehouse(warehouseStats)
+    warehouse.addBin(shelfA)
+    warehouse.addBin(shelfB)
+    warehouse.addBin(palletA)
+    warehouse.addBin(coldA)
+
+    // -- plain shelving: any qty up to free space --
+    if !warehouse.storeToBin("A1", 30u) { return 8 }
+
+    // over-capacity: A2 only holds 50, asking for 60 must be refused and
+    // leave it untouched
+    if warehouse.storeToBin("A2", 60u) { return 9 }
+    if shelfB.currentUsed() != 0u { return 10 }
+
+    if !warehouse.storeToBin("A2", 50u) { return 11 }
+
+    // -- pallet storage: qty must be a whole-stack multiple --
+    if warehouse.storeToBin("B1", 25u) { return 12 }
+    if palletA.currentUsed() != 0u { return 13 }
+
+    if !warehouse.storeToBin("B1", 60u) { return 14 }
+
+    // -- cold storage: single-call batch cap --
+    if warehouse.storeToBin("C1", 20u) { return 15 }
+    if coldA.currentUsed() != 0u { return 16 }
+
+    if !warehouse.storeToBin("C1", 15u) { return 17 }
+    if !warehouse.storeToBin("C1", 15u) { return 18 }
+
+    // unknown bin code: rejected cleanly, ledger still moves the attempt
+    // counter (but nothing else)
+    if warehouse.storeToBin("ZZZ", 5u) { return 19 }
+
+    // -- ledger: tallies across every store attempt above.
+    //    Attempts: A1, A2(x2), B1(x2), C1(x3), ZZZ = 9.
+    //    Successes: A1(30), A2(50), B1(60), C1(15), C1(15) = 5.
+    //    Units stored: 30+50+60+15+15 = 170. --
+    if Warehouse.getTotalStoreAttempts(warehouseStats) != 9u { return 20 }
+    if Warehouse.getTotalStoreSuccesses(warehouseStats) != 5u { return 21 }
+    if Warehouse.getTotalUnitsStored(warehouseStats) != 170u { return 22 }
+
+    // -- withdrawals --
+    if !warehouse.withdrawFromBin("A1", 10u) { return 23 }
+
+    // only 20 left in A1 -- asking for 25 must be refused
+    if warehouse.withdrawFromBin("A1", 25u) { return 24 }
+    if shelfA.currentUsed() != 20u { return 25 }
+
+    if !warehouse.withdrawFromBin("B1", 20u) { return 26 }
+
+    // pallet withdrawals must also land on a whole-stack multiple
+    if warehouse.withdrawFromBin("B1", 15u) { return 27 }
+    if palletA.currentUsed() != 40u { return 28 }
+
+    // cold storage withdrawal has no batch cap
+    if !warehouse.withdrawFromBin("C1", 30u) { return 29 }
+
+    // unknown bin code on withdraw: rejected cleanly
+    if warehouse.withdrawFromBin("NOPE", 1u) { return 30 }
+
+    // -- ledger: tallies across every withdraw attempt above.
+    //    Attempts: A1(x2), B1(x2), C1, NOPE = 6.
+    //    Successes: A1(10), B1(20), C1(30) = 3.
+    //    Units withdrawn: 10+20+30 = 60. --
+    if Warehouse.getTotalWithdrawAttempts(warehouseStats) != 6u { return 31 }
+    if Warehouse.getTotalWithdrawSuccesses(warehouseStats) != 3u { return 32 }
+    if Warehouse.getTotalUnitsWithdrawn(warehouseStats) != 60u { return 33 }
+
+    // -- aggregate checks: dispatch purely through the interface array.
+    //    Used: A1=20, A2=50, B1=40, C1=0 -> sum 110.
+    //    Capacity: 100+50+120+80 = 350. Free: 350-110 = 240. --
+    if warehouse.totalUsedAcrossBins() != 110u { return 34 }
+    if warehouse.totalCapacityAcrossBins() != 350u { return 35 }
+    if warehouse.totalFreeAcrossBins() != 240u { return 36 }
+
+    // -- CapacityOps.utilizationPct(), called directly on concrete
+    //    instances (outside the Bin contract). Integer-floor percentages. --
+    if shelfA.utilizationPct() != 20u { return 37 }
+    if shelfB.utilizationPct() != 100u { return 38 }
+    if palletA.utilizationPct() != 33u { return 39 }
+    if coldA.utilizationPct() != 0u { return 40 }
+
+    // -- LabelOps.label() mixin composed into every bin class --
+    if shelfA.label() != "A1#20" || coldA.label() != "C1#0" { return 41 }
+
+    return 42
+}

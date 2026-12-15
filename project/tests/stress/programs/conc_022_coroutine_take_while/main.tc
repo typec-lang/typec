@@ -1,0 +1,189 @@
+//@exit 42
+// Features: coroutine (cfn/yield/return, alive) driven
+// by hand to implement take-while directly, spawn/await, channel send/recv
+// with status, select-statement fan-in over a worker pool that computes the
+// same take-while cutoff concurrently for three nested thresholds.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from takelib import TakeResult, SAMPLE_COUNT, THRESH_LO, THRESH_MID, THRESH_HI, NUM_WORKERS, sampleFormula, signalGen, takeWhileWorker
+
+// Independent oracle: a full scan over every index with a "stopped" flag --
+// no early `break` -- a different control-flow shape than the library's
+// early-break loop, so agreement between the two is a genuine cross-check.
+fn fullScanTakeWhile(threshold: int) -> (uint, int) {
+    let count: uint = 0u
+    let sum: int = 0
+    let stopped: bool = false
+    foreach idx: uint in 0u, SAMPLE_COUNT {
+        let v: int = sampleFormula(idx)
+        if !stopped {
+            if v < threshold {
+                sum = sum + v
+                count = count + 1u
+            } else {
+                stopped = true
+            }
+        }
+    }
+    return (count, sum)
+}
+
+fn main() -> int {
+    // Part 1: hand-driven take-while, predicate "value >= 0" -- every real
+    // sample passes, only the sentinel fails, so the coroutine runs to
+    // natural exhaustion.
+    let co = coro signalGen
+    if !co.alive {
+        return 1
+    }
+
+    let takenA: int[] = []
+    let idxA: uint = 0u
+    while co.alive {
+        let v: int = co()
+        if v < 0 {
+            break
+        }
+        if v != sampleFormula(idxA) {
+            return 2
+        }
+        takenA.push(v)
+        idxA = idxA + 1u
+    }
+    if takenA.length != SAMPLE_COUNT {
+        return 3
+    }
+    // The failing element WAS the terminating sentinel, so the coroutine is
+    // now fully Completed, not left dangling Suspended.
+    if co.alive {
+        return 4
+    }
+
+    // Part 2: reset + a value threshold that stops mid-stream (the opposite
+    // ending from Part 1).
+    co = coro signalGen
+    if !co.alive {
+        return 5
+    }
+
+    let takenB: int[] = []
+    let sumB: int = 0
+    while co.alive {
+        let v: int = co()
+        if v >= THRESH_MID {
+            break
+        }
+        takenB.push(v)
+        sumB = sumB + v
+    }
+
+    let (expectedCountMid, expectedSumMid) = fullScanTakeWhile(THRESH_MID)
+    if takenB.length != expectedCountMid || sumB != expectedSumMid {
+        return 6
+    }
+    if !co.alive {
+        return 7
+    }
+
+    // Part 3: fan out a worker per threshold, each running the library's
+    // early-break take-while concurrently.
+    let ch0: channel<TakeResult> = channel<TakeResult>(1u)
+    let ch1: channel<TakeResult> = channel<TakeResult>(1u)
+    let ch2: channel<TakeResult> = channel<TakeResult>(1u)
+    let ctrl0: channel<bool> = channel<bool>(1u)
+    let ctrl1: channel<bool> = channel<bool>(1u)
+    let ctrl2: channel<bool> = channel<bool>(1u)
+
+    let p0 = spawn takeWhileWorker(0u, THRESH_LO, ch0.getSender(), ctrl0.getReceiver())
+    let p1 = spawn takeWhileWorker(1u, THRESH_MID, ch1.getSender(), ctrl1.getReceiver())
+    let p2 = spawn takeWhileWorker(2u, THRESH_HI, ch2.getSender(), ctrl2.getReceiver())
+
+    let g0: ChannelStatus = ctrl0.send(true)
+    let g1: ChannelStatus = ctrl1.send(true)
+    let g2: ChannelStatus = ctrl2.send(true)
+    if g0 != ChannelStatus.Ok || g1 != ChannelStatus.Ok || g2 != ChannelStatus.Ok {
+        return 8
+    }
+
+    // Select-based fan-in: arrival order is scheduler-dependent, but every
+    // result carries its own workerId, so this indexed merge is
+    // order-independent and deterministic.
+    let byWorker: TakeResult[] = []
+    let received: uint = 0u
+    while received < NUM_WORKERS {
+        select {
+            r0 << ch0 {
+                byWorker.push(r0)
+                received = received + 1u
+            }
+            r1 << ch1 {
+                byWorker.push(r1)
+                received = received + 1u
+            }
+            r2 << ch2 {
+                byWorker.push(r2)
+                received = received + 1u
+            }
+        }
+    }
+    if byWorker.length != NUM_WORKERS {
+        return 9
+    }
+
+    // Duplicate detection via `seen` + the loop bound above means, once this
+    // completes without an early return, all NUM_WORKERS ids were observed.
+    let thresholds: int[] = [THRESH_LO, THRESH_MID, THRESH_HI]
+    let seen: bool[] = [false, false, false]
+    foreach i: uint in 0u, byWorker.length {
+        let r: TakeResult = byWorker[i]
+        if r.workerId >= NUM_WORKERS || seen[r.workerId] {
+            return 10
+        }
+        seen[r.workerId] = true
+        if r.threshold != thresholds[r.workerId] || !r.sendOk {
+            return 11
+        }
+        let (expCount, expSum) = fullScanTakeWhile(r.threshold)
+        if r.count != expCount || r.sum != expSum {
+            return 12
+        }
+    }
+
+    // Structural nesting invariant: a stricter (smaller) threshold can never
+    // take more elements, or a larger sum, than a looser one -- and Part 2's
+    // hand-driven MID result must agree with the concurrently-computed one.
+    let (countLo, sumLo) = fullScanTakeWhile(THRESH_LO)
+    let (countMid, sumMid) = fullScanTakeWhile(THRESH_MID)
+    let (countHi, sumHi) = fullScanTakeWhile(THRESH_HI)
+    if !(countLo <= countMid && countMid <= countHi) {
+        return 13
+    }
+    if !(sumLo <= sumMid && sumMid <= sumHi) {
+        return 14
+    }
+    if expectedCountMid != countMid || expectedSumMid != sumMid {
+        return 15
+    }
+
+    // Part 4: cross-check via await.
+    let (rr0, st0) = p0.await()
+    let (rr1, st1) = p1.await()
+    let (rr2, st2) = p2.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok {
+        return 16
+    }
+    if rr0.count != countLo || rr1.count != countMid || rr2.count != countHi {
+        return 17
+    }
+    if rr0.sum != sumLo || rr1.sum != sumMid || rr2.sum != sumHi {
+        return 18
+    }
+
+    // A drained, closed channel reports Closed, never Ok/Empty.
+    ch0.close()
+    let (drainVal, drainStatus) = ch0.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 19
+    }
+
+    return 42
+}

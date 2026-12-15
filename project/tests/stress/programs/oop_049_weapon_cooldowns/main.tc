@@ -1,0 +1,143 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through Weapon-typed variables and
+// a Weapon[] array), per-class stats objects (count + totalFired), and
+// impl-bundle mixins -- Cooldown reused by all three weapon classes, and
+// AmmoPool reused verbatim by both Bow and Cannon (two unrelated nominal
+// classes sharing the same ammo-tracking mixin), composed together inside
+// each class's authored fire() method.
+from weapons import Weapon, Sword, Bow, Cannon, tickAll, readyCount, fireAll, sumDamagePerHit, totalCooldownRemaining, describeArmory, SwordStats, BowStats, CannonStats
+
+fn main() -> int {
+    let swordStats = new SwordStats()
+    let bowStats = new BowStats()
+    let cannonStats = new CannonStats()
+    let sword1 = new Sword(swordStats, "Rusty Blade", 15, 2u)
+    let sword2 = new Sword(swordStats, "Twin Edge", 12, 1u)
+    let bow1 = new Bow(bowStats, "Longbow", 8, 3u, 2u)
+    let cannon1 = new Cannon(cannonStats, "Siege Gun", 50, 5u, 1u)
+
+    // -- stats objects: independent per-class instance counters --
+    if swordStats.count != 2u { return 1 }
+    if bowStats.count != 1u { return 2 }
+    if cannonStats.count != 1u { return 3 }
+
+    let sword3 = new Sword(swordStats, "Shortsword", 6, 1u)
+    if swordStats.count != 3u { return 4 }
+    if bowStats.count != 1u { return 5 }
+
+    // -- structural invariant: freshly-built weapons are ready, at zero cooldown --
+    if !sword1.isReady() { return 6 }
+    if !bow1.isReady() { return 7 }
+    if !cannon1.isReady() { return 8 }
+    if sword1.cooldownRemaining() != 0u { return 9 }
+    if bow1.cooldownRemaining() != 0u { return 10 }
+
+    // -- firing a ready weapon returns exactly its damagePerHit(), locks the
+    //    cooldown at its configured max, and flips isReady() false --
+    let s1dmg = sword1.fire()
+    if s1dmg != sword1.damagePerHit() { return 11 }
+    if sword1.isReady() { return 12 }
+    if sword1.cooldownRemaining() != 2u { return 13 }
+
+    // -- idempotence: firing a not-ready weapon is a no-op (returns 0, and
+    //    does not disturb state) no matter how many times it is retried --
+    let retry1 = sword1.fire()
+    let retry2 = sword1.fire()
+    if retry1 != 0 { return 14 }
+    if retry2 != 0 { return 15 }
+    if sword1.cooldownRemaining() != 2u { return 16 }
+
+    // -- ticking is monotone and floors at zero without underflowing the
+    //    unsigned counter, even when dt overshoots the remaining cooldown --
+    sword1.tick(1u)
+    if sword1.cooldownRemaining() != 1u { return 17 }
+    if sword1.isReady() { return 18 }
+    sword1.tick(999u)
+    if sword1.cooldownRemaining() != 0u { return 19 }
+    if !sword1.isReady() { return 20 }
+
+    let s1dmg2 = sword1.fire()
+    if s1dmg2 != sword1.damagePerHit() { return 21 }
+
+    // swordStats.totalFired reflects exactly the two SUCCESSFUL fires above --
+    // the two no-op retries must not have counted.
+    if swordStats.totalFired != 2u { return 22 }
+
+    // -- Bow: fire() composes TWO mixins (AmmoPool.hasAmmo/consumeAmmo then
+    //    Cooldown.isReady/resetCooldown) inside one authored method --
+    let bowAmmoStart = bow1.ammoRemaining()
+    let b1dmg = bow1.fire()
+    if b1dmg != bow1.damagePerHit() { return 23 }
+    if bow1.ammoRemaining() != bowAmmoStart - 1u { return 24 }
+    if bow1.isReady() { return 25 }
+
+    // A failed retry (cooldown not up yet) must not touch ammo.
+    let bowAmmoMid = bow1.ammoRemaining()
+    let bowRetry = bow1.fire()
+    if bowRetry != 0 { return 26 }
+    if bow1.ammoRemaining() != bowAmmoMid { return 27 }
+
+    bow1.tick(3u)
+    if !bow1.isReady() { return 28 }
+
+    let b1dmg2 = bow1.fire()   // last round in the clip
+    if b1dmg2 != bow1.damagePerHit() { return 29 }
+    if bow1.ammoRemaining() != 0u { return 30 }
+
+    bow1.tick(3u)
+    // Out of ammo: ready cooldown-wise, but fire() must still be a no-op --
+    // and, being a no-op, it must NOT re-lock the cooldown either.
+    if !bow1.isReady() { return 31 }
+    let bowDryFire = bow1.fire()
+    if bowDryFire != 0 { return 32 }
+    if bow1.cooldownRemaining() != 0u { return 33 }
+
+    bow1.reload()
+    if bow1.ammoRemaining() != 2u { return 34 }
+    let b1dmg3 = bow1.fire()
+    if b1dmg3 != bow1.damagePerHit() { return 35 }
+
+    if bowStats.totalFired != 3u { return 36 }
+
+    // -- Cannon reuses the exact same mixin PAIR as Bow (Cooldown + AmmoPool)
+    //    yet is a fully distinct nominal class with its own independent
+    //    counters --
+    let cdmg = cannon1.fire()
+    if cdmg != cannon1.damagePerHit() { return 37 }
+    if cannonStats.totalFired != 1u { return 38 }
+    if bowStats.totalFired != 3u { return 39 }   // unaffected by Cannon's counter
+
+    // Bring every weapon back to a known ready state (exactly reversing the
+    // cooldown each just locked in) and restock Cannon's single-round clip
+    // so the coming volley can actually land every shot.
+    sword1.tick(2u)
+    bow1.tick(3u)
+    cannon1.tick(5u)
+    cannon1.reload()
+
+    // -- interface dispatch through a Weapon[] array spanning all three
+    //    nominal classes --
+    let armory: Weapon[] = [sword1, sword2, sword3, bow1, cannon1]
+
+    // sword2/sword3 never fired (still ready); sword1/bow1/cannon1 were just
+    // ticked back to zero. Structural invariant: readyCount == length.
+    if readyCount(armory) != armory.length { return 40 }
+
+    let expectedVolley = sumDamagePerHit(armory)
+    let actualVolley = fireAll(armory)
+    if actualVolley != expectedVolley { return 41 }
+
+    // Immediately after a full volley every weapon is on cooldown.
+    if readyCount(armory) != 0u { return 43 }
+
+    tickAll(armory, 1000u)
+    if readyCount(armory) != armory.length { return 44 }
+    if totalCooldownRemaining(armory) != 0u { return 45 }
+
+    let desc = describeArmory(armory)
+    if !desc.contains("Rusty Blade") { return 46 }
+    if !desc.contains("Siege Gun") { return 47 }
+    if !desc.contains("Longbow") { return 48 }
+
+    return 42
+}

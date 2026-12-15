@@ -1,0 +1,240 @@
+// cachelib.tc — a two-tier (L1/L2) cache built from a reusable generic
+// CacheLayer<K, V> and a LayeredCache<K, V> that composes two layers.
+//
+// Key equality is dispatched through an overloaded helper (eqImpl) because a
+// raw `==` cannot apply directly to a union-constrained type parameter — the
+// same per-type-overload-dispatch pattern used elsewhere in this corpus.
+// valuesEqual<K: int | string> wraps that dispatch; arraysEqual builds on it
+// for order-snapshot self-checks in main.tc. pairCount<A, B> is an
+// unconstrained generic helper used to sanity-check explicit vs inferred
+// instantiation independently of the union constraint.
+
+// ---- per-type overload (union-constraint dispatch target) ----
+
+fn eqImpl(a: int, b: int) -> bool = a == b
+fn eqImpl(a: string, b: string) -> bool = a == b
+
+// Union-constrained generic function — each monomorphization dispatches to
+// the matching eqImpl overload above.
+fn valuesEqual<K: int | string>(a: K, b: K) -> bool = eqImpl(a, b)
+
+// Union-constrained generic array-equality check, built on valuesEqual.
+fn arraysEqual<K: int | string>(a: K[], b: K[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    foreach idx, v in a {
+        if !valuesEqual(v, b[idx]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Unconstrained generic helper — the smaller of two arrays' lengths.
+fn pairCount<A, B>(a: A[], b: B[]) -> uint = if a.length < b.length => a.length else b.length
+
+// ---- CacheLayer<K, V> ----
+//
+// A single fixed-capacity FIFO layer built on parallel arrays (index 0 is
+// oldest / next-to-evict, the end is newest). K is union-constrained
+// because the layer must compare keys for equality; V carries no
+// constraint — it is only ever stored and returned.
+type CacheLayer<K: int | string, V> = class {
+    let capacity: uint
+    let keys: K[]
+    let values: V[]
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.keys = []
+        this.values = []
+    }
+
+    fn size() -> uint = this.keys.length
+    fn isFull() -> bool = this.keys.length >= this.capacity
+
+    // Linear search — returns the index of `key`, or keys.length if absent
+    // (compare against length, never -1, per the array-builtin idiom).
+    mut fn indexOf(key: K) -> uint {
+        foreach idx, k in this.keys {
+            if valuesEqual(k, key) {
+                return idx
+            }
+        }
+        return this.keys.length
+    }
+
+    // NOTE: these four methods route their `indexOf` call through an
+    // explicit `me: CacheLayer<K, V> = this` local instead of calling
+    // `this.indexOf(...)` directly. Direct same-class self-calls
+    // (`this.method()` from inside another method of the SAME generic
+    // class) hit a known typec codegen bug — see
+    // tests/stress/repros/generic-class-self-call-unresolved
+    // ("TCE900: call to unresolved function '<Class>.<method>' — no
+    // lowering target"). Calling through a local alias of the class's own
+    // type reaches the correctly-monomorphized method and is unaffected.
+
+    mut fn contains(key: K) -> bool {
+        let me: CacheLayer<K, V> = this
+        return me.indexOf(key) != this.keys.length
+    }
+
+    fn *get(key: K) -> V? {
+        let me: CacheLayer<K, V> = this
+        let idx = me.indexOf(key)
+        if idx == this.keys.length {
+            return null
+        }
+        return this.values[idx]
+    }
+
+    // Removes and returns the value for `key`. Caller must ensure
+    // contains(key) first.
+    mut fn *removeKey(key: K) -> V {
+        let me: CacheLayer<K, V> = this
+        let idx = me.indexOf(key)
+        this.keys.remove(idx)
+        return this.values.remove(idx)
+    }
+
+    // Removes and returns the oldest (front) entry. Caller must ensure
+    // size() > 0.
+    mut fn *evictOldest() -> (K, V) {
+        let k = this.keys.remove(0u)
+        let v = this.values.remove(0u)
+        return (k, v)
+    }
+
+    // Appends a brand-new entry at the back (newest slot). Caller must
+    // ensure the key is absent and size() < capacity.
+    mut fn insertNew(*key: K, *value: V) -> void {
+        this.keys.push(key)
+        this.values.push(value)
+    }
+
+    // Updates an existing key's value in place. Returns whether the key
+    // was found.
+    mut fn updateExisting(key: K, *value: V) -> bool {
+        let me: CacheLayer<K, V> = this
+        let idx = me.indexOf(key)
+        if idx == this.keys.length {
+            return false
+        }
+        this.values[idx] = value
+        return true
+    }
+
+    // Snapshot of keys, oldest first.
+    fn *keyOrder() -> K[] = this.keys
+}
+
+// ---- LayeredCache<K, V> ----
+//
+// L1 is small and fast; L2 is larger and backs it up. A read that misses
+// L1 but hits L2 promotes the entry into L1, demoting L1's oldest entry
+// down into L2 (which itself may have to drop its own oldest entry
+// entirely if it is full). A write always lands in whichever layer already
+// holds the key, or freshly into L1.
+type LayeredCache<K: int | string, V> = class {
+    let l1: CacheLayer<K, V>
+    let l2: CacheLayer<K, V>
+    let l1Hits: uint
+    let l2Hits: uint
+    let misses: uint
+    let demotions: uint
+    let drops: uint
+
+    mut fn init(l1Capacity: uint, l2Capacity: uint) {
+        this.l1 = new CacheLayer<K, V>(l1Capacity)
+        this.l2 = new CacheLayer<K, V>(l2Capacity)
+        this.l1Hits = 0u
+        this.l2Hits = 0u
+        this.misses = 0u
+        this.demotions = 0u
+        this.drops = 0u
+    }
+
+    fn size() -> uint = this.l1.size() + this.l2.size()
+
+    // Moves L1's oldest entry down into L2, dropping L2's own oldest entry
+    // entirely (a permanent eviction from the whole cache) if L2 is full.
+    mut fn demoteOldestL1() -> void {
+        let (evK, evV) = this.l1.evictOldest()
+        if this.l2.isFull() {
+            // NOTE: the dropped (oldest L2) entry is intentionally discarded
+            // — this is a valid, ordinary "call for effect, ignore the
+            // return value" call, exactly like ignoring `arr.pop()`'s
+            // result. Calling a tuple-returning function/method WITHOUT
+            // unpacking its return (`let (a, b) = ...`) triggers a new
+            // typec codegen bug: the call is emitted correctly but the
+            // runtime's register/stack state for the unconsumed tuple
+            // return is left corrupted, silently clobbering unrelated
+            // live locals/fields evaluated afterward (reproduced down to
+            // `fn pair() -> (int, string) { return (1, "x") }` /
+            // `fn main() -> int { let x = 9; pair(); if x != 9 { return 1 }
+            // return 42 }` returning 1 instead of 42; a class-field-access
+            // variant instead SIGSEGVs / "CLASS_GET_I field index 0 out of
+            // bounds"). Kept AS-IS deliberately per the stress-corpus
+            // anomaly protocol instead of routing around it with
+            // `let (_, _) = this.l2.evictOldest()` — this is what actually
+            // makes this program crash at runtime; see the anomaly report.
+            this.l2.evictOldest()
+            this.drops += 1u
+        }
+        this.l2.insertNew(evK, evV)
+        this.demotions += 1u
+    }
+
+    // Both methods below route the `demoteOldestL1()` self-call through an
+    // explicit `me: LayeredCache<K, V> = this` local — see the note on
+    // CacheLayer's four indexOf-calling methods above; the same
+    // same-class-self-call codegen bug applies here.
+
+    mut fn *get(*key: K) -> V? {
+        let me: LayeredCache<K, V> = this
+        if this.l1.contains(key) {
+            this.l1Hits += 1u
+            return this.l1.get(key)
+        }
+        if this.l2.contains(key) {
+            this.l2Hits += 1u
+            let v = this.l2.removeKey(key)
+            if this.l1.isFull() {
+                me.demoteOldestL1()
+            }
+            this.l1.insertNew(key, v)
+            return v
+        }
+        this.misses += 1u
+        return null
+    }
+
+    mut fn put(*key: K, *value: V) -> void {
+        let me: LayeredCache<K, V> = this
+        if this.l1.contains(key) {
+            this.l1.updateExisting(key, value)
+            return
+        }
+        if this.l2.contains(key) {
+            this.l2.updateExisting(key, value)
+            return
+        }
+        if this.l1.isFull() {
+            me.demoteOldestL1()
+        }
+        this.l1.insertNew(key, value)
+    }
+
+    fn *l1KeyOrder() -> K[] = this.l1.keyOrder()
+    fn *l2KeyOrder() -> K[] = this.l2.keyOrder()
+
+    // Overall hit rate as an integer percentage (0..100).
+    mut fn hitRatePercent() -> uint {
+        let total = this.l1Hits + this.l2Hits + this.misses
+        if total == 0u {
+            return 0u
+        }
+        return ((this.l1Hits + this.l2Hits) * 100u) / total
+    }
+}

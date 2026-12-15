@@ -1,0 +1,81 @@
+// Regression guard for the flow GRAPH's reachability, which every flow-sensitive answer
+// rests on. Three constructs each had a construction bug that made downstream code look
+// unreachable; a use on an "unreachable" path got typed `never`, and codegen cannot lower
+// that — the symptom was 26 stress programs segfaulting at RUNTIME, not a diagnostic.
+//
+//   1. `foreach` never wired its loop-EXIT edge, so the post-loop label had no
+//      antecedents and everything after ANY foreach was unreachable.
+//   2. `return` inside a `do { … }` expression marked the enclosing FUNCTION unreachable,
+//      when it only yields the do-expression's value.
+//   3. `throw` was not marked diverging, so `if x == null { throw … }` failed to narrow.
+//
+// Each section below therefore does real arithmetic AFTER the construct, so a wrong type
+// shows up as a wrong exit code rather than passing quietly.
+//@exit 42
+type P = struct { f: int }
+
+// (1) code after a foreach must still be reachable and correctly typed
+fn afterForeach(xs: int[]) -> int {
+    let total = 0
+    foreach v in xs {
+        total = total + v
+    }
+    let scaled = total * 2         // typed on the post-loop edge
+    return scaled
+}
+
+// (2) a do-expression's `return` is its value; the function continues
+fn afterDoExpr(n: int) -> int {
+    let sum: int = do {
+        let acc = 0
+        let i = 0
+        while i < n {
+            acc = acc + i
+            i = i + 1
+        }
+        return acc
+    }
+    let doubled = sum * 2          // must be reachable, and `int`
+    return doubled
+}
+
+// (3) `throw` diverges, so the else-path narrows below the if
+fn afterThrow(p: P?) -> int {
+    if p == null {
+        throw "null"
+    }
+    return p.f                     // narrowed to P — no '!' needed
+}
+
+// (1)+(2) together: a do-expression inside a function that also has a foreach
+fn combined(xs: int[]) -> int {
+    let base: int = do {
+        let acc = 0
+        foreach v in xs { acc = acc + v }
+        return acc
+    }
+    let after = 0
+    foreach v in xs { after = after + 1 }
+    return base + after
+}
+
+fn main() -> int {
+    let xs = [1, 2, 3, 4]
+
+    if afterForeach(xs) != 20 { return 1 }
+    if afterDoExpr(5) != 20 { return 2 }
+    if afterThrow({f: 7}) != 7 { return 3 }
+    if combined(xs) != 14 { return 4 }
+
+    // a nullable narrowed before a loop, reassigned nowhere inside it, stays narrowed
+    let q: P? = {f: 5}
+    if q == null { return 5 }
+    let acc = 0
+    let i = 0
+    while i < 3 {
+        acc = acc + q.f
+        i = i + 1
+    }
+    if acc != 15 { return 6 }
+    return 42
+}

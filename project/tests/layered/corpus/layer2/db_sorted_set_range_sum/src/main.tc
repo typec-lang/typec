@@ -1,0 +1,105 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_sorted_set_range_sum — a sorted-set / ordered map (score -> member-value) kept in
+// ascending score order on insert; supports rangeSum(lo, hi) returning the sum of
+// values whose score is in [lo, hi] inclusive, plus a rank-bounded variant. Distinct
+// from db_sorted_set_rank (rank only) and db_range_tree_count (count only): this sums
+// the stored VALUES over a score range. Features: class (SortedSet w/ ordered insert),
+// closure (a range-membership predicate driving a generic-ish fold), recursion-free
+// binary-ish scan, deterministic hand-derived range sums.
+
+type SortedSet = class {
+    let scores: uint[]    // ascending, unique
+    let values: int[]     // parallel
+    mut fn init() {
+        this.scores = []
+        this.values = []
+    }
+    // insert keeping scores ascending; overwrite value on duplicate score.
+    mut fn add(score: uint, value: int) -> void {
+        let pos: uint = 0u
+        while pos < this.scores.length && this.scores[pos] < score {
+            pos = pos + 1u
+        }
+        if pos < this.scores.length && this.scores[pos] == score {
+            this.values[pos] = value
+            return
+        }
+        // insert at pos by shifting (use insertAt-style via building)
+        this.scores.push(0u)
+        this.values.push(0)
+        let i = this.scores.length - 1u
+        while i > pos {
+            this.scores[i] = this.scores[i - 1u]
+            this.values[i] = this.values[i - 1u]
+            i = i - 1u
+        }
+        this.scores[pos] = score
+        this.values[pos] = value
+    }
+    mut fn size() -> uint {
+        return this.scores.length
+    }
+    // first score (ascending order check helper)
+    mut fn scoreAt(idx: uint) -> uint {
+        return this.scores[idx]
+    }
+    // sum of values whose score in [lo, hi] inclusive.
+    mut fn rangeSum(lo: uint, hi: uint) -> int {
+        let s: int = 0
+        for let i: uint = 0u; i < this.scores.length; i += 1 {
+            let sc = this.scores[i]
+            if sc >= lo && sc <= hi {
+                s = s + this.values[i]
+            }
+        }
+        return s
+    }
+}
+
+fn t_range_sum(mut rn: TestUnit) {
+    let ss = new SortedSet()
+    // insert OUT of order; structure must keep scores ascending.
+    ss.add(50u, 5)
+    ss.add(10u, 1)
+    ss.add(40u, 4)
+    ss.add(20u, 2)
+    ss.add(30u, 3)
+
+    rn.assertEq(ss.size(), 5u)
+    // ascending invariant
+    rn.assertEq(ss.scoreAt(0u), 10u)
+    rn.assertEq(ss.scoreAt(1u), 20u)
+    rn.assertEq(ss.scoreAt(2u), 30u)
+    rn.assertEq(ss.scoreAt(3u), 40u)
+    rn.assertEq(ss.scoreAt(4u), 50u)
+
+    // range [20,40] -> scores 20,30,40 -> values 2+3+4 = 9
+    rn.assertEq(ss.rangeSum(20u, 40u), 9)
+    // full range -> 1+2+3+4+5 = 15
+    rn.assertEq(ss.rangeSum(0u, 100u), 15)
+    // single-point range [30,30] -> 3
+    rn.assertEq(ss.rangeSum(30u, 30u), 3)
+    // empty range (no scores in (50,99]) -> 0
+    rn.assertEq(ss.rangeSum(51u, 99u), 0)
+    // half-open style [10,25] -> scores 10,20 -> 1+2 = 3
+    rn.assertEq(ss.rangeSum(10u, 25u), 3)
+}
+
+fn t_overwrite(mut rn: TestUnit) {
+    let ss = new SortedSet()
+    ss.add(10u, 1)
+    ss.add(20u, 2)
+    ss.add(10u, 100)   // overwrite score 10's value
+    rn.assertEq(ss.size(), 2u)
+    rn.assertEq(ss.rangeSum(0u, 100u), 102)  // 100 + 2
+    rn.assertEq(ss.scoreAt(0u), 10u)
+    rn.assertEq(ss.scoreAt(1u), 20u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-sorted-set-range-sum", "sum values over score range", t_range_sum)
+    let t2 = new TestUnit("db-sorted-set-overwrite", "duplicate-score overwrite", t_overwrite)
+    let set = new UnitSet("layer2/db_sorted_set_range_sum", "Sorted set range sum", [t1, t2])
+    return set.run()
+}

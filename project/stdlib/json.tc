@@ -1,0 +1,955 @@
+/**
+ * JSON public API — yyjson-backed via the stdjson FFI plugin.
+ *
+ * Usage:
+ *   from json import parse, ParseResult, Json, JsonValue, Kind
+ *
+ *   match parse("{\"name\":\"neo\"}") {
+ *       ParseResult.Ok(j) {
+ *           let name: string? = j.get("name")?.asString()
+ *       },
+ *       ParseResult.Err(e) {
+ *           println("parse failed at " + e.position + ": " + e.message)
+ *       },
+ *       ParseResult.OutOfMemory {}
+ *   }
+ *
+ *   // Iteration (foreach-compatible):
+ *   match parse(payload) {
+ *       ParseResult.Ok(j) {
+ *           foreach k, v in j.entries()! { ... }   // object
+ *           foreach i, v in j.values()!  { ... }   // array
+ *       },
+ *       _ {}
+ *   }
+ */
+
+from std._ffi.json import stdjson, JsonHandle
+from std._ffi.stdmath import MathAPI
+from std._ffi.string import __str
+
+// ============================================================
+// Internal: raw yyjson kind codes
+// ============================================================
+let local const _JSON_KIND_NULL: int = 0
+let local const _JSON_KIND_BOOL: int = 1
+let local const _JSON_KIND_UINT: int = 2
+let local const _JSON_KIND_SINT: int = 3
+let local const _JSON_KIND_REAL: int = 4
+let local const _JSON_KIND_STR:  int = 5
+let local const _JSON_KIND_ARR:  int = 6
+let local const _JSON_KIND_OBJ:  int = 7
+
+let local const _JSON_NO_NODE: uint = 18446744073709551615u
+
+// ============================================================
+// Public types
+// ============================================================
+
+/**
+ * Coarse-grained kind for pattern dispatch. Numeric values
+ * (uint/sint/real) are flattened to a single Number.
+ */
+type Kind = enum {
+    Null,
+    Bool,
+    Number,
+    Str,
+    Array,
+    Object
+}
+
+/** Parse error metadata returned alongside a failed parse. */
+type ParseError = struct {
+    message: string,
+    position: uint
+}
+
+/**
+ * Result of parse(). Three cases:
+ *   Ok(value)      — parse succeeded; value is a Json navigator
+ *   Err(error)     — parse failed; error carries message + byte offset
+ *   OutOfMemory    — host OOM during wrapper-handle allocation (rare)
+ */
+type ParseResult = variant {
+    Ok(value: Json),
+    Err(error: ParseError),
+    OutOfMemory,
+}
+
+/**
+ * Materialized JSON object entry.
+ */
+type JsonEntry = struct {
+    key: string,
+    value: JsonValue
+}
+
+/**
+ * Materialized JSON value as a native Type-C variant. Built by
+ * Json.toValue(). Both Int and Uint cases are present to preserve
+ * fidelity for out-of-i64-range positive integers.
+ */
+type JsonValue = variant {
+    Null,
+    Bool(value: bool),
+    Int(value: int),
+    Uint(value: uint),
+    Float(value: f64),
+    Str(value: string),
+    Array(values: JsonValue[]),
+    Object(entries: JsonEntry[]),
+}
+
+// ============================================================
+// Iterators
+// ============================================================
+
+/**
+ * Iterator over a JSON object's entries. Yields (key, value) pairs in
+ * insertion order. Single-use — the cursor does not rewind.
+ */
+type JsonObjectIterator = class {
+    let local docHandle: JsonHandle
+    let local cursor: uint
+    let local remaining: uint
+    let local prefKey: string
+    let local prefVal: uint
+    let local hasPref: bool
+
+    mut fn init(*docHandle: JsonHandle, first: uint, count: uint) {
+        this.docHandle = docHandle
+        this.cursor = first
+        this.remaining = count
+        this.prefKey = ""
+        this.prefVal = _JSON_NO_NODE
+        this.hasPref = false
+        this.advance()
+    }
+
+    local mut fn advance() {
+        if this.remaining == 0u {
+            this.prefKey = ""
+            this.prefVal = _JSON_NO_NODE
+            this.hasPref = false
+        } else {
+            let (k, v, nxt, ok) = stdjson.obj_iter_step(this.docHandle, this.cursor)
+            if ok {
+                this.prefKey = k ?? ""
+                this.prefVal = v
+                this.cursor = nxt
+                this.remaining = this.remaining - 1u
+                this.hasPref = true
+            } else {
+                this.prefKey = ""
+                this.prefVal = _JSON_NO_NODE
+                this.remaining = 0u
+                this.hasPref = false
+            }
+        }
+    }
+
+    fn *getIterator() -> JsonObjectIterator { return this }
+    mut fn hasNext() -> bool { return this.hasPref }
+    mut fn *next() -> (string, Json) {
+        let k = this.prefKey
+        let vi = this.prefVal
+        this.advance()
+        return (k, new Json(this.docHandle, vi))
+    }
+}
+
+/**
+ * Iterator over a JSON array's values. Yields (index, value) pairs in order.
+ */
+type JsonArrayIterator = class {
+    let local docHandle: JsonHandle
+    let local cursor: uint
+    let local remaining: uint
+    let local flat: bool
+    let local nextIdx: uint
+    let local prefVal: uint
+    let local hasPref: bool
+
+    mut fn init(*docHandle: JsonHandle, first: uint, count: uint, flat: bool) {
+        this.docHandle = docHandle
+        this.cursor = first
+        this.remaining = count
+        this.flat = flat
+        this.nextIdx = 0u
+        this.prefVal = _JSON_NO_NODE
+        this.hasPref = false
+        this.advance()
+    }
+
+    local mut fn advance() {
+        if this.remaining == 0u {
+            this.prefVal = _JSON_NO_NODE
+            this.hasPref = false
+        } else if this.flat {
+            this.prefVal = this.cursor
+            this.cursor = this.cursor + 1u
+            this.remaining = this.remaining - 1u
+            this.hasPref = true
+        } else {
+            let (v, nxt, ok) = stdjson.arr_iter_step(this.docHandle, this.cursor)
+            if ok {
+                this.prefVal = v
+                this.cursor = nxt
+                this.remaining = this.remaining - 1u
+                this.hasPref = true
+            } else {
+                this.prefVal = _JSON_NO_NODE
+                this.remaining = 0u
+                this.hasPref = false
+            }
+        }
+    }
+
+    fn *getIterator() -> JsonArrayIterator { return this }
+    mut fn hasNext() -> bool { return this.hasPref }
+    mut fn *next() -> (uint, Json) {
+        let i = this.nextIdx
+        let vi = this.prefVal
+        this.nextIdx = this.nextIdx + 1u
+        this.advance()
+        return (i, new Json(this.docHandle, vi))
+    }
+}
+
+// ============================================================
+// Json class — opaque navigator
+// ============================================================
+
+/**
+ * Read-only navigator over a parsed yyjson DOM. Holds a strong reference to
+ * the document handle, which keeps the underlying yyjson_doc alive.
+ *
+ * Construct via parse() — direct construction is not part of the public API.
+ */
+type Json = class {
+    let local docHandle: JsonHandle
+    let local nodeIdx: uint
+
+    mut fn init(*docHandle: JsonHandle, nodeIdx: uint) {
+        this.docHandle = docHandle
+        this.nodeIdx = nodeIdx
+    }
+
+    // ---------- Kind inspection ----------
+
+    mut fn kind() -> Kind {
+        let k = stdjson.kind(this.docHandle, this.nodeIdx)
+        if k == _JSON_KIND_NULL { return Kind.Null }
+        if k == _JSON_KIND_BOOL { return Kind.Bool }
+        if k == _JSON_KIND_UINT { return Kind.Number }
+        if k == _JSON_KIND_SINT { return Kind.Number }
+        if k == _JSON_KIND_REAL { return Kind.Number }
+        if k == _JSON_KIND_STR  { return Kind.Str }
+        if k == _JSON_KIND_ARR  { return Kind.Array }
+        if k == _JSON_KIND_OBJ  { return Kind.Object }
+        return Kind.Null
+    }
+
+    mut fn isNull()   -> bool { return stdjson.kind(this.docHandle, this.nodeIdx) == _JSON_KIND_NULL }
+    mut fn isBool()   -> bool { return stdjson.kind(this.docHandle, this.nodeIdx) == _JSON_KIND_BOOL }
+    mut fn isNumber() -> bool {
+        let k = stdjson.kind(this.docHandle, this.nodeIdx)
+        return k == _JSON_KIND_UINT || k == _JSON_KIND_SINT || k == _JSON_KIND_REAL
+    }
+    mut fn isString() -> bool { return stdjson.kind(this.docHandle, this.nodeIdx) == _JSON_KIND_STR }
+    mut fn isArray()  -> bool { return stdjson.kind(this.docHandle, this.nodeIdx) == _JSON_KIND_ARR }
+    mut fn isObject() -> bool { return stdjson.kind(this.docHandle, this.nodeIdx) == _JSON_KIND_OBJ }
+
+    // ---------- Typed reads ----------
+
+    fn asBool() -> bool? {
+        let (v, ok) = stdjson.as_bool(this.docHandle, this.nodeIdx)
+        if !ok { return null }
+        return v
+    }
+
+    fn asInt() -> int? {
+        let (s, oks) = stdjson.as_sint(this.docHandle, this.nodeIdx)
+        if oks { return s }
+        let (u, oku) = stdjson.as_uint(this.docHandle, this.nodeIdx)
+        if oku {
+            let i64Max: uint = 9223372036854775807u
+            if u <= i64Max { return u as int }
+        }
+        return null
+    }
+
+    fn asUint() -> uint? {
+        let (u, oku) = stdjson.as_uint(this.docHandle, this.nodeIdx)
+        if oku { return u }
+        let (s, oks) = stdjson.as_sint(this.docHandle, this.nodeIdx)
+        if oks && s >= 0 { return s as uint }
+        return null
+    }
+
+    fn asFloat() -> f64? {
+        let (r, okr) = stdjson.as_real(this.docHandle, this.nodeIdx)
+        if okr { return r }
+        let (u, oku) = stdjson.as_uint(this.docHandle, this.nodeIdx)
+        if oku { return u as f64 }
+        let (s, oks) = stdjson.as_sint(this.docHandle, this.nodeIdx)
+        if oks { return s as f64 }
+        return null
+    }
+
+    mut fn asString() -> string? {
+        return stdjson.as_string(this.docHandle, this.nodeIdx)
+    }
+
+    // ---------- Object access ----------
+
+    fn *get(key: string) -> Json? {
+        let (vi, ok) = stdjson.obj_get(this.docHandle, this.nodeIdx, key)
+        if !ok { return null }
+        return new Json(this.docHandle, vi)
+    }
+
+    fn has(key: string) -> bool {
+        let (_, ok) = stdjson.obj_get(this.docHandle, this.nodeIdx, key)
+        return ok
+    }
+
+    fn size() -> int {
+        let (n, ok) = stdjson.node_size(this.docHandle, this.nodeIdx)
+        if ok { return n }
+        return 0
+    }
+
+    // ---------- Array access ----------
+
+    fn *at(index: int) -> Json? {
+        let (vi, ok) = stdjson.arr_get(this.docHandle, this.nodeIdx, index)
+        if !ok { return null }
+        return new Json(this.docHandle, vi)
+    }
+
+    // ---------- Indexing sugar ----------
+
+    fn *[](key: string) -> Json? { return this.get(key) }
+    fn *[](idx: int)    -> Json? { return this.at(idx) }
+
+    // ---------- Iteration ----------
+
+    fn *entries() -> JsonObjectIterator? {
+        if !this.isObject() { return null }
+        let (first, count, _flat, ok) = stdjson.iter_begin(this.docHandle, this.nodeIdx)
+        if !ok { return null }
+        return new JsonObjectIterator(this.docHandle, first, count)
+    }
+
+    fn *values() -> JsonArrayIterator? {
+        if !this.isArray() { return null }
+        let (first, count, flat, ok) = stdjson.iter_begin(this.docHandle, this.nodeIdx)
+        if !ok { return null }
+        return new JsonArrayIterator(this.docHandle, first, count, flat)
+    }
+
+    // ---------- Materialization ----------
+
+    fn *toValue() -> JsonValue {
+        let k = stdjson.kind(this.docHandle, this.nodeIdx)
+        if k == _JSON_KIND_NULL { return JsonValue.Null() }
+        if k == _JSON_KIND_BOOL {
+            let (b, _ok) = stdjson.as_bool(this.docHandle, this.nodeIdx)
+            return JsonValue.Bool(b)
+        }
+        if k == _JSON_KIND_UINT {
+            let (u, _ok) = stdjson.as_uint(this.docHandle, this.nodeIdx)
+            return JsonValue.Uint(u)
+        }
+        if k == _JSON_KIND_SINT {
+            let (s, _ok) = stdjson.as_sint(this.docHandle, this.nodeIdx)
+            return JsonValue.Int(s)
+        }
+        if k == _JSON_KIND_REAL {
+            let (r, _ok) = stdjson.as_real(this.docHandle, this.nodeIdx)
+            return JsonValue.Float(r)
+        }
+        if k == _JSON_KIND_STR {
+            let s = stdjson.as_string(this.docHandle, this.nodeIdx)
+            return JsonValue.Str(s ?? "")
+        }
+        if k == _JSON_KIND_ARR {
+            let out: JsonValue[] = []
+            let it = this.values()
+            if it != null {
+                foreach _i, child in it {
+                    out.push(child.toValue())
+                }
+            }
+            return JsonValue.Array(out)
+        }
+        if k == _JSON_KIND_OBJ {
+            let entries: JsonEntry[] = []
+            let it = this.entries()
+            if it != null {
+                foreach key, child in it {
+                    let e: JsonEntry = { key: key, value: child.toValue() }
+                    entries.push(e)
+                }
+            }
+            return JsonValue.Object(entries)
+        }
+        return JsonValue.Null()
+    }
+
+    mut fn toString(pretty: bool = false) -> string? {
+        return stdjson.serialize(this.docHandle, this.nodeIdx, pretty)
+    }
+}
+
+// ============================================================
+// Public functions
+// ============================================================
+
+fn parse(text: string) -> ParseResult {
+    let h = stdjson.parse(text)
+    if h == null {
+        return ParseResult.OutOfMemory()
+    }
+    if !stdjson.parse_ok(h) {
+        let msg = stdjson.parse_error_msg(h) ?? "unknown error"
+        let (pos, _ok) = stdjson.parse_error_pos(h)
+        let err: ParseError = { message: msg, position: pos }
+        return ParseResult.Err(err)
+    }
+    let (rootIdx, hasRoot) = stdjson.root(h)
+    if !hasRoot {
+        let err2: ParseError = { message: "empty document", position: 0u }
+        return ParseResult.Err(err2)
+    }
+    return ParseResult.Ok(new Json(h, rootIdx))
+}
+
+// ============================================================
+// Serialization (stringify over JsonValue)
+// ============================================================
+
+// ============================================================
+// Serialization: a writer that appends bytes into a caller's buffer
+// ============================================================
+//
+// No string is built per value: numbers, escapes and separators go straight
+// into a byte[], so serializing allocates nothing beyond the buffer's growth.
+
+local fn _wGrow(mut buf: byte[], need: uint) -> void {
+    let n = buf.length * 2u
+    if n < 256u { n = 256u }
+    while n < need { n = n * 2u }
+    buf.resize(n, 0)
+}
+
+local fn _wByte(mut buf: byte[], off: uint, b: uint) -> uint {
+    if off >= buf.length { _wGrow(buf, off + 1u) }
+    buf[off] = b as byte
+    return off + 1u
+}
+
+local fn _wBytes(mut buf: byte[], off: uint, src: byte[]) -> uint {
+    let n = src.length
+    if off + n > buf.length { _wGrow(buf, off + n) }
+    buf.copyFrom(off, src)
+    return off + n
+}
+
+local fn _wLit(mut buf: byte[], off: uint, s: string) -> uint {
+    return _wBytes(buf, off, s.bytes())
+}
+
+local fn _wStr(mut buf: byte[], off: uint, s: string) -> uint {
+    let r = __str.json_escape_into(buf, off, s)
+    while r == 0u {
+        _wGrow(buf, buf.length + s.length() * 6u + 2u)
+        r = __str.json_escape_into(buf, off, s)
+    }
+    return r
+}
+
+local fn _wUint(mut buf: byte[], off: uint, u: uint) -> uint {
+    let r = __str.uint_into(buf, off, u)
+    if r != 0u { return r }
+    _wGrow(buf, off + 24u)
+    return __str.uint_into(buf, off, u)
+}
+
+local fn _wInt(mut buf: byte[], off: uint, i: int) -> uint {
+    let r = __str.int_into(buf, off, i)
+    if r != 0u { return r }
+    _wGrow(buf, off + 24u)
+    return __str.int_into(buf, off, i)
+}
+
+local fn _wFloat(mut buf: byte[], off: uint, f: f64) -> uint {
+    if !MathAPI.isfinited(f) { return _wLit(buf, off, "null") }
+    return _wLit(buf, off, "" + f)
+}
+
+local fn _wIndent(mut buf: byte[], off: uint, depth: uint) -> uint {
+    let o = off
+    let n = depth * 4u
+    let i = 0u
+    while i < n {
+        o = _wByte(buf, o, 0x20u)
+        i = i + 1u
+    }
+    return o
+}
+
+local fn _wValue(value: JsonValue, mut buf: byte[], off: uint, pretty: bool, depth: uint) -> uint {
+    match value {
+        JsonValue.Null { return _wLit(buf, off, "null") },
+        JsonValue.Bool(b) {
+            if b { return _wLit(buf, off, "true") }
+            return _wLit(buf, off, "false")
+        },
+        JsonValue.Int(i)  { return _wInt(buf, off, i) },
+        JsonValue.Uint(u) { return _wUint(buf, off, u) },
+        JsonValue.Float(f) { return _wFloat(buf, off, f) },
+        JsonValue.Str(s) { return _wStr(buf, off, s) },
+        JsonValue.Array(arr) {
+            let n: uint = arr.length
+            let o = _wByte(buf, off, 0x5Bu)
+            if n == 0u { return _wByte(buf, o, 0x5Du) }
+            let i: uint = 0u
+            while i < n {
+                if i > 0u { o = _wByte(buf, o, 0x2Cu) }
+                if pretty {
+                    o = _wByte(buf, o, 0x0Au)
+                    o = _wIndent(buf, o, depth + 1u)
+                }
+                o = _wValue(arr[i], buf, o, pretty, depth + 1u)
+                i = i + 1u
+            }
+            if pretty {
+                o = _wByte(buf, o, 0x0Au)
+                o = _wIndent(buf, o, depth)
+            }
+            return _wByte(buf, o, 0x5Du)
+        },
+        JsonValue.Object(entries) {
+            let n: uint = entries.length
+            let o = _wByte(buf, off, 0x7Bu)
+            if n == 0u { return _wByte(buf, o, 0x7Du) }
+            let i: uint = 0u
+            while i < n {
+                if i > 0u { o = _wByte(buf, o, 0x2Cu) }
+                if pretty {
+                    o = _wByte(buf, o, 0x0Au)
+                    o = _wIndent(buf, o, depth + 1u)
+                }
+                let e = entries[i]
+                o = _wStr(buf, o, e.key)
+                o = _wByte(buf, o, 0x3Au)
+                if pretty { o = _wByte(buf, o, 0x20u) }
+                o = _wValue(e.value, buf, o, pretty, depth + 1u)
+                i = i + 1u
+            }
+            if pretty {
+                o = _wByte(buf, o, 0x0Au)
+                o = _wIndent(buf, o, depth)
+            }
+            return _wByte(buf, o, 0x7Du)
+        }
+    }
+}
+
+/**
+ * Append the JSON text of `value` to `buf` at `off`, growing the buffer when
+ * needed (its identity is stable), and return the offset just past it. This
+ * is how a server builds a response in place: no string per value.
+ * Pretty mode uses a 4-space indent. Non-finite floats are written as `null`.
+ */
+fn writeTo(value: JsonValue, mut buf: byte[], off: uint, pretty: bool = false) -> uint {
+    return _wValue(value, buf, off, pretty, 0u)
+}
+
+/**
+ * A streaming JSON writer: the caller emits objects, arrays, keys and scalars
+ * in order and the writer appends compact JSON text into its buffer — no
+ * JsonValue tree, no string per value. Commas are placed by the writer.
+ * The buffer grows as needed (identity stable) and can be reused: `reset`.
+ *
+ *   let w = new JsonWriter(buf, 0u)
+ *   w.beginObject().key("id").uint(7u).key("tags").beginArray().str("a").endArray().endObject()
+ *   let n = w.offset()          // bytes written into buf
+ */
+type JsonWriter = class {
+    let buf: byte[]
+    let off: uint
+    let comma: bool
+
+    mut fn init(*buf: byte[], off: uint) {
+        this.buf = buf
+        this.off = off
+        this.comma = false
+    }
+
+    /** Start again at `off` in the same buffer. */
+    mut fn reset(off: uint) -> void {
+        this.off = off
+        this.comma = false
+    }
+
+    /** The offset just past what has been written. */
+    fn offset() -> uint = this.off
+
+    /** The buffer the writer appends to (it may have been grown). */
+    fn *buffer() -> byte[] = this.buf
+
+    /** The text written so far, as a new string. */
+    mut fn toString() -> string = __str.from_bytes(this.buf, this.off)
+
+    // Every step is one native call that writes the separator and the piece;
+    // a 0 means the buffer was too short: grow and call again.
+    local mut fn lit(which: uint, need: uint) -> void {
+        let r = __str.json_lit_into(this.buf, this.off, which, this.comma)
+        if r == 0u {
+            _wGrow(this.buf, this.off + need)
+            r = __str.json_lit_into(this.buf, this.off, which, this.comma)
+        }
+        this.off = r
+    }
+
+    mut fn *beginObject() -> Self {
+        this.lit(3u, 2u)
+        this.comma = false
+        return this
+    }
+
+    mut fn *endObject() -> Self {
+        this.comma = false
+        this.lit(4u, 1u)
+        this.comma = true
+        return this
+    }
+
+    mut fn *beginArray() -> Self {
+        this.lit(5u, 2u)
+        this.comma = false
+        return this
+    }
+
+    mut fn *endArray() -> Self {
+        this.comma = false
+        this.lit(6u, 1u)
+        this.comma = true
+        return this
+    }
+
+    /** An object key; the next call writes its value. */
+    mut fn *key(k: string) -> Self {
+        let r = __str.json_key_into(this.buf, this.off, k, this.comma)
+        while r == 0u {
+            _wGrow(this.buf, this.buf.length + k.length() * 6u + 4u)
+            r = __str.json_key_into(this.buf, this.off, k, this.comma)
+        }
+        this.off = r
+        this.comma = false
+        return this
+    }
+
+    mut fn *str(s: string) -> Self {
+        let r = __str.json_str_into(this.buf, this.off, s, this.comma)
+        while r == 0u {
+            _wGrow(this.buf, this.buf.length + s.length() * 6u + 3u)
+            r = __str.json_str_into(this.buf, this.off, s, this.comma)
+        }
+        this.off = r
+        this.comma = true
+        return this
+    }
+
+    mut fn *uint(u: uint) -> Self {
+        let r = __str.json_uint_into(this.buf, this.off, u, this.comma)
+        if r == 0u {
+            _wGrow(this.buf, this.off + 25u)
+            r = __str.json_uint_into(this.buf, this.off, u, this.comma)
+        }
+        this.off = r
+        this.comma = true
+        return this
+    }
+
+    mut fn *int(i: int) -> Self {
+        let r = __str.json_int_into(this.buf, this.off, i, this.comma)
+        if r == 0u {
+            _wGrow(this.buf, this.off + 25u)
+            r = __str.json_int_into(this.buf, this.off, i, this.comma)
+        }
+        this.off = r
+        this.comma = true
+        return this
+    }
+
+    mut fn *float(f: f64) -> Self {
+        if this.comma { this.off = _wByte(this.buf, this.off, 0x2Cu) }
+        this.off = _wFloat(this.buf, this.off, f)
+        this.comma = true
+        return this
+    }
+
+    mut fn *bool(b: bool) -> Self {
+        this.lit(if b => 1u else 2u, 6u)
+        this.comma = true
+        return this
+    }
+
+    mut fn *null() -> Self {
+        this.lit(0u, 5u)
+        this.comma = true
+        return this
+    }
+
+    /** A whole JsonValue, for the parts that are already a tree. */
+    mut fn *value(v: JsonValue) -> Self {
+        if this.comma { this.off = _wByte(this.buf, this.off, 0x2Cu) }
+        this.off = _wValue(v, this.buf, this.off, false, 0u)
+        this.comma = true
+        return this
+    }
+}
+
+/**
+ * Serialize a JsonValue to JSON text. Pretty mode uses 4-space indent.
+ * Non-finite floats (NaN, ±Inf) are emitted as `null`.
+ */
+fn stringify(value: JsonValue, pretty: bool = false) -> string {
+    let buf: byte[] = []
+    buf.resize(256u, 0)
+    let n = _wValue(value, buf, 0u, pretty, 0u)
+    return __str.from_bytes(buf, n)
+}
+
+// ============================================================
+// Path-based editing helpers (pure Type-C over JsonValue)
+// ============================================================
+
+type PathSegment = variant {
+    Key(name: string),
+    Index(idx: uint),
+}
+
+fn getPath(*value: JsonValue, path: PathSegment[]) -> JsonValue? {
+    if path.length == 0u { return value }
+    let head = path[0u]
+    let rest: PathSegment[] = []
+    let r: uint = 1u
+    while r < path.length {
+        rest.push(path[r])
+        r = r + 1u
+    }
+    match head {
+        PathSegment.Key(k) {
+            match value {
+                JsonValue.Object(entries) {
+                    let n = entries.length
+                    let i: uint = 0u
+                    while i < n {
+                        if entries[i].key == k {
+                            return getPath(entries[i].value, rest)
+                        }
+                        i = i + 1u
+                    }
+                    return null
+                },
+                _ { return null }
+            }
+        },
+        PathSegment.Index(idx) {
+            match value {
+                JsonValue.Array(arr) {
+                    if idx >= arr.length { return null }
+                    return getPath(arr[idx], rest)
+                },
+                _ { return null }
+            }
+        }
+    }
+}
+
+fn setPath(*value: JsonValue, path: PathSegment[], *newVal: JsonValue) -> JsonValue {
+    if path.length == 0u { return newVal }
+    let head = path[0u]
+    let isFinal = path.length == 1u
+    let rest: PathSegment[] = []
+    let r: uint = 1u
+    while r < path.length {
+        rest.push(path[r])
+        r = r + 1u
+    }
+    match head {
+        PathSegment.Key(k) {
+            match value {
+                JsonValue.Object(entries) {
+                    let n = entries.length
+                    let foundIdx: uint = 0u
+                    let found = false
+                    let i: uint = 0u
+                    while i < n {
+                        if entries[i].key == k {
+                            foundIdx = i
+                            found = true
+                            break
+                        }
+                        i = i + 1u
+                    }
+                    if found {
+                        let updated = setPath(entries[foundIdx].value, rest, newVal)
+                        let out: JsonEntry[] = []
+                        let j: uint = 0u
+                        while j < n {
+                            if j == foundIdx {
+                                let e: JsonEntry = { key: k, value: updated }
+                                out.push(e)
+                            } else {
+                                out.push(entries[j])
+                            }
+                            j = j + 1u
+                        }
+                        return JsonValue.Object(out)
+                    }
+                    if isFinal {
+                        let out: JsonEntry[] = []
+                        let j: uint = 0u
+                        while j < n {
+                            out.push(entries[j])
+                            j = j + 1u
+                        }
+                        let e: JsonEntry = { key: k, value: newVal }
+                        out.push(e)
+                        return JsonValue.Object(out)
+                    }
+                    return value
+                },
+                _ { return value }
+            }
+        },
+        PathSegment.Index(idx) {
+            match value {
+                JsonValue.Array(arr) {
+                    let n = arr.length
+                    if idx >= n { return value }
+                    let updated = setPath(arr[idx], rest, newVal)
+                    let out: JsonValue[] = []
+                    let j: uint = 0u
+                    while j < n {
+                        if j == idx {
+                            out.push(updated)
+                        } else {
+                            out.push(arr[j])
+                        }
+                        j = j + 1u
+                    }
+                    return JsonValue.Array(out)
+                },
+                _ { return value }
+            }
+        }
+    }
+}
+
+fn setMany(*value: JsonValue, *edits: JsonEntry[]) -> JsonValue {
+    match value {
+        JsonValue.Object(entries) {
+            let out: JsonEntry[] = []
+            let i: uint = 0u
+            while i < entries.length {
+                out.push(entries[i])
+                i = i + 1u
+            }
+            let e: uint = 0u
+            while e < edits.length {
+                let edit = edits[e]
+                let foundIdx: uint = 0u
+                let found = false
+                let j: uint = 0u
+                while j < out.length {
+                    if out[j].key == edit.key {
+                        foundIdx = j
+                        found = true
+                        break
+                    }
+                    j = j + 1u
+                }
+                if found {
+                    out[foundIdx] = edit
+                } else {
+                    out.push(edit)
+                }
+                e = e + 1u
+            }
+            return JsonValue.Object(out)
+        },
+        _ { return value }
+    }
+}
+
+fn merge(*a: JsonValue, *b: JsonValue) -> JsonValue {
+    match b {
+        JsonValue.Object(bEntries) {
+            match a {
+                JsonValue.Object(_) { return setMany(a, bEntries) },
+                _ { return b }
+            }
+        },
+        _ { return b }
+    }
+}
+
+fn push(*arr: JsonValue, *item: JsonValue) -> JsonValue {
+    match arr {
+        JsonValue.Array(values) {
+            let out: JsonValue[] = []
+            let i: uint = 0u
+            while i < values.length {
+                out.push(values[i])
+                i = i + 1u
+            }
+            out.push(item)
+            return JsonValue.Array(out)
+        },
+        _ { return arr }
+    }
+}
+
+fn removeKey(*obj: JsonValue, key: string) -> JsonValue {
+    match obj {
+        JsonValue.Object(entries) {
+            let out: JsonEntry[] = []
+            let i: uint = 0u
+            while i < entries.length {
+                if entries[i].key != key {
+                    out.push(entries[i])
+                }
+                i = i + 1u
+            }
+            return JsonValue.Object(out)
+        },
+        _ { return obj }
+    }
+}
+
+fn removeAt(*arr: JsonValue, idx: uint) -> JsonValue {
+    match arr {
+        JsonValue.Array(values) {
+            let n = values.length
+            if idx >= n { return arr }
+            let out: JsonValue[] = []
+            let i: uint = 0u
+            while i < n {
+                if i != idx {
+                    out.push(values[i])
+                }
+                i = i + 1u
+            }
+            return JsonValue.Array(out)
+        },
+        _ { return arr }
+    }
+}

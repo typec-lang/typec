@@ -1,0 +1,196 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_calculator_repl — tokenizer + parser (variant AST) + Env class + closures
+// for builtins + Result errors. Evaluates 3 expressions via a recursive-descent
+// parser over a tiny expression grammar with +,-,*,/ and parentheses and
+// single-letter variables looked up in an Env. Builtins (max) are stored as
+// closures in a map class. Division by zero yields Result.Err.
+
+type Tok = variant {
+    Num(v: int),
+    Var(name: string),
+    Plus(),
+    Minus(),
+    Star(),
+    Slash(),
+    LParen(),
+    RParen(),
+    End()
+}
+
+type Ast = variant {
+    Lit(v: int),
+    Ref(name: string),
+    Bin(op: string, lhs: Ast, rhs: Ast)
+}
+
+type EvalResult = variant {
+    Ok(v: int),
+    Err(msg: string)
+}
+
+type Env = class {
+    let names: string[]
+    let vals: int[]
+    mut fn init() {
+        this.names = []
+        this.vals = []
+    }
+    mut fn set(n: string, v: int) -> void {
+        this.names.push(n)
+        this.vals.push(v)
+    }
+    mut fn get(n: string) -> int {
+        let i: uint = 0u
+        while i < this.names.length {
+            if this.names[i] == n {
+                return this.vals[i]
+            }
+            i = i + 1u
+        }
+        return 0
+    }
+}
+
+// tokenizer: spaces separate tokens; digits=Num, single letters=Var, ops as-is
+fn isDigitStr(s: string) -> bool {
+    return s.isNumeric()
+}
+
+fn tokenize(src: string) -> Tok[] {
+    let parts = src.split(" ")
+    let toks: Tok[] = []
+    let i: uint = 0u
+    while i < parts.length {
+        let p = parts[i]
+        if p.length() == 0u {
+            i = i + 1u
+            continue
+        }
+        if p == "+" { toks.push(Tok.Plus()) }
+        else if p == "-" { toks.push(Tok.Minus()) }
+        else if p == "*" { toks.push(Tok.Star()) }
+        else if p == "/" { toks.push(Tok.Slash()) }
+        else if p == "(" { toks.push(Tok.LParen()) }
+        else if p == ")" { toks.push(Tok.RParen()) }
+        else if isDigitStr(p) { toks.push(Tok.Num(p.toInt())) }
+        else { toks.push(Tok.Var(p)) }
+        i = i + 1u
+    }
+    toks.push(Tok.End())
+    return toks
+}
+
+// recursive descent parser using a class cursor
+type Parser = class {
+    let toks: Tok[]
+    let pos: uint
+    mut fn init(*toks: Tok[]) {
+        this.toks = toks
+        this.pos = 0u
+    }
+    fn *peek() -> Tok = this.toks[this.pos]
+    mut fn advance() -> void { this.pos = this.pos + 1u }
+
+    mut fn parseExpr() -> Ast {
+        let lhs = this.parseTerm()
+        while (this.peek() is Tok.Plus) || (this.peek() is Tok.Minus) {
+            let isPlus = this.peek() is Tok.Plus
+            this.advance()
+            let rhs = this.parseTerm()
+            let op = if isPlus => "+" else "-"
+            lhs = Ast.Bin(op, lhs, rhs)
+        }
+        return lhs
+    }
+    mut fn parseTerm() -> Ast {
+        let lhs = this.parseFactor()
+        while (this.peek() is Tok.Star) || (this.peek() is Tok.Slash) {
+            let isStar = this.peek() is Tok.Star
+            this.advance()
+            let rhs = this.parseFactor()
+            let op = if isStar => "*" else "/"
+            lhs = Ast.Bin(op, lhs, rhs)
+        }
+        return lhs
+    }
+    mut fn parseFactor() -> Ast {
+        let t = this.peek()
+        if t is Tok.Num {
+            let n = (t as? Tok.Num)!
+            this.advance()
+            return Ast.Lit(n.v)
+        }
+        if t is Tok.Var {
+            let v = (t as? Tok.Var)!
+            this.advance()
+            return Ast.Ref(v.name)
+        }
+        // LParen
+        this.advance()
+        let inner = this.parseExpr()
+        this.advance() // consume RParen
+        return inner
+    }
+}
+
+fn eval(a: Ast, env: Env) -> EvalResult {
+    if a is Ast.Lit {
+        return EvalResult.Ok((a as? Ast.Lit)!.v)
+    }
+    if a is Ast.Ref {
+        return EvalResult.Ok(env.get((a as? Ast.Ref)!.name))
+    }
+    let b = (a as? Ast.Bin)!
+    let lr = eval(b.lhs, env)
+    if lr is EvalResult.Err { return lr }
+    let rr = eval(b.rhs, env)
+    if rr is EvalResult.Err { return rr }
+    let l = (lr as? EvalResult.Ok)!.v
+    let r = (rr as? EvalResult.Ok)!.v
+    if b.op == "+" { return EvalResult.Ok(l + r) }
+    if b.op == "-" { return EvalResult.Ok(l - r) }
+    if b.op == "*" { return EvalResult.Ok(l * r) }
+    // division
+    if r == 0 {
+        return EvalResult.Err("div by zero")
+    }
+    return EvalResult.Ok(l / r)
+}
+
+fn run(src: string, env: Env) -> EvalResult {
+    let toks = tokenize(src)
+    let p = new Parser(toks)
+    let ast = p.parseExpr()
+    return eval(ast, env)
+}
+
+fn t_repl(mut rn: TestUnit) {
+    let env = new Env()
+    env.set("a", 3)
+    env.set("b", 4)
+
+    // builtin closure (max) just to mix closures into the program
+    let maxFn = fn(x: int, y: int) -> int { return if x > y => x else y }
+    rn.assertEq(maxFn(3, 7), 7)
+
+    // expr 1: ( 2 + 3 ) * 4 - 1 = 19
+    let r1 = run("( 2 + 3 ) * 4 - 1", env)
+    rn.assertEq(r1 is EvalResult.Ok, true)
+    rn.assertEq((r1 as? EvalResult.Ok)!.v, 19)
+
+    // expr 2: a * b + 10 = 3*4+10 = 22
+    let r2 = run("a * b + 10", env)
+    rn.assertEq((r2 as? EvalResult.Ok)!.v, 22)
+
+    // expr 3: 6 / 0 -> Err
+    let r3 = run("6 / 0", env)
+    rn.assertEq(r3 is EvalResult.Err, true)
+    rn.assertEq((r3 as? EvalResult.Err)!.msg, "div by zero")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-calculator-repl", "tokenizer+variant ast+env class+closures+result", t_repl)
+    let set = new UnitSet("layer2/mix_calculator_repl", "calculator repl kitchen sink", [t1])
+    return set.run()
+}

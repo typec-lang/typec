@@ -1,0 +1,114 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, ?? default-coalescing,
+// ! denull, ?. optional-chain hops (endpoint?.auth?.token, 2 levels deep),
+// null checks with real logic on BOTH branches. Domain: env-defaults
+// simulation — a layered EnvStore (base + override) resolves typed
+// settings and an optional service endpoint, malformed overrides falling
+// all the way to compiled-in defaults rather than the base layer.
+
+from mylib import EnvStore, resolveSettings, retryBudgetMs, totalRetryBudget,
+    effectiveConcurrency, manualMin, resolveEndpoint, effectivePort, usesTls,
+    classifyPort, describeEndpoint, DEFAULT_WORKER_COUNT, DEFAULT_TIMEOUT_SEC,
+    DEFAULT_BACKOFF_MS, DEFAULT_PORT
+
+fn main() -> int {
+    let baseStore: EnvStore = {vars: [
+        {key: "WORKER_COUNT", value: "8"}, {key: "TIMEOUT_SEC", value: "45.5"},
+        {key: "DEBUG", value: "true"}, {key: "RETRY_LIMIT", value: "5"},
+        {key: "BACKOFF_MS", value: "500.0"}, {key: "SERVICE_HOST", value: "api.internal"},
+        {key: "SERVICE_PORT", value: "9443"}, {key: "SERVICE_TLS", value: "true"},
+        {key: "SERVICE_USER", value: "svc"}, {key: "SERVICE_TOKEN", value: "secret123"}
+    ]}
+    let noHostBase: EnvStore = {vars: [{key: "WORKER_COUNT", value: "2"}]}
+    let emptyStore: EnvStore = {vars: []}
+
+    // Scenario A: override adds nothing -> pure base resolution.
+    let settingsA = resolveSettings(baseStore, emptyStore)
+    if settingsA.workerCount != 8 || settingsA.timeoutSec != 45.5 { return 1 }
+    if !settingsA.debugMode || settingsA.retryLimit != 5 || settingsA.backoffMs != 500.0 { return 2 }
+    if retryBudgetMs(settingsA) != 2500.0 { return 3 }
+
+    let endpointA = resolveEndpoint(baseStore, emptyStore)
+    if endpointA == null { return 4 }
+    if effectivePort(endpointA) != 9443 || !usesTls(endpointA) { return 5 }
+    if classifyPort(endpointA!.port) != "valid" { return 6 }
+    if describeEndpoint(endpointA) != "https://svc@api.internal:9443" { return 7 }
+    if (endpointA?.auth?.token ?? "anonymous") != "secret123" { return 8 }
+    if (endpointA?.auth?.user ?? "guest") != "svc" { return 9 }
+
+    // Scenario B: override is set but partly malformed. A malformed
+    // override value falls to the DEFAULT, never to the base's valid one.
+    let overrideB: EnvStore = {vars: [
+        {key: "WORKER_COUNT", value: "999"}, {key: "DEBUG", value: "0"},
+        {key: "BACKOFF_MS", value: "notanumber"}
+    ]}
+    let settingsB = resolveSettings(baseStore, overrideB)
+    if settingsB.workerCount != 64 { return 10 }
+    if settingsB.debugMode { return 11 }
+    if settingsB.timeoutSec != 45.5 || settingsB.retryLimit != 5 { return 12 }
+    if settingsB.backoffMs != DEFAULT_BACKOFF_MS { return 13 }
+    if retryBudgetMs(settingsB) != 1250.0 { return 14 }
+
+    let manualTotal = retryBudgetMs(settingsA) + retryBudgetMs(settingsB)
+    if totalRetryBudget([settingsA, settingsB]) != manualTotal { return 15 }
+
+    // Scenario C: neither layer defines SERVICE_HOST -> endpoint disabled.
+    let endpointC = resolveEndpoint(noHostBase, emptyStore)
+    if endpointC != null { return 16 }
+    if describeEndpoint(endpointC) != "disabled" { return 17 }
+    if effectivePort(endpointC) != DEFAULT_PORT || usesTls(endpointC) { return 18 }
+    if classifyPort(endpointC?.port) != "default" { return 19 }
+    if (endpointC?.auth?.token ?? "anonymous") != "anonymous" { return 20 }
+
+    // Scenario D: override supplies host + user, nothing else -> port/tls
+    // fall to defaults, auth exists but its token stays null.
+    let overrideD: EnvStore = {vars: [
+        {key: "SERVICE_HOST", value: "edge.local"}, {key: "SERVICE_USER", value: "opsuser"}
+    ]}
+    let endpointD = resolveEndpoint(noHostBase, overrideD)
+    if endpointD == null { return 21 }
+    if effectivePort(endpointD) != DEFAULT_PORT || usesTls(endpointD) { return 22 }
+    if describeEndpoint(endpointD) != "http://opsuser@edge.local:8080" { return 23 }
+    if (endpointD?.auth?.token ?? "anonymous") != "anonymous" { return 24 }
+    if (endpointD?.auth?.user ?? "guest") != "opsuser" { return 25 }
+    if classifyPort(endpointD!.port) != "default" { return 26 }
+
+    // Scenario E: out-of-range port, no auth at all.
+    let overrideE: EnvStore = {vars: [
+        {key: "SERVICE_HOST", value: "weird.local"}, {key: "SERVICE_PORT", value: "70000"}
+    ]}
+    let endpointE = resolveEndpoint(noHostBase, overrideE)
+    if endpointE == null { return 27 }
+    if classifyPort(endpointE!.port) != "out-of-range" { return 28 }
+    if describeEndpoint(endpointE) != "http://weird.local:70000" { return 29 }
+    if (endpointE?.auth?.token ?? "anonymous") != "anonymous" { return 30 }
+
+    // Scenario F: worker-count clamping at both ends, plus a batch of
+    // malformed values that must all collapse to their defaults.
+    let overrideZero: EnvStore = {vars: [{key: "WORKER_COUNT", value: "0"}]}
+    let settingsZero = resolveSettings(noHostBase, overrideZero)
+    if settingsZero.workerCount != 1 { return 31 }
+    if effectiveConcurrency(settingsZero, 10) != 1 { return 32 }
+
+    let overrideNeg: EnvStore = {vars: [{key: "WORKER_COUNT", value: "-5"}]}
+    let settingsNeg = resolveSettings(noHostBase, overrideNeg)
+    if settingsNeg.workerCount != 1 { return 33 }
+
+    let overrideGarbage: EnvStore = {vars: [
+        {key: "WORKER_COUNT", value: "abc"}, {key: "DEBUG", value: "maybe"},
+        {key: "TIMEOUT_SEC", value: "12.34.56"}
+    ]}
+    let settingsGarbage = resolveSettings(noHostBase, overrideGarbage)
+    if settingsGarbage.workerCount != DEFAULT_WORKER_COUNT { return 34 }
+    if settingsGarbage.debugMode { return 35 }
+    if settingsGarbage.timeoutSec != DEFAULT_TIMEOUT_SEC { return 36 }
+
+    // Concurrency cross-checked two independent ways: the library's
+    // effectiveConcurrency and a direct manualMin done right here.
+    if effectiveConcurrency(settingsA, 5) != manualMin(8, 5) { return 37 }
+    if effectiveConcurrency(settingsA, 20) != 8 { return 38 }
+    if effectiveConcurrency(settingsB, 100) != 64 { return 39 }
+    if effectiveConcurrency(settingsB, 10) != manualMin(settingsB.workerCount, 10) { return 40 }
+
+    return 42
+}

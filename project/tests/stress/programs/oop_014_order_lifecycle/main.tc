@@ -1,0 +1,140 @@
+//@exit 42
+// Features: classes (StandardOrder, RushOrder, MembershipOrder,
+// Fulfillment), an interface (Order) dispatched through both a single
+// interface-typed local (`handle`) and an `Order[]` array, stats objects
+// (each order class's own `created` counter plus Fulfillment's
+// class-level lifecycle ledger), and two impl bundles (LedgerOps,
+// TransitionOps) shared across all three order classes.
+from mylib import OrderState, Order, StandardOrder, RushOrder, MembershipOrder, Fulfillment, totalOutstandingValue, countInState, StandardOrderStats, RushOrderStats, MembershipOrderStats
+
+fn main() -> int {
+    let fulfillment = new Fulfillment()
+    let standardOrderStats = new StandardOrderStats()
+    let rushOrderStats = new RushOrderStats()
+    let membershipOrderStats = new MembershipOrderStats()
+    let so1 = new StandardOrder(fulfillment, standardOrderStats, "ORD-1", [
+        {sku: "WIDGET", qty: 3u, price: 10},
+        {sku: "GADGET", qty: 2u, price: 25}
+    ])
+    let so2 = new StandardOrder(fulfillment, standardOrderStats, "ORD-2", [{sku: "CABLE", qty: 5u, price: 4}])
+    let ro1 = new RushOrder(fulfillment, rushOrderStats, "ORD-3", [{sku: "PART-A", qty: 1u, price: 40}], 15)
+    let ro2 = new RushOrder(fulfillment, rushOrderStats, "ORD-4", [{sku: "PART-B", qty: 2u, price: 20}], 10)
+    let mo1 = new MembershipOrder(fulfillment, membershipOrderStats, "ORD-5", [{sku: "BOOK", qty: 4u, price: 12}])
+    let mo2 = new MembershipOrder(fulfillment, membershipOrderStats, "ORD-6", [{sku: "PEN", qty: 10u, price: 2}])
+
+    // -- stats objects: independent per-class creation counters --
+    if standardOrderStats.created != 2u { return 1 }
+    if rushOrderStats.created != 2u { return 2 }
+    if membershipOrderStats.created != 2u { return 3 }
+
+    // -- interface dispatch through a single Order-typed local, on a
+    //    freshly-created (still pristine) order --
+    let handle: Order = so1
+    if handle.orderId() != "ORD-1" { return 4 }
+    if handle.total() != 80 { return 5 }              // 3*10 + 2*25
+    if handle.state() != OrderState.Created { return 6 }
+    if handle.amountPaid() != 0 { return 7 }
+
+    if ro1.total() != 55 { return 8 }                 // 1*40 + rushFee 15
+    if ro2.total() != 50 { return 9 }                 // 2*20 + rushFee 10
+    if mo1.total() != 48 { return 10 }                // 4*12
+    if so2.total() != 20 { return 11 }                // 5*4
+    if mo2.total() != 20 { return 12 }                // 10*2
+
+    // -- interface dispatch through an Order[] array over every order at
+    //    once, regardless of which concrete class backs each entry --
+    let orders: Order[] = [so1, so2, ro1, ro2, mo1, mo2]
+    if orders.length != 6u { return 13 }
+    if countInState(orders, OrderState.Created) != 6u { return 14 }
+
+    // == StandardOrder ORD-1: full happy-path lifecycle ==
+
+    if so1.ship() { return 15 }                       // can't ship before paying
+    if fulfillment.invalidTransitions != 1u { return 16 }
+
+    if !so1.pay(30) { return 17 }                     // partial payment: allowed
+    if so1.amountPaid() != 30 { return 18 }
+    if so1.state() != OrderState.Created { return 19 } // not fully paid yet
+
+    // outstanding-value dispatch through the interface array while every
+    // other order is still untouched (each contributes its full total)
+    if totalOutstandingValue(orders) != 243 { return 20 } // 50+20+55+50+48+20
+
+    if !so1.pay(50) { return 21 }                     // installment completes it
+    if so1.state() != OrderState.Paid { return 22 }
+    if fulfillment.totalRevenue != 80 { return 23 }
+
+    if !so1.ship() { return 24 }
+    if fulfillment.shipped != 1u { return 25 }
+
+    if so1.cancel() { return 26 }                     // can't cancel once shipped
+    if so1.state() != OrderState.Shipped { return 27 }
+
+    if !so1.deliver() { return 28 }
+    if so1.state() != OrderState.Delivered { return 29 }
+
+    // fully-resolved orders reject every further mutation cleanly
+    if so1.pay(1) { return 30 }
+    if so1.ship() { return 31 }
+    if so1.cancel() { return 32 }
+    if fulfillment.invalidTransitions != 4u { return 33 }
+
+    // == StandardOrder ORD-2: cancel while still unpaid ==
+
+    if !so2.pay(5) { return 34 }                      // partial payment
+    if !so2.cancel() { return 35 }                    // Created -> Cancelled: allowed
+    if so2.state() != OrderState.Cancelled { return 36 }
+    if so2.pay(1) { return 37 }                       // dead order rejects payment
+    if so2.ship() { return 38 }                       // and every transition
+
+    // == RushOrder ORD-3: exact single-shot payment, no post-pay cancel ==
+
+    if ro1.pay(20) { return 39 }                      // partial payment rejected
+    if ro1.amountPaid() != 0 { return 40 }
+    if !ro1.pay(55) { return 41 }                     // exact amount accepted
+    if ro1.state() != OrderState.Paid { return 43 }   // (43: 42 is reserved for success)
+    if !ro1.ship() { return 44 }
+    if ro1.cancel() { return 45 }                     // committed — can't cancel now
+    if !ro1.deliver() { return 46 }
+
+    // == RushOrder ORD-4: cancel while still unpaid ==
+
+    if !ro2.cancel() { return 47 }                    // Created -> Cancelled: allowed
+    if ro2.cancel() { return 48 }                     // already cancelled
+    if ro2.pay(50) { return 49 }                      // dead order rejects payment
+
+    // == MembershipOrder ORD-5: cancel-after-ship counts as a RETURN ==
+
+    if !mo1.pay(48) { return 50 }
+    if mo1.state() != OrderState.Paid { return 51 }
+    if !mo1.ship() { return 52 }
+    if !mo1.cancel() { return 53 }                    // Shipped -> Cancelled: a return
+    if mo1.state() != OrderState.Cancelled { return 54 }
+
+    // == MembershipOrder ORD-6: ordinary pre-ship cancel ==
+
+    if !mo2.pay(20) { return 55 }
+    if !mo2.cancel() { return 56 }                    // Paid -> Cancelled: ordinary
+    if mo2.state() != OrderState.Cancelled { return 57 }
+
+    // -- final system-wide ledger, tallied across all six orders and
+    //    every class's business rule above --
+    if fulfillment.paymentsProcessed != 6u { return 58 }
+    if fulfillment.paymentsRejected != 4u { return 59 }
+    if fulfillment.shipped != 3u { return 60 }
+    if fulfillment.delivered != 2u { return 61 }
+    if fulfillment.cancelled != 3u { return 62 }       // so2, ro2, mo2
+    if fulfillment.returned != 1u { return 63 }        // mo1 only
+    if fulfillment.invalidTransitions != 7u { return 64 }
+    if fulfillment.totalRevenue != 208 { return 65 }   // 80+5+55+48+20
+
+    // -- final aggregate checks, purely through the Order[] interface
+    //    array — must agree with the per-class bookkeeping above --
+    if countInState(orders, OrderState.Delivered) != 2u { return 66 }  // so1, ro1
+    if countInState(orders, OrderState.Cancelled) != 4u { return 67 }  // so2, ro2, mo1, mo2
+    if countInState(orders, OrderState.Paid) != 0u { return 68 }
+    if countInState(orders, OrderState.Shipped) != 0u { return 69 }
+    if totalOutstandingValue(orders) != 0 { return 70 } // every live order fully paid
+
+    return 42
+}

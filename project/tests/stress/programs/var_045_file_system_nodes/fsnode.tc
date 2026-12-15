@@ -1,0 +1,228 @@
+// fsnode.tc — a small file-system-node tree. FSNode is a recursive variant
+// (Dir holds FSNode[] children — a named back-reference through the type,
+// not an expansion). Exercises: variant payload ctors, match expression for
+// per-node shape queries/aggregates, match statement for statement-form
+// traversal (accumulators, early-return search), is-checks + as! narrowing
+// for locating and reading specific node kinds.
+
+type FSNode = variant {
+    File(name: string, size: uint),
+    Dir(name: string, children: FSNode[]),
+    Symlink(name: string, target: string)
+}
+
+// -- per-node shape queries (match expression) --------------------------
+
+fn nodeName(node: FSNode) -> string {
+    return match node {
+        FSNode.File(name, _) => name,
+        FSNode.Dir(name, _) => name,
+        FSNode.Symlink(name, _) => name
+    }
+}
+
+fn describeType(node: FSNode) -> string {
+    return match node {
+        FSNode.File(_, _) => "file",
+        FSNode.Dir(_, _) => "dir",
+        FSNode.Symlink(_, _) => "symlink"
+    }
+}
+
+// -- recursive aggregates (match expression + array-sum helper) --------
+
+fn totalSize(node: FSNode) -> uint {
+    return match node {
+        FSNode.File(_, size) => size,
+        FSNode.Dir(_, children) => sumSizes(children),
+        FSNode.Symlink(_, _) => 0u
+    }
+}
+
+fn sumSizes(children: FSNode[]) -> uint {
+    let total = 0u
+    foreach child in children {
+        total = total + totalSize(child)
+    }
+    return total
+}
+
+fn countFiles(node: FSNode) -> uint {
+    return match node {
+        FSNode.File(_, _) => 1u,
+        FSNode.Dir(_, children) => sumFileCounts(children),
+        FSNode.Symlink(_, _) => 0u
+    }
+}
+
+fn sumFileCounts(children: FSNode[]) -> uint {
+    let total = 0u
+    foreach child in children {
+        total = total + countFiles(child)
+    }
+    return total
+}
+
+fn countDirs(node: FSNode) -> uint {
+    return match node {
+        FSNode.Dir(_, children) => 1u + sumDirCounts(children),
+        _ => 0u
+    }
+}
+
+fn sumDirCounts(children: FSNode[]) -> uint {
+    let total = 0u
+    foreach child in children {
+        total = total + countDirs(child)
+    }
+    return total
+}
+
+// independent whole-node tally (files + dirs + symlinks, counting the node
+// itself) used as a cross-check partition invariant in main().
+fn totalNodeCount(node: FSNode) -> uint {
+    return match node {
+        FSNode.File(_, _) => 1u,
+        FSNode.Dir(_, children) => 1u + sumNodeCounts(children),
+        FSNode.Symlink(_, _) => 1u
+    }
+}
+
+fn sumNodeCounts(children: FSNode[]) -> uint {
+    let total = 0u
+    foreach child in children {
+        total = total + totalNodeCount(child)
+    }
+    return total
+}
+
+fn maxDepth(node: FSNode) -> uint {
+    return match node {
+        FSNode.Dir(_, children) => 1u + maxChildDepth(children),
+        _ => 1u
+    }
+}
+
+fn maxChildDepth(children: FSNode[]) -> uint {
+    let best = 0u
+    foreach child in children {
+        let d = maxDepth(child)
+        if d > best {
+            best = d
+        }
+    }
+    return best
+}
+
+// -- statement-form traversal (match statement) -------------------------
+
+fn countSymlinks(node: FSNode) -> uint {
+    match node {
+        FSNode.Dir(_, children) {
+            let total = 0u
+            foreach child in children {
+                total = total + countSymlinks(child)
+            }
+            return total
+        }
+        FSNode.Symlink(_, _) {
+            return 1u
+        }
+        _ {
+            return 0u
+        }
+    }
+    return 0u
+}
+
+// depth-first search by name — match statement to walk into Dir children,
+// falls through to the trailing `return null` when nothing matches anywhere.
+fn findByName(*node: FSNode, target: string) -> FSNode? {
+    if nodeName(node) == target {
+        return node
+    }
+    match node {
+        FSNode.Dir(_, children) {
+            foreach child in children {
+                let found = findByName(child, target)
+                if found != null {
+                    return found
+                }
+            }
+        }
+        _ {
+        }
+    }
+    return null
+}
+
+// -- flatten by kind (match statement, local accumulator array) ---------
+
+fn flattenFiles(*node: FSNode) -> FSNode[] {
+    let result: FSNode[] = []
+    match node {
+        FSNode.File(_, _) {
+            result.push(node)
+        }
+        FSNode.Dir(_, children) {
+            foreach child in children {
+                let childFiles = flattenFiles(child)
+                foreach f in childFiles {
+                    result.push(f)
+                }
+            }
+        }
+        FSNode.Symlink(_, _) {
+        }
+    }
+    return result
+}
+
+fn flattenDirs(*node: FSNode) -> FSNode[] {
+    let result: FSNode[] = []
+    match node {
+        FSNode.Dir(_, children) {
+            result.push(node)
+            foreach child in children {
+                let childDirs = flattenDirs(child)
+                foreach d in childDirs {
+                    result.push(d)
+                }
+            }
+        }
+        _ {
+        }
+    }
+    return result
+}
+
+fn flattenSymlinks(*node: FSNode) -> FSNode[] {
+    let result: FSNode[] = []
+    match node {
+        FSNode.Symlink(_, _) {
+            result.push(node)
+        }
+        FSNode.Dir(_, children) {
+            foreach child in children {
+                let childLinks = flattenSymlinks(child)
+                foreach l in childLinks {
+                    result.push(l)
+                }
+            }
+        }
+        _ {
+        }
+    }
+    return result
+}
+
+// sum sizes of a flat File list — as! narrowing, cast bound to a let before
+// the field read (never chained inline as `(x as! T).field`).
+fn sumFlatFileSizes(files: FSNode[]) -> uint {
+    let total = 0u
+    foreach f in files {
+        let file = (f as? FSNode.File)!
+        total = total + file.size
+    }
+    return total
+}

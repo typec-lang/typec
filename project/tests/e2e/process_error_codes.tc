@@ -1,0 +1,117 @@
+//@exit 42
+// The code getError and a notification report for each way a process can fail.
+// `kill` uses a blocked process so the kill is the one that ends it.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus, exitOf
+type Animal = interface { mut fn name() -> string }
+type Dog = class Animal { mut fn init() {} fn name() -> string = "dog" }
+type Cat = class Animal { mut fn init() {} fn name() -> string = "cat" }
+
+fn thrower(m: string) -> int { throw m }
+fn parked(ch: channel<int>) -> int {
+    let (v, st) = ch.recv()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    return v
+}
+fn exiter(c: uint) -> int { process.exit(c) }
+fn divider(z: int) -> int { return 10 / z }
+fn indexer(i: uint) -> int {
+    let a = [1, 2]
+    return a[i]
+}
+fn unwrapper(x: string?) -> int { return x!.length() as int }
+fn unreached(b: bool) -> int {
+    if b { unreachable }
+    return 0
+}
+fn caster(a: Animal) -> int {
+    let d = (a as? Dog)!
+    return 1
+}
+fn inserter(i: uint) -> int {
+    let a = [1, 2]
+    a.insert(i, 3)
+    return 0
+}
+fn popper() -> int {
+    let a: int[] = []
+    return a.pop()
+}
+
+fn check(p: process<int>, want: uint) -> int {
+    let (r, st) = p.await()
+    if st != ProcessStatus.Crashed { return 1 }
+    let (code, msg) = p.getError()
+    if code != want { return 2 }
+    return 0
+}
+fn checkMsg(p: process<int>, want: uint) -> int {
+    let bad = check(p, want)
+    if bad != 0 { return bad }
+    let (code, msg) = p.getError()
+    if msg == null { return 3 }
+    return 0
+}
+fn notified(p: process<int>, kill: uint) -> uint {
+    let tx = channel<uint>(1u)
+    if p.notify(tx) != 0u { return 1000u }
+    p.kill(kill)
+    let (v, st) = tx.recv()
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    let e = exitOf(v)
+    if !e.crashed { return 1001u }
+    return e.code
+}
+
+fn main() -> int {
+    // throw: 255 with its message, an empty message is still a message
+    let t = spawn thrower("boom")
+    let (tr, ts) = t.await()
+    if ts != ProcessStatus.Crashed { return 1 }
+    let (tc, tm) = t.getError()
+    if tc != 255u { return 2 }
+    if tm == null { return 3 }
+    if tm != "boom" { return 4 }
+    let e = spawn thrower("")
+    if checkMsg(e, 255u) != 0 { return 5 }
+    let (ec, em) = e.getError()
+    if em! != "" { return 6 }
+
+    // kill: the code modulo 256, 0 included, no message, still Crashed
+    let ch = channel<int>(1u)
+    let k0 = spawn parked(ch)
+    k0.kill(0u)
+    if check(k0, 0u) != 0 { return 7 }
+    let (k0c, k0m) = k0.getError()
+    if k0m != null { return 8 }
+    let k300 = spawn parked(ch)
+    k300.kill(300u)
+    if check(k300, 44u) != 0 { return 9 }
+    let (k300c, k300m) = k300.getError()
+    if k300m != null { return 10 }
+    if notified(spawn parked(ch), 300u) != 44u { return 11 }
+    if notified(spawn parked(ch), 0u) != 0u { return 12 }
+
+    // exit in a worker: the code modulo 256, no message
+    let x = spawn exiter(300u)
+    if check(x, 44u) != 0 { return 13 }
+    let (xc, xm) = x.getError()
+    if xm != null { return 14 }
+    let x0 = spawn exiter(0u)
+    if check(x0, 0u) != 0 { return 15 }
+
+    // run-time failures: their documented codes
+    if checkMsg(spawn indexer(9u), 4u) != 0 { return 16 }
+    if check(spawn divider(0), 2u) != 0 { return 17 }
+    if checkMsg(spawn unwrapper(null), 3u) != 0 { return 18 }
+    if checkMsg(spawn unreached(true), 13u) != 0 { return 19 }
+    if checkMsg(spawn caster(new Cat()), 3u) != 0 { return 20 }
+    if checkMsg(spawn inserter(9u), 15u) != 0 { return 21 }
+    if checkMsg(spawn popper(), 16u) != 0 { return 22 }
+
+    // a process that ended normally
+    let ok = spawn unreached(false)
+    let (or, os) = ok.await()
+    let (oc, om) = ok.getError()
+    if os != ProcessStatus.Ok || oc != 0u || om != null { return 23 }
+    return 42
+}

@@ -1,0 +1,75 @@
+//@exit 42
+// Features: spawn/await (worker-pool processes), channel send/recv with
+// status, select-based fan-in over two channels, deterministic static
+// partitioning of work across a process pool.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from worklib import Task, WorkResult, buildTasks, sumSquares, worker
+
+fn main() -> int {
+    let const numTasks: uint = 9u
+    let const numWorkers: uint = 3u
+    let const invalidId: uint = 5u
+
+    let tasks: Task[] = buildTasks(numTasks, invalidId)
+
+    // Reference computation done directly (serial, no concurrency) so the
+    // pool's answer can be checked against an independent source of truth.
+    let expectedSum: uint = 0u
+    let expectedErrors: uint = 0u
+    foreach t in tasks {
+        if t.count == 0u {
+            expectedErrors = expectedErrors + 1u
+        } else {
+            expectedSum = expectedSum + sumSquares(t.start, t.count)
+        }
+    }
+
+    let resultChan: channel<WorkResult> = channel<WorkResult>(numTasks)
+    let errorChan: channel<uint> = channel<uint>(numTasks)
+
+    let workers: process<uint>[] = []
+    foreach w: uint in 0u, numWorkers {
+        workers.push(spawn worker(tasks, w, numWorkers, resultChan, errorChan))
+    }
+
+    // Fan-in aggregation: drain both channels via select until every task
+    // (valid or flagged-invalid) has produced exactly one message. Order is
+    // irrelevant since both accumulations are commutative.
+    let received: uint = 0u
+    let channelSum: uint = 0u
+    let channelErrors: uint = 0u
+    while received < numTasks {
+        select {
+            r << resultChan {
+                channelSum = channelSum + r.value
+                received = received + 1u
+            }
+            badId << errorChan {
+                channelErrors = channelErrors + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if channelSum != expectedSum { return 1 }
+    if channelErrors != expectedErrors { return 2 }
+
+    // Independent cross-check: sum of each worker's own running total
+    // (returned via await, not the channel) must match too -- the static
+    // partition guarantees every valid task is counted exactly once.
+    let awaitedSum: uint = 0u
+    foreach p in workers {
+        let (localSum, status) = p.await()
+        if status != ProcessStatus.Ok { return 3 }
+        awaitedSum = awaitedSum + localSum
+    }
+    if awaitedSum != expectedSum { return 4 }
+
+    // Explicit recv-with-status path (not select): after close, a receive on
+    // a drained, closed channel must report Closed.
+    resultChan.close()
+    let (drainVal, drainStatus) = resultChan.recv()
+    if drainStatus != ChannelStatus.Closed { return 5 }
+
+    return 42
+}

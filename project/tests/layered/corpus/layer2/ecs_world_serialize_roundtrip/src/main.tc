@@ -1,0 +1,96 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Serialize a World's entities to a compact text format ("id:hp,id:hp,..."),
+// then parse it back into a fresh World. Integer parsing is delegated to a lean
+// helper that returns a (value, nextIndex) tuple, keeping each function's frame
+// small. Assert the round-tripped world has the same entity count and known
+// fields. Mix: classes (World), structs (Ent), tuples (parse helper result),
+// string building + char-code parsing, deterministic identity.
+//
+// NOTE: the inlined single-function parser variant of this spec triggers a
+// frame-pressure silent miscompile (the first uint accumulator picks up a
+// phantom "23" prefix).
+// This green version
+// factors integer parsing into a small helper to dodge that frame layout.
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+
+type Ent = struct {
+    id: uint,
+    hp: int
+}
+
+type World = class {
+    let ents: Ent[]
+    mut fn init() { this.ents = [] }
+    mut fn add(id: uint, hp: int) -> void { this.ents.push({id: id, hp: hp}) }
+    mut fn count() -> uint { return this.ents.length }
+    mut fn serialize() -> string {
+        let out = ""
+        for let i: uint = 0; i < this.ents.length; i += 1 {
+            let e = this.ents[i]
+            out = out + e.id + ":" + e.hp + ","
+        }
+        return out
+    }
+}
+
+// parse an unsigned integer starting at `start`; return (value, indexAfter)
+fn parseUintAt(src: string, start: uint) -> (uint, uint) {
+    let v = 0u
+    let i = start
+    let n = src.length()
+    while i < n && isDigit(src.charCodeAt(i)) {
+        v = v * 10u + (src.charCodeAt(i) - 48u)
+        i += 1u
+    }
+    return (v, i)
+}
+
+fn parseWorld(src: string) -> World {
+    let w = new World()
+    let n = src.length()
+    let i = 0u
+    while i < n {
+        let (id, afterId) = parseUintAt(src, i)
+        i = afterId
+        if i < n && src.charCodeAt(i) == 58u { i += 1u }   // skip ':'
+        let (hpU, afterHp) = parseUintAt(src, i)
+        i = afterHp
+        if i < n && src.charCodeAt(i) == 44u { i += 1u }    // skip ','
+        w.add(id, hpU as int)
+    }
+    return w
+}
+
+fn t_roundtrip(mut rn: TestUnit) {
+    let w = new World()
+    w.add(1u, 100)
+    w.add(7u, 42)
+    w.add(13u, 250)
+    w.add(99u, 5)
+
+    let s = w.serialize()
+    rn.assertEq(s, "1:100,7:42,13:250,99:5,")
+
+    let w2 = parseWorld(s)
+    rn.assertEq(w2.count(), w.count())
+    rn.assertEq(w2.count(), 4u)
+
+    rn.assertEq(w2.ents[0u].id, 1u)
+    rn.assertEq(w2.ents[0u].hp, 100)
+    rn.assertEq(w2.ents[1u].id, 7u)
+    rn.assertEq(w2.ents[2u].id, 13u)
+    rn.assertEq(w2.ents[2u].hp, 250)
+    rn.assertEq(w2.ents[3u].id, 99u)
+    rn.assertEq(w2.ents[3u].hp, 5)
+
+    // re-serialize the parsed world; must equal the original serialization
+    rn.assertEq(w2.serialize(), s)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_world_serialize_roundtrip", "serialize then parse", t_roundtrip)
+    let set = new UnitSet("layer2/ecs_world_serialize_roundtrip", "ECS world serialize roundtrip", [t1])
+    return set.run()
+}

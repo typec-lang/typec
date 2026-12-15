@@ -1,0 +1,136 @@
+// vault.tc — cash vault + ATM front-end for oop_026_atm_cash_dispense.
+//
+// `Vault` holds a fixed set of bill denominations (largest first) and a
+// parallel stock count for each. Dispensing uses the classic greedy
+// largest-denomination-first plan; `plan()` is a pure dry run that reports
+// whether the vault's CURRENT stock can make `amount` in EXACT change, and
+// only `dispense()` actually mutates stock once a caller has committed. A
+// class-wide counter tracks how many bills have ever left any Vault.
+//
+// `ATM` ties a Vault to a roster of `Account`-typed handles (dispatched
+// purely through the Account interface — it never knows Checking from
+// Savings) and orders a withdrawal so nothing is mutated unless BOTH the
+// vault can make exact change AND the account's own policy allows it.
+from accounts import Account
+
+// The running numbers kept for Vault as a whole: main creates one and hands it to every Vault.
+type VaultStats = class {
+    let totalDispensed: uint = 0u   // bills dispensed, all vaults combined
+}
+
+type Vault = class {
+    let denoms: uint[]      // face values, strictly descending
+    let counts: uint[]      // parallel bill counts currently in stock
+    let vaultStats: VaultStats
+
+    mut fn init(mut *vaultStats: VaultStats, *denoms: uint[], *counts: uint[]) {
+        this.vaultStats = vaultStats
+        this.denoms = denoms
+        this.counts = counts
+    }
+
+    mut fn cashOnHand() -> uint {
+        let sum = 0u
+        foreach i, d in this.denoms {
+            sum = sum + d * this.counts[i]
+        }
+        return sum
+    }
+
+    fn stockOf(denomIndex: uint) -> uint = this.counts[denomIndex]
+
+    // Greedy dry-run plan: walk denominations largest to smallest, taking
+    // as many of each as both the remaining amount and current stock
+    // allow. Returns (exact, used) where used[i] bills of denoms[i] would
+    // be needed; NEVER mutates vault state.
+    fn plan(amount: uint) -> (bool, uint[]) {
+        let used: uint[] = new uint[](this.denoms.length, 0u)
+        let remaining = amount
+        foreach i, d in this.denoms {
+            let want = remaining / d
+            let take = if want < this.counts[i] => want else this.counts[i]
+            used[i] = take
+            remaining = remaining - take * d
+        }
+        return (remaining == 0u, used)
+    }
+
+    mut fn canDispense(amount: uint) -> bool {
+        let (exact, _) = this.plan(amount)
+        return exact
+    }
+
+    // Commits the greedy plan against real stock. Returns the number of
+    // bills used, or 0u if the plan turned out infeasible (defensive only
+    // — every caller in this program checks canDispense() first).
+    mut fn dispense(amount: uint) -> uint {
+        let (exact, used) = this.plan(amount)
+        if !exact {
+            return 0u
+        }
+        let billCount = 0u
+        foreach i, u in used {
+            this.counts[i] = this.counts[i] - u
+            billCount = billCount + u
+        }
+        this.vaultStats.totalDispensed = this.vaultStats.totalDispensed + billCount
+        return billCount
+    }
+
+    static fn getTotalDispensed(vaultStats: VaultStats) -> uint = vaultStats.totalDispensed
+}
+
+type ATM = class {
+    let vault: Vault
+    let accounts: Account[]
+
+    mut fn init(*vault: Vault) {
+        this.vault = vault
+        this.accounts = []
+    }
+
+    mut fn openAccount(*acc: Account) -> void {
+        this.accounts.push(acc)
+    }
+
+    fn *findAccount(id: string) -> Account? {
+        foreach a in this.accounts {
+            if a.accountId() == id {
+                return a
+            }
+        }
+        return null
+    }
+
+    fn cashOnHand() -> uint = this.vault.cashOnHand()
+
+    // A withdrawal only mutates anything once BOTH sides have agreed: the
+    // vault can make exact change from current stock, and the account's
+    // own policy accepts the debit. Order matters for the "declined
+    // cleanly" invariant — if either check fails, neither the account
+    // balance nor the vault stock changes at all.
+    mut fn withdraw(accountId: string, amount: uint) -> (bool, uint) {
+        let found = this.findAccount(accountId)
+        if found is null {
+            return (false, 0u)
+        }
+        let account: Account = found
+        if amount == 0u || !this.vault.canDispense(amount) {
+            return (false, 0u)
+        }
+        if !account.tryWithdraw(amount) {
+            return (false, 0u)
+        }
+        let bills = this.vault.dispense(amount)
+        return (true, bills)
+    }
+}
+
+// Builds a fixed ATM: a 5-denomination vault (50/20/10/5/1) stocked with
+// [4, 5, 5, 4, 10] bills respectively, with no accounts opened yet.
+fn buildATM(mut *vaultStats: VaultStats) -> ATM {
+    let denoms: uint[] = [50u, 20u, 10u, 5u, 1u]
+    let counts: uint[] = [4u, 5u, 5u, 4u, 10u]
+    let vault = new Vault(vaultStats, denoms, counts)
+    return new ATM(vault)
+}

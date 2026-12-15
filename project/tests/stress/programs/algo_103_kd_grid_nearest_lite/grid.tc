@@ -1,0 +1,172 @@
+// grid.tc — a lightweight uniform-grid spatial index for nearest-neighbor
+// queries ("kd-grid nearest, lite"): points are bucketed into cells of a
+// uniform grid, and nearest() expands a square ring of cells outward from
+// the query's own cell until it can PROVE no closer point can exist outside
+// the scanned rings (ring radius in world units >= current best distance).
+
+type Point = struct {
+    x: int,
+    y: int
+}
+
+fn pointDistSq(a: Point, b: Point) -> int {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    return dx * dx + dy * dy
+}
+
+// Reference O(n) scan — used by main.tc to cross-check the grid-accelerated
+// search. Returns the minimal squared distance from q to any point.
+fn nearestBruteForce(points: Point[], q: Point) -> int {
+    let best: int = 0
+    let found = false
+    let i: uint = 0u
+    while i < points.length {
+        let d = pointDistSq(q, points[i])
+        if !found || d < best {
+            best = d
+            found = true
+        }
+        i = i + 1u
+    }
+    return best
+}
+
+type Grid = class {
+    let cellSize: int
+    let minX: int
+    let minY: int
+    let cols: uint
+    let rows: uint
+    let cellPoints: uint[][]
+    let points: Point[]
+
+    mut fn init(*points: Point[], cellSize: int, minX: int, minY: int, cols: uint, rows: uint) {
+        this.points = points
+        this.cellSize = cellSize
+        this.minX = minX
+        this.minY = minY
+        this.cols = cols
+        this.rows = rows
+
+        let total: uint = cols * rows
+        let buckets: uint[][] = []
+        let i: uint = 0u
+        while i < total {
+            buckets.push([])
+            i = i + 1u
+        }
+        this.cellPoints = buckets
+
+        let idx: uint = 0u
+        while idx < this.points.length {
+            this.insertPoint(idx)
+            idx = idx + 1u
+        }
+    }
+
+    mut fn cellIndex(cx: uint, cy: uint) -> uint = cy * this.cols + cx
+
+    mut fn cellOf(p: Point) -> (uint, uint) {
+        let dx = p.x - this.minX
+        let dy = p.y - this.minY
+        let cx: uint = (dx / this.cellSize) as uint
+        let cy: uint = (dy / this.cellSize) as uint
+        if cx >= this.cols {
+            cx = this.cols - 1u
+        }
+        if cy >= this.rows {
+            cy = this.rows - 1u
+        }
+        return (cx, cy)
+    }
+
+    mut fn insertPoint(idx: uint) -> void {
+        let p = this.points[idx]
+        let (cx, cy) = this.cellOf(p)
+        let ci = this.cellIndex(cx, cy)
+        this.cellPoints[ci].push(idx)
+    }
+
+    // Total number of point references held across all buckets — should
+    // always equal this.points.length (every point lives in exactly one
+    // bucket).
+    mut fn totalIndexed() -> uint {
+        let total: uint = 0u
+        let i: uint = 0u
+        while i < this.cellPoints.length {
+            total = total + this.cellPoints[i].length
+            i = i + 1u
+        }
+        return total
+    }
+
+    // Expanding square-ring search. Returns the index (into this.points)
+    // of the nearest point to q, or this.points.length if the grid is empty.
+    mut fn nearest(q: Point) -> uint {
+        let (qcx, qcy) = this.cellOf(q)
+        let bestIdx: uint = this.points.length
+        let bestDist: int = 0
+        let found = false
+
+        let ring: uint = 0u
+        let maxRing: uint = this.cols
+        if this.rows > maxRing {
+            maxRing = this.rows
+        }
+
+        while ring <= maxRing {
+            let x0: int = (qcx as int) - (ring as int)
+            let x1: int = (qcx as int) + (ring as int)
+            let y0: int = (qcy as int) - (ring as int)
+            let y1: int = (qcy as int) + (ring as int)
+
+            let cy: int = y0
+            while cy <= y1 {
+                if cy < 0 || (cy as uint) >= this.rows {
+                    cy = cy + 1
+                    continue
+                }
+
+                let cx: int = x0
+                while cx <= x1 {
+                    let onBorder = cx == x0 || cx == x1 || cy == y0 || cy == y1
+                    if !onBorder {
+                        cx = cx + 1
+                        continue
+                    }
+                    if cx < 0 || (cx as uint) >= this.cols {
+                        cx = cx + 1
+                        continue
+                    }
+
+                    let ci = this.cellIndex(cx as uint, cy as uint)
+                    let bucket = this.cellPoints[ci]
+                    let bi: uint = 0u
+                    while bi < bucket.length {
+                        let pidx = bucket[bi]
+                        let d = pointDistSq(q, this.points[pidx])
+                        if !found || d < bestDist {
+                            bestDist = d
+                            bestIdx = pidx
+                            found = true
+                        }
+                        bi = bi + 1u
+                    }
+                    cx = cx + 1
+                }
+                cy = cy + 1
+            }
+
+            if found {
+                let ringDistance: int = (ring as int) * this.cellSize
+                if ringDistance * ringDistance >= bestDist {
+                    break
+                }
+            }
+            ring = ring + 1u
+        }
+
+        return bestIdx
+    }
+}

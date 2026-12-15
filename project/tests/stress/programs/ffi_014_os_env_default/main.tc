@@ -1,0 +1,200 @@
+//@exit 42
+// ffi_014_os_env_default — resolve a small config from the process
+// environment with per-key defaults (env.set some keys, deliberately leave
+// one unset, deliberately set one to the empty string), check the
+// has-vs-empty-vs-unset resolution invariants, cross-check the library's
+// own resolution against std.os.env.getOr's independent code path, feed a
+// resolved value through a real consumer (int parsing with its own
+// fallback), persist the resolved config as text under ./, read it back
+// and re-parse it, and confirm a djb2 structural checksum survives the
+// round trip and a repeat resolution is idempotent. Also sanity-checks
+// std.os.cwd and std.time monotonic non-decreasing ordering around the
+// work. Cleans up the snapshot file regardless of outcome.
+//
+// Features: std.os (os.cwd, env.set/get/getOr via envconfig), std.fs.fs
+// (exists/remove, writeText/readText), std.time (time.monotonic, Instant),
+// Result/Status/Option pattern matching, sibling library import,
+// deterministic self-owned environment variables (no ambient env
+// dependence), djb2 structural checksum.
+
+from std.common import Result, Status
+from std.fs.fs import fs, writeText, readText
+from std.os import os, env
+from std.time import time
+from envconfig import ConfigSpec, ResolvedEntry, resolveAll, parseIntOr,
+    checksum, encodeEntries, decodeEntries
+
+fn main() -> int {
+    let const snapshotPath = "./ffi014_env_snapshot.txt"
+    let failCode = 0
+
+    let tStart = time.monotonic()
+
+    // 1. Clean slate: nothing this program creates may pre-exist.
+    if fs.exists(snapshotPath) {
+        failCode = 1
+    }
+
+    // 2. Set up a deterministic slice of the environment under our own
+    //    keys. TCCC_STRESS_FFI014_RETRIES is deliberately left unset, so
+    //    its ConfigSpec default is the value that must resolve.
+    if failCode == 0 {
+        match env.set("TCCC_STRESS_FFI014_HOST", "localhost") {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+    }
+    if failCode == 0 {
+        match env.set("TCCC_STRESS_FFI014_PORT", "9090") {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+    }
+    if failCode == 0 {
+        // Set (not unset) but to the empty string — must resolve to ""
+        // with usedDefault=false, never silently fall back to "prod".
+        match env.set("TCCC_STRESS_FFI014_MODE", "") {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+    }
+
+    let specs: ConfigSpec[] = [
+        {key: "TCCC_STRESS_FFI014_HOST", def: "127.0.0.1"},
+        {key: "TCCC_STRESS_FFI014_PORT", def: "8080"},
+        {key: "TCCC_STRESS_FFI014_RETRIES", def: "3"},
+        {key: "TCCC_STRESS_FFI014_MODE", def: "prod"}
+    ]
+
+    let entries: ResolvedEntry[] = []
+    if failCode == 0 {
+        entries = resolveAll(specs)
+        if entries.length != specs.length {
+            failCode = 3
+        }
+    }
+
+    // 3. Overridden values win verbatim.
+    if failCode == 0 && (entries[0u].value != "localhost" || entries[0u].usedDefault) {
+        failCode = 4
+    }
+    if failCode == 0 && (entries[1u].value != "9090" || entries[1u].usedDefault) {
+        failCode = 4
+    }
+
+    // 4. Unset key resolves to its own default, flagged as such.
+    if failCode == 0 && (entries[2u].value != "3" || !entries[2u].usedDefault) {
+        failCode = 5
+    }
+
+    // 5. Explicitly-empty value resolves to "" — NOT the default "prod".
+    if failCode == 0 && (entries[3u].value != "" || entries[3u].usedDefault) {
+        failCode = 6
+    }
+
+    // 6. Cross-check: the library's own env.get-based resolution must
+    //    agree with std.os.env.getOr's independent code path.
+    if failCode == 0 && env.getOr("TCCC_STRESS_FFI014_HOST", "127.0.0.1") != entries[0u].value {
+        failCode = 7
+    }
+    if failCode == 0 && env.getOr("TCCC_STRESS_FFI014_RETRIES", "3") != entries[2u].value {
+        failCode = 7
+    }
+
+    // 7. A real consumer of a resolved value: numeric parsing with its own
+    //    fallback. The numeric-looking entry parses; the host-name entry
+    //    (not numeric) falls back to the fallback given at the call site.
+    if failCode == 0 && parseIntOr(entries[1u].value, -1) != 9090 {
+        failCode = 8
+    }
+    if failCode == 0 && parseIntOr(entries[0u].value, -1) != -1 {
+        failCode = 8
+    }
+
+    // 8. Persist the resolved config as text, then read it back and
+    //    re-parse it. The structural checksum before and after the round
+    //    trip must match.
+    let originalChecksum: uint = 0u
+    if failCode == 0 {
+        originalChecksum = checksum(entries)
+        match writeText(snapshotPath, encodeEntries(entries)) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 9 }
+        }
+    }
+
+    let roundTripped: ResolvedEntry[] = []
+    if failCode == 0 {
+        match readText(snapshotPath) {
+            Result.Ok(content) {
+                match decodeEntries(content) {
+                    Result.Ok(parsed) { roundTripped = parsed }
+                    Result.Err(_) { failCode = 10 }
+                }
+            }
+            Result.Err(_) { failCode = 10 }
+        }
+    }
+
+    if failCode == 0 {
+        if roundTripped.length != entries.length {
+            failCode = 11
+        } else {
+            foreach i: uint in 0u, entries.length {
+                let a = entries[i]
+                let b = roundTripped[i]
+                if a.key != b.key || a.value != b.value || a.usedDefault != b.usedDefault {
+                    failCode = 11
+                }
+            }
+        }
+    }
+    if failCode == 0 && checksum(roundTripped) != originalChecksum {
+        failCode = 12
+    }
+
+    // 9. Resolution has no hidden side effects: resolving the exact same
+    //    specs again reproduces the exact same checksum.
+    if failCode == 0 {
+        let again = resolveAll(specs)
+        if checksum(again) != originalChecksum {
+            failCode = 13
+        }
+    }
+
+    // 10. std.os sanity: cwd is non-empty and stable across two calls.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 14
+        }
+    }
+
+    // 11. std.time sanity: the monotonic clock never goes backwards across
+    //     the work this program just did.
+    let tEnd = time.monotonic()
+    if failCode == 0 && tEnd.nanos < tStart.nanos {
+        failCode = 15
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    if fs.exists(snapshotPath) {
+        match fs.remove(snapshotPath) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 16
+    }
+    if failCode == 0 && fs.exists(snapshotPath) {
+        failCode = 17
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

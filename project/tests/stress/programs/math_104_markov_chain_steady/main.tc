@@ -1,0 +1,115 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants.
+// Self-checks (against algebraic properties, never a fitted number):
+//   - both chains are row-stochastic with valid [0,1] probabilities
+//   - power iteration converges within an int/uint-derived budget
+//   - probability mass is conserved (pi sums to 1) at the fixed point
+//   - the fixed-point property pi * P == pi holds at convergence
+//   - a circulant ("ring") chain's steady state is EXACTLY uniform (1/n)
+//     for any n and any forward probability p, by symmetry alone
+//   - an f32 mirror of the same pipeline agrees with the f64 result
+//   - the fixed point is idempotent under one more round of iteration
+from markov import isRowStochastic, isValidProbabilityMatrix, uniformVector,
+    vecSum, vecMatMul, maxAbsDiff, powerIterate, buildCyclicChain,
+    toF32Matrix, widenToF64, uniformVectorF32, powerIterateF32
+
+local fn absf(x: f64) -> f64 = if x < 0.0 => -x else x
+local fn approx(a: f64, b: f64, eps: f64) -> bool = absf(a - b) < eps
+
+fn main() -> int {
+    // --- Part 1: a ring chain whose steady state is provably uniform ---
+    let const ringStatesInt: int = 6
+    let const ringN: uint = ringStatesInt as uint
+    let const p: f64 = 0.35
+
+    let ring = buildCyclicChain(ringN, p)
+    if !isRowStochastic(ring, 1e-9) { return 1 }
+    if !isValidProbabilityMatrix(ring) { return 2 }
+
+    // Iteration budget derived from int arithmetic on the state count, then
+    // cast to uint for the loop bound (int/uint mixing).
+    let const ringBudgetInt: int = ringStatesInt * ringStatesInt * 30 + 200
+    let const ringMaxIters: uint = ringBudgetInt as uint
+    let const ringTol: f64 = 1e-14
+
+    let start1 = uniformVector(ringN)
+    let (ringPi, ringUsed) = powerIterate(ring, start1, ringMaxIters, ringTol)
+
+    // Converged strictly before exhausting the budget. Cast both sides down
+    // to int before subtracting so a near-exhausted uint budget can't hide
+    // non-convergence behind unsigned wraparound.
+    let ringMargin: int = (ringMaxIters as int) - (ringUsed as int)
+    if ringMargin <= 0 { return 3 }
+
+    if !approx(vecSum(ringPi), 1.0, 1e-9) { return 4 }
+
+    let ringNext = vecMatMul(ringPi, ring)
+    if maxAbsDiff(ringNext, ringPi) > 1e-9 { return 5 }
+
+    // Structural invariant: by circulant symmetry the true steady state is
+    // EXACTLY uniform — every entry equals 1/n, not a value we fitted.
+    let ringShare: f64 = 1.0 / (ringN as f64)
+    foreach i: uint in 0u, ringN {
+        if !approx(ringPi[i], ringShare, 1e-9) { return 6 }
+    }
+
+    // --- Part 2: an f32 mirror of the same ring, cross-checked vs f64 ---
+    let ringF32 = toF32Matrix(ring)
+    let start1f = uniformVectorF32(ringN)
+    let const ringTolF32: f32 = 1e-6f
+    let (ringPiF32, ringUsedF32) = powerIterateF32(ringF32, start1f, ringMaxIters, ringTolF32)
+
+    let ringMarginF32: int = (ringMaxIters as int) - (ringUsedF32 as int)
+    if ringMarginF32 <= 0 { return 7 }
+
+    let ringPiWidened = widenToF64(ringPiF32)
+    if maxAbsDiff(ringPiWidened, ringPi) > 1e-4 { return 8 }
+
+    foreach i: uint in 0u, ringN {
+        if !approx(ringPiWidened[i], ringShare, 1e-4) { return 9 }
+    }
+
+    // --- Part 3: a hand-built 4-state weather chain (general, non-uniform) ---
+    let const weatherStatesInt: int = 4
+    let const weatherN: uint = weatherStatesInt as uint
+
+    // Sunny, Cloudy, Rainy, Windy — each row sums to 1.0 by construction.
+    let weather: f64[][] = [
+        [0.60, 0.30, 0.10, 0.00],
+        [0.20, 0.40, 0.30, 0.10],
+        [0.10, 0.30, 0.50, 0.10],
+        [0.25, 0.25, 0.25, 0.25]
+    ]
+    if !isRowStochastic(weather, 1e-9) { return 10 }
+    if !isValidProbabilityMatrix(weather) { return 11 }
+
+    let const weatherBudgetInt: int = weatherStatesInt * weatherStatesInt * 40 + 300
+    let const weatherMaxIters: uint = weatherBudgetInt as uint
+    let const weatherTol: f64 = 1e-14
+
+    let start2 = uniformVector(weatherN)
+    let (weatherPi, weatherUsed) = powerIterate(weather, start2, weatherMaxIters, weatherTol)
+
+    let weatherMargin: int = (weatherMaxIters as int) - (weatherUsed as int)
+    if weatherMargin <= 0 { return 12 }
+
+    if !approx(vecSum(weatherPi), 1.0, 1e-9) { return 13 }
+
+    let weatherNext = vecMatMul(weatherPi, weather)
+    if maxAbsDiff(weatherNext, weatherPi) > 1e-9 { return 14 }
+
+    // Structural invariant without a fitted target: the steady state itself
+    // must be a valid probability vector (every entry in [0, 1]).
+    foreach i: uint in 0u, weatherN {
+        if weatherPi[i] < 0.0 { return 15 }
+        if weatherPi[i] > 1.0 { return 15 }
+    }
+
+    // Idempotence: one more round of iteration starting from the already-
+    // converged fixed point must not move it beyond the same tolerance.
+    let (weatherPi2, _) = powerIterate(weather, weatherPi, weatherMaxIters, weatherTol)
+    if maxAbsDiff(weatherPi2, weatherPi) > 1e-9 { return 16 }
+
+    return 42
+}

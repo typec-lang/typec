@@ -1,0 +1,109 @@
+// kycdocs.tc — KYC document classification and verification scoring.
+// Passport/NationalId/DriverLicense are photo-ID evidence (expiry year);
+// UtilityBill/BankStatement are proof-of-address evidence (age in months —
+// address evidence goes stale, it doesn't expire on a fixed date). An
+// application needs a valid photo ID, a valid proof of address, nothing
+// expired/stale, and a trust score at/above threshold, to be approved.
+
+type DocumentKind = variant {
+    Passport(number: string, country: string, expiryYear: uint),
+    NationalId(number: string, country: string, expiryYear: uint),
+    DriverLicense(number: string, state: string, expiryYear: uint),
+    UtilityBill(provider: string, monthsOld: uint),
+    BankStatement(bank: string, monthsOld: uint)
+}
+
+type KycVerdict = variant {
+    Approved(trustScore: uint),
+    NeedsMoreInfo(missing: string),
+    Rejected(reason: string)
+}
+
+let const CURRENT_YEAR: uint = 2026u
+let const ADDRESS_STALE_MONTHS: uint = 6u
+let const APPROVAL_THRESHOLD: uint = 70u
+
+// is-checks, not a match — an alternate way to partition the five ctors.
+fn isPhotoId(doc: DocumentKind) -> bool =
+    doc is DocumentKind.Passport || doc is DocumentKind.NationalId || doc is DocumentKind.DriverLicense
+
+fn isProofOfAddress(doc: DocumentKind) -> bool = !isPhotoId(doc)
+
+// Trust weight this document contributes while it is still valid.
+fn baseWeight(doc: DocumentKind) -> uint {
+    return match doc {
+        DocumentKind.Passport(number, country, expiryYear) => 50u,
+        DocumentKind.NationalId(number, country, expiryYear) => 40u,
+        DocumentKind.DriverLicense(number, state, expiryYear) => 35u,
+        DocumentKind.UtilityBill(provider, monthsOld) => 15u,
+        DocumentKind.BankStatement(bank, monthsOld) => 20u
+    }
+}
+
+fn isExpired(doc: DocumentKind) -> bool {
+    return match doc {
+        DocumentKind.Passport(number, country, expiryYear) => expiryYear < CURRENT_YEAR,
+        DocumentKind.NationalId(number, country, expiryYear) => expiryYear < CURRENT_YEAR,
+        DocumentKind.DriverLicense(number, state, expiryYear) => expiryYear < CURRENT_YEAR,
+        DocumentKind.UtilityBill(provider, monthsOld) => monthsOld > ADDRESS_STALE_MONTHS,
+        DocumentKind.BankStatement(bank, monthsOld) => monthsOld > ADDRESS_STALE_MONTHS
+    }
+}
+
+// Effective contribution to the running trust score: 0 once expired/stale.
+fn effectiveWeight(doc: DocumentKind) -> uint = if isExpired(doc) => 0u else baseWeight(doc)
+
+// Inputs are pre-aggregated booleans/score, independent of how the caller
+// chose to tally its documents.
+fn decideVerdict(hasPhotoId: bool, hasAddressProof: bool, anyExpired: bool, trustScore: uint) -> KycVerdict {
+    if !hasPhotoId { return KycVerdict.NeedsMoreInfo("photo id") }
+    if !hasAddressProof { return KycVerdict.NeedsMoreInfo("proof of address") }
+    if anyExpired { return KycVerdict.Rejected("expired or stale document present") }
+    if trustScore < APPROVAL_THRESHOLD { return KycVerdict.Rejected("insufficient trust score") }
+    return KycVerdict.Approved(trustScore)
+}
+
+// Score a verdict contributes to a portfolio-wide total — 0 unless approved.
+fn verdictScore(v: KycVerdict) -> uint {
+    return match v {
+        KycVerdict.Approved(trustScore) => trustScore,
+        KycVerdict.NeedsMoreInfo(missing) => 0u,
+        KycVerdict.Rejected(reason) => 0u
+    }
+}
+
+// Tallies a batch of documents via a match STATEMENT (categorizes by
+// constructor name, independently of isPhotoId/isProofOfAddress above),
+// then derives a verdict from its own accumulated state.
+type KycReviewer = class {
+    let photoIdCount: uint
+    let addressProofCount: uint
+    let expiredCount: uint
+    let trustScore: uint
+    let total: uint
+
+    mut fn init() {
+        this.photoIdCount = 0u
+        this.addressProofCount = 0u
+        this.expiredCount = 0u
+        this.trustScore = 0u
+        this.total = 0u
+    }
+
+    mut fn submit(doc: DocumentKind) -> void {
+        this.total = this.total + 1u
+        match doc {
+            DocumentKind.Passport(number, country, expiryYear) { this.photoIdCount = this.photoIdCount + 1u }
+            DocumentKind.NationalId(number, country, expiryYear) { this.photoIdCount = this.photoIdCount + 1u }
+            DocumentKind.DriverLicense(number, state, expiryYear) { this.photoIdCount = this.photoIdCount + 1u }
+            DocumentKind.UtilityBill(provider, monthsOld) { this.addressProofCount = this.addressProofCount + 1u }
+            DocumentKind.BankStatement(bank, monthsOld) { this.addressProofCount = this.addressProofCount + 1u }
+        }
+        if isExpired(doc) { this.expiredCount = this.expiredCount + 1u }
+        this.trustScore = this.trustScore + effectiveWeight(doc)
+    }
+
+    fn computeVerdict() -> KycVerdict {
+        return decideVerdict(this.photoIdCount > 0u, this.addressProofCount > 0u, this.expiredCount > 0u, this.trustScore)
+    }
+}

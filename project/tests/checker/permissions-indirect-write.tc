@@ -1,0 +1,415 @@
+// Spec 3.7, "Unmarked parameters": "A parameter without `mut` cannot be reassigned, and its function
+// does not write through it. This is a promise about what the function does with the reference it
+// received." A write of what the parameter gave is an error by every route of the body: through its
+// name, through storage the body or a callee filled, through a result that may be it. A write by
+// another route (the caller gave one object twice, a function value writes what it captured) is a
+// warning, and only when established: "The absence of evidence of separation is not evidence of
+// overlap."
+type Point = struct { x: uint }
+type Pair = struct { a: Point?, n: uint }
+type Node = class {
+    let n: uint
+    let kids: Node[]
+    mut fn init() { this.n = 0u  this.kids = [] }
+}
+type Counter = class {
+    let n: uint
+    mut fn init() { this.n = 0u }
+    mut fn bump() { this.n = this.n + 1u }
+    fn get() -> uint = this.n
+}
+type Sink = interface {
+    mut fn add(*x: Point) -> void
+    mut fn set(mut a: Point, b: Point) -> void
+    mut fn pick(*x: Point) -> Point
+    mut fn each(f: fn() -> void) -> void
+    fn count() -> uint
+}
+extern lib from "lib" = {
+    fn overlap(mut a: Point, b: Point) -> void
+}
+
+fn setX(mut a: Point, b: Point) { a.x = b.x + 1u }
+fn setN(mut a: Node, b: Node) { a.n = b.n + 1u }
+fn id(*p: Point) -> Point = p
+fn pair(*p: Point) -> (Point, uint) = (p, 1u)
+fn readMut(mut a: Point) -> uint = a.x
+fn run(f: fn() -> void) { f() }
+fn runMut(mut f: fn() -> void) { f() }
+fn giveBack(f: fn() -> Point) -> Point = f()
+fn maker(*q: Point) -> fn() -> Point = fn() -> Point = q
+fn stash(mut *xs: Point[], *p: Point) -> Point { xs.push(p)  return xs[0u] }
+
+// ---- direct writes: errors -------------------------------------------------------------------
+
+fn directField(p: Point) {
+    /// @Error(TCE30002)
+    p.x = 1u
+}
+fn directLocalOnSomePath(p: Point, c: bool) {
+    let q: Point = { x: 0u }
+    if c { q = p }
+    /// @Error(TCE30002)
+    q.x = 1u
+}
+fn directFieldAtDepth(n: Node) {
+    /// @Error(TCE30002)
+    n.kids[0u].kids[0u].n = 1u
+}
+fn directElement(ps: Point[]) {
+    /// @Error(TCE30002)
+    ps[0u].x = 1u
+}
+fn directUnwrapped(p: Point?) {
+    /// @Error(TCE30002)
+    p!.x = 1u
+}
+fn directLoopVariable(ps: Point[]) {
+    foreach p in ps {
+        /// @Error(TCE30002)
+        p.x = 1u
+    }
+}
+
+// A write through the result of a call: an error when the result is, or may be, the parameter.
+fn resultIsTheParameter(p: Point) {
+    let q = id(p)
+    /// @Error(TCE30002)
+    q.x = 3u
+}
+fn resultIsTheParameterInATuple(p: Point) {
+    let (q, n) = pair(p)
+    /// @Error(TCE30002)
+    q.x = 3u
+}
+fn resultOfAFunctionValueThatGivesItBack(p: Point) {
+    /// @Error(TCE30002)
+    giveBack(fn() -> Point = p).x = 3u
+}
+fn resultOfAFunctionValueACalleeMade(p: Point) {
+    let k = maker(p)
+    /// @Error(TCE30002)
+    k().x = 3u
+}
+fn resultOfUnknownOrigin(mut s: Sink, *p: Point) {
+    let q = s.pick(p)
+    /// @Error(TCE30002)
+    q.x = 3u
+}
+
+// Passing the parameter to a parameter declared `mut`.
+fn passedToMut(p: Point, q: Point) {
+    /// @Error(TCE30002)
+    setX(p, q)
+}
+fn passedToMutThatIsNotWritten(p: Point) -> uint = readMut(p)                 /// @NoError
+fn passedToMutOfAnInterface(mut s: Sink, p: Point, q: Point) {
+    /// @Error(TCE30002)
+    s.set(p, q)
+}
+fn builtinThatWrites(xs: uint[]) {
+    /// @Error(TCE30002)
+    xs.push(1u)
+}
+
+// Calling on it a method that lacks receiver nonmutation.
+fn methodThatWritesItsReceiver(c: Counter) {
+    /// @Error(TCE30002)
+    c.bump()
+}
+fn methodThatOnlyReads(c: Counter) -> uint = c.get()                           /// @NoError
+fn interfaceMethodNotPure(s: Sink, *p: Point) {
+    /// @Error(TCE30002)
+    s.add(p)
+}
+fn interfaceMethodPure(s: Sink) -> uint = s.count()                            /// @NoError
+
+// A lambda written in the body is part of the body.
+fn lambdaWritesTheParameter(p: Point) {
+    let k = fn() -> void {
+        /// @Error(TCE30002)
+        p.x = 9u
+    }
+    k()
+}
+
+// ---- a write by another route: a warning when the overlap is established ----------------------
+
+fn sameReferenceTwice() {
+    let s: Point = { x: 1u }
+    let t: Point = { x: 2u }
+    /// @NoWarn(TCW30802)
+    setX(s, t)
+    /// @Warn(TCW30802)
+    setX(s, s)
+}
+fn sameParameterTwice(mut s: Point) {
+    /// @Warn(TCW30802)
+    setX(s, s)
+}
+fn pass(mut p: Point, q: Point) { setX(p, q) }                                 /// @NoWarn(TCW30802)
+fn throughAWrapper() {
+    let s: Point = { x: 1u }
+    let t: Point = { x: 2u }
+    /// @NoWarn(TCW30802)
+    pass(s, t)
+    /// @Warn(TCW30802)
+    pass(s, s)
+}
+fn backReferenceStoredHere() {
+    let root = new Node()
+    let kid = new Node()
+    /// @NoWarn(TCW30802)
+    setN(root, kid)
+    kid.kids.push(root)
+    /// @Warn(TCW30802)
+    setN(root, kid)
+}
+
+// A write through storage the body itself filled, or a callee filled for it: an error. Storage
+// that was not filled with the parameter is written freely.
+fn storageFilledHere(mut xs: Point[], *p: Point) {
+    xs.push(p)
+    /// @Error(TCE30002)
+    xs[0u].x = 5u
+}
+fn arrayLiteralFilledHere(p: Point) {
+    let xs = [p]
+    /// @Error(TCE30002)
+    xs[0u].x = 5u
+}
+fn structLiteralFilledHere(p: Point) {
+    let w: Pair = { a: p, n: 0u }
+    /// @Error(TCE30002)
+    w.a!.x = 5u
+}
+fn storageFilledByACallee(mut xs: Point[], *p: Point) {
+    /// @Error(TCE30002)
+    stash(xs, p).x = 5u
+}
+fn storageNotFilled(mut xs: Point[], p: Point) -> uint {
+    /// @NoWarn(TCW30802)
+    xs[0u].x = 5u
+    return p.x
+}
+
+// A function value whose analysed body writes what it captured, given through an unmarked
+// parameter to code whose analysed body calls it.
+fn callbackThatWrites() {
+    let s: Point = { x: 1u }
+    /// @Warn(TCW30802)
+    run(fn() -> void { s.x = 1u })   /// @Error(TCE30002) // closure capture write
+}
+fn callbackThatWritesThroughMut() {
+    let s: Point = { x: 1u }
+    /// @NoWarn(TCW30802)
+    runMut(fn() -> void { s.x = 1u })   /// @Error(TCE30002) // closure capture write
+}
+fn callbackThatOnlyReads() -> uint {
+    let s: Point = { x: 1u }
+    let seen: uint[] = [0u]
+    /// @NoWarn(TCW30802)
+    run(fn() -> void { let n = s.x })
+    return seen[0u]
+}
+fn callbackGivenToCodeThatIsNotKnown(mut k: Sink) {
+    let s: Point = { x: 1u }
+    /// @NoWarn(TCW30802)
+    k.each(fn() -> void { s.x = 1u })   /// @Error(TCE30002) // closure capture write
+}
+fn callbackThatIsNotKnown(g: fn() -> void) {
+    /// @NoWarn(TCW30802)
+    run(g)
+}
+
+// ---- the overlap is not established: no diagnostic -------------------------------------------
+
+fn addAll(mut dst: Sink, *src: Point[]) {
+    /// @Error(TCE30002)
+    foreach x in src { dst.add(x) }
+}
+fn addAllTwice(mut list: Sink, *points: Point[]) {
+    /// @Error(TCE30002) // the rejected callee's unknown-retention effects propagate
+    addAll(list, points)
+    /// @Error(TCE30002) // the rejected callee's unknown-retention effects propagate
+    addAll(list, points)
+}
+fn interfaceGivenTheSameReferenceTwice(mut s: Sink) {
+    let p: Point = { x: 1u }
+    /// @NoWarn(TCW30802)
+    s.set(p, p)
+}
+fn externGivenTheSameReferenceTwice() {
+    let p: Point = { x: 1u }
+    /// @NoWarn(TCW30802)
+    lib.overlap(p, p)
+}
+fn unknownFunctionValue(mut g: fn(mut Point, Point) -> void) {
+    let p: Point = { x: 1u }
+    /// @NoWarn(TCW30802)
+    g(p, p)
+}
+fn twoElementsOfACollectionNotKnown(mut ps: Point[]) {
+    /// @NoWarn(TCW30802)
+    setX(ps[0u], ps[1u])
+}
+fn childOfTheWrittenNode(mut n: Node) {
+    /// @NoWarn(TCW30802)
+    setN(n, n.kids[0u])
+}
+
+// What a parameter without `mut` gave stays protected inside the storage that holds it: a field, an
+// element of a collection, an object a method keeps it in. A write of any element of a collection
+// that holds it is refused. For a write by another route, "possible overlap is not established
+// overlap", and "two elements of one collection are not taken to be the same object."
+type Holder = struct { p: Point }
+type Box = class {
+    let v: Point
+    mut fn init(mut *p: Point) { this.v = p }
+    mut fn set(mut *p: Point) -> void { this.v = p }
+    fn *get() -> Point = this.v
+}
+type Bag = class {
+    let items: Point[]
+    mut fn init() { this.items = [] }
+    mut fn add(mut *p: Point) -> void { this.items.push(p) }
+    fn *get(i: uint) -> Point = this.items[i]
+}
+fn grow(mut a: uint[], b: uint[]) -> void { a.push(b.length) }
+fn countInto(mut a: Point, b: Point[]) -> void { a.x = b.length }
+fn runAll(fs: (fn() -> void)[]) -> void { foreach f in fs { f() } }
+fn keepAndWrite(mut xs: Point[], *p: Point) -> void {
+    xs.push(p)
+    /// @Error(TCE30002)
+    xs[0u].x = 5u
+}
+fn keepAtAnIndexAndWrite(mut xs: Point[], *p: Point) -> void {
+    xs[0u] = p
+    /// @Error(TCE30002)
+    xs[0u].x = 5u
+}
+fn keepAndWriteEveryElement(mut xs: Point[], *p: Point) -> void {
+    xs.push(p)
+    /// @Error(TCE30002)
+    foreach q in xs { q.x = 5u }
+}
+fn keepAndWriteTheLastElement(mut xs: Point[], *p: Point) -> void {
+    xs.push(p)
+    /// @Error(TCE30002)
+    xs.pop().x = 5u
+}
+fn keepAndWriteANamedElement(mut xs: Point[], *p: Point) -> void {
+    xs.push(p)
+    let [first] = xs
+    /// @Error(TCE30002)
+    first.x = 5u
+}
+fn viaField(mut h: Holder, *p: Point) -> void {
+    h.p = p
+    /// @Error(TCE30002)
+    h.p.x = 5u
+}
+fn viaFieldOfAnObject(p: Point) -> void {
+    let b = new Box({ x: 0u })
+    b.set(p)
+    /// @Error(TCE30002)
+    b.get().x = 5u
+}
+fn viaACollectionObject(p: Point) -> void {
+    let b = new Bag()
+    b.add(p)
+    /// @Error(TCE30002)
+    b.get(0u).x = 5u
+}
+fn twoElementsOfOneArray() -> void {
+    let xs: uint[][] = [[1u], [2u]]
+    /// @NoWarn(TCW30802)
+    grow(xs[0u], xs[1u])
+}
+fn oneElementTwice() -> void {
+    let xs: uint[][] = [[1u], [2u]]
+    /// @NoWarn(TCW30802)
+    grow(xs[0u], xs[0u])
+}
+fn oneNameTwice() -> void {
+    let xs: uint[][] = [[1u], [2u]]
+    let row = [3u]
+    xs.push(row)
+    /// @Warn(TCW30802)
+    grow(row, row)
+}
+fn elementAndTheStoredReference() -> void {
+    let s: Point = { x: 1u }
+    let xs = [s]
+    /// @NoWarn(TCW30802)
+    setX(xs[0u], s)
+    /// @NoWarn(TCW30802)
+    setX(s, xs[0u])
+}
+fn collectionHoldsTheWrittenReference() -> void {
+    let s: Point = { x: 1u }
+    let xs: Point[] = []
+    /// @NoWarn(TCW30802)
+    countInto(s, xs)
+    xs.push(s)
+    /// @Warn(TCW30802)
+    countInto(s, xs)
+}
+fn callbackInAnArray() -> void {
+    let s: Point = { x: 1u }
+    /// @NoWarn(TCW30802)
+    runAll([fn() -> void { s.x = 1u }])   /// @Error(TCE30002) // closure capture write
+}
+fn directThroughAnElementOfTheParameter(ps: Point[], q: Point) -> void {
+    /// @Error(TCE30002)
+    ps[0u].x = 5u
+    /// @Error(TCE30002)
+    setX(ps[0u], q)
+    /// @Error(TCE30002)
+    foreach e in ps { e.x = 5u }
+}
+
+// ---- `pure` stays strict: errors, with proof or without --------------------------------------
+
+type Acc = class {
+    let n: uint
+    let p: Point
+    let items: Point[]
+    mut fn init() { this.n = 0u  this.p = { x: 0u }  this.items = [] }
+    /// @Error(TCE30002)
+    fn writesItself() { this.n = 1u }
+    /// @Error(TCE30002)
+    fn writesItselfThroughStorage() { let xs = [this.p]  xs[0u].x = 1u }
+    fn into(mut out: Acc) { out.n = this.n }
+    fn calls(mut g: fn() -> void) { g() }
+    /// @Error(TCE30002)
+    fn *writesAnUnknownObject(mut s: Sink) {
+        let q = s.pick(this.p)
+        // The protected receiver produces the method-level error above.
+        q.x = 1u
+    }
+}
+type Filler = interface { fn fill(mut xs: Point[]) -> void }
+type Keeper = class Filler {
+    let items: Point[]
+    mut fn init() { this.items = [] }
+    fn fill(mut xs: Point[]) -> void { xs.push({ x: 1u }) }
+}
+fn pureReceiverIsTheWrittenArgument() {
+    let a = new Acc()
+    /// @Warn(TCW30802)
+    a.into(a)
+}
+fn pureReceiverWrittenByACallback() {
+    let a = new Acc()
+    let b = new Acc()
+    /// @Error(TCE30002)
+    a.calls(fn() -> void { b.into(a) })
+}
+fn pureInterfaceReceiverHoldsTheWrittenArgument(mut k: Keeper) {
+    let f: Filler = k
+    /// @NoWarn(TCW30802)
+    f.fill(k.items)
+}
+
+fn main() -> int = 0

@@ -1,0 +1,133 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` nullish coalescing,
+// `!` denull, `?.` optional-chain hops (through a nullable nested Tag),
+// null checks with real logic on BOTH branches (skip-null vs strict
+// accumulation, tri-state AND fold). Domain: a running accumulator over a
+// stream of sparse readings — two accumulation strategies (skip-null vs
+// strict-null-propagates) checked against each other via algebraic
+// invariants rather than hand-computed magic numbers wherever possible.
+
+from mylib import Tag, Reading, Accum, emptyAccum, foldAll, mean, weightedMean,
+    range, describeAccum, strictTotal, totalCountStrict, countTag, findByDay
+
+fn main() -> int {
+    // Eight readings: every nullable field (amount, count, ok, tag, and the
+    // tag's own weight) is null on at least one entry, and independently so
+    // — e.g. r4 has a tag but a null amount, r2 has an amount but no tag.
+    let r1: Reading = {day: 1, amount: 2.0, count: 5, ok: true, tag: {label: "A", weight: 1.0}}
+    let r2: Reading = {day: 2, amount: null, count: 3, ok: true, tag: null}
+    let r3: Reading = {day: 3, amount: 4.0, count: null, ok: true, tag: {label: "B", weight: 2.0}}
+    let r4: Reading = {day: 4, amount: null, count: 2, ok: false, tag: {label: "A", weight: null}}
+    let r5: Reading = {day: 5, amount: null, count: null, ok: null, tag: null}
+    let r6: Reading = {day: 6, amount: 6.0, count: 1, ok: true, tag: {label: "A", weight: 0.5}}
+    let r7: Reading = {day: 7, amount: 1.0, count: 4, ok: true, tag: {label: "C", weight: 1.0}}
+    let r8: Reading = {day: 8, amount: null, count: null, ok: true, tag: null}
+
+    let empty: Reading[] = []
+    let fullData: Reading[] = [r1, r2, r3, r4, r5, r6, r7, r8]
+    let allTrueData: Reading[] = [r1, r3, r6, r7, r8]     // same 4 live amounts, no false/null ok
+    let uncertainData: Reading[] = [r1, r2, r3, r5, r6, r7, r8]  // no false, but one null ok
+    let orderA: Reading[] = [r5, r4]                       // null-then-false
+    let orderB: Reading[] = [r4, r5]                       // false-then-null
+
+    // 1) Empty batch: every accumulated quantity is the "nothing yet" value.
+    let emptyAcc = foldAll(empty)
+    if emptyAcc.n != 0u { return 1 }
+    if mean(emptyAcc) != null { return 2 }
+    if weightedMean(emptyAcc) != null { return 3 }
+    if range(emptyAcc) != null { return 4 }
+    if emptyAcc.allOk != true { return 5 }
+    if describeAccum(emptyAcc) != "all-ok" { return 6 }
+
+    // 2) Full batch: four of the eight amounts are live (2.0, 4.0, 6.0, 1.0),
+    //    weighted by tag weight (default 1.0 when the tag or its weight is
+    //    missing): 2*1 + 4*2 + 6*0.5 + 1*1 = 2 + 8 + 3 + 1.
+    let accF = foldAll(fullData)
+    if accF.n != 4u { return 7 }
+    if accF.sum != 13.0 { return 8 }
+    if accF.weightedSum != 14.0 { return 9 }
+    if mean(accF) != 3.25 { return 10 }
+    if weightedMean(accF) != 3.5 { return 11 }
+    if range(accF) != 7.0 { return 12 }          // hi 8.0 (r3) - lo 1.0 (r7)
+    if accF.allOk != false { return 13 }          // r4's explicit false
+    if describeAccum(accF) != "some-failed" { return 14 }
+
+    // 3) Strict variants: a single missing field anywhere collapses the
+    //    whole batch to null — unlike accF.sum, which quietly skipped gaps.
+    if strictTotal(fullData) != null { return 15 }
+    if totalCountStrict(fullData) != null { return 16 }
+    if countTag(fullData, "A") != 3u { return 17 }   // r1, r4 (tag survives its null amount), r6
+    if countTag(fullData, "Z") != 0u { return 18 }   // label never present — miss path
+
+    // 4) Same live amounts, but no `false` anywhere among the ok flags —
+    //    the numeric fields must agree exactly with accF (allOk is tracked
+    //    independently of the amounts), while allOk itself flips to true.
+    let accAllTrue = foldAll(allTrueData)
+    if accAllTrue.allOk != true { return 19 }
+    if describeAccum(accAllTrue) != "all-ok" { return 20 }
+    if accAllTrue.sum != accF.sum { return 21 }
+    if accAllTrue.n != accF.n { return 22 }
+
+    // 5) One null ok flag and no false: the running AND goes "unknown" and
+    //    stays there — true entries after it cannot restore certainty.
+    let accUncertain = foldAll(uncertainData)
+    if accUncertain.allOk != null { return 23 }
+    if describeAccum(accUncertain) != "unknown" { return 24 }
+
+    // 6) Absorbing-false property: false beats null regardless of which
+    //    one is folded first.
+    let accOrderA = foldAll(orderA)
+    let accOrderB = foldAll(orderB)
+    if accOrderA.allOk != false { return 25 }
+    if accOrderB.allOk != false { return 26 }
+    if accOrderA.allOk != accOrderB.allOk { return 27 }
+
+    // Express the same tri-state result as a label directly here (not via
+    // describeAccum), covering all three branches of the `?`-typed field.
+    let labelA = if accOrderA.allOk is null => "unknown" else if accOrderA.allOk! => "all-ok" else "some-failed"
+    if labelA != "some-failed" { return 28 }
+
+    // 7) `?.` chains through findByDay's own nullable result, exercised
+    //    both when it hits and when it misses, and both when the miss is
+    //    "found the record but the nested field is null" (day 5) versus
+    //    "no record at all" (day 99) — two different reasons collapsing to
+    //    the same `??` default.
+    if (findByDay(fullData, 3)?.amount ?? -1.0) != 4.0 { return 29 }
+    if (findByDay(fullData, 3)?.tag?.label ?? "none") != "B" { return 30 }
+    if (findByDay(fullData, 5)?.tag?.label ?? "none") != "none" { return 31 }
+    if (findByDay(fullData, 99)?.tag?.label ?? "none") != "none" { return 32 }
+    if (findByDay(fullData, 4)?.amount ?? -1.0) != -1.0 { return 33 }   // record exists, amount is null
+
+    // 8) Algebraic cross-check, both branches doing real work: when every
+    //    tag weight in play is 1.0, the weighted mean must equal the plain
+    //    mean exactly (no magic decimal — just agreement between the two
+    //    formulas).
+    let unweighted: Reading[] = [r1, r7]
+    let accUnweighted = foldAll(unweighted)
+    let mu = mean(accUnweighted)
+    let wmu = weightedMean(accUnweighted)
+    if mu is null || wmu is null {
+        return 34
+    } else {
+        if mu! != wmu! { return 35 }
+    }
+
+    // 9) int? strict accumulate cross-checked against a manual foreach fold
+    //    (an algebraic invariant, not a hardcoded total) on a subset where
+    //    every count is present, then confirmed to go null the moment one
+    //    reading in the subset is missing its count.
+    let countsData: Reading[] = [r1, r4, r6, r7]
+    let strictCounts = totalCountStrict(countsData)
+    if strictCounts is null {
+        return 36
+    } else {
+        let manual = 0
+        foreach r in countsData {
+            manual = manual + (r.count ?? 0)
+        }
+        if strictCounts! != manual { return 37 }
+    }
+    if totalCountStrict([r1, r3]) != null { return 38 }   // r3's count is null
+
+    return 42
+}

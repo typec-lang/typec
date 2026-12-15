@@ -1,0 +1,265 @@
+// mylib.tc — a small warehouse inventory-reservation engine for
+// oop_013_inventory_reservations.
+//
+// A `Reservable` interface lets reservation/release/availability logic
+// dispatch through an interface-typed variable (a local handle, and a
+// `Reservable[]` field inside Warehouse) regardless of which concrete stock
+// class backs it. The stock-quantity bookkeeping (available/reserve/
+// release/restock) lives in one impl bundle (StockOps) shared by every
+// item class; the reserved-dollar-value formula lives in a second impl
+// bundle (ValueOps). Each concrete class authors its OWN `reserve()`,
+// applying a class-specific admission rule (a minimum-run multiple for
+// pallets, exactly-one-at-a-time for serialized goods, no extra rule for
+// plain stock) before delegating the actual bookkeeping to StockOps —
+// composing a class-authored check with a shared mixin in one body. Each
+// item class keeps its own `created` counter; a `Warehouse` class
+// carries a system-wide ledger (reservations made, reservations
+// rejected, cumulative units reserved) shared across every warehouse it
+// manages.
+
+type Reservable = interface {
+    fn sku() -> string
+    fn onHandQty() -> uint
+    fn availableQty() -> uint
+    fn reservedValue() -> int
+    mut fn reserve(qty: uint) -> bool
+    mut fn release(qty: uint) -> void
+}
+
+// Available/reserve/release/restock bookkeeping, reused by every item
+// class below. `reserved` never exceeds `onHand` as long as callers only
+// mutate it through tryReserve/doRelease.
+type StockOps = impl (onHand: uint, reserved: uint) {
+    fn availAmt() -> uint = this.onHand - this.reserved
+
+    mut fn tryReserve(qty: uint) -> bool {
+        if qty == 0u || qty > this.availAmt() {
+            return false
+        }
+        this.reserved = this.reserved + qty
+        return true
+    }
+
+    mut fn doRelease(qty: uint) -> void {
+        let amt = if qty > this.reserved => this.reserved else qty
+        this.reserved = this.reserved - amt
+    }
+
+    mut fn restock(qty: uint) -> void {
+        this.onHand = this.onHand + qty
+    }
+}
+
+// Dollar value of whatever is currently reserved, reused by every item
+// class at its own unit price.
+type ValueOps = impl (unitPrice: int, reserved: uint) {
+    fn heldValue() -> int = this.unitPrice * (this.reserved as int)
+}
+
+// The running numbers kept for StandardItem as a whole: main creates one and hands it to every StandardItem.
+type StandardItemStats = class {
+    let created: uint = 0u
+}
+
+// Plain stock: any positive quantity up to availability may be reserved.
+type StandardItem = class Reservable {
+    let itemSku: string
+    let onHand: uint
+    let reserved: uint
+    let unitPrice: int
+
+    impl StockOps(onHand, reserved)
+    impl ValueOps(unitPrice, reserved)
+
+    mut fn init(mut standardItemStats: StandardItemStats, itemSku: string, onHand: uint, unitPrice: int) {
+        this.itemSku = itemSku
+        this.onHand = onHand
+        this.reserved = 0u
+        this.unitPrice = unitPrice
+        standardItemStats.created = standardItemStats.created + 1u
+    }
+
+    fn sku() -> string = this.itemSku
+    fn onHandQty() -> uint = this.onHand
+    fn availableQty() -> uint = this.onHand - this.reserved
+    fn reservedValue() -> int = this.unitPrice * (this.reserved as int)
+
+    mut fn reserve(qty: uint) -> bool = this.tryReserve(qty)
+    mut fn release(qty: uint) -> void { this.doRelease(qty) }
+
+    // Class-only helper, outside the Reservable contract — composes
+    // ValueOps.heldValue() into a summary string.
+    fn describe() -> string = this.itemSku + " rv=" + this.heldValue()
+
+    static fn getCreated(standardItemStats: StandardItemStats) -> uint = standardItemStats.created
+}
+
+// The running numbers kept for BulkPalletItem as a whole: main creates one and hands it to every BulkPalletItem.
+type BulkPalletItemStats = class {
+    let created: uint = 0u
+}
+
+// Pallet stock: reservations must land in whole pallets (a multiple of
+// `palletSize`), on top of the shared availability check.
+type BulkPalletItem = class Reservable {
+    let itemSku: string
+    let onHand: uint
+    let reserved: uint
+    let unitPrice: int
+    let palletSize: uint
+
+    impl StockOps(onHand, reserved)
+    impl ValueOps(unitPrice, reserved)
+
+    mut fn init(mut bulkPalletItemStats: BulkPalletItemStats, itemSku: string, onHand: uint, unitPrice: int, palletSize: uint) {
+        this.itemSku = itemSku
+        this.onHand = onHand
+        this.reserved = 0u
+        this.unitPrice = unitPrice
+        this.palletSize = palletSize
+        bulkPalletItemStats.created = bulkPalletItemStats.created + 1u
+    }
+
+    fn sku() -> string = this.itemSku
+    fn onHandQty() -> uint = this.onHand
+    fn availableQty() -> uint = this.onHand - this.reserved
+    fn reservedValue() -> int = this.unitPrice * (this.reserved as int)
+
+    // Composes a class-authored admission rule with StockOps.tryReserve().
+    mut fn reserve(qty: uint) -> bool {
+        if qty % this.palletSize != 0u {
+            return false
+        }
+        return this.tryReserve(qty)
+    }
+
+    mut fn release(qty: uint) -> void { this.doRelease(qty) }
+
+    static fn getCreated(bulkPalletItemStats: BulkPalletItemStats) -> uint = bulkPalletItemStats.created
+}
+
+// The running numbers kept for SerializedItem as a whole: main creates one and hands it to every SerializedItem.
+type SerializedItemStats = class {
+    let created: uint = 0u
+}
+
+// Serialized stock (one serial number per unit): every reservation call
+// must request exactly one unit.
+type SerializedItem = class Reservable {
+    let itemSku: string
+    let onHand: uint
+    let reserved: uint
+    let unitPrice: int
+
+    impl StockOps(onHand, reserved)
+    impl ValueOps(unitPrice, reserved)
+
+    mut fn init(mut serializedItemStats: SerializedItemStats, itemSku: string, onHand: uint, unitPrice: int) {
+        this.itemSku = itemSku
+        this.onHand = onHand
+        this.reserved = 0u
+        this.unitPrice = unitPrice
+        serializedItemStats.created = serializedItemStats.created + 1u
+    }
+
+    fn sku() -> string = this.itemSku
+    fn onHandQty() -> uint = this.onHand
+    fn availableQty() -> uint = this.onHand - this.reserved
+    fn reservedValue() -> int = this.unitPrice * (this.reserved as int)
+
+    mut fn reserve(qty: uint) -> bool {
+        if qty != 1u {
+            return false
+        }
+        return this.tryReserve(qty)
+    }
+
+    mut fn release(qty: uint) -> void { this.doRelease(qty) }
+
+    static fn getCreated(serializedItemStats: SerializedItemStats) -> uint = serializedItemStats.created
+}
+
+// The running numbers kept for Warehouse as a whole: main creates one and hands it to every Warehouse.
+type WarehouseStats = class {
+    let totalReservationsMade: uint = 0u
+    let totalReservationsRejected: uint = 0u
+    let totalUnitsReserved: uint = 0u
+}
+
+// A warehouse. Holds stock purely through the `Reservable` interface, so
+// reserveBySku/releaseBySku/totalAvailable/totalReservedValue never know
+// which concrete item class backs any given entry. A ledger on
+// Warehouse totals reservations made, reservations rejected, and
+// cumulative units reserved across every Warehouse instance (class-level
+// on purpose, mirroring a shared chain-wide reporting system).
+type Warehouse = class {
+    let items: Reservable[]
+    let warehouseStats: WarehouseStats
+
+    mut fn init(mut *warehouseStats: WarehouseStats) {
+        this.warehouseStats = warehouseStats
+        this.items = []
+    }
+
+    mut fn addItem(*item: Reservable) -> void {
+        this.items.push(item)
+    }
+
+    fn *findBySku(target: string) -> Reservable? {
+        foreach it in this.items {
+            if it.sku() == target {
+                return it
+            }
+        }
+        return null
+    }
+
+    // Reserves `qty` units of the item with sku `target`. Returns false
+    // (and bumps the rejection tally) if the sku is unknown or the item's
+    // own reserve() refuses the request.
+    mut fn reserveBySku(target: string, qty: uint) -> bool {
+        let found = this.findBySku(target)
+        if found is null {
+            this.warehouseStats.totalReservationsRejected = this.warehouseStats.totalReservationsRejected + 1u
+            return false
+        }
+        let item = found!
+        if item.reserve(qty) {
+            this.warehouseStats.totalReservationsMade = this.warehouseStats.totalReservationsMade + 1u
+            this.warehouseStats.totalUnitsReserved = this.warehouseStats.totalUnitsReserved + qty
+            return true
+        }
+        this.warehouseStats.totalReservationsRejected = this.warehouseStats.totalReservationsRejected + 1u
+        return false
+    }
+
+    mut fn releaseBySku(target: string, qty: uint) -> bool {
+        let found = this.findBySku(target)
+        if found is null {
+            return false
+        }
+        let item = found!
+        item.release(qty)
+        return true
+    }
+
+    mut fn totalAvailable() -> uint {
+        let sum = 0u
+        foreach it in this.items {
+            sum = sum + it.availableQty()
+        }
+        return sum
+    }
+
+    mut fn totalReservedValue() -> int {
+        let sum = 0
+        foreach it in this.items {
+            sum = sum + it.reservedValue()
+        }
+        return sum
+    }
+
+    static fn getTotalReservationsMade(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalReservationsMade
+    static fn getTotalReservationsRejected(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalReservationsRejected
+    static fn getTotalUnitsReserved(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalUnitsReserved
+}

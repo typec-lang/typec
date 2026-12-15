@@ -1,0 +1,148 @@
+// mylib.tc — a running accumulator over a stream of sparse readings. Each
+// Reading carries an independently-nullable amount (f64?), sample count
+// (int?), validity flag (bool?), and an optional nested Tag (itself holding
+// a nullable weight). Folding a batch of readings builds an Accum that
+// tracks: a skip-null running sum, a skip-null weighted sum (weight reached
+// through a `?.` chain, defaulted via `??`), running hi/lo extremes on the
+// weighted values, and a tri-state (SQL-style) running AND over the
+// validity flags where an explicit `false` is absorbing and a `null`
+// merely marks "unknown so far". Alongside the skip-null fold, strict
+// variants propagate a single missing field into a whole-batch `null`,
+// mirroring the two accumulation strategies real aggregation code needs.
+
+type Tag = struct { label: string, weight: f64? }
+type Reading = struct { day: int, amount: f64?, count: int?, ok: bool?, tag: Tag? }
+type Accum = struct { sum: f64, weightedSum: f64, n: uint, hiSeen: f64?, loSeen: f64?, allOk: bool? }
+
+fn emptyAccum() -> Accum {
+    return {
+        sum: 0.0,
+        weightedSum: 0.0,
+        n: 0u,
+        hiSeen: null,
+        loSeen: null,
+        allOk: true
+    }
+}
+
+// Tri-state AND fold: an explicit `false` on either side wins outright (it
+// is absorbing, in either order); otherwise a `null` on either side makes
+// the running answer "unknown"; only two `true`s combine to `true`.
+local fn foldOk(current: bool?, next: bool?) -> bool? {
+    if current == false {
+        return false
+    }
+    if next == false {
+        return false
+    }
+    if current is null || next is null {
+        return null
+    }
+    return true
+}
+
+// One accumulation step. A null amount leaves the numeric running fields
+// untouched (both branches of the null check do real work: the live branch
+// folds sum/weightedSum/hi/lo, the null branch still folds `allOk`).
+local fn foldOne(acc: Accum, r: Reading) -> Accum {
+    let amt = r.amount
+    if amt is null {
+        return {
+            sum: acc.sum,
+            weightedSum: acc.weightedSum,
+            n: acc.n,
+            hiSeen: acc.hiSeen,
+            loSeen: acc.loSeen,
+            allOk: foldOk(acc.allOk, r.ok)
+        }
+    } else {
+        let a = amt!
+        let w = r.tag?.weight ?? 1.0
+        let eff = a * w
+        let newHi = if acc.hiSeen is null => eff else if eff > acc.hiSeen! => eff else acc.hiSeen!
+        let newLo = if acc.loSeen is null => eff else if eff < acc.loSeen! => eff else acc.loSeen!
+        return {
+            sum: acc.sum + a,
+            weightedSum: acc.weightedSum + eff,
+            n: acc.n + 1u,
+            hiSeen: newHi,
+            loSeen: newLo,
+            allOk: foldOk(acc.allOk, r.ok)
+        }
+    }
+}
+
+fn foldAll(readings: Reading[]) -> Accum {
+    let acc = emptyAccum()
+    foreach r in readings {
+        acc = foldOne(acc, r)
+    }
+    return acc
+}
+
+// Skip-null mean: null only when nothing was ever accumulated.
+fn mean(acc: Accum) -> f64? = if acc.n == 0u => null else acc.sum / (acc.n as f64)
+
+fn weightedMean(acc: Accum) -> f64? = if acc.n == 0u => null else acc.weightedSum / (acc.n as f64)
+
+fn range(acc: Accum) -> f64? =
+    if acc.hiSeen is null || acc.loSeen is null => null else acc.hiSeen! - acc.loSeen!
+
+fn describeAccum(acc: Accum) -> string {
+    if acc.allOk is null {
+        return "unknown"
+    } else if acc.allOk! {
+        return "all-ok"
+    } else {
+        return "some-failed"
+    }
+}
+
+// Strict variant: any missing amount collapses the whole batch to null,
+// unlike foldAll's sum which silently skips the gap.
+fn strictTotal(readings: Reading[]) -> f64? {
+    let total = 0.0
+    foreach r in readings {
+        if r.amount is null {
+            return null
+        }
+        total = total + r.amount!
+    }
+    return total
+}
+
+// Same strict-propagation idea over int? sample counts.
+fn totalCountStrict(readings: Reading[]) -> int? {
+    let total = 0
+    foreach r in readings {
+        let c = r.count
+        if c is null {
+            return null
+        }
+        total = total + c!
+    }
+    return total
+}
+
+// Count readings whose (possibly-absent) tag carries a given label —
+// a miss on either the tag itself or the label comparison both fold into
+// "not counted", via the `?.` chain and `??` default together.
+fn countTag(readings: Reading[], label: string) -> uint {
+    let n = 0u
+    foreach r in readings {
+        let l = r.tag?.label ?? ""
+        if l == label {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn findByDay(*readings: Reading[], day: int) -> Reading? {
+    foreach r in readings {
+        if r.day == day {
+            return r
+        }
+    }
+    return null
+}

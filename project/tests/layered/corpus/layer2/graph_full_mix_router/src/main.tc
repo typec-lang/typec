@@ -1,0 +1,286 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Network router simulation — the graph theme capstone, mixing the most features:
+//   * generic weighted Graph<L> (L = node label payload), uint link costs
+//   * a binary MinHeap class backing Dijkstra
+//   * a variant LinkState (Up(latency) / Down) describing each physical link
+//   * a closure cost-function mapping a LinkState to its routing weight
+//   * two spawned processes computing routing-table route costs for the two halves
+//     of the destination set (results are flat uint costs -> order-independent)
+//   * a RouteResult variant (Reachable(cost) / Unreachable) for the final answers
+// We assert a known route's total cost and an Unreachable result for a down-isolated
+// node.
+//
+// Workaround notes:
+//   * Dijkstra uses a FLAT cost array; no chained a[i][j] in any condition.
+//   * Link costs are resolved by the closure in the MAIN thread; the spawned workers
+//     receive plain edge arrays (sendable), since closures aren't sent to processes.
+
+type LinkState = variant {
+    Up(latency: uint),
+    Down()
+}
+
+type RouteResult = variant {
+    Reachable(cost: uint),
+    Unreachable()
+}
+
+let const INF: uint = 1000000u
+
+// Binary min-heap of (cost, node) pairs kept in parallel arrays.
+type MinHeap = class {
+    let costs: uint[]
+    let nodes: uint[]
+    mut fn init() {
+        this.costs = []
+        this.nodes = []
+    }
+    fn size() -> uint = this.costs.length
+    fn isEmpty() -> bool = this.costs.length == 0u
+    mut fn push(cost: uint, node: uint) -> void {
+        this.costs.push(cost)
+        this.nodes.push(node)
+        let i = this.costs.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            let ci = this.costs[i]
+            let cp = this.costs[parent]
+            if cp <= ci {
+                break
+            }
+            this.swap(i, parent)
+            i = parent
+        }
+    }
+    mut fn swap(a: uint, b: uint) -> void {
+        let tc = this.costs[a]
+        this.costs[a] = this.costs[b]
+        this.costs[b] = tc
+        let tn = this.nodes[a]
+        this.nodes[a] = this.nodes[b]
+        this.nodes[b] = tn
+    }
+    // returns (cost, node) of the minimum, removing it
+    mut fn pop() -> (uint, uint) {
+        let topCost = this.costs[0u]
+        let topNode = this.nodes[0u]
+        let last = this.costs.length - 1u
+        this.costs[0u] = this.costs[last]
+        this.nodes[0u] = this.nodes[last]
+        this.costs.pop()
+        this.nodes.pop()
+        let n = this.costs.length
+        let i = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let smallest = i
+            if l < n {
+                let cl = this.costs[l]
+                let cs = this.costs[smallest]
+                if cl < cs {
+                    smallest = l
+                }
+            }
+            if r < n {
+                let cr = this.costs[r]
+                let cs2 = this.costs[smallest]
+                if cr < cs2 {
+                    smallest = r
+                }
+            }
+            if smallest == i {
+                break
+            }
+            this.swap(i, smallest)
+            i = smallest
+        }
+        return (topCost, topNode)
+    }
+}
+
+// Generic weighted graph: L = node label payload; weights are uint.
+type Graph<L> = class {
+    let n: uint
+    let labels: L[]
+    let to: uint[][]
+    let w: uint[][]
+    mut fn init(n: uint, mut *labels: L[]) {
+        this.n = n
+        this.labels = labels
+        this.to = []
+        this.w = []
+        for let i: uint = 0; i < n; i += 1 {
+            this.to.push([])
+            this.w.push([])
+        }
+    }
+    fn *labelOf(node: uint) -> L = this.labels[node]
+    mut fn addEdge(u: uint, v: uint, cost: uint) -> void {
+        this.to[u].push(v)
+        this.w[u].push(cost)
+        this.to[v].push(u)
+        this.w[v].push(cost)
+    }
+    // Dijkstra from src using the MinHeap; returns the full dist vector (INF = unreachable).
+    fn dijkstra(src: uint) -> uint[] {
+        let dist: uint[] = []
+        for let i: uint = 0; i < this.n; i += 1 {
+            dist.push(INF)
+        }
+        dist[src] = 0u
+        let heap = new MinHeap()
+        heap.push(0u, src)
+        while !heap.isEmpty() {
+            let (d, u) = heap.pop()
+            let du = dist[u]
+            if d > du {
+                continue
+            }
+            let nbrs = this.to[u]
+            let weights = this.w[u]
+            for let j: uint = 0; j < nbrs.length; j += 1 {
+                let v = nbrs[j]
+                let nd = d + weights[j]
+                let dv = dist[v]
+                if nd < dv {
+                    dist[v] = nd
+                    heap.push(nd, v)
+                }
+            }
+        }
+        return dist
+    }
+}
+
+// closure-resolved link cost: Up(latency) -> latency, Down -> INF (no traffic)
+fn costOf(ls: LinkState, weigh: fn(uint) -> uint) -> uint {
+    if ls is LinkState.Up {
+        let upState = (ls as? LinkState.Up)!
+        return weigh(upState.latency)
+    }
+    return INF
+}
+
+// Worker process: build a uint-labelled graph from edge arrays and return the
+// Dijkstra cost from `src` to `dst`. Flat uint result (order-independent).
+fn routeCost(eu: uint[], ev: uint[], ew: uint[], n: uint, src: uint, dst: uint) -> uint {
+    let labels: uint[] = []
+    for let i: uint = 0; i < n; i += 1 {
+        labels.push(i)
+    }
+    let g = new Graph<uint>(n, labels)
+    for let i: uint = 0; i < eu.length; i += 1 {
+        g.addEdge(eu[i], ev[i], ew[i])
+    }
+    let dist = g.dijkstra(src)
+    return dist[dst]
+}
+
+fn t_router(mut rn: TestUnit) {
+    // 6-node network. Physical links with states; the cost closure adds a fixed
+    // per-hop overhead of 1 to each latency. Node 5 is isolated by a DOWN link.
+    //
+    //   0 --Up(4)-- 1
+    //   0 --Up(1)-- 2
+    //   1 --Up(2)-- 3
+    //   2 --Up(5)-- 3
+    //   2 --Up(8)-- 4
+    //   3 --Up(2)-- 4
+    //   4 --Down-- 5     (5 unreachable)
+    //
+    // closure: weight = latency + 1
+    let weigh = fn(latency: uint) -> uint {
+        return latency + 1u
+    }
+
+    // resolve each link to a routing cost via the closure + variant
+    let l01: LinkState = LinkState.Up(4u)
+    let l02: LinkState = LinkState.Up(1u)
+    let l13: LinkState = LinkState.Up(2u)
+    let l23: LinkState = LinkState.Up(5u)
+    let l24: LinkState = LinkState.Up(8u)
+    let l34: LinkState = LinkState.Up(2u)
+    let l45: LinkState = LinkState.Down()
+
+    let c01 = costOf(l01, weigh)   // 5
+    let c02 = costOf(l02, weigh)   // 2
+    let c13 = costOf(l13, weigh)   // 3
+    let c23 = costOf(l23, weigh)   // 6
+    let c24 = costOf(l24, weigh)   // 9
+    let c34 = costOf(l34, weigh)   // 3
+    rn.assertEq(c01, 5u)
+    rn.assertEq(c02, 2u)
+    rn.assertEq(c45_isInf(l45), true)
+
+    // edge arrays (only Up links carry traffic; the Down link is omitted so 5 is isolated)
+    let eu: uint[] = [0u, 0u, 1u, 2u, 2u, 3u]
+    let ev: uint[] = [1u, 2u, 3u, 3u, 4u, 4u]
+    let ew: uint[] = [c01, c02, c13, c23, c24, c34]
+    let n = 6u
+
+    // Two processes compute routing costs for two destination halves from source 0:
+    //   workerA: cost 0 -> 3
+    //   workerB: cost 0 -> 4
+    let pA = spawn routeCost(eu, ev, ew, n, 0u, 3u)
+    let pB = spawn routeCost(eu, ev, ew, n, 0u, 4u)
+    let (costA, sA) = pA.await()
+    let (costB, sB) = pB.await()
+    rn.assertEq(sA == ProcessStatus.Ok, true)
+    rn.assertEq(sB == ProcessStatus.Ok, true)
+
+    // Hand-derived shortest costs from node 0 (weights c01=5,c02=2,c13=3,c23=6,c24=9,c34=3):
+    //   dist[0]=0
+    //   dist[1]=5 (0-1)
+    //   dist[2]=2 (0-2)
+    //   dist[3]=min(0-1-3=5+3=8, 0-2-3=2+6=8)=8
+    //   dist[4]=min(0-2-4=2+9=11, 0-1-3-4=8+3=11, 0-2-3-4=8+3=11)=11
+    //   dist[5]=INF (isolated)
+    if sA != ProcessStatus.Ok { throw "status not Ok" }
+    let rA: RouteResult = toResult(costA)
+    if sB != ProcessStatus.Ok { throw "status not Ok" }
+    let rB: RouteResult = toResult(costB)
+    rn.assertEq(rA is RouteResult.Reachable, true)
+    if rA is RouteResult.Reachable {
+        let ra = (rA as? RouteResult.Reachable)!
+        rn.assertEq(ra.cost, 8u)
+    }
+    rn.assertEq(rB is RouteResult.Reachable, true)
+    if rB is RouteResult.Reachable {
+        let rb = (rB as? RouteResult.Reachable)!
+        rn.assertEq(rb.cost, 11u)
+    }
+
+    // Unreachable node 5 -> Err arm
+    let pC = spawn routeCost(eu, ev, ew, n, 0u, 5u)
+    let (costC, sC) = pC.await()
+    rn.assertEq(sC == ProcessStatus.Ok, true)
+    if sC != ProcessStatus.Ok { throw "status not Ok" }
+    let rC: RouteResult = toResult(costC)
+    rn.assertEq(rC is RouteResult.Unreachable, true)
+    rn.assertEq(rC is RouteResult.Reachable, false)
+}
+
+// helper: classify a Dijkstra cost into the RouteResult variant
+fn toResult(cost: uint) -> RouteResult {
+    if cost >= INF {
+        return RouteResult.Unreachable()
+    }
+    return RouteResult.Reachable(cost)
+}
+
+// helper: a Down link resolves to INF cost
+fn c45_isInf(ls: LinkState) -> bool {
+    let weigh = fn(latency: uint) -> uint {
+        return latency + 1u
+    }
+    return costOf(ls, weigh) >= INF
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("router-mix", "router: heap dijkstra + variants + processes", t_router)
+    let set = new UnitSet("layer2/graph_full_mix_router", "Full mix router", [t1])
+    return set.run()
+}

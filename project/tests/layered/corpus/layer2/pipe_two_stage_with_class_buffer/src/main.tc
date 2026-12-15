@@ -1,0 +1,90 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// Two process stages connected by a channel. Stage 1 (source) emits items. Stage 2
+// (the sink process) owns a StageBuffer class that retains every item it pulls and
+// maintains a running total + count + a peak value as items pass through. At end of
+// stream it returns a flat report struct (total, count, peak) via await. The buffer
+// is owned entirely by the consumer process (no cross-process sharing), and the
+// running total is order-independent (single ordered source anyway). Mix:
+// processes/channels (two stages) + classes (StageBuffer with state + methods) +
+// flat struct await + accumulation/peak tracking + interface-free OO.
+
+type StageBuffer = class {
+    let items: uint[]
+    let total: uint
+    let peak: uint
+    mut fn init() {
+        this.items = []
+        this.total = 0u
+        this.peak = 0u
+    }
+    mut fn accept(x: uint) -> void {
+        this.items.push(x)
+        this.total = this.total + x
+        if x > this.peak {
+            this.peak = x
+        }
+    }
+    mut fn count() -> uint {
+        return this.items.length
+    }
+    mut fn sum() -> uint {
+        return this.total
+    }
+    mut fn highest() -> uint {
+        return this.peak
+    }
+}
+
+type Report = {
+    total: uint,
+    count: uint,
+    peak: uint,
+}
+
+fn source(out: channel<uint>, vals: uint[]) -> void {
+    let i: uint = 0u
+    while i < vals.length {
+        out.send(vals[i])
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn sink(inp: channel<uint>) -> Report {
+    let buf = new StageBuffer()
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            buf.accept(v)
+        }
+    }
+    let r: Report = {total: buf.sum(), count: buf.count(), peak: buf.highest()}
+    return r
+}
+
+fn t_two_stage_with_class_buffer(mut rn: TestUnit) {
+    let ch = channel<uint>(16)
+    // values: 5, 12, 3, 20, 8, 1  -> total 49, count 6, peak 20
+    let vals: uint[] = [5u, 12u, 3u, 20u, 8u, 1u]
+    spawn source(ch, vals)
+    let p = spawn sink(ch)
+
+    let (report, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(report.total, 49u)
+    rn.assertEq(report.count, 6u)
+    rn.assertEq(report.peak, 20u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("two-stage-with-class-buffer", "class buffer in the sink stage, buffered total", t_two_stage_with_class_buffer)
+    let set = new UnitSet("layer2/pipe_two_stage_with_class_buffer", "pipe two stage with class buffer", [t1])
+    return set.run()
+}

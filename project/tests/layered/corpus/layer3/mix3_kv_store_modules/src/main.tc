@@ -1,0 +1,89 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from store import Store, Lookup
+from cache import LRU
+
+// mix3_kv_store_modules — cross-file: store.tc (generic Store<V> + Lookup<V>
+// variant), cache.tc (LRU class wrapping the store with recency + hit/miss
+// counters), main.tc with a compaction worker process. Deterministic access
+// sequence -> known hit/miss counts + known eviction.
+//
+// Features mixed: generics (Store<V>/Lookup<V>) across files + variants + classes
+// + processes (compaction) + cross-file monomorphization (Store<uint>).
+
+// compaction worker: count store values at or above a threshold (deterministic).
+fn compactWorker(vals: uint[], threshold: uint) -> uint {
+    let c = 0u
+    let i = 0u
+    while i < vals.length {
+        if vals[i] >= threshold { c = c + 1u }
+        i = i + 1u
+    }
+    return c
+}
+
+fn t_lru(mut rn: TestUnit) {
+    let cache = new LRU(2u)
+    cache.put(1u, 10u)
+    cache.put(2u, 20u)
+    rn.assertEq<uint>(cache.size(), 2u)
+
+    // get(1) hit -> recency [2,1]
+    let g1 = cache.get(1u)
+    rn.assertEq(g1 is Lookup.Hit, true)
+
+    // put(3) evicts LRU=2
+    cache.put(3u, 30u)
+    rn.assertEq<uint>(cache.size(), 2u)
+
+    // get(2) miss (evicted)
+    let g2 = cache.get(2u)
+    rn.assertEq(g2 is Lookup.Miss, true)
+
+    // get(3) hit, get(1) hit
+    let g3 = cache.get(3u)
+    rn.assertEq(g3 is Lookup.Hit, true)
+    let v3 = (g3 as? Lookup.Hit)!
+    rn.assertEq<uint>(v3.value, 30u)
+
+    let g4 = cache.get(1u)
+    rn.assertEq(g4 is Lookup.Hit, true)
+
+    // counters: 3 hits (get1,get3,get1), 1 miss (get2)
+    rn.assertEq<uint>(cache.hits, 3u)
+    rn.assertEq<uint>(cache.misses, 1u)
+
+    // recency after the last get(1): [3,1] -> lru=3, mru=1
+    rn.assertEq<uint>(cache.lruKey(), 3u)
+    rn.assertEq<uint>(cache.mruKey(), 1u)
+
+    // compaction process over the live values {10, 30}: count >= 20 -> 1
+    let live: uint[] = [10u, 30u]
+    let p = spawn compactWorker(live, 20u)
+    let (cnt, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(cnt, 1u)
+}
+
+fn t_store_generic(mut rn: TestUnit) {
+    // a Store<uint> directly + a Store-of-store hit/miss
+    let s = new Store<uint>()
+    s.set(5u, 50u)
+    s.set(6u, 60u)
+    s.set(5u, 55u)         // overwrite
+    rn.assertEq<uint>(s.size(), 2u)
+    let l = s.lookup(5u)
+    rn.assertEq(l is Lookup.Hit, true)
+    let h = (l as? Lookup.Hit)!
+    rn.assertEq<uint>(h.value, 55u)
+    let m = s.lookup(99u)
+    rn.assertEq(m is Lookup.Miss, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("kv-lru", "LRU eviction + hit/miss + compaction process", t_lru)
+    let t2 = new TestUnit("kv-store", "generic store set/overwrite/lookup", t_store_generic)
+    let set = new UnitSet("layer3/mix3_kv_store_modules", "cross-file kv store", [t1, t2])
+    return set.run()
+}

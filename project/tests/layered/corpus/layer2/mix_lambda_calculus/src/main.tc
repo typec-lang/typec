@@ -1,0 +1,149 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_lambda_calculus — an untyped lambda calculus evaluator over Church numerals.
+// Terms are a variant (Var/Lam/App/Lit/Add). We evaluate by environment-based
+// (call-by-value) recursion: closures capture the env (a class). The result is a
+// Church-numeral-style integer via an Add primitive. We evaluate
+//   (\x. \y. add x y) 3 4  =>  7   and   (\f. \x. f (f x)) (\n. add n 1) 10 => 12
+// A worker process echoes the final value. Asserts both reductions.
+//
+// Features: variant (terms + values), recursion (eval), class (Env), closures
+// (builtin/native), processes/channel, BNT.
+
+// NOTE: the App constructor's "function" field is named `func`, NOT `fn`. A
+// variant constructor field literally named `fn` crashes the compiler in
+// function-overload-validations.js (fn.header.args undefined).
+//
+type Term = variant {
+    Var(name: uint),
+    Lam(param: uint, body: Term),
+    App(func: Term, arg: Term),
+    Lit(value: int),
+    Add(lhs: Term, rhs: Term)
+}
+
+// Values: either an integer or a closure (capturing env + lambda).
+type Value = variant {
+    VInt(n: int),
+    VClosure(param: uint, body: Term, env: Env)
+}
+
+// environment: name -> Value, with a parent chain (nullable)
+type Env = class {
+    let names: uint[]
+    let vals: Value[]
+    let parent: Env?
+    mut fn init(*parent: Env?) {
+        this.names = []
+        this.vals = []
+        this.parent = parent
+    }
+    mut fn bind(name: uint, mut *v: Value) -> void {
+        this.names.push(name)
+        this.vals.push(v)
+    }
+    fn *lookup(name: uint) -> Value {
+        let i: uint = 0u
+        while i < this.names.length {
+            if this.names[i] == name { return this.vals[i] }
+            i = i + 1u
+        }
+        if this.parent != null { return this.parent!.lookup(name) }
+        return Value.VInt(0)   // unbound -> 0 (deterministic sentinel)
+    }
+}
+
+fn asInt(v: Value) -> int {
+    if v is Value.VInt { return (v as? Value.VInt)!.n }
+    return 0
+}
+
+// call-by-value evaluator (recursion)
+fn eval(*t: Term, mut *env: Env) -> Value {
+    if t is Term.Lit {
+        return Value.VInt((t as? Term.Lit)!.value)
+    }
+    if t is Term.Var {
+        return env.lookup((t as? Term.Var)!.name)
+    }
+    if t is Term.Lam {
+        let l = (t as? Term.Lam)!
+        return Value.VClosure(l.param, l.body, env)
+    }
+    if t is Term.Add {
+        let a = (t as? Term.Add)!
+        let lv = eval(a.lhs, env)
+        let rv = eval(a.rhs, env)
+        return Value.VInt(asInt(lv) + asInt(rv))
+    }
+    // App: beta-reduction
+    let ap = (t as? Term.App)!
+    let fnv = eval(ap.func, env)
+    let argv = eval(ap.arg, env)
+    if fnv is Value.VClosure {
+        let c = (fnv as? Value.VClosure)!
+        let callEnv = new Env(c.env)
+        callEnv.bind(c.param, argv)
+        return eval(c.body, callEnv)
+    }
+    return Value.VInt(0)
+}
+
+// worker echoes the final int (flat scalar)
+fn echoVal(ch: channel<int>, n: int) -> void {
+    ch.send(n)
+}
+
+fn t_lambda(mut rn: TestUnit) {
+    // names: x=0, y=1, f=2, n=3
+    let X = 0u
+    let Y = 1u
+    let F = 2u
+    let N = 3u
+
+    // term1: (\x. \y. add x y) 3 4
+    let addXY: Term = Term.Add(Term.Var(X), Term.Var(Y))
+    let lamY: Term = Term.Lam(Y, addXY)
+    let lamX: Term = Term.Lam(X, lamY)
+    let app1: Term = Term.App(Term.App(lamX, Term.Lit(3)), Term.Lit(4))
+
+    let root = new Env(null)
+    let r1 = eval(app1, root)
+    rn.assertEq(r1 is Value.VInt, true)
+    rn.assertEq(asInt(r1), 7)
+
+    // term2: (\f. \x. f (f x)) (\n. add n 1) 10  =>  twice(succ)(10) = 12
+    let succBody: Term = Term.Add(Term.Var(N), Term.Lit(1))
+    let succ: Term = Term.Lam(N, succBody)
+    let twiceBody: Term = Term.App(Term.Var(F), Term.App(Term.Var(F), Term.Var(X)))
+    let twiceInner: Term = Term.Lam(X, twiceBody)
+    let twice: Term = Term.Lam(F, twiceInner)
+    let app2: Term = Term.App(Term.App(twice, succ), Term.Lit(10))
+
+    let root2 = new Env(null)
+    let r2 = eval(app2, root2)
+    rn.assertEq(asInt(r2), 12)
+
+    // env chain lookup: bind x=99 at root, shadow x=5 in child
+    let e0 = new Env(null)
+    e0.bind(X, Value.VInt(99))
+    let e1 = new Env(e0)
+    e1.bind(Y, Value.VInt(5))
+    rn.assertEq(asInt(e1.lookup(X)), 99)   // from parent
+    rn.assertEq(asInt(e1.lookup(Y)), 5)    // from child
+
+    // worker echoes term1's result
+    let ch = channel<int>(1)
+    spawn echoVal(ch, asInt(r1))
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 7)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-lambda-calculus", "term variant+beta reduction recursion+Env class+closures", t_lambda)
+    let set = new UnitSet("layer2/mix_lambda_calculus", "lambda calculus kitchen sink", [t1])
+    return set.run()
+}

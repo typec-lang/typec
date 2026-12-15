@@ -1,0 +1,81 @@
+// damper.tc — RK4-integrated damped harmonic oscillator.
+// Model: m*x'' + c*x' + k*x = 0.  zeta = c / (2*sqrt(k*m)) < 1 oscillates
+// (underdamped, peaks decay geometrically); zeta >= 1 decays without ever
+// crossing back through a local max (critical / overdamped).
+from std.math import PI, sqrt, exp
+
+type System = struct { m: f64, k: f64, c: f64 }
+type State = struct { x: f64, v: f64 }
+type Peak = struct { x: f64, v: f64 }
+type Track = struct { last: State, maxAbsX: f64 }
+
+fn omegaN(sys: System) -> f64 = sqrt(sys.k / sys.m)
+fn zetaOf(sys: System) -> f64 = sys.c / (2.0 * sqrt(sys.k * sys.m))
+
+fn omegaD(sys: System) -> f64 {
+    let z = zetaOf(sys)
+    return omegaN(sys) * sqrt(1.0 - z * z)
+}
+
+fn periodN(sys: System) -> f64 = 2.0 * PI / omegaN(sys)
+fn periodD(sys: System) -> f64 = 2.0 * PI / omegaD(sys)
+
+// Closed-form ratio between two successive peak amplitudes, one damped
+// period apart: exp(-zeta * omegaN * periodD). Only meaningful for zeta < 1.
+fn decayRatioTheory(sys: System) -> f64 = exp(0.0 - zetaOf(sys) * omegaN(sys) * periodD(sys))
+
+fn accel(sys: System, st: State) -> f64 = (0.0 - sys.k * st.x - sys.c * st.v) / sys.m
+
+fn deriv(sys: System, st: State) -> State = {x: st.v, v: accel(sys, st)}
+
+fn addScaled(a: State, b: State, h: f64) -> State = {x: a.x + h * b.x, v: a.v + h * b.v}
+
+fn rk4Step(sys: System, st: State, dt: f64) -> State {
+    let k1 = deriv(sys, st)
+    let k2 = deriv(sys, addScaled(st, k1, dt * 0.5))
+    let k3 = deriv(sys, addScaled(st, k2, dt * 0.5))
+    let k4 = deriv(sys, addScaled(st, k3, dt))
+    let nx = st.x + (dt / 6.0) * (k1.x + 2.0 * k2.x + 2.0 * k3.x + k4.x)
+    let nv = st.v + (dt / 6.0) * (k1.v + 2.0 * k2.v + 2.0 * k3.v + k4.v)
+    return {x: nx, v: nv}
+}
+
+fn simulate(sys: System, st0: State, dt: f64, n: uint) -> State {
+    let st: State = {x: st0.x, v: st0.v}
+    foreach i: uint in 0u, n, 1u {
+        st = rk4Step(sys, st, dt)
+    }
+    return st
+}
+
+fn energy(sys: System, st: State) -> f64 = 0.5 * sys.m * st.v * st.v + 0.5 * sys.k * st.x * st.x
+
+// Records x (and v, for an accurate energy readback) at every local max of x
+// — detected as the step where v crosses from positive to non-positive.
+// Stops early once maxPeaks have been found.
+fn findPeaks(sys: System, st0: State, dt: f64, nSteps: uint, maxPeaks: uint) -> Peak[] {
+    let peaks: Peak[] = []
+    let st: State = {x: st0.x, v: st0.v}
+    let prevV = st0.v
+    foreach i: uint in 0u, nSteps, 1u {
+        st = rk4Step(sys, st, dt)
+        if prevV > 0.0 && st.v <= 0.0 {
+            peaks.push({x: st.x, v: st.v})
+            if peaks.length >= maxPeaks { return peaks }
+        }
+        prevV = st.v
+    }
+    return peaks
+}
+
+// Final state plus the largest |x| seen anywhere along the run.
+fn trackExtreme(sys: System, st0: State, dt: f64, n: uint) -> Track {
+    let st: State = {x: st0.x, v: st0.v}
+    let maxAbs = if st0.x < 0.0 => 0.0 - st0.x else st0.x
+    foreach i: uint in 0u, n, 1u {
+        st = rk4Step(sys, st, dt)
+        let a = if st.x < 0.0 => 0.0 - st.x else st.x
+        if a > maxAbs { maxAbs = a }
+    }
+    return {last: st, maxAbsX: maxAbs}
+}

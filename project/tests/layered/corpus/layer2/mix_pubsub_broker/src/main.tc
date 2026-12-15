@@ -1,0 +1,117 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_pubsub_broker — topics + Subscriber interface (two impls) + a single
+// publisher process feeding a channel + generic message routing by topic.
+// A publisher process sends a fixed batch of (topic, payload) messages onto a
+// channel of struct payloads (single sender → order is deterministic per topic).
+// The broker drains the channel and routes each message to subscribers
+// registered on its topic; subscribers are interface impls accumulating state.
+// Asserts: per-subscriber delivery counts + accumulated sums (order-independent).
+
+type Msg = struct {
+    topic: uint,    // 0 = "metrics", 1 = "events"
+    payload: uint
+}
+
+type Subscriber = interface {
+    mut fn deliver(payload: uint) -> void
+    mut fn count() -> uint
+    mut fn total() -> uint
+}
+
+// sums payloads
+type SumSub = class Subscriber {
+    let n: uint
+    let sum: uint
+    mut fn init() {
+        this.n = 0u
+        this.sum = 0u
+    }
+    mut fn deliver(payload: uint) -> void {
+        this.n = this.n + 1u
+        this.sum = this.sum + payload
+    }
+    fn count() -> uint = this.n
+    fn total() -> uint = this.sum
+}
+
+// counts only even payloads (different impl behavior)
+type EvenSub = class Subscriber {
+    let n: uint
+    let sum: uint
+    mut fn init() {
+        this.n = 0u
+        this.sum = 0u
+    }
+    mut fn deliver(payload: uint) -> void {
+        if payload % 2u == 0u {
+            this.n = this.n + 1u
+            this.sum = this.sum + payload
+        }
+    }
+    fn count() -> uint = this.n
+    fn total() -> uint = this.sum
+}
+
+// publisher process: sends a fixed batch then closes
+fn publisher(ch: channel<Msg>) -> void {
+    ch.send({topic: 0u, payload: 10u})
+    ch.send({topic: 1u, payload: 3u})
+    ch.send({topic: 0u, payload: 20u})
+    ch.send({topic: 1u, payload: 4u})
+    ch.send({topic: 0u, payload: 5u})
+}
+
+fn t_pubsub(mut rn: TestUnit) {
+    // topic 0 subscribers: a SumSub and an EvenSub
+    // topic 1 subscribers: a SumSub only
+    let metricsSum = new SumSub()
+    let metricsEven = new EvenSub()
+    let eventsSum = new SumSub()
+
+    let ch = channel<Msg>(8)
+    spawn publisher(ch)
+
+    // drain exactly 5 messages (known count) and route them
+    let received: uint = 0u
+    while received < 5u {
+        let (m, st) = ch.recv()
+        if st == ChannelStatus.Ok {
+            if m.topic == 0u {
+                metricsSum.deliver(m.payload)
+                metricsEven.deliver(m.payload)
+            } else {
+                eventsSum.deliver(m.payload)
+            }
+            received = received + 1u
+        }
+    }
+
+    // metrics got payloads 10, 20, 5 -> sum 35, count 3; even = 10,20 -> count 2 sum 30
+    rn.assertEq(metricsSum.count(), 3u)
+    rn.assertEq(metricsSum.total(), 35u)
+    rn.assertEq(metricsEven.count(), 2u)
+    rn.assertEq(metricsEven.total(), 30u)
+
+    // events got payloads 3, 4 -> sum 7, count 2
+    rn.assertEq(eventsSum.count(), 2u)
+    rn.assertEq(eventsSum.total(), 7u)
+
+    // polymorphic dispatch via the interface type
+    let subs: Subscriber[] = [metricsSum, metricsEven, eventsSum]
+    let grandCount: uint = 0u
+    let i: uint = 0u
+    while i < subs.length {
+        grandCount = grandCount + subs[i].count()
+        i = i + 1u
+    }
+    // 3 + 2 + 2 = 7 deliveries counted
+    rn.assertEq(grandCount, 7u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-pubsub-broker", "interface subscribers+publisher process+struct routing", t_pubsub)
+    let set = new UnitSet("layer2/mix_pubsub_broker", "pubsub broker kitchen sink", [t1])
+    return set.run()
+}

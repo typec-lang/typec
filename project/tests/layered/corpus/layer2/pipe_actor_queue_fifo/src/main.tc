@@ -1,0 +1,97 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A queue actor (spawned process) receives Enqueue/Drain variant messages from a
+// SINGLE producer mailbox. Because there is exactly one sender, channel order is
+// well-defined; the actor enqueues each value into an internal FIFO and, on Drain,
+// emits the queued values in arrival order onto a reply channel followed by a
+// sentinel. The coordinator reads them back and asserts the exact FIFO order. Mix:
+// processes/channels (single-sender ordered) + variants (Cmd messages) + match +
+// classes (Fifo queue with head/tail array semantics).
+
+type Cmd = variant {
+    Enqueue(value: uint),
+    Drain()
+}
+
+type Fifo = class {
+    let buf: uint[]
+    let head: uint
+    mut fn init() {
+        this.buf = []
+        this.head = 0u
+    }
+    mut fn push(v: uint) -> void {
+        this.buf.push(v)
+    }
+    mut fn empty() -> bool {
+        return this.head >= this.buf.length
+    }
+    mut fn pop() -> uint {
+        let v: uint = this.buf[this.head]
+        this.head = this.head + 1u
+        return v
+    }
+}
+
+fn queueActor(mailbox: channel<Cmd>, reply: channel<uint>) -> void {
+    let q = new Fifo()
+    let running: bool = true
+    while running {
+        let (m, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            running = false
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            match m {
+                Cmd.Enqueue(value) {
+                    q.push(value)
+                }
+                Cmd.Drain() {
+                    while !q.empty() {
+                        reply.send(q.pop())
+                    }
+                    // sentinel marks end of drain
+                    reply.send(999u)
+                    running = false
+                }
+            }
+        }
+    }
+}
+
+fn t_actor_queue_fifo(mut rn: TestUnit) {
+    let mailbox = channel<Cmd>(16)
+    let reply = channel<uint>(16)
+    spawn queueActor(mailbox, reply)
+
+    // single sender => arrival order == this sequence
+    mailbox.send(Cmd.Enqueue(10u))
+    mailbox.send(Cmd.Enqueue(20u))
+    mailbox.send(Cmd.Enqueue(30u))
+    mailbox.send(Cmd.Enqueue(40u))
+    mailbox.send(Cmd.Drain())
+
+    // expect FIFO order 10,20,30,40 then sentinel 999
+    let expected: uint[] = [10u, 20u, 30u, 40u]
+    let i: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = reply.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        if v == 999u {
+            done = true
+        } else {
+            rn.assertEq(v, expected[i])
+            i = i + 1u
+        }
+    }
+    rn.assertEq(i, 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("actor-queue-fifo", "queue actor preserves FIFO over single sender", t_actor_queue_fifo)
+    let set = new UnitSet("layer2/pipe_actor_queue_fifo", "pipe actor queue fifo", [t1])
+    return set.run()
+}

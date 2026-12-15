@@ -1,0 +1,146 @@
+// dice.tc — a small dice-expression AST (Const/Dice/Add/Sub/Scale/Max) plus
+// the structural operations the stress program in main.tc cross-checks:
+// deterministic evaluation against a seeded xorshift64 RNG, hand-derivable
+// [min,max] bounds, an is-check/as!-narrowing dice-node counter, a
+// match-statement description renderer, and a guarded match-expression
+// roll classifier.
+
+type Expr = variant {
+    Const(value: int),
+    Dice(count: uint, sides: uint),
+    Add(lhs: Expr, rhs: Expr),
+    Sub(lhs: Expr, rhs: Expr),
+    Scale(factor: int, expr: Expr),
+    Max(lhs: Expr, rhs: Expr)
+}
+
+// Deterministic xorshift64 PRNG — same seed always yields the same roll
+// stream, so every evaluation is reproducible (no wall-clock, no unseeded
+// entropy).
+type Rng = class {
+    let state: uint
+
+    mut fn init(seed: uint) {
+        this.state = seed
+    }
+
+    mut fn next() -> uint {
+        let x = this.state
+        x = x ^ (x << 13u)
+        x = x ^ (x >> 7u)
+        x = x ^ (x << 17u)
+        this.state = x
+        return x
+    }
+}
+
+// A single die roll in [1, sides].
+fn rollOne(mut rng: Rng, sides: uint) -> int {
+    let r = rng.next() % sides
+    return (r as int) + 1
+}
+
+// Sum of `count` independent die rolls.
+fn rollDiceSum(mut rng: Rng, count: uint, sides: uint) -> int {
+    let total = 0
+    foreach i: uint in 0u, count {
+        total = total + rollOne(rng, sides)
+    }
+    return total
+}
+
+// Evaluate an expression against a live RNG — recursive match EXPRESSION.
+// Max rolls both sides (consuming RNG state for each) and keeps the higher.
+fn evalExpr(e: Expr, mut rng: Rng) -> int = match e {
+    Expr.Const(value) => value,
+    Expr.Dice(count, sides) => rollDiceSum(rng, count, sides),
+    Expr.Add(lhs, rhs) => evalExpr(lhs, rng) + evalExpr(rhs, rng),
+    Expr.Sub(lhs, rhs) => evalExpr(lhs, rng) - evalExpr(rhs, rng),
+    Expr.Scale(factor, expr) => factor * evalExpr(expr, rng),
+    Expr.Max(lhs, rhs) => do {
+        let lv = evalExpr(lhs, rng)
+        let rv = evalExpr(rhs, rng)
+        return if lv > rv => lv else rv
+    }
+}
+
+// Structural lower bound of every possible evaluation — recursive match
+// EXPRESSION, no RNG involved.
+fn minValue(e: Expr) -> int = match e {
+    Expr.Const(value) => value,
+    Expr.Dice(count, sides) => count as int,
+    Expr.Add(lhs, rhs) => minValue(lhs) + minValue(rhs),
+    Expr.Sub(lhs, rhs) => minValue(lhs) - maxValue(rhs),
+    Expr.Scale(factor, expr) => if factor >= 0 => factor * minValue(expr) else factor * maxValue(expr),
+    Expr.Max(lhs, rhs) => if minValue(lhs) > minValue(rhs) => minValue(lhs) else minValue(rhs)
+}
+
+// Structural upper bound — mirrors minValue.
+fn maxValue(e: Expr) -> int = match e {
+    Expr.Const(value) => value,
+    Expr.Dice(count, sides) => (count * sides) as int,
+    Expr.Add(lhs, rhs) => maxValue(lhs) + maxValue(rhs),
+    Expr.Sub(lhs, rhs) => maxValue(lhs) - minValue(rhs),
+    Expr.Scale(factor, expr) => if factor >= 0 => factor * maxValue(expr) else factor * minValue(expr),
+    Expr.Max(lhs, rhs) => if maxValue(lhs) > maxValue(rhs) => maxValue(lhs) else maxValue(rhs)
+}
+
+// Count Dice leaves in the tree using is-checks + as!-narrowing directly on
+// variant payloads (deliberately NOT written as a match, to exercise the
+// is/as! path independently of match).
+fn countDiceNodes(e: Expr) -> uint {
+    if e is Expr.Dice {
+        return 1u
+    }
+    if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        return countDiceNodes(a.lhs) + countDiceNodes(a.rhs)
+    }
+    if e is Expr.Sub {
+        let s = (e as? Expr.Sub)!
+        return countDiceNodes(s.lhs) + countDiceNodes(s.rhs)
+    }
+    if e is Expr.Scale {
+        let sc = (e as? Expr.Scale)!
+        return countDiceNodes(sc.expr)
+    }
+    if e is Expr.Max {
+        let m = (e as? Expr.Max)!
+        return countDiceNodes(m.lhs) + countDiceNodes(m.rhs)
+    }
+    return 0u
+}
+
+// Render standard dice notation — recursive match STATEMENT.
+fn describe(e: Expr) -> string {
+    let result = ""
+    match e {
+        Expr.Const(value) {
+            result = "" + value
+        }
+        Expr.Dice(count, sides) {
+            result = "" + count + "d" + sides
+        }
+        Expr.Add(lhs, rhs) {
+            result = "(" + describe(lhs) + "+" + describe(rhs) + ")"
+        }
+        Expr.Sub(lhs, rhs) {
+            result = "(" + describe(lhs) + "-" + describe(rhs) + ")"
+        }
+        Expr.Scale(factor, expr) {
+            result = "" + factor + "*" + describe(expr)
+        }
+        Expr.Max(lhs, rhs) {
+            result = "max(" + describe(lhs) + "," + describe(rhs) + ")"
+        }
+    }
+    return result
+}
+
+// Classify a resolved roll — guarded match EXPRESSION over a plain int
+// (independent of the variant match above).
+fn classifyRoll(roll: int) -> string = match roll {
+    n if n >= 20 => "crit",
+    n if n <= 1 => "fumble",
+    _ => "normal"
+}

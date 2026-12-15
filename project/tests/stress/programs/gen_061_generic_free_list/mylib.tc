@@ -1,0 +1,124 @@
+// mylib.tc — FreeList<T>: index-stable free list allocator. alloc() hands
+// out a uint handle; free() pushes the handle onto a LIFO stack so the
+// backing array only grows when that stack is empty (capacity never
+// shrinks; the most-recently-freed handle is reused first). Standalone
+// generic fns build batch ops on top; sumLive<T> shows a union-constrained
+// generic dispatching to a per-type overload.
+
+type FreeList<T> = class {
+    let slots: T[]
+    let occupied: bool[]
+    let freeIndices: uint[]
+    let count: uint
+
+    mut fn init() {
+        this.slots = []
+        this.occupied = []
+        this.freeIndices = []
+        this.count = 0u
+    }
+
+    mut fn alloc(*value: T) -> uint {
+        if this.freeIndices.length > 0u {
+            let idx = this.freeIndices.pop()
+            this.slots[idx] = value
+            this.occupied[idx] = true
+            this.count = this.count + 1u
+            return idx
+        }
+        let idx = this.slots.length
+        this.slots.push(value)
+        this.occupied.push(true)
+        this.count = this.count + 1u
+        return idx
+    }
+
+    mut fn free(index: uint) -> bool {
+        if index >= this.slots.length || !this.occupied[index] {
+            return false
+        }
+        this.occupied[index] = false
+        this.freeIndices.push(index)
+        this.count = this.count - 1u
+        return true
+    }
+
+    fn *get(index: uint) -> T = this.slots[index]
+    mut fn set(index: uint, *value: T) -> void { this.slots[index] = value }
+    fn isOccupied(index: uint) -> bool = this.occupied[index]
+    fn size() -> uint = this.count
+    fn capacity() -> uint = this.slots.length
+    fn freeSlots() -> uint = this.freeIndices.length
+}
+
+// Allocates every value, in order, returning the handles assigned
+// (explicit AND inferred instantiation both used at call sites).
+fn allocateAll<T>(mut pool: FreeList<T>, *values: T[]) -> uint[] {
+    let handles: uint[] = []
+    foreach v in values {
+        handles.push(pool.alloc(v))
+    }
+    return handles
+}
+
+// Frees every index in `indices`; an already-free or out-of-range index
+// does not count toward the returned total.
+fn freeMany<T>(mut pool: FreeList<T>, indices: uint[]) -> uint {
+    let freed: uint = 0u
+    foreach idx in indices {
+        if pool.free(idx) {
+            freed = freed + 1u
+        }
+    }
+    return freed
+}
+
+// Swaps the values stored at two live handles in place.
+fn swapValues<T>(mut pool: FreeList<T>, i: uint, j: uint) -> void {
+    let a = pool.get(i)
+    let b = pool.get(j)
+    pool.set(i, b)
+    pool.set(j, a)
+}
+
+// Collects every occupied value, in ascending index order.
+fn liveValues<T>(*pool: FreeList<T>) -> T[] {
+    let out: T[] = []
+    let cap = pool.capacity()
+    foreach idx: uint in 0u, cap {
+        if pool.isOccupied(idx) {
+            out.push(pool.get(idx))
+        }
+    }
+    return out
+}
+
+fn countOccupied<T>(pool: FreeList<T>) -> uint {
+    let n: uint = 0u
+    let cap = pool.capacity()
+    foreach idx: uint in 0u, cap {
+        if pool.isOccupied(idx) {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// addPooled(uint, uint) is declared textually first so sumLive<uint> below
+// binds to the matching overload even under the known generic-body-
+// overload-resolves-to-first-declaration limitation — only
+// the uint monomorphization of sumLive is instantiated in this program.
+fn addPooled(x: uint, y: uint) -> uint = x + y
+fn addPooled(x: int, y: int) -> int = x + y
+
+// T is constrained to int | uint; sums every live value via the overload above.
+fn sumLive<T: int | uint>(pool: FreeList<T>, mut *zero: T) -> T {
+    let total = zero
+    let cap = pool.capacity()
+    foreach idx: uint in 0u, cap {
+        if pool.isOccupied(idx) {
+            total = addPooled(total, pool.get(idx))
+        }
+    }
+    return total
+}

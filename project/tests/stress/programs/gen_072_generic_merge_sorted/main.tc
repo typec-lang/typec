@@ -1,0 +1,170 @@
+//@exit 42
+// Features: operator-constrained generic functions (isSorted, arraysEqual,
+// mergeTwo, mergeSort — via `T || (T < T) -> bool` / `T || (T == T) ->
+// bool`), a union-constrained generic function (mergeTwoUnion — `T: int |
+// uint | f64`) dispatching through an overloaded `lessU` helper, a
+// union-constrained generic class (KWayMerger<T: int | uint | f64>) doing
+// an online k-way merge of several pre-sorted runs, and a union-constrained
+// generic function (mergeAllUnion) that internally instantiates
+// KWayMerger<T>. BOTH explicit (`mergeTwo<int>(...)`, `mergeSort<f64>(...)`,
+// `mergeTwoUnion<int>(...)`, `mergeTwoUnion<f64>(...)`,
+// `new KWayMerger<int>(...)`) and inferred (`mergeTwo(uintA, uintB)`,
+// `mergeSort(arr)`, `mergeTwoUnion(uintA, uintB)`, `mergeAllUnion(runs)` —
+// which instantiates KWayMerger<uint> without ever spelling `uint` at the
+// call site) generic instantiation across int, uint and f64. Domain: a
+// k-way merge-sort toolkit. Checks are algebraic/structural invariants —
+// ascending order via TWO independent oracles (the library's own isSorted
+// and a manual native-`<` scan), multiset-sum preservation, cross-
+// agreement between the operator-constrained and union-constrained merge
+// paths, cross-agreement between pairwise-fold merging and k-way merging,
+// and split/re-merge reconstruction — rather than magic constants.
+
+from merge import isSorted, arraysEqual, mergeTwo, mergeSort, mergeTwoUnion, KWayMerger, mergeAllUnion
+
+local fn sumInt(arr: int[]) -> int {
+    let acc = 0
+    foreach v in arr { acc = acc + v }
+    return acc
+}
+
+local fn sumUint(arr: uint[]) -> uint {
+    let acc: uint = 0u
+    foreach v in arr { acc = acc + v }
+    return acc
+}
+
+local fn sumF64(arr: f64[]) -> f64 {
+    let acc: f64 = 0.0
+    foreach v in arr { acc = acc + v }
+    return acc
+}
+
+// manual ascending-order oracle, independent of the library's own isSorted
+local fn manualSorted(arr: int[]) -> bool {
+    let k: uint = 1u
+    while k < arr.length {
+        if arr[k] < arr[k - 1u] { return false }
+        k = k + 1u
+    }
+    return true
+}
+
+fn main() -> int {
+    let a1: int[] = [1, 3, 5, 7, 9, 11]
+    let b1: int[] = [2, 2, 4, 6, 8]
+    let unsortedFixture: int[] = [5, 1, 9, 3]
+
+    // ---- sanity: fixtures behave as expected, and a stub isSorted that
+    // always answers true can't sneak by ----
+    if !isSorted(a1) { return 1 }
+    if !isSorted(b1) { return 1 }
+    if isSorted(unsortedFixture) { return 1 }
+
+    // ---- explicit generic-function instantiation: mergeTwo<int> ----
+    let merged1 = mergeTwo<int>(a1, b1)
+    if !isSorted(merged1) { return 2 }
+    if !manualSorted(merged1) { return 2 }
+    if merged1.length != a1.length + b1.length { return 3 }
+    if sumInt(merged1) != sumInt(a1) + sumInt(b1) { return 3 }
+
+    // ---- cross-oracle: merging two sorted halves must equal fully
+    // sorting their concatenation ----
+    if !arraysEqual(merged1, mergeSort(a1.concat(b1))) { return 4 }
+
+    // ---- inferred generic-function instantiation: mergeTwo(uint, uint) ----
+    let ua: uint[] = [10u, 20u, 30u, 40u]
+    let ub: uint[] = [5u, 15u, 25u, 35u, 45u, 55u]
+    let mergedU = mergeTwo(ua, ub)
+    if !isSorted(mergedU) { return 5 }
+    if mergedU.length != ua.length + ub.length { return 5 }
+    if sumUint(mergedU) != sumUint(ua) + sumUint(ub) { return 5 }
+
+    // ---- explicit mergeSort<f64> on an unsorted fixture ----
+    let messyF: f64[] = [3.25, -1.0, 4.75, -1.0, 0.0, 2.0]
+    let sortedF = mergeSort<f64>(messyF)
+    if !isSorted(sortedF) { return 6 }
+    if sortedF.length != messyF.length { return 6 }
+    if sumF64(sortedF) != sumF64(messyF) { return 6 }
+
+    // ---- inferred mergeSort(int) + split/merge reconstruction: sort each
+    // parity-half independently and re-merge; must equal sorting the whole
+    // array in one pass (independent structural cross-check) ----
+    let messyI: int[] = [7, 2, 9, 2, 5, -3, 8, 0, 4, 2]
+    let evens: int[] = []
+    let odds: int[] = []
+    let e: uint = 0u
+    while e < messyI.length {
+        if e % 2u == 0u { evens.push(messyI[e]) } else { odds.push(messyI[e]) }
+        e = e + 1u
+    }
+    let wholeSorted = mergeSort(messyI)
+    let halvesMerged = mergeTwo(mergeSort(evens), mergeSort(odds))
+    if !arraysEqual(wholeSorted, halvesMerged) { return 7 }
+    if !manualSorted(wholeSorted) { return 7 }
+
+    // idempotency: sorting an already-sorted array changes nothing
+    if !arraysEqual(mergeSort(wholeSorted), wholeSorted) { return 8 }
+
+    // ---- union-constrained path must agree with the operator-constrained
+    // path on the same data (explicit instantiation) ----
+    let mergedIUnion = mergeTwoUnion<int>(a1, b1)
+    if !arraysEqual(merged1, mergedIUnion) { return 9 }
+
+    // ---- union-constrained path, inferred instantiation ----
+    let mergedUUnion = mergeTwoUnion(ua, ub)
+    if !arraysEqual(mergedU, mergedUUnion) { return 10 }
+
+    // ---- union-constrained path over f64, explicit instantiation ----
+    let fa: f64[] = [1.5, 2.5, 3.5]
+    let fb: f64[] = [0.5, 2.0, 4.0, 5.5]
+    let mergedF = mergeTwoUnion<f64>(fa, fb)
+    if !isSorted(mergedF) { return 11 }
+    if !arraysEqual(mergedF, mergeSort(fa.concat(fb))) { return 11 }
+
+    // ---- KWayMerger<int>: explicit generic-class instantiation over
+    // THREE sorted runs, one of them empty (edge case) ----
+    let runA: int[] = [1, 4, 7, 10]
+    let runB: int[] = []
+    let runC: int[] = [2, 3, 5, 6, 8, 9]
+    let runs: int[][] = [runA, runB, runC]
+    let merger = new KWayMerger<int>(runs)
+
+    let totalLen: uint = runA.length + runB.length + runC.length
+    if merger.remaining() != totalLen { return 12 }
+
+    let drained: int[] = []
+    while merger.hasNext() {
+        drained.push(merger.next())
+    }
+    if drained.length != totalLen { return 13 }
+    if merger.remaining() != 0u { return 13 }
+    if merger.hasNext() { return 13 }
+    if !manualSorted(drained) { return 14 }
+    if !arraysEqual(drained, mergeSort(runA.concat(runB).concat(runC))) { return 15 }
+
+    // ---- inferred generic-class instantiation via mergeAllUnion(uint) —
+    // T=uint is never spelled out anywhere along this call chain ----
+    let uRunA: uint[] = [100u, 200u, 300u]
+    let uRunB: uint[] = [50u, 150u, 250u, 350u]
+    let uRunC: uint[] = [1u]
+    let uRuns: uint[][] = [uRunA, uRunB, uRunC]
+    let mergedAllU = mergeAllUnion(uRuns)
+    if !isSorted(mergedAllU) { return 16 }
+    if mergedAllU.length != uRunA.length + uRunB.length + uRunC.length { return 17 }
+
+    // pairwise-fold oracle: merging runs one at a time with mergeTwoUnion
+    // must equal the k-way merge of all of them at once
+    let folded = mergeTwoUnion(mergeTwoUnion(uRunA, uRunB), uRunC)
+    if !arraysEqual(mergedAllU, folded) { return 18 }
+
+    // ---- degenerate case: all runs empty ----
+    let re1: int[] = []
+    let re2: int[] = []
+    let re3: int[] = []
+    let emptyRuns: int[][] = [re1, re2, re3]
+    let emptyMerger = new KWayMerger<int>(emptyRuns)
+    if emptyMerger.hasNext() { return 19 }
+    if emptyMerger.remaining() != 0u { return 19 }
+
+    return 42
+}

@@ -1,0 +1,151 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` nullish coalescing,
+// `!` denull, `?.` optional chains (2-hop through an optional struct field),
+// explicit null checks handling BOTH branches. Domain: Kleene (strong)
+// three-valued logic over bool? ("unknown" sensor readings), plus a small
+// sensor-station model that chains through nullable structs.
+
+from tristate import Sensor, Station, triNot, triAnd, triOr, triXor, triEquiv,
+    describeTri, countKnown, countTrue, countFalse, consensusAll, consensusAny,
+    majorityVote, confidenceScore, voteMargin, resolveWithDefault,
+    primaryReading, backupReading, primaryThresholdOk, stationConsensus
+
+fn main() -> int {
+    // --- Exhaustive Kleene truth tables: NOT (3), AND/OR/XOR/EQUIV (3x3). ---
+    let vals: bool?[] = [true, false, null]
+    let notExpected: string[] = ["false", "true", "unknown"]
+    let andExpected: string[][] = [
+        ["true", "false", "unknown"],
+        ["false", "false", "false"],
+        ["unknown", "false", "unknown"]
+    ]
+    let orExpected: string[][] = [
+        ["true", "true", "true"],
+        ["true", "false", "unknown"],
+        ["true", "unknown", "unknown"]
+    ]
+    let xorExpected: string[][] = [
+        ["false", "true", "unknown"],
+        ["true", "false", "unknown"],
+        ["unknown", "unknown", "unknown"]
+    ]
+    let equivExpected: string[][] = [
+        ["true", "false", "unknown"],
+        ["false", "true", "unknown"],
+        ["unknown", "unknown", "unknown"]
+    ]
+
+    foreach i, a in vals {
+        if describeTri(triNot(a)) != notExpected[i] { return 1 }
+        foreach j, b in vals {
+            if describeTri(triAnd(a, b)) != andExpected[i][j] { return 2 }
+            if describeTri(triOr(a, b)) != orExpected[i][j] { return 3 }
+            if describeTri(triXor(a, b)) != xorExpected[i][j] { return 4 }
+            if describeTri(triEquiv(a, b)) != equivExpected[i][j] { return 5 }
+        }
+    }
+
+    // --- Aggregate helpers over five non-empty vote slates. -----------------
+    let slateAllTrue: bool?[] = [true, true, true, true]
+    let slateAllFalse: bool?[] = [false, false, false]
+    let slateMixed: bool?[] = [true, true, false, null, true]
+    let slateTie: bool?[] = [true, false, null, null]
+    let slateAllUnknown: bool?[] = [null, null, null]
+    let slates: bool?[][] = [slateAllTrue, slateAllFalse, slateMixed, slateTie, slateAllUnknown]
+
+    let expKnown: uint[] = [4u, 3u, 4u, 2u, 0u]
+    let expTrue: uint[] = [4u, 0u, 3u, 1u, 0u]
+    let expFalse: uint[] = [0u, 3u, 1u, 1u, 0u]
+    let expAll: string[] = ["true", "false", "false", "false", "unknown"]
+    let expAny: string[] = ["true", "false", "true", "true", "unknown"]
+    let expMajority: string[] = ["true", "false", "true", "unknown", "unknown"]
+    let expConfidence: f64[] = [1.0, 1.0, 0.8, 0.5, 0.0]
+    let expMargin: int[] = [4, -3, 2, 0, 0]
+
+    foreach idx, slate in slates {
+        if countKnown(slate) != expKnown[idx] { return 6 }
+        if countTrue(slate) != expTrue[idx] { return 7 }
+        if countFalse(slate) != expFalse[idx] { return 8 }
+        if describeTri(consensusAll(slate)) != expAll[idx] { return 9 }
+        if describeTri(consensusAny(slate)) != expAny[idx] { return 10 }
+        if describeTri(majorityVote(slate)) != expMajority[idx] { return 11 }
+
+        let conf = confidenceScore(slate)
+        if conf == null { return 12 } else { if conf! != expConfidence[idx] { return 12 } }
+
+        let margin = voteMargin(slate)
+        if margin == null { return 13 } else { if margin! != expMargin[idx] { return 13 } }
+    }
+
+    // --- Empty slate: vacuous folds, but ratio/margin are genuinely undefined. ---
+    let slateEmpty: bool?[] = []
+    if confidenceScore(slateEmpty) == null {
+        // no votes at all -> no meaningful ratio
+    } else {
+        return 14
+    }
+    if voteMargin(slateEmpty) == null {
+        // no votes at all -> no meaningful margin
+    } else {
+        return 15
+    }
+    if describeTri(consensusAll(slateEmpty)) != "true" { return 16 }
+    if describeTri(consensusAny(slateEmpty)) != "false" { return 17 }
+    if describeTri(majorityVote(slateEmpty)) != "unknown" { return 18 }
+
+    // --- `??` must fall back only on null, never on a known `false`. --------
+    if resolveWithDefault(null, true) != true { return 19 }
+    if resolveWithDefault(null, false) != false { return 20 }
+    if resolveWithDefault(false, true) != false { return 21 }
+    if resolveWithDefault(true, false) != true { return 22 }
+    let uVote: bool? = null
+    if (uVote ?? true) != true { return 23 }
+    let fVote: bool? = false
+    if (fVote ?? true) != false { return 24 }
+
+    // --- Station model: 2-hop `?.` chains through an optional Sensor. -------
+    let sensorA: Sensor = {id: 1u, reading: true, threshold: 15}
+    let sensorB: Sensor = {id: 2u, reading: null, threshold: 5}
+    let sensorC: Sensor = {id: 3u, reading: false, threshold: null}
+
+    let stationFull: Station = {name: "north", primary: sensorA, backup: sensorB}
+    let stationNoBackup: Station = {name: "east", primary: sensorC, backup: null}
+    let stationEmpty: Station = {name: "west", primary: null, backup: null}
+    let stationMissing: Station? = null
+
+    if describeTri(primaryReading(stationFull)) != "true" { return 25 }
+    if describeTri(backupReading(stationFull)) != "unknown" { return 26 }
+    if describeTri(stationConsensus(stationFull)) != "true" { return 27 }
+
+    if describeTri(primaryReading(stationNoBackup)) != "false" { return 28 }
+    if describeTri(backupReading(stationNoBackup)) != "unknown" { return 29 }
+    if describeTri(stationConsensus(stationNoBackup)) != "unknown" { return 30 }
+
+    if describeTri(primaryReading(stationEmpty)) != "unknown" { return 31 }
+    if describeTri(stationConsensus(stationEmpty)) != "unknown" { return 32 }
+
+    if primaryReading(stationMissing) == null {
+        if backupReading(stationMissing) != null { return 33 }
+    } else {
+        return 33
+    }
+
+    let tOkFull = primaryThresholdOk(stationFull)
+    if tOkFull == null { return 34 } else { if !tOkFull! { return 34 } }
+
+    let tOkNoBackup = primaryThresholdOk(stationNoBackup)
+    if tOkNoBackup == null {
+        // sensorC has a reading but its own threshold field is unknown
+    } else {
+        return 35
+    }
+
+    let tOkMissing = primaryThresholdOk(stationMissing)
+    if tOkMissing == null {
+        // the whole station is absent -> the chain short-circuits to null
+    } else {
+        return 36
+    }
+
+    return 42
+}

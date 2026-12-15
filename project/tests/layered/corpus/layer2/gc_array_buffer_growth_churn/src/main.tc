@@ -1,0 +1,80 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Element buffers are reallocated as arrays grow: allocate a larger block,
+// copy, drop the old one. The old block becomes garbage that the bitmap sweep
+// must reclaim, and the new one must be reachable from the instant the array
+// points at it.
+//
+// The hazard is the window between the two: the new buffer is allocated while
+// the array is live but not yet pointing at it, so a collection started inside
+// that allocation could reclaim the array about to own the buffer. Buffers are
+// allocated without stepping the collector for exactly this reason; this
+// exercises the path densely enough that a regression there would surface.
+//
+// Growth is driven past several size classes, and half the arrays are dropped
+// each round so the freed buffers are scattered rather than contiguous.
+
+fn build(seed: uint, n: uint) -> uint[] {
+    let a: uint[] = []
+    foreach i: uint in 0u, n, 1u {
+        a.push(seed + i)
+    }
+    return a
+}
+
+fn t_growth(mut rn: TestUnit) {
+    let const SLOTS: uint = 300u
+    let const ROUNDS: uint = 120u
+
+    // Survivors: kept for the whole run, grown a little every round, so their
+    // buffers are reallocated repeatedly while they stay reachable.
+    let keep: uint[][] = []
+    foreach i: uint in 0u, SLOTS, 1u {
+        keep.push(build(i, 4u))
+    }
+
+    let acc: uint = 0u
+    foreach r: uint in 0u, ROUNDS, 1u {
+        foreach i: uint in 0u, SLOTS, 1u {
+            // Grow a survivor: reallocates its buffer once the capacity runs out.
+            keep[i].push(r + i)
+
+            // Garbage: a fresh array whose buffer crosses several size classes
+            // and is then dropped, so its blocks must be swept.
+            let tmp = build(r, 1u + ((r + i) % 40u))
+            acc = acc + tmp[0u] + tmp[-1]
+        }
+    }
+
+    // Every survivor must still hold every element it was ever given.
+    let sum: uint = 0u
+    let count: uint = 0u
+    foreach i: uint in 0u, SLOTS, 1u {
+        let a = keep[i]
+        count = count + a.length
+        foreach v in a {
+            sum = sum + v
+        }
+    }
+
+    rn.assertEq(count, 37200u)
+    rn.assertEq(sum, 7705200u)
+    rn.assertEq(acc, 4986000u)
+}
+
+// The expected values are taken from the collector as it stood BEFORE array
+// buffers moved into the block allocator (41607fc12), so this asserts agreement
+// with known-good behaviour rather than with itself.
+// COVERAGE, stated precisely because it is narrower than it looks: this test
+// uses uint[], which is NON-TRAVERSABLE and never makes a pointer store, so it
+// cannot reach the write barrier or the SSB and does not catch the marking bug
+// the sibling tests cover. What it does cover is the reallocation path -- the
+// window where a new buffer exists but the array does not yet point at it --
+// and the non-traversable array, whose buffer can never be reached by
+// traversal and so depends entirely on being marked inline.
+//
+fn main() -> uint {
+    let t1 = new TestUnit("growth-churn", "buffers survive reallocation under churn", t_growth)
+    let set = new UnitSet("layer2/gc_array_buffer_growth_churn", "array buffer growth", [t1])
+    return set.run()
+}

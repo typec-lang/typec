@@ -1,0 +1,59 @@
+from std.concurrent.primitives import ChannelStatus
+
+// A unit of work: sum of squares over [start, start + count).
+// count == 0u is a deliberately invalid ("empty range") task, routed to the
+// error channel by the worker instead of the result channel.
+type Task = struct {
+    id: uint,
+    start: uint,
+    count: uint
+}
+
+type WorkResult = struct {
+    id: uint,
+    value: uint
+}
+
+// Deterministic task list: one task per id in [0, n). The task at `invalidId`
+// is built with count == 0u on purpose (empty range -> invalid).
+fn buildTasks(n: uint, invalidId: uint) -> Task[] {
+    let tasks: Task[] = []
+    foreach i: uint in 0u, n {
+        let cnt: uint = if i == invalidId => 0u else (i % 4u) + 1u
+        tasks.push({id: i, start: i * 10u, count: cnt})
+    }
+    return tasks
+}
+
+// Sum of squares over [start, start + count) -- the actual "work" a task does.
+fn sumSquares(start: uint, count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in start, start + count {
+        acc = acc + i * i
+    }
+    return acc
+}
+
+// One pool worker. Owns every task whose id falls in its residue class
+// (id % workerCount == workerId) -- a static, deterministic partition, so the
+// full task set is covered exactly once across the whole pool regardless of
+// scheduling order. Valid tasks are computed and pushed onto resultChan;
+// deliberately-empty tasks are flagged on errorChan. Returns the worker's own
+// running sum as an independent cross-check against the channel-observed sum.
+fn worker(tasks: Task[], workerId: uint, workerCount: uint, resultChan: sender<WorkResult>, errorChan: sender<uint>) -> uint {
+    let localSum: uint = 0u
+    foreach t in tasks {
+        if t.id % workerCount == workerId {
+            if t.count == 0u {
+                let st: ChannelStatus = errorChan.send(t.id)
+                if st != ChannelStatus.Ok { localSum = localSum + 1000000000u }
+            } else {
+                let v: uint = sumSquares(t.start, t.count)
+                localSum = localSum + v
+                let st: ChannelStatus = resultChan.send({id: t.id, value: v})
+                if st != ChannelStatus.Ok { localSum = localSum + 1000000000u }
+            }
+        }
+    }
+    return localSum
+}

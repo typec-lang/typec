@@ -1,0 +1,93 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Two producers each emit a SORTED stream onto its own channel (single sender per
+// channel, so each channel's order is well-defined). The coordinator drains each
+// channel into an array (preserving each stream's order) then performs a
+// deterministic sequential 2-way merge. The merged array is fully deterministic.
+fn emitSorted(ch: channel<uint>, vals: uint[]) -> void {
+    let i: uint = 0u
+    while i < vals.length {
+        ch.send(vals[i])
+        i = i + 1u
+    }
+    ch.close()
+}
+
+fn drain(ch: channel<uint>) -> uint[] {
+    let acc: uint[] = []
+    let done: bool = false
+    while !done {
+        let (v, st) = ch.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            acc.push(v)
+        }
+    }
+    return acc
+}
+
+fn isSorted(a: uint[]) -> bool {
+    let i: uint = 1u
+    while i < a.length {
+        if a[i] < a[i - 1u] { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+fn t_merge_sorted_streams(mut rn: TestUnit) {
+    let ca = channel<uint>(16)
+    let cb = channel<uint>(16)
+    let aVals: uint[] = [1u, 4u, 7u, 9u, 12u]
+    let bVals: uint[] = [2u, 3u, 8u, 10u, 11u]
+
+    spawn emitSorted(ca, aVals)
+    spawn emitSorted(cb, bVals)
+
+    let a = drain(ca)
+    let b = drain(cb)
+
+    // deterministic sequential 2-way merge
+    let merged: uint[] = []
+    let i: uint = 0u
+    let j: uint = 0u
+    while i < a.length && j < b.length {
+        if a[i] <= b[j] {
+            merged.push(a[i])
+            i = i + 1u
+        } else {
+            merged.push(b[j])
+            j = j + 1u
+        }
+    }
+    while i < a.length {
+        merged.push(a[i])
+        i = i + 1u
+    }
+    while j < b.length {
+        merged.push(b[j])
+        j = j + 1u
+    }
+
+    rn.assertEq(merged.length, 10u)
+    rn.assertEq(isSorted(merged), true)
+    rn.assertEq(merged[0u], 1u)
+    rn.assertEq(merged[9u], 12u)
+    // sum of all = (1+4+7+9+12)+(2+3+8+10+11) = 33+34 = 67
+    let total: uint = 0u
+    let k: uint = 0u
+    while k < merged.length {
+        total = total + merged[k]
+        k = k + 1u
+    }
+    rn.assertEq(total, 67u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("merge-sorted-streams", "two sorted streams, deterministic merge", t_merge_sorted_streams)
+    let set = new UnitSet("layer2/pipe_merge_sorted_streams", "pipe merge sorted streams", [t1])
+    return set.run()
+}

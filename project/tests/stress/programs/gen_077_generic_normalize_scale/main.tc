@@ -1,0 +1,155 @@
+//@exit 42
+// Features: generic functions (identityT<T> plain, maxOfT<T||(T>T)->bool>
+// and scaleComponent<T||(T*T)->T> operator-constrained), a UNION-constrained
+// generic function (describeScale<T: int|uint|f32|f64>), a plain generic
+// class (Vec3<T>) and an operator-constrained generic class
+// (Sample<T||(T-T)->T>) — each exercised with BOTH explicit (`f<f64>(...)`,
+// `new Vec3<f64>(...)`) and inferred (`f(...)`, `new Vec3(...)`) type-
+// argument instantiation. Domain: a small sensor-normalization pipeline —
+// unit-vector normalization, array min-max normalization, and rescaling
+// into an output window — all built on the same generic `scaleComponent`
+// primitive. Checks are algebraic/structural invariants (round-trips,
+// bounds, ordering, cross-checks against independently-written formulas)
+// rather than hardcoded magic outputs.
+from vecmath import Vec3, Sample, magnitude, normalizeVec3, sumVec3Int, minOfArr, maxOfArr, minMaxNormalize, scaleToRange, scaleComponent, identityT, maxOfT, describeScale
+
+local fn approxEq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = a - b
+    let mag = if diff < 0.0 => -diff else diff
+    return mag < eps
+}
+
+fn main() -> int {
+    // ---- 1: unit-vector normalization — magnitude of the result is 1,
+    // and the direction ratio (x/y) is preserved (structural invariants,
+    // not the raw component values). Explicit generic-class instantiation.
+    let v = new Vec3<f64>(3.0, 4.0, 0.0)
+    let nv = normalizeVec3(v)
+    let mag2 = nv.x * nv.x + nv.y * nv.y + nv.z * nv.z
+    if !approxEq(mag2, 1.0, 1e-9) { return 1 }
+    if !approxEq(nv.x / nv.y, v.x / v.y, 1e-9) { return 2 }
+
+    // Zero vector is a degenerate fixed point of normalize.
+    let zero = new Vec3<f64>(0.0, 0.0, 0.0)
+    let nzero = normalizeVec3(zero)
+    if nzero.x != 0.0 || nzero.y != 0.0 || nzero.z != 0.0 { return 3 }
+
+    // ---- 2: min-max array normalization — every entry reproduces the
+    // textbook formula (lo,hi recomputed independently via minOfArr /
+    // maxOfArr), the extremes land at exactly 0 and 1, and relative order
+    // is preserved.
+    let raw: f64[] = [10.0, 20.0, 15.0, 30.0, 5.0]
+    let normed = minMaxNormalize(raw)
+    if normed.length != raw.length { return 4 }
+
+    let lo = minOfArr(raw)
+    let hi = maxOfArr(raw)
+    let i: uint = 0u
+    while i < raw.length {
+        let expected = (raw[i] - lo) / (hi - lo)
+        if !approxEq(normed[i], expected, 1e-9) { return 5 }
+        i = i + 1u
+    }
+    if !approxEq(minOfArr(normed), 0.0, 1e-9) { return 6 }
+    if !approxEq(maxOfArr(normed), 1.0, 1e-9) { return 7 }
+
+    let j: uint = 0u
+    while j + 1u < raw.length {
+        let orderRaw = raw[j] < raw[j + 1u]
+        let orderNormed = normed[j] < normed[j + 1u]
+        if orderRaw != orderNormed { return 8 }
+        j = j + 1u
+    }
+
+    // ---- 3: rescale into an output window, then invert the window and
+    // recover the original normalized values (round-trip invariant) —
+    // and the extremes land exactly on the window edges.
+    let outMin = 2.0
+    let outMax = 102.0
+    let scaled = scaleToRange(normed, outMin, outMax)
+    let k: uint = 0u
+    while k < scaled.length {
+        let back = (scaled[k] - outMin) / (outMax - outMin)
+        if !approxEq(back, normed[k], 1e-9) { return 9 }
+        k = k + 1u
+    }
+    if !approxEq(minOfArr(scaled), outMin, 1e-9) { return 10 }
+    if !approxEq(maxOfArr(scaled), outMax, 1e-9) { return 11 }
+
+    // ---- 4: identityT<T> — plain generic, inferred and explicit.
+    if identityT(7) != 7 { return 12 }
+    if identityT<string>("hello") != "hello" { return 13 }
+    if identityT<f64>(3.5) != 3.5 { return 14 }
+
+    // ---- 5: maxOfT<T||(T>T)->bool> — operator-constrained generic,
+    // cross-checked element-by-element against an independently-written
+    // `if a > b => a else b` on the concrete (non-generic) values.
+    let intsA: int[] = [3, 9, -5, 0, 100, -100, 42]
+    let intsB: int[] = [9, 3, -1, 0, 50, -200, 42]
+    let m: uint = 0u
+    while m < intsA.length {
+        let got = maxOfT(intsA[m], intsB[m])
+        let want = if intsA[m] > intsB[m] => intsA[m] else intsB[m]
+        if got != want { return 15 }
+        m = m + 1u
+    }
+    let fA: f64[] = [9.5, 2.5, -3.25, 0.0]
+    let fB: f64[] = [2.5, 9.5, -3.25, 0.0]
+    let n: uint = 0u
+    while n < fA.length {
+        let got2 = maxOfT<f64>(fA[n], fB[n])
+        let want2 = if fA[n] > fB[n] => fA[n] else fB[n]
+        if !approxEq(got2, want2, 1e-12) { return 16 }
+        n = n + 1u
+    }
+
+    // ---- 6: scaleComponent<T||(T*T)->T> across four numeric types —
+    // cross-checked against an independently-written `x * factor`.
+    if scaleComponent<int>(6, 5) != 6 * 5 { return 17 }
+    if scaleComponent<uint>(6u, 5u) != 6u * 5u { return 18 }
+    if scaleComponent(2.5f, 4.0f) != 2.5f * 4.0f { return 19 }
+    let f64pairsX: f64[] = [2.0, -3.5, 0.0, 10.25]
+    let f64pairsY: f64[] = [3.0, 2.0, 5.0, 4.0]
+    let p: uint = 0u
+    while p < f64pairsX.length {
+        if scaleComponent(f64pairsX[p], f64pairsY[p]) != f64pairsX[p] * f64pairsY[p] { return 20 }
+        p = p + 1u
+    }
+
+    // ---- 7: describeScale<T: int|uint|f32|f64> — union-constrained
+    // generic, both inferred and explicit, checked structurally against
+    // the independent `string(x)` conversion of each operand.
+    let descF64 = describeScale("Temp", 12.5, 37.5)          // inferred T = f64
+    if !descF64.contains("Temp") { return 21 }
+    if !descF64.contains(string(12.5)) { return 22 }
+    if !descF64.contains(string(37.5)) { return 23 }
+
+    let descInt = describeScale<int>("Count", 7, 21)          // explicit T = int
+    if !descInt.contains(string(7)) { return 24 }
+    if !descInt.contains(string(21)) { return 25 }
+
+    let descU = describeScale<uint>("Idx", 4u, 40u)            // explicit T = uint
+    if !descU.contains(string(4u)) { return 26 }
+    if !descU.contains(string(40u)) { return 27 }
+
+    // ---- 8: Sample<T||(T-T)->T> — operator-constrained generic class,
+    // explicit (f64) and inferred (int) instantiation.
+    let s1 = new Sample<f64>(10.0, 4.0)
+    if !approxEq(s1.delta(), s1.raw - s1.normalized, 1e-12) { return 28 }
+    if !(s1.delta() > 0.0) { return 29 }
+
+    let s2 = new Sample(100, 60)                                // inferred T = int
+    if s2.delta() != s2.raw - s2.normalized { return 30 }
+    if !(s2.delta() > 0) { return 31 }
+
+    // ---- 9: Vec3<T> — plain generic class, explicit (f64) and inferred
+    // (int) instantiation, field-fidelity + a second oracle (sumVec3Int).
+    let vf = new Vec3<f64>(1.5, 2.5, 3.5)
+    if vf.x != 1.5 || vf.y != 2.5 || vf.z != 3.5 { return 32 }
+
+    let vi = new Vec3(7, 8, 9)                                  // inferred T = int
+    if vi.x != 7 || vi.y != 8 || vi.z != 9 { return 33 }
+    if sumVec3Int(vi) != vi.x + vi.y + vi.z { return 34 }
+
+    return 42
+}

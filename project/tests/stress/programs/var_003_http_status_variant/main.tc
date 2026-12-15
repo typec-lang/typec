@@ -1,0 +1,93 @@
+//@exit 42
+// Features: variants w/ payload ctors (HttpStatus), match statement, match
+// expression, is-checks, as! narrowing, sibling import.
+// Theme: HTTP status code classification. Classifies individual codes,
+// narrows each variant ctor's payload with `as!`, then runs a batch through
+// a tallying class (match statement) and checks that the per-category
+// counts and derived "is this an error" pass agree — an algebraic
+// invariant rather than a hand-picked magic number.
+from httpstatus import HttpStatus, classify, isError, statusCode, retryDelay, StatusTally
+
+fn main() -> int {
+    // ---- 1xx: Informational -------------------------------------------
+    let s100 = classify(100u)
+    if !(s100 is HttpStatus.Informational) { return 1 }
+
+    // ---- 2xx: Success, narrow and check both payload fields -----------
+    let s200 = classify(200u)
+    if !(s200 is HttpStatus.Success) { return 2 }
+    let succ = (s200 as? HttpStatus.Success)!
+    if succ.code != 200u { return 3 }
+    if succ.cached != false { return 4 }
+
+    // ---- 3xx: Redirect, narrow and check derived location -------------
+    let s301 = classify(301u)
+    if !(s301 is HttpStatus.Redirect) { return 5 }
+    let rd = (s301 as? HttpStatus.Redirect)!
+    if rd.location != "/permanent" { return 6 }
+
+    // ---- 4xx: ClientError, narrow and check derived reason ------------
+    let s404 = classify(404u)
+    if !(s404 is HttpStatus.ClientError) { return 7 }
+    let ce = (s404 as? HttpStatus.ClientError)!
+    if ce.code != 404u { return 8 }
+    if ce.reason != "not found" { return 9 }
+
+    // ---- 5xx: ServerError, narrow and check retryable flag ------------
+    let s503 = classify(503u)
+    if !(s503 is HttpStatus.ServerError) { return 10 }
+    let se = (s503 as? HttpStatus.ServerError)!
+    if !se.retryable { return 11 }
+
+    let s500 = classify(500u)
+    let se500 = (s500 as? HttpStatus.ServerError)!
+    if se500.retryable { return 12 }
+
+    // ---- statusCode() round-trips every ctor via a match expression ---
+    let codes: uint[] = [101u, 201u, 301u, 404u, 500u]
+    foreach c in codes {
+        if statusCode(classify(c)) != c { return 13 }
+    }
+
+    // ---- retryDelay() exercises guarded match arms ---------------------
+    if retryDelay(classify(503u)) != 2u { return 14 }
+    if retryDelay(classify(429u)) != 5u { return 15 }
+    if retryDelay(classify(200u)) != 0u { return 16 }
+
+    // ---- batch pass through StatusTally (match statement) -------------
+    let batch: uint[] = [100u, 200u, 200u, 301u, 302u, 400u, 404u, 429u, 500u, 502u, 503u, 503u]
+    let tally = new StatusTally()
+    foreach c in batch {
+        tally.record(classify(c))
+    }
+
+    // Invariant 1: category counts partition the whole batch exactly.
+    let sum = tally.informational + tally.success + tally.redirect + tally.clientError + tally.serverError
+    if sum != tally.total { return 17 }
+    if tally.total != batch.length { return 18 }
+
+    // Invariant 2: counting errors independently via isError() (which
+    // itself uses `is`-checks on the classified variant) must agree with
+    // the tally's own clientError+serverError split.
+    let errCount = 0u
+    foreach c in batch {
+        if isError(classify(c)) {
+            errCount = errCount + 1u
+        }
+    }
+    if errCount != tally.clientError + tally.serverError { return 19 }
+
+    // Invariant 3: retryable server errors are a subset of all server
+    // errors, and re-deriving the retryable subset from scratch (via
+    // retryDelay on the same batch) must match the tally's own count.
+    if tally.retryableServerErrors > tally.serverError { return 20 }
+    let retryableAgain = 0u
+    foreach c in batch {
+        if retryDelay(classify(c)) > 0u && classify(c) is HttpStatus.ServerError {
+            retryableAgain = retryableAgain + 1u
+        }
+    }
+    if retryableAgain != tally.retryableServerErrors { return 21 }
+
+    return 42
+}

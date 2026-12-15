@@ -1,0 +1,262 @@
+// jsonlex.tc — a hand-rolled lexer for a JSON subset (objects, arrays,
+// strings with \" / \\ escapes, signed integers, true/false/null) plus a
+// few token-stream analyses: bracket-balance validation, top-level key
+// extraction, numeric summation, a compact re-serializer, and a
+// dump/parse round trip through a "TYPE:VALUE|TYPE:VALUE" text encoding.
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+
+// --- character classification -------------------------------------------
+
+fn isWhitespace(c: string) -> bool {
+    return " \t\n\r".indexOf(c) < 4u
+}
+
+fn isDigit(c: string) -> bool {
+    return "0123456789".indexOf(c) < 10u
+}
+
+// True if `kw` occurs verbatim starting at `start`.
+fn matchesKeyword(text: string, start: uint, kw: string) -> bool {
+    let klen = kw.length()
+    if start + klen > text.length() {
+        return false
+    }
+    return text.substring(start, start + klen) == kw
+}
+
+// --- sub-scanners: return (decoded value, index just past the token) ----
+
+// `start` points at the opening quote. Handles \" and \\ escapes; any
+// other backslash is kept literally (not expected in this subset).
+fn scanString(text: string, start: uint) -> (string, uint) {
+    let n = text.length()
+    let i = start + 1u
+    let out: string = ""
+    while i < n && text.charAt(i) != "\"" {
+        let c = text.charAt(i)
+        if c == "\\" && i + 1u < n {
+            let nc = text.charAt(i + 1u)
+            if nc == "\"" {
+                out = out.cat("\"")
+                i = i + 2u
+            } else if nc == "\\" {
+                out = out.cat("\\")
+                i = i + 2u
+            } else {
+                out = out.cat(c)
+                i = i + 1u
+            }
+        } else {
+            out = out.cat(c)
+            i = i + 1u
+        }
+    }
+    return (out, i + 1u)
+}
+
+// `start` points at the leading digit or minus sign.
+fn scanNumber(text: string, start: uint) -> (string, uint) {
+    let n = text.length()
+    let i = start
+    if i < n && text.charAt(i) == "-" {
+        i = i + 1u
+    }
+    while i < n && isDigit(text.charAt(i)) {
+        i = i + 1u
+    }
+    return (text.substring(start, i), i)
+}
+
+// --- the lexer itself -----------------------------------------------------
+
+// Scans `text` into two parallel arrays: token kind names and decoded
+// values. Structural characters keep their own text as the value.
+fn tokenize(text: string) -> (string[], string[]) {
+    let types: string[] = []
+    let values: string[] = []
+    let n: uint = text.length()
+    let i: uint = 0u
+    while i < n {
+        let c = text.charAt(i)
+        if isWhitespace(c) {
+            i = i + 1u
+        } else if c == "{" {
+            types.push("LBRACE")
+            values.push("{")
+            i = i + 1u
+        } else if c == "}" {
+            types.push("RBRACE")
+            values.push("}")
+            i = i + 1u
+        } else if c == "[" {
+            types.push("LBRACKET")
+            values.push("[")
+            i = i + 1u
+        } else if c == "]" {
+            types.push("RBRACKET")
+            values.push("]")
+            i = i + 1u
+        } else if c == ":" {
+            types.push("COLON")
+            values.push(":")
+            i = i + 1u
+        } else if c == "," {
+            types.push("COMMA")
+            values.push(",")
+            i = i + 1u
+        } else if c == "\"" {
+            let (val, next) = scanString(text, i)
+            types.push("STRING")
+            values.push(val)
+            i = next
+        } else if isDigit(c) || c == "-" {
+            let (val, next) = scanNumber(text, i)
+            types.push("NUMBER")
+            values.push(val)
+            i = next
+        } else if matchesKeyword(text, i, "true") {
+            types.push("TRUE")
+            values.push("true")
+            i = i + 4u
+        } else if matchesKeyword(text, i, "false") {
+            types.push("FALSE")
+            values.push("false")
+            i = i + 5u
+        } else if matchesKeyword(text, i, "null") {
+            types.push("NULL")
+            values.push("null")
+            i = i + 4u
+        } else {
+            types.push("ERROR")
+            values.push(c)
+            i = i + 1u
+        }
+    }
+    return (types, values)
+}
+
+// --- token-stream analyses -------------------------------------------------
+
+// Stack-based bracket matching: every RBRACE must close an LBRACE and
+// every RBRACKET must close an LBRACKET, and the stack must end empty.
+fn bracketsBalanced(types: string[]) -> bool {
+    let stack: string[] = []
+    foreach t in types {
+        if t == "LBRACE" || t == "LBRACKET" {
+            stack.push(t)
+        } else if t == "RBRACE" {
+            if stack.length == 0u {
+                return false
+            }
+            let top = stack.pop()
+            if top != "LBRACE" {
+                return false
+            }
+        } else if t == "RBRACKET" {
+            if stack.length == 0u {
+                return false
+            }
+            let top = stack.pop()
+            if top != "LBRACKET" {
+                return false
+            }
+        }
+    }
+    return stack.length == 0u
+}
+
+// Collects STRING tokens that sit at depth 1 (directly inside the
+// outermost container) and are immediately followed by a COLON — i.e.
+// the keys of the top-level object. Nested object keys are excluded.
+fn extractTopLevelKeys(types: string[], values: string[]) -> string[] {
+    let keys: string[] = []
+    let depth: uint = 0u
+    let n = types.length
+    let idx: uint = 0u
+    while idx < n {
+        let t = types[idx]
+        if t == "LBRACE" || t == "LBRACKET" {
+            depth = depth + 1u
+            idx = idx + 1u
+        } else if t == "RBRACE" || t == "RBRACKET" {
+            depth = depth - 1u
+            idx = idx + 1u
+        } else if t == "STRING" && depth == 1u && idx + 1u < n && types[idx + 1u] == "COLON" {
+            keys.push(values[idx])
+            idx = idx + 1u
+        } else {
+            idx = idx + 1u
+        }
+    }
+    return keys
+}
+
+// Sums every NUMBER token's decoded value (handles the leading '-').
+fn sumNumberTokens(types: string[], values: string[]) -> int {
+    let total = 0
+    foreach idx, t in types {
+        if t == "NUMBER" {
+            total = total + values[idx].toInt()
+        }
+    }
+    return total
+}
+
+// Counts tokens of a given kind, e.g. countTokensOfType(types, "STRING").
+fn countTokensOfType(types: string[], target: string) -> uint {
+    let count: uint = 0u
+    foreach t in types {
+        if t == target {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// Reconstructs a compact JSON text from the token stream. STRING tokens
+// are re-quoted from their decoded value; every other token contributes
+// its own literal text. Round-trips exactly for inputs with no internal
+// whitespace and no escaped characters inside strings.
+fn reserialize(types: string[], values: string[]) -> string {
+    let out: string = ""
+    foreach idx, t in types {
+        if t == "STRING" {
+            out = out.cat("\"").cat(values[idx]).cat("\"")
+        } else {
+            out = out.cat(values[idx])
+        }
+    }
+    return out
+}
+
+// --- debug dump / parse round trip (exercises split + indexOf) ------------
+
+// Serializes the token stream as "TYPE:VALUE|TYPE:VALUE|...". Only safe
+// for streams whose values contain neither ':' nor '|' as raw text
+// outside of what the format itself inserts (true for this program's
+// structural/keyword/number/plain-string test data).
+fn dumpTokens(types: string[], values: string[]) -> string {
+    let out: string = ""
+    foreach idx, t in types {
+        if idx > 0u {
+            out = out.cat("|")
+        }
+        out = out.cat(t).cat(":").cat(values[idx])
+    }
+    return out
+}
+
+// Inverse of dumpTokens: splits on '|' then on the first ':' of each
+// entry (token kind names never contain ':', so the first colon is
+// always the separator we inserted).
+fn parseDump(dump: string) -> (string[], string[]) {
+    let entries = dump.split("|")
+    let types: string[] = []
+    let values: string[] = []
+    foreach e in entries {
+        let sep = e.indexOf(":")
+        types.push(e.substring(0u, sep))
+        values.push(e.substring(sep + 1u, e.length()))
+    }
+    return (types, values)
+}

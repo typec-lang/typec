@@ -1,0 +1,75 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// The coordinator partitions a stream of values by (value % K) into K separate
+// channels (single sender per channel), then closes each. K worker processes each
+// drain one channel and return a flat partial sum via await. Per-bucket sums are
+// deterministic (each bucket's membership is fixed by the mod and the sum is
+// order-independent). Mix: processes/channels (K channels + await) + closures (none)
+// + structs (none) + arithmetic partitioning + a small fixed K=3.
+
+fn bucketSum(inp: channel<uint>) -> uint {
+    let s: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            s = s + v
+        }
+    }
+    return s
+}
+
+fn t_workers_partition_by_mod(mut rn: TestUnit) {
+    let c0 = channel<uint>(16)
+    let c1 = channel<uint>(16)
+    let c2 = channel<uint>(16)
+
+    let p0 = spawn bucketSum(c0)
+    let p1 = spawn bucketSum(c1)
+    let p2 = spawn bucketSum(c2)
+
+    // values 1..12 partitioned by v % 3
+    let data: uint[] = [1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u]
+    let i: uint = 0u
+    while i < data.length {
+        let v: uint = data[i]
+        let r: uint = v % 3u
+        if r == 0u {
+            c0.send(v)
+        } else if r == 1u {
+            c1.send(v)
+        } else {
+            c2.send(v)
+        }
+        i = i + 1u
+    }
+    c0.close()
+    c1.close()
+    c2.close()
+
+    let (b0, s0) = p0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    let (b1, s1) = p1.await()
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    let (b2, s2) = p2.await()
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+
+    // mod0: 3,6,9,12 = 30 ; mod1: 1,4,7,10 = 22 ; mod2: 2,5,8,11 = 26
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(b0, 30u)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(b1, 22u)
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(b2, 26u)
+    rn.assertEq(b0 + b1 + b2, 78u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-partition-by-mod", "partition by value mod K to K workers, per-bucket sums", t_workers_partition_by_mod)
+    let set = new UnitSet("layer2/pipe_workers_partition_by_mod", "pipe workers partition by mod", [t1])
+    return set.run()
+}

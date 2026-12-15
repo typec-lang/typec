@@ -1,0 +1,100 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Each worker process dedups a slice of a stream into a LOCAL set and returns its
+// distinct values as a flat uint[] (single array value via await). The coordinator
+// unions all local sets into a master IntSet class and reports the global distinct
+// count. Set union is order-independent (idempotent + commutative), so the result is
+// independent of which worker finishes first. Mix: processes/channels (await an
+// array) + classes (IntSet with a manual membership scan) + dedup + union reduction.
+
+type IntSet = class {
+    let items: uint[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn has(x: uint) -> bool {
+        let i: uint = 0u
+        while i < this.items.length {
+            if this.items[i] == x {
+                return true
+            }
+            i = i + 1u
+        }
+        return false
+    }
+    mut fn add(x: uint) -> void {
+        if !this.has(x) {
+            this.items.push(x)
+        }
+    }
+    mut fn size() -> uint {
+        return this.items.length
+    }
+}
+
+// dedup a slice of `data` into a flat uint[] (local set)
+fn localDistinct(data: uint[], start: uint, end: uint) -> uint[] {
+    let out: uint[] = []
+    let i: uint = start
+    while i < end {
+        let v: uint = data[i]
+        let seen: bool = false
+        let j: uint = 0u
+        while j < out.length {
+            if out[j] == v {
+                seen = true
+            }
+            j = j + 1u
+        }
+        if !seen {
+            out.push(v)
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+fn t_pipeline_count_distinct_processes(mut rn: TestUnit) {
+    // overlapping values across slices: distinct set = {1,2,3,4,5,6,7} => 7
+    let data: uint[] = [1u, 2u, 2u, 3u, 3u, 3u, 4u, 5u, 5u, 6u, 1u, 7u, 4u, 2u]
+    let n: uint = data.length
+
+    let p0 = spawn localDistinct(data, 0u, 5u)   // {1,2,3}
+    let p1 = spawn localDistinct(data, 5u, 10u)  // {3,4,5,6}
+    let p2 = spawn localDistinct(data, 10u, n)   // {1,7,4,2}
+
+    let master = new IntSet()
+    let (set0, s0) = p0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    let i: uint = 0u
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    while i < set0.length {
+        master.add(set0[i])
+        i = i + 1u
+    }
+    let (set1, s1) = p1.await()
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    i = 0u
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    while i < set1.length {
+        master.add(set1[i])
+        i = i + 1u
+    }
+    let (set2, s2) = p2.await()
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+    i = 0u
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    while i < set2.length {
+        master.add(set2[i])
+        i = i + 1u
+    }
+
+    rn.assertEq(master.size(), 7u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-count-distinct-processes", "workers report local sets, coordinator unions", t_pipeline_count_distinct_processes)
+    let set = new UnitSet("layer2/pipe_pipeline_count_distinct_processes", "pipe pipeline count distinct processes", [t1])
+    return set.run()
+}

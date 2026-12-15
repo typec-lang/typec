@@ -1,0 +1,82 @@
+//@exit 42
+// phys_075_gps_clock_drift — GPS receiver clock-bias drift & discipline.
+// Features: structural structs of floats, struct-returning fns, simulation
+// loops, sibling import, array of structs, elevation-weighted least-squares
+// style fix combination, first-order proportional clock-discipline control.
+// Invariants (algebraic, not magic constants): zero drift/bias is an exact
+// Euler fixed point; free-run bias matches the driftRate*time closed form;
+// an elevation-weighted (sin^2) multi-satellite fix beats a naive average;
+// one interleaved free-run+correction cycle matches its hand-derived closed
+// form; repeated correction converges onto the fix (steady state); a larger
+// stable gain converges faster; gain outside |1-gain|<1 makes the residual
+// GROW each cycle instead of shrink (classic control-loop instability).
+from gpsclock import ClockState, SatGeom, Fix, simulateFree, simulateDisciplined, repeatDiscipline, weightedFix, naiveFix
+from std.math import absF
+
+fn main() -> int {
+    let const dt = 0.1
+    let const driftRate = 1e-6
+
+    // --- fixed point: no drift, no bias, stays put no matter how long ---
+    let zero: ClockState = {time: 0.0, bias: 0.0, driftRate: 0.0}
+    let stillFree = simulateFree(zero, dt, 500u)
+    if stillFree.bias != 0.0 { return 1 }
+
+    // --- free-running drift matches the exact closed form ---
+    let start: ClockState = {time: 0.0, bias: 0.0, driftRate: driftRate}
+    let const nFree: uint = 2000u
+    let afterFree = simulateFree(start, dt, nFree)
+    let expectedBias = driftRate * (nFree as f64) * dt
+    if absF(afterFree.bias - expectedBias) > 1e-9 { return 2 }
+
+    // --- elevation-weighted multi-satellite fix ---
+    let sats: SatGeom[] = [
+        {elevationDeg: 80.0, biasError: 2e-8},
+        {elevationDeg: 55.0, biasError: 5e-8},
+        {elevationDeg: 35.0, biasError: 1.2e-7},
+        {elevationDeg: 15.0, biasError: 3.0e-7},
+        {elevationDeg: 8.0, biasError: 6.0e-7}
+    ]
+    let wfix = weightedFix(sats)
+    let nfix = naiveFix(sats)
+    if wfix.totalWeight <= 0.0 || wfix.totalWeight > 5.0 { return 3 }
+
+    // weighted fix must land closer to the high-elevation satellites' own
+    // average than the naive (unweighted) average does
+    let const refBias = (2e-8 + 5e-8) / 2.0
+    if absF(wfix.estBias - refBias) >= absF(nfix.estBias - refBias) { return 4 }
+
+    // --- one interleaved free-run + discipline cycle matches hand formula ---
+    let const gain = 0.3
+    let const syncInterval = 10u
+    let cycleStart: ClockState = {time: 0.0, bias: 0.0, driftRate: driftRate}
+    let afterOneCycle = simulateDisciplined(cycleStart, dt, syncInterval, wfix, gain, syncInterval)
+    let freeBias = driftRate * (syncInterval as f64) * dt
+    let expectedAfterCycle = freeBias - gain * (freeBias - wfix.estBias)
+    if absF(afterOneCycle.bias - expectedAfterCycle) > 1e-9 { return 5 }
+
+    // --- repeated correction converges onto the fix (steady state) ---
+    let steadyStart: ClockState = {time: 0.0, bias: 0.0, driftRate: 0.0}
+    let steady = repeatDiscipline(steadyStart, wfix, gain, 60u)
+    if absF(steady.bias - wfix.estBias) > 1e-9 { return 6 }
+
+    // --- a larger stable gain converges faster than a smaller one ---
+    let lowGainRes = repeatDiscipline(steadyStart, wfix, 0.1, 5u)
+    let highGainRes = repeatDiscipline(steadyStart, wfix, 0.5, 5u)
+    if absF(highGainRes.bias - wfix.estBias) >= absF(lowGainRes.bias - wfix.estBias) { return 7 }
+
+    // --- gain outside the stability band makes error grow each cycle ---
+    let perturbed: ClockState = {time: 0.0, bias: 1e-6, driftRate: 0.0}
+    let zeroFix: Fix = {estBias: 0.0, totalWeight: 1.0}
+    let unstable1 = repeatDiscipline(perturbed, zeroFix, 2.5, 1u)
+    let unstable2 = repeatDiscipline(perturbed, zeroFix, 2.5, 2u)
+    if absF(unstable1.bias) <= absF(perturbed.bias) { return 8 }
+    if absF(unstable2.bias) <= absF(unstable1.bias) { return 9 }
+
+    // --- ... while a stable gain shrinks the error each cycle instead ---
+    let stable1 = repeatDiscipline(perturbed, zeroFix, gain, 1u)
+    let stable2 = repeatDiscipline(perturbed, zeroFix, gain, 2u)
+    if absF(stable2.bias) >= absF(stable1.bias) { return 10 }
+
+    return 42
+}

@@ -1,0 +1,124 @@
+//@exit 42
+// Features: nullable BASIC types (int?, f64?, bool?), `??` defaulting, `!`
+// denull, `?.` optional-chain access through a nullable struct field, and
+// explicit null checks with BOTH branches doing real work — all applied to
+// run-length analysis of a sparse int? series (maximal runs of consecutive
+// present values vs. maximal runs of consecutive nulls / "gaps").
+from gaplib import RunInfo, RunWrapper, computeRuns, runAverage, classifyRun, wrapRun, wrappedLength, maxGapLength, longestDataRun, totalDataSum, countDataRuns, countGapRuns, sumOfLengths
+
+// Manual (independent) cross-check: sum of all non-null entries in `data`.
+local fn sumNonNull(data: int?[]) -> int {
+    let total: int = 0
+    foreach v in data {
+        if v is null {
+            // gap: contributes nothing
+        } else {
+            total = total + v!
+        }
+    }
+    return total
+}
+
+fn main() -> int {
+    // Index:  0  1   2     3     4  5  6  7     8  9    10    11    12
+    let data: int?[] = [5, 3, null, null, 8, 2, 9, null, 4, null, null, null, 7]
+
+    let runs = computeRuns(data)
+
+    // Structural invariant: 7 maximal runs (4 data runs + 3 gap runs)
+    if runs.length != 7u { return 1 }
+
+    // Structural invariant: run lengths must partition the whole series
+    if sumOfLengths(runs) != data.length { return 2 }
+
+    let dataCount = countDataRuns(runs)
+    let gapCount = countGapRuns(runs)
+    if dataCount + gapCount != runs.length { return 3 }
+    if dataCount != 4u { return 4 }
+    if gapCount != 3u { return 5 }
+
+    // Structural invariant: longest data run is [8,2,9] (len 3); longest gap
+    // is the trailing null,null,null (len 3)
+    if longestDataRun(runs) != 3u { return 6 }
+    if maxGapLength(runs) != 3u { return 7 }
+
+    // Cross-check: sum over data-run sums must equal an independent scan of
+    // the raw series for non-null entries
+    let manualSum = sumNonNull(data)
+    if totalDataSum(runs) != manualSum { return 8 }
+
+    // Explicit null check, BOTH branches doing real work: every gap run's
+    // `sum` field must be null, every data run's `sum` field must be non-null
+    foreach r in runs {
+        if r.sum == null {
+            if !r.isGap { return 9 }
+        } else {
+            if r.isGap { return 10 }
+        }
+    }
+
+    // `??` defaulting over a nullable f64 average
+    let threshold = 5.0
+    let firstDataRun = runs[0]
+    let avg0 = runAverage(firstDataRun) ?? -1.0
+    // run0 = [5,3], sum=8, len=2 -> avg 4.0
+    if avg0 != 4.0 { return 11 }
+
+    let firstGapRun = runs[1]
+    let gapAvg = runAverage(firstGapRun) ?? -999.0
+    if gapAvg != -999.0 { return 12 }
+
+    // nullable-bool classification, tallied via both-branches null checks
+    let trueCount: uint = 0u
+    let falseCount: uint = 0u
+    let nullCount: uint = 0u
+    foreach r in runs {
+        let cls: bool? = classifyRun(r, threshold)
+        if cls is null {
+            nullCount = nullCount + 1u
+        } else {
+            if cls! {
+                trueCount = trueCount + 1u
+            } else {
+                falseCount = falseCount + 1u
+            }
+        }
+    }
+    if nullCount != gapCount { return 13 }
+    if trueCount + falseCount != dataCount { return 14 }
+    // run0 avg 4.0 (<5, false); run2=[8,2,9] avg ~6.33 (>=5, true);
+    // run4=[4] avg 4.0 (<5, false); run6=[7] avg 7.0 (>=5, true)
+    if trueCount != 2u { return 15 }
+    if falseCount != 2u { return 16 }
+
+    // `?.` chain through a nullable struct field (RunWrapper.run), valid index
+    let w0 = wrapRun(runs, 0)
+    if wrappedLength(w0) != 2u { return 17 }
+
+    // `?.` chain, out-of-range index -> wrapped run is null -> `??` default
+    let wOut = wrapRun(runs, 100)
+    if wrappedLength(wOut) != 0u { return 18 }
+
+    // Same chain spelled out directly at the call site
+    let directLen = w0.run?.length ?? 999u
+    if directLen != 2u { return 19 }
+    let directLenOut = wOut.run?.length ?? 999u
+    if directLenOut != 999u { return 20 }
+
+    // One more explicit both-branches null check, this time over a locally
+    // constructed nullable bool. (Built via plain-null-then-conditional-
+    // overwrite, not `if cond => true else null` — see the note in
+    // gaplib.tc: that if-expression-null-arm form loses nullness for
+    // nullable primitives.)
+    let bigSeries: bool? = null
+    if dataCount > 10u {
+        bigSeries = true
+    }
+    if bigSeries is null {
+        // expected: dataCount is 4, well under 10
+    } else {
+        return 21
+    }
+
+    return 42
+}

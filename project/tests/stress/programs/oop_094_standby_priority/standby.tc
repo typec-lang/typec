@@ -1,0 +1,189 @@
+// standby.tc — an airline standby-queue priority dispatcher for
+// oop_094_standby_priority.
+//
+// One structural interface (Standby) is implemented by two nominally
+// distinct classes: StandbyPassenger (loyalty-tier + check-in order) and
+// CrewStandbyPassenger (seniority, always outranking every regular
+// passenger). Both reuse ONE impl bundle (Boarding) verbatim for the
+// cleared/rank bookkeeping, while each class authors its own clearSeat()
+// that composes the bundle's boardCleared() with bumping its own
+// per-class tally — the same "authored method composing a mixin +
+// class state" stress point as oop_003. The library's runStandbyQueue()
+// repeatedly pulls the highest-priority uncleared entry through the
+// Standby interface alone, so dispatch never sees the concrete classes.
+
+type Standby = interface {
+    fn name() -> string
+    fn priorityScore() -> int
+    fn isCleared() -> bool
+    fn clearRank() -> uint
+    mut fn clearSeat(order: uint) -> void
+}
+
+// Cleared/rank bookkeeping shared verbatim by both classes below.
+type Boarding = impl (cleared: bool, clearOrder: uint) {
+    fn isCleared() -> bool = this.cleared
+
+    mut fn boardCleared(order: uint) -> void {
+        this.cleared = true
+        this.clearOrder = order
+    }
+
+    fn clearRank() -> uint = this.clearOrder
+}
+
+// The running numbers kept for StandbyPassenger as a whole: main creates one and hands it to every StandbyPassenger.
+type StandbyPassengerStats = class {
+    let registered: uint = 0u
+    let clearedCount: uint = 0u
+}
+
+// Regular passenger: priority is loyalty tier first, earlier check-in
+// (smaller waitlistPos) second. waitlistPos is assumed < 1000 so a higher
+// tier always dominates regardless of waitlist position.
+type StandbyPassenger = class Standby {
+    let passName: string
+    let tier: uint
+    let waitlistPos: uint
+    let cleared: bool
+    let clearOrder: uint
+    let standbyPassengerStats: StandbyPassengerStats
+
+    impl Boarding(cleared, clearOrder)
+
+    mut fn init(mut *standbyPassengerStats: StandbyPassengerStats, passName: string, tier: uint, waitlistPos: uint) {
+        this.standbyPassengerStats = standbyPassengerStats
+        this.passName = passName
+        this.tier = tier
+        this.waitlistPos = waitlistPos
+        this.cleared = false
+        this.clearOrder = 0u
+        standbyPassengerStats.registered = standbyPassengerStats.registered + 1u
+    }
+
+    fn name() -> string = this.passName
+    fn priorityScore() -> int = (this.tier as int) * 1000 - (this.waitlistPos as int)
+
+    // Composes the Boarding mixin's boardCleared() with this class's own
+    // tally — two different sources of state in one authored body.
+    mut fn clearSeat(order: uint) -> void {
+        if !this.cleared {
+            this.boardCleared(order)
+            this.standbyPassengerStats.clearedCount = this.standbyPassengerStats.clearedCount + 1u
+        }
+    }
+}
+
+// The running numbers kept for CrewStandbyPassenger as a whole: main creates one and hands it to every CrewStandbyPassenger.
+type CrewStandbyPassengerStats = class {
+    let registered: uint = 0u
+    let clearedCount: uint = 0u
+}
+
+// Crew riding standby: seniority-ordered among themselves, but the fixed
+// 100000 floor always outranks any regular passenger (tier caps at 3 =>
+// max regular score 3000), independent of the actual seniority/waitlist
+// values chosen.
+type CrewStandbyPassenger = class Standby {
+    let passName: string
+    let seniorityYears: uint
+    let waitlistPos: uint
+    let cleared: bool
+    let clearOrder: uint
+    let crewStandbyPassengerStats: CrewStandbyPassengerStats
+
+    impl Boarding(cleared, clearOrder)
+
+    mut fn init(mut *crewStandbyPassengerStats: CrewStandbyPassengerStats, passName: string, seniorityYears: uint, waitlistPos: uint) {
+        this.crewStandbyPassengerStats = crewStandbyPassengerStats
+        this.passName = passName
+        this.seniorityYears = seniorityYears
+        this.waitlistPos = waitlistPos
+        this.cleared = false
+        this.clearOrder = 0u
+        crewStandbyPassengerStats.registered = crewStandbyPassengerStats.registered + 1u
+    }
+
+    fn name() -> string = this.passName
+    fn priorityScore() -> int = 100000 + (this.seniorityYears as int) * 10 - (this.waitlistPos as int)
+
+    mut fn clearSeat(order: uint) -> void {
+        if !this.cleared {
+            this.boardCleared(order)
+            this.crewStandbyPassengerStats.clearedCount = this.crewStandbyPassengerStats.clearedCount + 1u
+        }
+    }
+}
+
+// -- library helpers operating purely through the Standby interface --
+
+fn highestPriorityUncleared(*list: Standby[]) -> Standby? {
+    let best: Standby? = null
+    let bestScore = 0
+    foreach item in list {
+        if !item.isCleared() {
+            if best == null || item.priorityScore() > bestScore {
+                best = item
+                bestScore = item.priorityScore()
+            }
+        }
+    }
+    return best
+}
+
+// Repeatedly clears the highest-priority uncleared entry until none
+// remain, returning the entries in the order they were cleared.
+fn runStandbyQueue(mut *list: Standby[]) -> Standby[] {
+    let cleared: Standby[] = []
+    let orderCounter = 0u
+    while true {
+        let next = highestPriorityUncleared(list)
+        if next == null {
+            break
+        }
+        orderCounter = orderCounter + 1u
+        next!.clearSeat(orderCounter)
+        cleared.push(next!)
+    }
+    return cleared
+}
+
+fn countCleared(list: Standby[]) -> uint {
+    let n = 0u
+    foreach item in list {
+        if item.isCleared() {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn totalPriorityScore(list: Standby[]) -> int {
+    let total = 0
+    foreach item in list {
+        total = total + item.priorityScore()
+    }
+    return total
+}
+
+fn isNonIncreasing(order: Standby[]) -> bool {
+    let n = order.length
+    if n < 2u {
+        return true
+    }
+    foreach i: uint in 0u, n - 1u {
+        if order[i].priorityScore() < order[i + 1u].priorityScore() {
+            return false
+        }
+    }
+    return true
+}
+
+fn clearRanksAreSequential(order: Standby[]) -> bool {
+    foreach i: uint in 0u, order.length {
+        if order[i].clearRank() != i + 1u {
+            return false
+        }
+    }
+    return true
+}

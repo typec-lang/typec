@@ -1,0 +1,136 @@
+from std.concurrent.primitives import ChannelStatus
+
+// How many terms of the Fibonacci series the coroutine below produces, and
+// how many worker processes classify them. Both are compile-time constants
+// so every partition / closed-form check in main.tc can be verified exactly.
+let const SERIES_COUNT: uint = 20u
+let const NUM_WORKERS: uint = 4u
+
+// One generated term: its 1-based position in the series and its value.
+type SeriesTerm = struct {
+    index: uint,
+    value: uint
+}
+
+// A single term's classification, streamed back from a worker over its own
+// output channel.
+type ClassifyMsg = struct {
+    workerId: uint,
+    index: uint,
+    value: uint,
+    digitSum: uint
+}
+
+// What a worker hands back through await(): its own running totals, usable
+// as an independent cross-check against whatever the channel-side merge in
+// main.tc computes.
+type WorkerSummary = struct {
+    ownedCount: uint,
+    valueSum: uint,
+    digitSumTotal: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Coroutine: yields the first SERIES_COUNT Fibonacci terms (F1 = 1, F2 = 1,
+// F(n) = F(n-1) + F(n-2)) one at a time, then a terminating sentinel yield.
+// Every path ends in `return` -- even SERIES_COUNT == 0 would fall straight
+// to the sentinel -- so the coroutine body never falls off the end.
+cfn fibSeries() -> uint {
+    let a: uint = 1u
+    let b: uint = 1u
+    let i: uint = 0u
+    while i < SERIES_COUNT {
+        yield a
+        let nxt: uint = a + b
+        a = b
+        b = nxt
+        i = i + 1u
+    }
+    return 0u
+}
+
+// Direct (non-coroutine) computation of F(m), F(0) = 0, F(1) = 1 -- used only
+// to build the closed-form cross-check below, never to generate terms.
+fn fibAt(m: uint) -> uint {
+    let a: uint = 0u
+    let b: uint = 1u
+    let i: uint = 0u
+    while i < m {
+        let nxt: uint = a + b
+        a = b
+        b = nxt
+        i = i + 1u
+    }
+    return a
+}
+
+// sum(F(1)..F(n)) == F(n + 2) - 1, an algebraic identity independent of the
+// coroutine, used to check what the coroutine actually produced.
+fn fibClosedSum(n: uint) -> uint = fibAt(n + 2u) - 1u
+
+// Sum of decimal digits of x.
+fn digitSum(x: uint) -> uint {
+    if x == 0u {
+        return 0u
+    }
+    let v: uint = x
+    let total: uint = 0u
+    while v > 0u {
+        total = total + v % 10u
+        v = v / 10u
+    }
+    return total
+}
+
+// Serial (no workers, no channels) digit-sum-of-all-terms -- the ground
+// truth the worker pool's channel-merged total is checked against.
+fn digitSumAllSerial(terms: SeriesTerm[]) -> uint {
+    let total: uint = 0u
+    foreach t in terms {
+        total = total + digitSum(t.value)
+    }
+    return total
+}
+
+// How many of the `count` terms a given worker owns under the static
+// partition (t.index - 1) % workerCount == workerId.
+fn expectedCountForWorker(count: uint, workerCount: uint, workerId: uint) -> uint {
+    let n: uint = 0u
+    foreach idx: uint in 0u, count {
+        if idx % workerCount == workerId {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// One pool worker. Waits for a start signal on `ctrl` (explicit
+// recv-with-status), then classifies every term it owns under the static
+// partition, streaming one ClassifyMsg per owned term over `out` (each send
+// checked explicitly). Returns its own totals via await() as an independent
+// cross-check against the channel-side merge performed in main.tc.
+fn classifyWorker(terms: SeriesTerm[], workerId: uint, workerCount: uint, out: sender<ClassifyMsg>, ctrl: receiver<bool>) -> WorkerSummary {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let ownedCount: uint = 0u
+    let valueSum: uint = 0u
+    let digitSumTotal: uint = 0u
+    let sendFailures: uint = 0u
+
+    foreach t in terms {
+        if (t.index - 1u) % workerCount == workerId {
+            let ds: uint = digitSum(t.value)
+            let st: ChannelStatus = out.send({workerId: workerId, index: t.index, value: t.value, digitSum: ds})
+            if st != ChannelStatus.Ok {
+                sendFailures = sendFailures + 1u
+            }
+            ownedCount = ownedCount + 1u
+            valueSum = valueSum + t.value
+            digitSumTotal = digitSumTotal + ds
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {ownedCount: ownedCount, valueSum: valueSum, digitSumTotal: digitSumTotal, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

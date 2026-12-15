@@ -1,0 +1,192 @@
+// mylib.tc — loyalty-points program engine.
+//
+// A `LoyaltyTier` interface lets earning/redemption logic dispatch through an
+// interface-typed variable (or field, or parameter) regardless of which
+// concrete tier a customer holds. The actual point-earning and
+// point-redemption arithmetic is factored into two `impl` bundles
+// (EarnOps, RedeemOps) shared by every tier class below, so the integer
+// math lives in exactly one place per concern. Everything is uint-only —
+// no floats — so every check in main.tc is an exact algebraic equality,
+// never an epsilon comparison. A per-tier-class counter plus a
+// shared ledger on Account track how many tiers/accounts exist and
+// how many points have flowed through the whole system.
+
+type LoyaltyTier = interface {
+    fn tierName() -> string
+    fn pointsPerDollar() -> uint
+    fn centsPerPoint() -> uint
+    mut fn pointsEarned(amountCents: uint) -> uint
+    mut fn pointsValueInCents(points: uint) -> uint
+}
+
+// Earning math, reused by every tier class: whole dollars spent times the
+// tier's points-per-dollar rate. `rate` binds to whatever field the
+// composing class supplies.
+type EarnOps = impl (rate: uint) {
+    mut fn pointsEarned(amountCents: uint) -> uint {
+        return (amountCents / 100u) * this.rate
+    }
+}
+
+// Redemption math, reused by every tier class: points times the tier's
+// cents-per-point redemption value.
+type RedeemOps = impl (valueRate: uint) {
+    mut fn pointsValueInCents(points: uint) -> uint {
+        return points * this.valueRate
+    }
+}
+
+// The running numbers kept for BronzeTier as a whole: main creates one and hands it to every BronzeTier.
+type BronzeTierStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Entry-level tier: 1 point per dollar spent, each point worth 1 cent.
+type BronzeTier = class LoyaltyTier {
+    let rate: uint
+    let valueRate: uint
+    impl EarnOps(rate)
+    impl RedeemOps(valueRate)
+
+    mut fn init(mut bronzeTierStats: BronzeTierStats) {
+        this.rate = 1u
+        this.valueRate = 1u
+        bronzeTierStats.instanceCount = bronzeTierStats.instanceCount + 1u
+    }
+
+    fn tierName() -> string = "Bronze"
+    fn pointsPerDollar() -> uint = this.rate
+    fn centsPerPoint() -> uint = this.valueRate
+    static fn getInstanceCount(bronzeTierStats: BronzeTierStats) -> uint = bronzeTierStats.instanceCount
+}
+
+// The running numbers kept for SilverTier as a whole: main creates one and hands it to every SilverTier.
+type SilverTierStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Mid tier: 2 points per dollar, each point worth 2 cents.
+type SilverTier = class LoyaltyTier {
+    let rate: uint
+    let valueRate: uint
+    impl EarnOps(rate)
+    impl RedeemOps(valueRate)
+
+    mut fn init(mut silverTierStats: SilverTierStats) {
+        this.rate = 2u
+        this.valueRate = 2u
+        silverTierStats.instanceCount = silverTierStats.instanceCount + 1u
+    }
+
+    fn tierName() -> string = "Silver"
+    fn pointsPerDollar() -> uint = this.rate
+    fn centsPerPoint() -> uint = this.valueRate
+    static fn getInstanceCount(silverTierStats: SilverTierStats) -> uint = silverTierStats.instanceCount
+}
+
+// The running numbers kept for GoldTier as a whole: main creates one and hands it to every GoldTier.
+type GoldTierStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Top tier: 4 points per dollar (best earn rate), each point worth 3 cents.
+type GoldTier = class LoyaltyTier {
+    let rate: uint
+    let valueRate: uint
+    impl EarnOps(rate)
+    impl RedeemOps(valueRate)
+
+    mut fn init(mut goldTierStats: GoldTierStats) {
+        this.rate = 4u
+        this.valueRate = 3u
+        goldTierStats.instanceCount = goldTierStats.instanceCount + 1u
+    }
+
+    fn tierName() -> string = "Gold"
+    fn pointsPerDollar() -> uint = this.rate
+    fn centsPerPoint() -> uint = this.valueRate
+    static fn getInstanceCount(goldTierStats: GoldTierStats) -> uint = goldTierStats.instanceCount
+}
+
+// The running numbers kept for Account as a whole: main creates one and hands it to every Account.
+type AccountStats = class {
+    let totalAccounts: uint = 0u
+    let totalPointsIssued: uint = 0u
+    let totalPointsRedeemed: uint = 0u
+    let totalCentsRedeemed: uint = 0u
+}
+
+// A customer account. Holds its current tier through an INTERFACE-TYPED
+// field, so purchase()/redeem()/outstandingValueCents() all dispatch through
+// LoyaltyTier without knowing which concrete class backs it — and that tier
+// can be swapped at runtime via upgradeTier(). Stats objects on Account form
+// a system-wide ledger shared across every account ever created.
+type Account = class {
+    let name: string
+    let tier: LoyaltyTier
+    let points: uint
+    let accountStats: AccountStats
+
+    mut fn init(mut *accountStats: AccountStats, name: string, *tier: LoyaltyTier) {
+        this.accountStats = accountStats
+        this.name = name
+        this.tier = tier
+        this.points = 0u
+        accountStats.totalAccounts = accountStats.totalAccounts + 1u
+    }
+
+    // Records a purchase, crediting points earned via the current tier's
+    // (interface-dispatched) earning rule.
+    mut fn purchase(amountCents: uint) -> uint {
+        let earned = this.tier.pointsEarned(amountCents)
+        this.points = this.points + earned
+        this.accountStats.totalPointsIssued = this.accountStats.totalPointsIssued + earned
+        return earned
+    }
+
+    // Redeems points for cents, via the current tier's redemption rule.
+    // Returns 0u (no mutation) if the account doesn't have enough points.
+    mut fn redeem(pts: uint) -> uint {
+        if pts > this.points {
+            return 0u
+        }
+        let value = this.tier.pointsValueInCents(pts)
+        this.points = this.points - pts
+        this.accountStats.totalPointsRedeemed = this.accountStats.totalPointsRedeemed + pts
+        this.accountStats.totalCentsRedeemed = this.accountStats.totalCentsRedeemed + value
+        return value
+    }
+
+    // Swaps the tier this account earns/redeems through — reassigning an
+    // interface-typed field at runtime.
+    mut fn upgradeTier(*newTier: LoyaltyTier) -> void {
+        this.tier = newTier
+    }
+
+    fn getBalance() -> uint = this.points
+
+    // Current redeemable value of this account's whole balance, dispatched
+    // through whichever tier is currently assigned.
+    mut fn outstandingValueCents() -> uint = this.tier.pointsValueInCents(this.points)
+
+    static fn getTotalAccounts(accountStats: AccountStats) -> uint = accountStats.totalAccounts
+    static fn getTotalPointsIssued(accountStats: AccountStats) -> uint = accountStats.totalPointsIssued
+    static fn getTotalPointsRedeemed(accountStats: AccountStats) -> uint = accountStats.totalPointsRedeemed
+    static fn getTotalCentsRedeemed(accountStats: AccountStats) -> uint = accountStats.totalCentsRedeemed
+}
+
+// Picks the better-earning of two tiers — dispatches through TWO
+// interface-typed parameters at once.
+fn bestEarner(*a: LoyaltyTier, *b: LoyaltyTier) -> LoyaltyTier {
+    return if a.pointsPerDollar() >= b.pointsPerDollar() => a else b
+}
+
+// Sums outstanding redeemable value across a roster of accounts — each
+// element dispatches through its own (possibly different) current tier.
+fn totalOutstandingValueCents(mut accounts: Account[]) -> uint {
+    let sum = 0u
+    foreach acc in accounts {
+        sum = sum + acc.outstandingValueCents()
+    }
+    return sum
+}

@@ -1,0 +1,283 @@
+// Spec 3.7: "These obligations are discharged at each call against the actual arguments. Provably
+// disjoint write targets and protected graphs satisfy the obligation." A call is judged against the
+// state the statements before it left: what it stores and gives back counts for the statements
+// after it. Branches meet, a loop comes round with what its body stored, and a lambda's body counts
+// from where the lambda is made.
+type St = struct { n: int }
+type Box = class {
+    let item: St
+    mut fn init() { this.item = {n: 0} }
+    mut fn keep(*s: St) -> void { this.item = s }
+    mut fn bump() -> void { this.item.n = this.item.n + 1 }
+}
+type Ticker = class {
+    let s: St
+    let r: fn(*St) -> St
+    mut fn init(mut *r: fn(*St) -> St) { this.s = {n: 0}  this.r = r }
+    mut fn *tick() -> void { this.s = this.r(this.s) }
+    mut fn set(*s: St) -> void { this.s = s }
+}
+
+// The held function gives back the object it writes: the holder has it after the first call.
+fn oneCall() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    st.tick()                                       /// @NoError
+}
+fn twoCalls() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    st.tick()                                       /// @NoError
+    st.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+fn throughAnAlias() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    let other = st
+    st.tick()                                       /// @NoError
+    other.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+fn bothArms(c: bool) -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    if c {
+        st.tick()                                   /// @NoError
+    } else {
+        st.tick()                                   /// @NoError
+    }
+}
+fn afterAnArm(c: bool) -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    if c {
+        st.tick()                                   /// @NoError
+    }
+    st.tick()                                       // @NoWarn(TCW30802) // not established: only one path stored it
+}
+fn inALoop() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    let i = 0
+    while i < 2 {
+        st.tick()                                   // @NoWarn(TCW30802) // not established: in the first round the field holds another object
+        i = i + 1
+    }
+}
+fn inAForLoop() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    for let i = 0; i < 2; i++ {
+        st.tick()                                   // @NoWarn(TCW30802) // not established: in the first round the field holds another object
+    }
+}
+fn oneRoundOnly() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    while true {
+        st.tick()                                   /// @NoError
+        break
+    }
+}
+fn afterContinue() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    let i = 0
+    while i < 3 {
+        i = i + 1
+        if i == 1 {
+            st.tick()                               // @NoWarn(TCW30802) // not established: in the first round the field holds another object
+            continue
+        }
+    }
+}
+fn earlyExit(c: bool) -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    if c {
+        st.tick()                                   /// @NoError
+        return
+    }
+    st.tick()                                       /// @NoError
+}
+fn afterADoBlock(c: bool) -> int {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    let v = do {
+        if c {
+            st.tick()                               /// @NoError
+            return 1
+        }
+        return 2
+    }
+    st.tick()                                       // @NoWarn(TCW30802) // not established: only one path stored it
+    return v
+}
+fn tickAndGive(mut *t: Ticker) -> St { t.tick()  return {n: 0} }
+fn rightSideOnly(o: St?) -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    let x = o ?? tickAndGive(st)                    /// @NoError
+    st.tick()                                       // @NoWarn(TCW30802) // not established: only one path stored it
+}
+fn twoHolders() -> void {
+    let seen: St = {n: 0}
+    let f = fn(s: St) -> St { seen.n = seen.n + 1  return seen }   /// @Error(TCE30002) // closure capture write
+    let a = new Ticker(f)
+    let b = new Ticker(f)
+    a.tick()                                        /// @NoError
+    b.tick()                                        /// @NoError
+    a.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+
+// The order inside the callee counts too: one that stores before it calls is judged on the state
+// after its stores.
+fn storedBefore() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    st.set(seen)
+    st.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+fn storeThenCall(mut *t: Ticker, *x: St) -> void { t.set(x)  t.tick() } /// @NoError
+fn storeThenCallCaller() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    /// @Warn(TCW30802)
+    storeThenCall(st, seen) /// @Error(TCE30002)
+}
+
+type Stepper = class {
+    let s: St
+    let r: fn(*St) -> St
+    mut fn init(mut *r: fn(*St) -> St) { this.s = {n: 0}  this.r = r }
+    mut fn setThenStep(*s: St) -> void { this.s = s  this.s = this.r(this.s) }
+    mut fn *stepTwice() -> void { this.s = this.r(this.s)  this.s = this.r(this.s) }
+}
+fn storedByTheCallee() -> void {
+    let seen: St = {n: 0}
+    let st = new Stepper(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    /// @Warn(TCW30802)
+    st.setThenStep(seen) /// @Error(TCE30002)
+}
+fn calledTwiceByTheCallee() -> void {
+    let seen: St = {n: 0}
+    let st = new Stepper(fn(s: St) -> St { seen.n = seen.n + 1  return seen })   /// @Error(TCE30002) // closure capture write
+    st.stepTwice()                                  // @NoWarn(TCW30802) // not established: the store and the call are both inside the callee, and what a callee's own call stored is not followed into its next call
+}
+
+// A store and a write: the write is judged at its place.
+fn writeThenStore(p: St) -> void {
+    let b = new Box()
+    b.bump()                                        /// @NoError
+    b.keep(p)
+}
+fn storeThenWrite(p: St) -> void {
+    let b = new Box()
+    b.keep(p)
+    b.bump()                                        /// @Error(TCE30002)
+}
+fn storeInOneArm(p: St, c: bool) -> void {
+    let b = new Box()
+    if c { b.keep(p) } else { b.bump() }            /// @NoError
+    b.bump()                                        /// @Error(TCE30002)
+}
+fn storeThenLeave(p: St, c: bool) -> void {
+    let b = new Box()
+    if c { b.keep(p)  return }
+    b.bump()                                        /// @NoError
+}
+fn storeInALaterRound(p: St) -> void {
+    let b = new Box()
+    let i = 0
+    while i < 2 {
+        b.bump()                                    /// @Error(TCE30002)
+        b.keep(p)
+        i = i + 1
+    }
+}
+fn storeBeforeABreak(p: St) -> void {
+    let b = new Box()
+    let i = 0
+    while i < 3 {
+        i = i + 1
+        b.bump()                                    /// @NoError
+        if i == 2 { b.keep(p)  break }
+    }
+    b.bump()                                        /// @Error(TCE30002)
+}
+fn storeInAMatch(p: St, c: int) -> void {
+    let b = new Box()
+    match c {
+        0 { b.keep(p) }
+        _ { b.bump() }                              /// @NoError
+    }
+    b.bump()                                        /// @Error(TCE30002)
+}
+fn nameTakenLater(p: St) -> void {
+    let x: St = {n: 0}
+    x.n = 1                                         /// @NoError
+    x = p
+    x.n = 2                                         // @Error(TCE30002)
+}
+
+// A lambda that goes into a name can run once that name is read: what its body stores counts from
+// there. Its body is judged against everything the function stores.
+fn lambdaStores() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    let k = fn() -> void { st.set(seen) }   /// @Error(TCE30002) // closure capture write
+    st.tick()                                       /// @NoError
+    k()
+    st.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+fn lambdaThroughAnotherName() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    let k = fn() -> void { st.set(seen) }   /// @Error(TCE30002) // closure capture write
+    st.tick()                                       /// @NoError
+    let other = k
+    st.tick()                                       /// @NoError
+    other()
+    st.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+fn lambdaCalls() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    let k = fn() -> void {   /// @Error(TCE30002) // closure capture write
+        /// @Error(TCE30002) // closure capture write
+        st.tick()                                   // @NoWarn(TCW30802) // not established: the body of the lambda does not know what the field holds when it is called
+    }
+    st.set(seen)
+    k()
+}
+fn namedLambda() -> void {
+    let seen: St = {n: 0}
+    let st = new Ticker(fn(*s: St) -> St { seen.n = seen.n + 1  return s })   /// @Error(TCE30002) // closure capture write
+    fn k() -> void { st.set(seen) }   /// @Error(TCE30002) // closure capture write
+    st.tick()                                       /// @NoError
+    k()
+    st.tick()  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+
+// Programs that only the order makes valid.
+type Node = class {
+    let kids: Node?[]
+    let spare: Node?
+    mut fn init() { this.kids = [null]  this.spare = null }
+    mut fn setKid(i: uint, *k: Node?) -> void { this.kids[i] = k }
+}
+type Tree = class {
+    let root: Node?
+    mut fn init() { this.root = null }
+    mut fn grow() -> void {
+        let nr = new Node()
+        nr.setKid(0u, this.root)                    /// @NoError
+        this.root = nr
+    }
+}
+fn lift(mut a: Node) -> void { a.spare = a.kids[0u] }
+fn pushThenLift(p: Node) -> void {
+    let k = new Node()
+    k.kids.push(p)                                  /// @NoError
+    lift(k)
+}
+fn main() -> int = 0

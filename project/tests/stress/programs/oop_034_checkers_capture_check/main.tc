@@ -1,0 +1,184 @@
+//@exit 42
+// Features: classes (Man, King, Board, MoveCounter), interfaces (dispatch
+// through Piece-typed `handle`/`khandle` variables, and through Board's
+// internal Piece?[] storage), stats objects (manStats.created / kingStats.created /
+// boardStats.boardsCreated / moveCounterStats.instancesCreated, all starting at
+// zero), impl bundles (Position — reused verbatim by the two
+// nominally distinct piece classes; Counter — reused by two independent
+// MoveCounter instances). The actual stress point is `performCapture`: nine
+// scripted capture attempts exercise every legality rule (diagonal-2
+// distance, board bounds, empty destination, non-empty enemy midpoint,
+// forward-only movement for a non-king, unrestricted movement for a king,
+// and back-rank promotion), cross-checked against board-wide piece/king
+// tallies and an exact accounting of every constructor call.
+from checkers import Piece, Man, King, Board, MoveCounter, performCapture, countPieces, totalKings, ManStats, KingStats, MoveCounterStats, BoardStats
+
+fn main() -> int {
+    let manStats = new ManStats()
+    let kingStats = new KingStats()
+    let moveCounterStats = new MoveCounterStats()
+    let boardStats = new BoardStats()
+    // -- Board: stats object delta on construction --
+    let boardsBefore = boardStats.boardsCreated
+    let board = new Board(boardStats)
+    if boardStats.boardsCreated != boardsBefore + 1u { return 1 }
+
+    // -- Man: stats object delta + Position impl bundle (reads + mutation) --
+    let manBefore = manStats.created
+    let probe = new Man(manStats, "BLACK", 1u, 1u)
+    if manStats.created != manBefore + 1u { return 2 }
+
+    if probe.atRow() != 1u { return 3 }
+    if probe.atCol() != 1u { return 4 }
+    probe.setPosition(6u, 6u)
+    if probe.atRow() != 6u { return 5 }
+    if probe.atCol() != 6u { return 6 }
+
+    // -- King: stats object delta --
+    let kingBefore = kingStats.created
+    let k1 = new King(kingStats, "RED", 0u, 0u)
+    if kingStats.created != kingBefore + 1u { return 7 }
+
+    // -- interface dispatch through Piece-typed handles, both concrete kinds --
+    let handle: Piece = probe
+    if handle.owner() != "BLACK" { return 8 }
+    if handle.isKing() { return 9 }
+    if !handle.describe().contains("man") { return 10 }
+
+    let khandle: Piece = k1
+    if khandle.owner() != "RED" { return 11 }
+    if !khandle.isKing() { return 12 }
+    if !khandle.describe().contains("king") { return 13 }
+
+    // -- Counter impl bundle: three independent MoveCounter instances --
+    let mcBefore = moveCounterStats.instancesCreated
+    let probeCounter = new MoveCounter(moveCounterStats)
+    let attempts = new MoveCounter(moveCounterStats)
+    let successes = new MoveCounter(moveCounterStats)
+    if moveCounterStats.instancesCreated != mcBefore + 3u { return 14 }
+
+    if probeCounter.value() != 0u { return 15 }
+    probeCounter.bump()
+    probeCounter.bump()
+    if probeCounter.value() != 2u { return 16 }
+    if attempts.value() != 0u { return 17 }     // instance isolation
+    if successes.value() != 0u { return 18 }
+
+    // -- populate the board for the capture-rule scenarios --
+    // Group 1: a straightforward forward capture that lands on BLACK's
+    // promotion rank (row 7).
+    let a = new Man(manStats, "BLACK", 5u, 4u)
+    let b = new Man(manStats, "RED", 6u, 5u)
+    board.place(a)
+    board.place(b)
+
+    // Group 2: a non-king attempting to capture BACKWARD (illegal), then
+    // the same square re-attempted as a King (legal).
+    let c = new Man(manStats, "BLACK", 5u, 0u)
+    let d = new Man(manStats, "RED", 4u, 1u)
+    board.place(c)
+    board.place(d)
+
+    // Group 3: destination square occupied.
+    let i = new Man(manStats, "BLACK", 0u, 1u)
+    let j = new Man(manStats, "RED", 1u, 2u)
+    let k = new Man(manStats, "BLACK", 2u, 3u)   // blocker sitting on the destination
+    board.place(i)
+    board.place(j)
+    board.place(k)
+
+    // Group 4: empty midpoint — nothing to capture.
+    let l = new Man(manStats, "BLACK", 0u, 5u)
+    board.place(l)   // (1,6) stays empty; (2,7) stays empty
+
+    // Group 5: friendly fire — midpoint occupied by the same owner.
+    let m = new Man(manStats, "BLACK", 4u, 4u)
+    let n = new Man(manStats, "BLACK", 5u, 5u)
+    board.place(m)
+    board.place(n)
+
+    // Group 6: out-of-bounds destinations, both directions.
+    let o = new Man(manStats, "BLACK", 0u, 2u)
+    let p = new Man(manStats, "BLACK", 7u, 7u)
+    board.place(o)
+    board.place(p)
+
+    // Group 7: wrong distance (single diagonal step, not a capture).
+    let q = new Man(manStats, "BLACK", 3u, 6u)
+    board.place(q)
+
+    if countPieces(board, "BLACK") != 10u { return 19 }
+    if countPieces(board, "RED") != 3u { return 20 }
+
+    // -- scripted capture attempts --
+
+    attempts.bump()
+    let r1 = performCapture(kingStats, board, a, 7, 6)
+    if r1 == null { return 21 }
+    if !r1!.isKing() { return 22 }          // promoted on landing at row 7
+    if r1!.atRow() != 7u { return 23 }
+    if r1!.atCol() != 6u { return 24 }
+    if board.get(6u, 5u) != null { return 25 }   // b was captured
+    successes.bump()
+
+    attempts.bump()
+    let r2 = performCapture(kingStats, board, c, 3, 2)      // backward, non-king: illegal
+    if r2 != null { return 26 }
+    if c.atRow() != 5u || c.atCol() != 0u { return 27 }   // untouched
+    if d.atRow() != 4u || d.atCol() != 1u { return 28 }   // untouched
+    if board.get(3u, 2u) != null { return 29 }            // untouched
+
+    // Simulate "c was crowned earlier": a King now occupies c's square.
+    let e = new King(kingStats, "BLACK", 5u, 0u)
+    board.set(5u, 0u, e)
+
+    attempts.bump()
+    let r3 = performCapture(kingStats, board, e, 3, 2)      // same move, now a king: legal
+    if r3 == null { return 30 }
+    if r3!.atRow() != 3u { return 31 }
+    if r3!.atCol() != 2u { return 32 }
+    if !r3!.isKing() { return 33 }
+    if board.get(4u, 1u) != null { return 34 }   // d was captured
+    successes.bump()
+
+    attempts.bump()
+    let r4 = performCapture(kingStats, board, i, 2, 3)      // destination occupied by k
+    if r4 != null { return 35 }
+    if i.atRow() != 0u || i.atCol() != 1u { return 36 }
+
+    attempts.bump()
+    let r5 = performCapture(kingStats, board, l, 2, 7)      // empty midpoint
+    if r5 != null { return 37 }
+    if l.atRow() != 0u || l.atCol() != 5u { return 38 }
+
+    attempts.bump()
+    let r6 = performCapture(kingStats, board, m, 6, 6)      // friendly-fire midpoint
+    if r6 != null { return 39 }
+    if m.atRow() != 4u || m.atCol() != 4u { return 40 }
+
+    attempts.bump()
+    let r7 = performCapture(kingStats, board, o, -2, 0)     // out of bounds (negative)
+    if r7 != null { return 41 }
+
+    attempts.bump()
+    let r8 = performCapture(kingStats, board, p, 9, 9)      // out of bounds (positive)
+    if r8 != null { return 43 }
+
+    attempts.bump()
+    let r9 = performCapture(kingStats, board, q, 4, 7)      // wrong distance (1 step)
+    if r9 != null { return 44 }
+
+    if attempts.value() != 9u { return 45 }
+    if successes.value() != 2u { return 46 }
+
+    // -- final board-wide invariants --
+    if countPieces(board, "BLACK") != 10u { return 47 }   // c->e swap: same owner, same count
+    if countPieces(board, "RED") != 1u { return 48 }      // b and d captured
+    if totalKings(board, "BLACK") != 2u { return 49 }     // r1's promotion + e
+    if totalKings(board, "RED") != 0u { return 50 }
+    if manStats.created != 14u { return 51 }                   // probe + 13 board mans
+    if kingStats.created != 3u { return 52 }                   // k1 + promotion + e
+    if boardStats.boardsCreated != 1u { return 53 }
+
+    return 42
+}

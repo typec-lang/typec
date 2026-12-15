@@ -1,0 +1,93 @@
+//@exit 42
+// A read parked on a socket another process closes never reads the socket that takes the
+// number next, even when that one has data at once. On kqueue and epoll the stream receive
+// comes back empty and the plain read with -EBADF; on io_uring the peer's close may end the
+// read with end of file instead. The spinners keep the workers busy so the woken reader runs
+// after the number is reused.
+from std.concurrent.primitives import ProcessStatus
+from std._ffi.stdsocket import socket
+from std.time import time
+
+fn stream_reader(fd: int) -> int {
+    let buf = socket.tcp_stream_recv(fd)
+    return buf.length as int
+}
+
+fn plain_reader(fd: int) -> int {
+    let buf: byte[] = b"................"
+    return socket.socket_read(fd, buf, 16u)
+}
+
+fn spin(k: uint) -> uint {
+    let a = 0u
+    let j = 0u
+    while j < k {
+        a = a + j * 7u
+        j = j + 1u
+    }
+    return a
+}
+
+fn reuse(lfd: int, port: uint, fd: int, peer: int) -> (int, int) {
+    time.sleep({ nanos: 20000000u })
+    let spinners: process<uint>[] = []
+    let k = 0
+    while k < 32 {
+        spinners.push(spawn spin(1000000u))
+        k = k + 1
+    }
+    socket.socket_close(fd)
+    let c = socket.socket_tcp()
+    socket.socket_connect(c, socket.parse_ipv4("127.0.0.1"), port)
+    let a = socket.socket_accept(lfd)
+    socket.socket_write(a, b"HELLO", 5u)
+    foreach p in spinners { p.await() }
+    socket.socket_close(peer)
+    return (c, a)
+}
+
+fn round(lfd: int, port: uint, stream: bool) -> int {
+    let c1 = socket.socket_tcp()
+    if socket.socket_connect(c1, socket.parse_ipv4("127.0.0.1"), port) != 0 { return -100 }
+    let a1 = socket.socket_accept(lfd)
+    if a1 < 0 { return -101 }
+    let got = 0
+    let c2 = 0
+    let a2 = 0
+    if stream {
+        let r = spawn stream_reader(a1)
+        let (c, a) = reuse(lfd, port, a1, c1)
+        c2 = c
+        a2 = a
+        let (v, st) = r.await()
+        if st != ProcessStatus.Ok { return -102 }
+        got = v
+    } else {
+        let r = spawn plain_reader(a1)
+        let (c, a) = reuse(lfd, port, a1, c1)
+        c2 = c
+        a2 = a
+        let (v, st) = r.await()
+        if st != ProcessStatus.Ok { return -102 }
+        got = v
+    }
+    socket.socket_close(c2)
+    socket.socket_close(a2)
+    return got
+}
+
+fn main() -> int {
+    let lfd = socket.socket_tcp()
+    if socket.socket_bind(lfd, 0x7F000001u, 0u) != 0 { return 1 }
+    if socket.socket_listen(lfd, 16) != 0 { return 2 }
+    let (_, port) = socket.socket_getsockname(lfd)
+    let i = 0
+    while i < 8 {
+        if round(lfd, port, true) != 0 { return 3 }
+        let got = round(lfd, port, false)
+        if got != -9 && got != 0 { return 4 }
+        i = i + 1
+    }
+    socket.socket_close(lfd)
+    return 42
+}

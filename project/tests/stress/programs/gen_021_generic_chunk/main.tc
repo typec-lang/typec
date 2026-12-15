@@ -1,0 +1,127 @@
+//@exit 42
+// Features: generic classes (Chunk<T>, ChunkedBuffer<T>), generic functions
+// with EXPLICIT instantiation (newChunk<int>, mapChunks<int,int>, new
+// ChunkedBuffer<int>) and INFERRED instantiation (chunkify, mapChunks with a
+// plain function reference), union-constrained numeric reduction
+// (chunkSum/chunkSums over T: int | f64) dispatched through overloaded
+// helpers, plus chunk<->array round-tripping and a streaming batcher with a
+// finalize step.
+from chunk import Chunk, ChunkedBuffer, newChunk, chunkify, unchunk, chunkSum, chunkSums, mapChunks
+
+fn square(x: int) -> int = x * x
+
+fn toLabel(x: int) -> string = "n" + x
+
+fn main() -> int {
+    let arr1: int[] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+
+    // Check 1: chunkify<T> (T inferred from arr1) splits 10 elements into
+    // ceil(10/3) = 4 chunks.
+    let chunks1 = chunkify(arr1, 3u)
+    if chunks1.length != 4u { return 1 }
+
+    // Check 2: chunk sizes follow the fixed-capacity pattern [3, 3, 3, 1].
+    if chunks1[0u].size() != 3u { return 2 }
+    if chunks1[1u].size() != 3u { return 2 }
+    if chunks1[2u].size() != 3u { return 2 }
+    if chunks1[3u].size() != 1u { return 2 }
+
+    // Check 3: unchunk(chunkify(arr, n)) round-trips to the original array,
+    // element for element (structural invariant).
+    let back = unchunk(chunks1)
+    if back.length != arr1.length { return 3 }
+    let i: uint = 0u
+    while i < back.length {
+        if back[i] != arr1[i] { return 3 }
+        i = i + 1u
+    }
+
+    // Check 4: chunkSum on the first chunk matches a direct hand sum.
+    if chunkSum(chunks1[0u]) != 60 { return 4 }
+
+    // Check 5: sum of per-chunk sums equals the sum of the whole array —
+    // chunking never gains or loses total mass.
+    let sums1 = chunkSums(chunks1)
+    let sumOfSums: int = 0
+    foreach s in sums1 {
+        sumOfSums = sumOfSums + s
+    }
+    let directSum: int = 0
+    foreach v in arr1 {
+        directSum = directSum + v
+    }
+    if sumOfSums != directSum { return 5 }
+
+    // Checks 6-9: streaming ChunkedBuffer<int> (EXPLICIT class
+    // instantiation), capacity 4, fed one item at a time. 10 items -> 2
+    // full chunks (8 items) auto-flushed, 2 pending.
+    let buf = new ChunkedBuffer<int>(4u)
+    foreach v in arr1 {
+        buf.push(v)
+    }
+    if buf.chunkCount() != 2u { return 6 }
+    if buf.pending() != 2u { return 7 }
+    if buf.totalItems() != 8u { return 8 }
+    buf.finalize()
+    if buf.chunkCount() != 3u { return 9 }
+    if buf.pending() != 0u { return 9 }
+    if buf.totalItems() != arr1.length { return 9 }
+
+    // Check 10: the buffer's completed chunks carry the same total mass as
+    // the original array — cross-checked via the same union-constrained
+    // chunkSums used above, now over the buffer's own chunking.
+    let bufSums = chunkSums(buf.completed)
+    let bufTotal: int = 0
+    foreach s in bufSums {
+        bufTotal = bufTotal + s
+    }
+    if bufTotal != directSum { return 10 }
+
+    // Check 11: chunkSum/chunkSums also monomorphize over f64 (union
+    // constraint T: int | f64), independently of the int instantiation
+    // exercised above.
+    let farr: f64[] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    let fchunks = chunkify(farr, 3u)
+    let fsums = chunkSums(fchunks)
+    let fTotal: f64 = 0.0
+    foreach s in fsums {
+        fTotal = fTotal + s
+    }
+    if fTotal != 28.0 { return 11 }
+
+    // Check 12: mapChunks<T,U> with EXPLICIT type arguments — squares every
+    // element while preserving chunk boundaries.
+    let squared = mapChunks<int, int>(chunks1, square)
+    if squared.length != chunks1.length { return 12 }
+    if squared[0u].size() != chunks1[0u].size() { return 12 }
+    if squared[3u].toArray()[0u] != 100 * 100 { return 12 }
+
+    // Check 13: mapChunks<T,U> with INFERRED type arguments (T from
+    // chunks1: Chunk<int>[], U from toLabel's return type) — same boundary
+    // preservation, a different element transform.
+    let labeled = mapChunks(chunks1, toLabel)
+    if labeled.length != chunks1.length { return 13 }
+    if labeled[0u].toArray()[0u] != "n10" { return 13 }
+    if labeled[3u].toArray()[0u] != "n100" { return 13 }
+
+    // Check 14: capacity boundary on a bare Chunk<T> via the EXPLICIT
+    // newChunk<T> factory — exactly `capacity` pushes succeed, the next
+    // fails and leaves size unchanged.
+    let bounded = newChunk<int>(3u)
+    if !bounded.push(1) { return 14 }
+    if !bounded.push(2) { return 14 }
+    if !bounded.push(3) { return 14 }
+    if !bounded.isFull() { return 14 }
+    if bounded.push(4) { return 14 }
+    if bounded.size() != 3u { return 14 }
+
+    // Check 15: independent monomorphizations don't cross-contaminate — a
+    // Chunk<string> built alongside `bounded` tracks its own size.
+    let strChunk = newChunk<string>(5u)
+    strChunk.push("a")
+    strChunk.push("b")
+    if strChunk.size() != 2u { return 15 }
+    if bounded.size() != 3u { return 15 }
+
+    return 42
+}

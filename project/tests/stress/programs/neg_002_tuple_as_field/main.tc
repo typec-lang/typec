@@ -1,0 +1,67 @@
+//@check-error
+// VIOLATION (tuple_as_field): a tuple type used as a struct FIELD type.
+// Tuples in Type-C are strictly limited to function return types and
+// unpacking-destructuring targets — never as a variable type, a parameter
+// type, or (as attempted below) a struct field type. `SensorRange.bounds`
+// below is declared `(f64, f64)`, which typec must reject.
+//
+// Features exercised (up to the point of the violation): sibling import,
+// tuple-returning library functions used the CORRECT way (destructured via
+// `let (lo, hi) = ...`), foreach over arrays, f64 arithmetic, a local
+// approx-equality helper, array literals, numeric cast (uint -> f64).
+
+from sensors import minMax, mean, variance, stddev, normalize, rangeWidth
+
+// The deliberate rule violation: a tuple type stored directly as a struct
+// field. A "cached range" record like this must instead store two separate
+// f64 fields (or rely on the caller destructuring the tuple at the call
+// site), never the tuple type itself.
+type SensorRange = struct {
+    label: string,
+    bounds: (f64, f64)
+}
+
+local fn absDiff(x: f64) -> f64 = if x < 0.0 => -x else x
+local fn approx(a: f64, b: f64, eps: f64 = 1e-9) -> bool = absDiff(a - b) < eps
+
+fn main() -> int {
+    let tempReadings: f64[] = [18.5, 21.0, 19.25, 23.75, 20.0]
+    let humidityReadings: f64[] = [40.0, 42.5, 41.0, 39.5, 44.0]
+
+    // Correct tuple usage: destructure the (lo, hi) return immediately.
+    let (tempLo, tempHi) = minMax(tempReadings)
+    let (humLo, humHi) = minMax(humidityReadings)
+
+    if !approx(tempLo, 18.5) { return 1 }
+    if !approx(tempHi, 23.75) { return 2 }
+    if !approx(humLo, 39.5) { return 3 }
+    if !approx(humHi, 44.0) { return 4 }
+
+    let tempMean = mean(tempReadings)
+    let tempVar = variance(tempReadings, tempMean)
+    let tempStd = stddev(tempReadings)
+    if !approx(tempVar, tempStd * tempStd, 1e-6) { return 5 }
+
+    let tempWidth = rangeWidth(tempLo, tempHi)
+    if !approx(tempWidth, tempHi - tempLo) { return 6 }
+
+    let normalized = normalize(tempReadings, tempLo, tempHi)
+    foreach v in normalized {
+        if v < 0.0 || v > 1.0 { return 7 }
+    }
+
+    // This is where the invalid type is actually put to use: attempting to
+    // cache each sensor's (lo, hi) range for a later report. Each struct
+    // literal below is what actually triggers TCE05020 ("a tuple cannot
+    // initialize a struct field") — typec only rejects the tuple-typed field
+    // at construction time, not at the `type SensorRange = ...` declaration
+    // above (see anomaly note in the stress-run report).
+    let tempRange: SensorRange = {label: "temperature", bounds: (tempLo, tempHi)}
+    let humRange: SensorRange = {label: "humidity", bounds: (humLo, humHi)}
+
+    if tempRange.label == humRange.label {
+        return 8
+    }
+
+    return 100
+}

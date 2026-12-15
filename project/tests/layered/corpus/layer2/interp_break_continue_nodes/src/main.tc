@@ -1,0 +1,162 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Interpret a loop language with Break and Continue control-flow nodes.
+// A While loop runs a body of statements; eval returns a control signal
+// (enum: Normal/Break/Continue) so the loop driver can react. We sum values
+// with conditional skip (continue) and early exit (break).
+// Mixes: variants (Expr/Stmt), enums (Signal), classes (Env), match, recursion.
+
+type Signal = enum {
+    Normal,
+    Break,
+    Continue
+}
+
+type Expr = variant {
+    Num(v: int),
+    Var(name: string),
+    Add(lhs: Expr, rhs: Expr),
+    Lt(lhs: Expr, rhs: Expr),
+    IsEven(inner: Expr)
+}
+
+type Stmt = variant {
+    Assign(name: string, value: Expr),
+    AddTo(name: string, value: Expr),
+    IfBreak(cond: Expr),
+    IfContinue(cond: Expr)
+}
+
+type Env = class {
+    let names: string[]
+    let vals: int[]
+    mut fn init() {
+        this.names = []
+        this.vals = []
+    }
+    mut fn set(name: string, v: int) -> void {
+        foreach i, nm in this.names {
+            if nm == name {
+                this.vals[i] = v
+                return
+            }
+        }
+        this.names.push(name)
+        this.vals.push(v)
+    }
+    mut fn get(name: string) -> int {
+        foreach i, nm in this.names {
+            if nm == name {
+                return this.vals[i]
+            }
+        }
+        return 0
+    }
+}
+
+fn evalExpr(e: Expr, env: Env) -> int {
+    return match e {
+        Expr.Num(v) => v,
+        Expr.Var(n) => env.get(n),
+        Expr.Add(a, b) => evalExpr(a, env) + evalExpr(b, env),
+        Expr.Lt(a, b) => if evalExpr(a, env) < evalExpr(b, env) => 1 else 0,
+        Expr.IsEven(x) => if evalExpr(x, env) % 2 == 0 => 1 else 0
+    }
+}
+
+fn execStmt(s: Stmt, mut env: Env) -> Signal {
+    if s is Stmt.Assign {
+        let a = (s as? Stmt.Assign)!
+        env.set(a.name, evalExpr(a.value, env))
+        return Signal.Normal
+    } else if s is Stmt.AddTo {
+        let a = (s as? Stmt.AddTo)!
+        env.set(a.name, env.get(a.name) + evalExpr(a.value, env))
+        return Signal.Normal
+    } else if s is Stmt.IfBreak {
+        let b = (s as? Stmt.IfBreak)!
+        if evalExpr(b.cond, env) != 0 {
+            return Signal.Break
+        }
+        return Signal.Normal
+    } else {
+        let c = (s as? Stmt.IfContinue)!
+        if evalExpr(c.cond, env) != 0 {
+            return Signal.Continue
+        }
+        return Signal.Normal
+    }
+}
+
+// run the body once; returns the first non-Normal signal it produced
+fn runBody(body: Stmt[], mut env: Env) -> Signal {
+    foreach st in body {
+        let sig = execStmt(st, env)
+        if sig != Signal.Normal {
+            return sig
+        }
+    }
+    return Signal.Normal
+}
+
+// while (i < limit) { i += 1; <body>; }   with break/continue honored
+fn runLoop(limit: int, body: Stmt[], mut env: Env) -> void {
+    env.set("i", 0)
+    while env.get("i") < limit {
+        env.set("i", env.get("i") + 1)
+        let sig = runBody(body, env)
+        if sig == Signal.Break {
+            return
+        }
+        // Continue just falls through to the next iteration (nothing after body)
+    }
+}
+
+fn t_break(mut rn: TestUnit) {
+    // Sum i for i in 1..10 but BREAK when i > 5  -> 1+2+3+4+5 = 15
+    let env = new Env()
+    env.set("sum", 0)
+    let body: Stmt[] = [
+        Stmt.IfBreak(Expr.Lt(Expr.Num(5), Expr.Var("i"))),   // break when 5 < i
+        Stmt.AddTo("sum", Expr.Var("i"))
+    ]
+    runLoop(10, body, env)
+    rn.assertEq(env.get("sum"), 15)
+}
+
+fn t_continue(mut rn: TestUnit) {
+    // Sum only EVEN i in 1..10 (continue on odd) -> 2+4+6+8+10 = 30
+    let env = new Env()
+    env.set("sum", 0)
+    let body: Stmt[] = [
+        // continue when i is NOT even, i.e. IsEven(i)==0  -> encode as IsEven of (i+1)?
+        // Simpler: continue when (i % 2 == 1). We have IsEven; odd == IsEven(i+1).
+        Stmt.IfContinue(Expr.IsEven(Expr.Add(Expr.Var("i"), Expr.Num(1)))),
+        Stmt.AddTo("sum", Expr.Var("i"))
+    ]
+    runLoop(10, body, env)
+    rn.assertEq(env.get("sum"), 30)
+}
+
+fn t_combined(mut rn: TestUnit) {
+    // Add odd i (continue on even) but break once i reaches 7:
+    // i=1 add(1), i=2 cont, i=3 add(4), i=4 cont, i=5 add(9), i=6 cont, i=7 break
+    // sum = 1+3+5 = 9
+    let env = new Env()
+    env.set("sum", 0)
+    let body: Stmt[] = [
+        Stmt.IfBreak(Expr.Lt(Expr.Num(6), Expr.Var("i"))),     // break when 6 < i (i.e. i>=7)
+        Stmt.IfContinue(Expr.IsEven(Expr.Var("i"))),           // skip even
+        Stmt.AddTo("sum", Expr.Var("i"))
+    ]
+    runLoop(20, body, env)
+    rn.assertEq(env.get("sum"), 9)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-break", "break node", t_break)
+    let t2 = new TestUnit("interp-continue", "continue node", t_continue)
+    let t3 = new TestUnit("interp-break-continue", "break+continue combined", t_combined)
+    let set = new UnitSet("layer2/interp_break_continue_nodes", "Break/Continue nodes", [t1, t2, t3])
+    return set.run()
+}

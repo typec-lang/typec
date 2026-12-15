@@ -1,0 +1,97 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One worker's partial histogram: bucket counts over the data indices it
+// owns, keyed by residue class of the index.
+type HistMsg = struct {
+    workerId: uint,
+    counts: uint[]
+}
+
+// Deterministic value generator -- no randomness. Every index except the two
+// fixed "poison" indices maps to a value in [0, numBuckets * bucketWidth);
+// the poison indices map to SENTINEL, standing in for out-of-range /
+// malformed samples a real histogram pipeline would have to reject rather
+// than bucket.
+let const SENTINEL: uint = 999u
+let const POISON_A: uint = 5u
+let const POISON_B: uint = 16u
+
+fn genValue(i: uint) -> uint {
+    if i == POISON_A || i == POISON_B {
+        return SENTINEL
+    }
+    return (i * 17u + 3u) % 60u
+}
+
+fn buildData(n: uint) -> uint[] {
+    let data: uint[] = new uint[](n, 0u)
+    foreach i: uint in 0u, n {
+        data[i] = genValue(i)
+    }
+    return data
+}
+
+fn bucketOf(value: uint, bucketWidth: uint) -> uint = value / bucketWidth
+
+// Reference (serial) histogram -- the independent ground truth the parallel
+// merge is checked against. Returns (histogram, sentinelCount).
+fn buildHistogramSerial(data: uint[], numBuckets: uint, bucketWidth: uint) -> (uint[], uint) {
+    let hist: uint[] = new uint[](numBuckets, 0u)
+    let sentinels: uint = 0u
+    foreach v in data {
+        if v == SENTINEL {
+            sentinels = sentinels + 1u
+        } else {
+            let b: uint = bucketOf(v, bucketWidth)
+            hist[b] = hist[b] + 1u
+        }
+    }
+    return (hist, sentinels)
+}
+
+// One pool worker. Owns every data index whose residue class matches its
+// worker id (id % workerCount == workerId) -- a static partition, so the
+// full data set is covered exactly once regardless of scheduling order.
+// Valid samples accumulate into a local histogram, flushed as ONE HistMsg
+// at the end; poison samples are reported individually on errorChan as they
+// are found. Returns the count of indices this worker actually owned, as an
+// independent cross-check performed via await rather than the channels.
+fn histogramWorker(data: uint[], workerId: uint, workerCount: uint, numBuckets: uint, bucketWidth: uint, histChan: sender<HistMsg>, errorChan: sender<uint>) -> uint {
+    let counts: uint[] = new uint[](numBuckets, 0u)
+    let owned: uint = 0u
+    foreach i: uint in 0u, data.length {
+        if i % workerCount == workerId {
+            owned = owned + 1u
+            let v: uint = data[i]
+            if v == SENTINEL {
+                let st: ChannelStatus = errorChan.send(i)
+                if st != ChannelStatus.Ok { owned = owned + 1000000000u }
+            } else {
+                let b: uint = bucketOf(v, bucketWidth)
+                counts[b] = counts[b] + 1u
+            }
+        }
+    }
+    // the counts are an array, so the message rebuilds them from their text form
+    let encoded = encodeCounts(counts)
+    let hs: ChannelStatus = with histChan.send {
+        let msg: HistMsg = {workerId, counts: decodeCounts(encoded.copy())}
+        return msg
+    }
+    if hs != ChannelStatus.Ok { owned = owned + 1000000000u }
+    return owned
+}
+
+// Bucket counts as "n0,n1,...", and back: the only way an array crosses a channel is
+// rebuilt inside the message from scalars or strings.
+fn encodeCounts(counts: uint[]) -> string {
+    let parts: string[] = []
+    foreach c in counts { parts.push("" + c) }
+    return ",".join(parts)
+}
+
+fn decodeCounts(text: string) -> uint[] {
+    let out: uint[] = []
+    foreach p in text.split(",") { out.push(p.toUInt()) }
+    return out
+}

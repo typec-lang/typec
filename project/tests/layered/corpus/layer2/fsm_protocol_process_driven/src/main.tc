@@ -1,0 +1,88 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+
+// A TCP-ish handshake FSM driven by events delivered on a channel by a SINGLE
+// producer process (so the order is fully defined). The consumer (main) drains
+// the channel, steps the FSM, and asserts the final state.
+//   states: Closed(0) -> SynSent(1) -> Established(2) -> FinWait(3) -> Closed(0)
+//   events (uint): 0 = open, 1 = synack, 2 = close, 3 = finack
+// Determinism: single sender, fixed event list, bounded recv count -> the final
+// state is deterministic regardless of scheduling.
+// Mix: processes/channels (event source), enum-ish state ids, class (Conn FSM),
+//      ChannelStatus check, while-loop, tuples (recv unpack).
+
+type Conn = class {
+    let state: uint
+    let establishedHits: uint
+
+    mut fn init() {
+        this.state = 0u
+        this.establishedHits = 0u
+    }
+
+    mut fn step(ev: uint) -> void {
+        let s = this.state
+        if s == 0u {
+            if ev == 0u { this.state = 1u }            // open -> SynSent
+        } else if s == 1u {
+            if ev == 1u { this.state = 2u }            // synack -> Established
+        } else if s == 2u {
+            if ev == 2u { this.state = 3u }            // close -> FinWait
+        } else if s == 3u {
+            if ev == 3u { this.state = 0u }            // finack -> Closed
+        }
+        if this.state == 2u {
+            this.establishedHits = this.establishedHits + 1u
+        }
+    }
+
+    fn cur() -> uint = this.state
+}
+
+// producer process: sends a fixed event sequence, then closes the channel.
+fn producer(ch: channel<uint>) -> uint {
+    let events: uint[] = [0u, 1u, 2u, 3u, 0u, 1u]
+    let i = 0u
+    while i < events.length {
+        ch.send(events[i])
+        i = i + 1u
+    }
+    ch.close()
+    return events.length
+}
+
+fn t_protocol(mut rn: TestUnit) {
+    let ch = channel<uint>(8u)
+    let p = spawn producer(ch)
+
+    let conn = new Conn()
+    let received = 0u
+    let draining = true
+    while draining {
+        let (ev, st) = ch.recv()
+        if st == ChannelStatus.Closed {
+            draining = false
+        } else if st == ChannelStatus.Ok {
+            conn.step(ev)
+            received = received + 1u
+        } else {
+            draining = false
+        }
+    }
+
+    let (sent, pst) = p.await()
+    if pst != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sent, 6u)
+    rn.assertEq(received, 6u)
+    // walk: Closed-open->SynSent-synack->Established-close->FinWait-finack->Closed
+    //       -open->SynSent-synack->Established  => final state Established(2)
+    rn.assertEq(conn.cur(), 2u)
+    // Established reached twice
+    rn.assertEq(conn.establishedHits, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-protocol-process-driven", "channel-driven handshake FSM", t_protocol)
+    let set = new UnitSet("layer2/fsm_protocol_process_driven", "process-driven FSM", [t1])
+    return set.run()
+}

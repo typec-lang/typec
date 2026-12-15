@@ -1,0 +1,224 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std._ffi.json import stdjson
+
+// Witness: forged cursors, the get_len hazard.
+
+fn number_cursor() -> uint {
+    // [7,8] -> pool 0 = array, 1 = 7, 2 = 8
+    let h = stdjson.parse("[7,8]")
+    if h == null {
+        println("FAIL: parse null")
+        return 1u
+    }
+    let doc = h!
+    let (numIdx, numOk) = stdjson.arr_get(doc, 0u, 0)
+    if !numOk {
+        println("FAIL: arr_get(0)")
+        return 1u
+    }
+    if stdjson.kind(doc, numIdx) != 2 {
+        println("FAIL: element 0 is not a number")
+        return 1u
+    }
+    // a number is not a key: the step must refuse, not invent a string
+    let (k, vi, nc, ok) = stdjson.obj_iter_step(doc, numIdx)
+    if ok {
+        println("FAIL: obj_iter_step accepted a number cursor")
+        return 1u
+    }
+    if k != null {
+        println("FAIL: refused step still returned a key")
+        return 1u
+    }
+    if (vi != 0u) || (nc != 0u) {
+        println("FAIL: refused step returned indexes")
+        return 1u
+    }
+    // the array cursor itself is not a key either
+    let (k2, _vi2, _nc2, ok2) = stdjson.obj_iter_step(doc, 0u)
+    if ok2 {
+        println("FAIL: obj_iter_step accepted the array cursor")
+        return 1u
+    }
+    if k2 != null {
+        println("FAIL: array cursor returned a key")
+        return 1u
+    }
+    // the document is untouched afterwards
+    let (v, vok) = stdjson.as_uint(doc, numIdx)
+    if !vok || (v != 7u) {
+        println("FAIL: document damaged")
+        return 1u
+    }
+    return 0u
+}
+
+fn bool_and_null_cursor() -> uint {
+    // [true,null] -> pool 0 = array, 1 = true, 2 = null
+    let h = stdjson.parse("[true,null]")
+    if h == null {
+        println("FAIL: parse null")
+        return 1u
+    }
+    let doc = h!
+    let (_k1, _v1, _n1, ok1) = stdjson.obj_iter_step(doc, 1u)
+    if ok1 {
+        println("FAIL: bool cursor accepted")
+        return 1u
+    }
+    let (_k2, _v2, _n2, ok2) = stdjson.obj_iter_step(doc, 2u)
+    if ok2 {
+        println("FAIL: null cursor accepted")
+        return 1u
+    }
+    return 0u
+}
+
+fn last_slot_cursor() -> uint {
+    // {"a":"bb"} -> pool 0 = object, 1 = "a" (key), 2 = "bb" (value)
+    // Slot 2 IS a string, so it passes the key gate — but the value it would
+    // imply is slot 3, one past the pool. The derived index must be rejected.
+    let h = stdjson.parse("{\"a\":\"bb\"}")
+    if h == null {
+        println("FAIL: parse null")
+        return 1u
+    }
+    let doc = h!
+    if stdjson.kind(doc, 2u) != 5 {
+        println("FAIL: slot 2 is not a string")
+        return 1u
+    }
+    let (k, vi, nc, ok) = stdjson.obj_iter_step(doc, 2u)
+    if ok {
+        println("FAIL: last-slot cursor accepted")
+        return 1u
+    }
+    if k != null {
+        println("FAIL: last-slot cursor returned a key")
+        return 1u
+    }
+    if (vi != 0u) || (nc != 0u) {
+        println("FAIL: last-slot cursor returned indexes")
+        return 1u
+    }
+    // the genuine key at slot 1 still works
+    let (gk, gvi, _gnc, gok) = stdjson.obj_iter_step(doc, 1u)
+    if !gok {
+        println("FAIL: genuine key cursor refused")
+        return 1u
+    }
+    if gk == null {
+        println("FAIL: genuine key null")
+        return 1u
+    }
+    if gk != "a" {
+        println("FAIL: genuine key = " + gk)
+        return 1u
+    }
+    let gv = stdjson.as_string(doc, gvi)
+    if gv == null {
+        println("FAIL: genuine value null")
+        return 1u
+    }
+    if gv != "bb" {
+        println("FAIL: genuine value = " + gv)
+        return 1u
+    }
+    return 0u
+}
+
+fn string_value_cursor_stays_in_bounds() -> uint {
+    // ["zz",1] -> pool 0 = array, 1 = "zz", 2 = 1
+    let h = stdjson.parse("[\"zz\",1]")
+    if h == null {
+        println("FAIL: parse null")
+        return 1u
+    }
+    let doc = h!
+    let (k, vi, nc, ok) = stdjson.obj_iter_step(doc, 1u)
+    if !ok {
+        println("FAIL: in-bounds string cursor refused")
+        return 1u
+    }
+    if k == null {
+        println("FAIL: in-bounds cursor key null")
+        return 1u
+    }
+    if k != "zz" {
+        println("FAIL: in-bounds cursor key = " + k)
+        return 1u
+    }
+    // the value index must be a real slot of this document
+    if stdjson.kind(doc, vi) == -1 {
+        println("FAIL: derived value index is out of bounds")
+        return 1u
+    }
+    let (v, vok) = stdjson.as_uint(doc, vi)
+    if !vok || (v != 1u) {
+        println("FAIL: derived value is not the next slot")
+        return 1u
+    }
+    // the next cursor is either a real slot or refused on use — never a deref
+    let (_k2, _v2, _n2, ok2) = stdjson.obj_iter_step(doc, nc)
+    if ok2 {
+        println("FAIL: past-the-end next cursor accepted")
+        return 1u
+    }
+    return 0u
+}
+
+fn arr_step_on_out_of_range() -> uint {
+    let h = stdjson.parse("[1,2]")
+    if h == null {
+        println("FAIL: parse null")
+        return 1u
+    }
+    let doc = h!
+    let (vi, nc, ok) = stdjson.arr_iter_step(doc, 3u)
+    if ok {
+        println("FAIL: arr_iter_step accepted an out-of-range cursor")
+        return 1u
+    }
+    if (vi != 0u) || (nc != 0u) {
+        println("FAIL: refused arr step returned indexes")
+        return 1u
+    }
+    // the last element's successor leaves the pool: it must be refused on use
+    let (_lv, lnc, lok) = stdjson.arr_iter_step(doc, 2u)
+    if !lok {
+        println("FAIL: last element step refused")
+        return 1u
+    }
+    let (_pv, _pn, pok) = stdjson.arr_iter_step(doc, lnc)
+    if pok {
+        println("FAIL: past-the-end cursor accepted")
+        return 1u
+    }
+    return 0u
+}
+
+fn run() -> uint {
+    let r1 = number_cursor()
+    if r1 != 0u { return r1 }
+    let r2 = bool_and_null_cursor()
+    if r2 != 0u { return r2 }
+    let r3 = last_slot_cursor()
+    if r3 != 0u { return r3 }
+    let r4 = string_value_cursor_stays_in_bounds()
+    if r4 != 0u { return r4 }
+    let r5 = arr_step_on_out_of_range()
+    if r5 != 0u { return r5 }
+    println("OK")
+    return 0u
+}
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("forged-cursor-rejected", "json-v2 forged-cursor-rejected", t_run)
+    let set = new UnitSet("layer2/json_v2_forged_cursor_rejected", "json-v2 forged-cursor-rejected", [t1])
+    return set.run()
+}

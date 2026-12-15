@@ -1,0 +1,181 @@
+// A message builder copies each lightweight capture once into the message (spec 3.10.3): a
+// string's bytes, a flat struct with its string and nullable fields, a variant with its tag, a
+// nullable capture's null. Aliases inside the body share the one copy; the sender's original is
+// untouched by the body and by the receiver, and the copy by later changes to the original.
+//@exit 42
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+type Labeled = struct { id: int, name: string, note: string?, score: f64? }
+type Shape = variant { Dot(x: int), Tag(name: string, w: int?), Empty() }
+type Pair<T> = struct { key: string, value: T }
+
+fn strings() -> int {
+    let ch = channel<string>(2u)
+    let text = "a capture well past the small-buffer size: 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789"
+    let st = with ch.send { return text }
+    let st2 = with ch.send => text.substring(0u, 9u)
+    let (a, ta) = ch.recv()
+    let (b, tb) = ch.recv()
+    if st != ChannelStatus.Ok || st2 != ChannelStatus.Ok || ta != ChannelStatus.Ok || tb != ChannelStatus.Ok { return 1 }
+    if a != text || a.length() != text.length() { return 2 }
+    if b != "a capture" { return 3 }
+    let st3 = with ch.send { return text.copy() }   // an explicit copy still works: a copy of the copy
+    let st4 = with ch.send { let x = text.copy()  return x.substring(0u, 9u) + text.substring(0u, 1u) }
+    let (c, tc) = ch.recv()
+    let (d, td) = ch.recv()
+    if st3 != ChannelStatus.Ok || st4 != ChannelStatus.Ok || tc != ChannelStatus.Ok || td != ChannelStatus.Ok { return 4 }
+    if c != text || d != "a capturea" { return 5 }
+    return 0
+}
+
+fn twoBindings() -> int {
+    let ch = channel<Labeled>(1u)
+    let one: Labeled = { id: 1, name: "one", note: null, score: null }
+    let two = one                                    // two bindings, one object on the sender
+    let st = with ch.send { two.id = 5  return one }   // two captures, two copies: `one`'s copy is untouched
+    let (r, t) = ch.recv()
+    if st != ChannelStatus.Ok || t != ChannelStatus.Ok { return 1 }
+    if r.id != 1 || one.id != 1 || two.id != 1 { return 2 }
+    return 0
+}
+
+fn structs() -> int {
+    let ch = channel<Labeled>(2u)
+    let outer: Labeled = { id: 1, name: "one", note: null, score: 1.5 }
+    let st = with ch.send {
+        let mine = outer
+        let alias = mine
+        alias.id = 2                                 // the alias and the local are one copy
+        alias.note = "n"
+        if mine.id != 2 || mine.note == null { return { id: -1, name: "alias", note: null, score: null } }
+        return mine
+    }
+    if outer.id != 1 || outer.note != null || outer.name != "one" { return 1 }   // the original is untouched
+    outer.name = "changed"                           // after the send: the message keeps its copy
+    outer.score = null
+    let (r, t) = ch.recv()
+    if st != ChannelStatus.Ok || t != ChannelStatus.Ok { return 2 }
+    if r.id != 2 || r.name != "one" || r.note == null || r.note != "n" { return 3 }
+    if r.score == null || r.score != 1.5 { return 4 }
+    r.name = "mine"                                  // the receiver's copy
+    if outer.name != "changed" { return 5 }
+    let st2 = with ch.send => outer
+    let (r2, t2) = ch.recv()
+    if st2 != ChannelStatus.Ok || t2 != ChannelStatus.Ok || r2.name != "changed" || r2.score != null { return 6 }
+    return 0
+}
+
+fn variants() -> int {
+    let ch = channel<Shape>(4u)
+    let tag = Shape.Tag("t", 4)
+    let dot = Shape.Dot(3)
+    let empty = Shape.Empty()
+    let none = Shape.Tag("n", null)
+    let s1 = with ch.send { return tag }
+    let s2 = with ch.send => dot
+    let s3 = with ch.send { return empty }
+    let s4 = with ch.send { return none }
+    if s1 != ChannelStatus.Ok || s2 != ChannelStatus.Ok || s3 != ChannelStatus.Ok || s4 != ChannelStatus.Ok { return 1 }
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    let (d, t3) = ch.recv()
+    let (e, t4) = ch.recv()
+    if t1 != ChannelStatus.Ok || t2 != ChannelStatus.Ok || t3 != ChannelStatus.Ok || t4 != ChannelStatus.Ok { return 2 }
+    let ba = match a { Shape.Tag(n, w) => if n == "t" && w != null && w == 4 => 0 else 1, _ => 1 }
+    let bb = match b { Shape.Dot(x) => if x == 3 => 0 else 1, _ => 1 }
+    let bd = match d { Shape.Empty() => 0, _ => 1 }
+    let be = match e { Shape.Tag(n, w) => if n == "n" && w == null => 0 else 1, _ => 1 }
+    return (ba + bb * 2 + bd * 4 + be * 8) * 10
+}
+
+fn nullables() -> int {
+    let ch = channel<Labeled?>(2u)
+    let none: Labeled? = null
+    let some: Labeled? = { id: 7, name: "seven", note: "s", score: null }
+    let s1 = with ch.send { return none }
+    let s2 = with ch.send => some
+    if s1 != ChannelStatus.Ok || s2 != ChannelStatus.Ok { return 1 }
+    let (a, t1) = ch.recv()
+    let (b, t2) = ch.recv()
+    if t1 != ChannelStatus.Ok || t2 != ChannelStatus.Ok { return 2 }
+    if a != null { return 3 }
+    if b == null || b.id != 7 || b.name != "seven" || b.note == null || b.note != "s" || b.score != null { return 4 }
+    return 0
+}
+
+fn generic<T>(v: T, ch: channel<T>) -> int {
+    let st = with ch.send { return v }
+    return if st == ChannelStatus.Ok => 0 else 1
+}
+
+fn generics() -> int {
+    let ci = channel<int>(1u)
+    if generic<int>(5, ci) != 0 { return 1 }
+    let (a, ta) = ci.recv()
+    if ta != ChannelStatus.Ok || a != 5 { return 2 }
+    let cp = channel<Pair<string>>(1u)
+    let p: Pair<string> = { key: "k", value: "v" }
+    if generic<Pair<string>>(p, cp) != 0 { return 3 }
+    p.value = "w"
+    let (b, tb) = cp.recv()
+    if tb != ChannelStatus.Ok || b.key != "k" || b.value != "v" { return 4 }
+    return 0
+}
+
+fn consumer(rx: receiver<Labeled>, n: int) -> int {
+    let i = 0
+    let sum = 0
+    while i < n {
+        let (m, t) = rx.recv()
+        if t != ChannelStatus.Ok { return -1 }
+        if m.name != "batch" { return -2 }
+        sum = sum + m.id
+        i = i + 1
+    }
+    return sum
+}
+
+fn acrossProcesses() -> int {
+    let n = 200
+    let ch = channel<Labeled>(0u)
+    let p = spawn consumer(ch.getReceiver(), n)
+    let m: Labeled = { id: 0, name: "batch", note: null, score: null }
+    let i = 0
+    while i < n {
+        m.id = i
+        let st = with ch.send { let copy = m  copy.score = 0.5  return copy }
+        if st != ChannelStatus.Ok { return 1 }
+        i = i + 1
+    }
+    if m.score != null { return 2 }
+    let (r, ps) = p.await()
+    if ps != ProcessStatus.Ok { return 3 }
+    return if r == (n * (n - 1)) / 2 => 0 else 4
+}
+
+fn shadowed() -> int {
+    let ch = channel<int>(1u)
+    let xs = [1, 2, 3]                               // an array the body never reads: it binds the name itself
+    let m: Labeled = { id: 4, name: "m", note: null, score: null }
+    let st = with ch.send {
+        let xs = 40
+        let pick = fn(m: int) -> int = m + 2
+        return pick(xs)
+    }
+    let (r, t) = ch.recv()
+    if st != ChannelStatus.Ok || t != ChannelStatus.Ok || r != 42 { return 1 }
+    if xs.length != 3u || m.id != 4 { return 2 }
+    return 0
+}
+
+fn main() -> int {
+    if strings() != 0 { return 1 }
+    if twoBindings() != 0 { return 7 }
+    if shadowed() != 0 { return 8 }
+    if structs() != 0 { return 2 }
+    if variants() != 0 { return 3 }
+    if nullables() != 0 { return 4 }
+    if generics() != 0 { return 5 }
+    if acrossProcesses() != 0 { return 6 }
+    return 42
+}

@@ -1,0 +1,126 @@
+//@exit 42
+// Features: variants with payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+// Theme: gc_object_states — drive a tri-color mark-and-sweep simulation over
+// a fixed object graph (with a reachable cycle and an unreachable island
+// that is itself cyclic) and verify structural/algebraic invariants of the
+// collector rather than eyeballing expected state labels.
+
+from gcsim import GcState, GcHeap, reachableCountBFS
+
+// Node 0..7. Roots = {0}.
+//   0 -> 1, 2         (reachable)
+//   1 -> 3            (reachable, part of a cycle with 3)
+//   2 -> 3, 4         (reachable)
+//   3 -> 1            (reachable, closes the cycle 1<->3)
+//   4 -> (leaf, reachable)
+//   5 -> 6            (unreachable island, cyclic)
+//   6 -> 5            (unreachable island, cyclic)
+//   7 -> (isolated garbage)
+fn buildGraph() -> uint[][] {
+    let g: uint[][] = []
+    g.push([1u, 2u])
+    g.push([3u])
+    g.push([3u, 4u])
+    g.push([1u])
+    g.push([])
+    g.push([6u])
+    g.push([5u])
+    g.push([])
+    return g
+}
+
+fn main() -> int {
+    let edges = buildGraph()
+    let roots: uint[] = [0u]
+    let n = edges.length
+
+    let heap = new GcHeap(edges, roots)
+
+    // Independent reachability computation (no GcState involved at all).
+    let expectedReachable = reachableCountBFS(edges, roots)
+
+    heap.mark()
+
+    // Check 1: number of Black objects after mark == independent BFS count.
+    if heap.blackCount() != expectedReachable {
+        return 1
+    }
+
+    // Check 2: tri-color invariant — no Black object points at a White one.
+    if !heap.checkNoBlackToWhite() {
+        return 2
+    }
+
+    // Check 3: every Black object's stored refCount equals its true
+    // out-degree (extracted via as! narrowing, bound before field access).
+    let i: uint = 0u
+    while i < n {
+        if heap.stateOf(i) is GcState.Black {
+            let outDegree = edges[i].length
+            if heap.refCountOf(i) != outDegree {
+                return 3
+            }
+        }
+        i = i + 1u
+    }
+
+    // Check 4: mark() must fully close the BFS — no Gray should remain.
+    let j: uint = 0u
+    while j < n {
+        if heap.stateOf(j) is GcState.Gray {
+            return 4
+        }
+        j = j + 1u
+    }
+
+    // Check 5: sweep() must free exactly the unreached objects.
+    let freed = heap.sweep()
+    if freed != (n - expectedReachable) {
+        return 5
+    }
+
+    // Check 6: after sweep every object is Black or Freed("unreachable"),
+    // counted with a match STATEMENT (no other state may remain).
+    let k: uint = 0u
+    let blackAfter: uint = 0u
+    let freedAfter: uint = 0u
+    while k < n {
+        match heap.stateOf(k) {
+            GcState.Black(_) {
+                blackAfter = blackAfter + 1u
+            }
+            GcState.Freed(reason) {
+                if reason != "unreachable" {
+                    return 6
+                }
+                freedAfter = freedAfter + 1u
+            }
+            _ {
+                return 6
+            }
+        }
+        k = k + 1u
+    }
+    if blackAfter + freedAfter != n {
+        return 7
+    }
+    if blackAfter != expectedReachable {
+        return 8
+    }
+
+    // Check 7: stateCode() (a match EXPRESSION) agrees with the is-checks
+    // for every object, post-sweep.
+    let m: uint = 0u
+    while m < n {
+        let code = heap.stateCode(m)
+        let isBlack = heap.stateOf(m) is GcState.Black
+        let expectedCode: uint = if isBlack => 2u else 3u
+        if code != expectedCode {
+            return 9
+        }
+        m = m + 1u
+    }
+
+    return 42
+}

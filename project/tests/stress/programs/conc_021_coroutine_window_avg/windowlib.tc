@@ -1,0 +1,102 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic signal generation + sliding-window average pipeline shared
+// between the coroutine-driven producer and the worker-pool consumers.
+
+let const SAMPLE_COUNT: uint = 24u
+let const WINDOW: uint = 5u
+let const NUM_WORKERS: uint = 3u
+let const NUM_WINDOWS: uint = SAMPLE_COUNT - WINDOW + 1u
+
+// One computed window average, streamed back from a worker over its own
+// output channel.
+type WindowResult = struct {
+    workerId: uint,
+    windowIndex: uint,
+    sum: int,
+    avg: int
+}
+
+// What a worker hands back through await(): its own running totals, an
+// independent cross-check against whatever the channel-side merge in
+// main.tc computes.
+type WorkerSummary = struct {
+    ownedCount: uint,
+    sumOfSums: int,
+    sumOfAvgs: int,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Pure deterministic formula for sample i, computed entirely in uint space
+// (no negative modulo) then recentered to [-11, 11] via subtraction.
+fn sampleFormula(i: uint) -> int = ((i * 37u + 11u) % 23u) as int - 11
+
+// Coroutine: yields SAMPLE_COUNT samples one at a time using the exact same
+// formula as sampleFormula, then a terminating sentinel yield. The while
+// loop always terminates (finite count), so every path ends in `return` --
+// the coroutine body never falls off the end unmarked.
+cfn signalGen() -> int {
+    let i: uint = 0u
+    while i < SAMPLE_COUNT {
+        yield sampleFormula(i)
+        i = i + 1u
+    }
+    return -1000
+}
+
+// Sum of samples[startIdx .. startIdx + window - 1].
+fn windowSumAt(samples: int[], startIdx: uint, window: uint) -> int {
+    let s: int = 0
+    foreach k: uint in 0u, window {
+        s = s + samples[startIdx + k]
+    }
+    return s
+}
+
+// Truncating integer average of the same window.
+fn windowAvgAt(samples: int[], startIdx: uint, window: uint) -> int = windowSumAt(samples, startIdx, window) / (window as int)
+
+// How many of `count` window indices a given worker owns under the static
+// partition idx % workerCount == workerId.
+fn expectedCountForWorker(count: uint, workerCount: uint, workerId: uint) -> uint {
+    let n: uint = 0u
+    foreach idx: uint in 0u, count {
+        if idx % workerCount == workerId {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+// One pool worker. Waits for a start signal on `ctrl` (explicit
+// recv-with-status), then computes every window sum+average it owns under
+// the static partition, streaming one WindowResult per owned window over
+// `out` (each send checked explicitly). Returns its own totals via await()
+// as an independent cross-check against the channel-side merge performed in
+// main.tc.
+fn windowWorker(samples: int[], workerId: uint, workerCount: uint, numWindows: uint, window: uint, out: sender<WindowResult>, ctrl: receiver<bool>) -> WorkerSummary {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let ownedCount: uint = 0u
+    let sumOfSums: int = 0
+    let sumOfAvgs: int = 0
+    let sendFailures: uint = 0u
+
+    foreach widx: uint in 0u, numWindows {
+        if widx % workerCount == workerId {
+            let s: int = windowSumAt(samples, widx, window)
+            let a: int = s / (window as int)
+            let st: ChannelStatus = out.send({workerId: workerId, windowIndex: widx, sum: s, avg: a})
+            if st != ChannelStatus.Ok {
+                sendFailures = sendFailures + 1u
+            }
+            ownedCount = ownedCount + 1u
+            sumOfSums = sumOfSums + s
+            sumOfAvgs = sumOfAvgs + a
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {ownedCount: ownedCount, sumOfSums: sumOfSums, sumOfAvgs: sumOfAvgs, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

@@ -1,0 +1,156 @@
+//@exit 42
+// Features: spawn/await (three healthy workers, one that crashes mid-run,
+// then a recovery worker resuming only the missing stages), channel
+// send/recv with status (per-stage checkpoint messages, plus a plain
+// recv() drain of the recovery worker's report channel), select (fan-in
+// merge of the two initial checkpoint-report channels) -- a deterministic
+// staged checkpointer that commits a stage only once every worker has
+// checkpointed it, then recovers a crashed worker by replaying exactly the
+// stages its checkpoint log shows as missing.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from checkptlib import Checkpoint, WorkResult, foldWorkerStages, stageOracleSum, stageWorker, faultyWorker, resumeWorker
+
+fn main() -> int {
+    let const numWorkers: uint = 4u
+    let const numStages: uint = 4u
+    let const cutoffStage: uint = 2u   // worker 3 crashes after checkpointing stages [0, cutoffStage)
+
+    let repA: channel<Checkpoint> = channel<Checkpoint>(16u)
+    let repB: channel<Checkpoint> = channel<Checkpoint>(16u)
+    let repARx: receiver<Checkpoint> = repA.getReceiver()
+    let repBRx: receiver<Checkpoint> = repB.getReceiver()
+
+    let p0 = spawn stageWorker(0u, numStages, repA.getSender())
+    let p1 = spawn stageWorker(1u, numStages, repB.getSender())
+    let p2 = spawn stageWorker(2u, numStages, repA.getSender())
+    let p3 = spawn faultyWorker(3u, cutoffStage, repB.getSender())
+
+    // Per-(stage, worker) checkpoint table -- the ground truth a real
+    // checkpointer would persist before considering a stage committed.
+    let reported: bool[][] = []
+    foreach s: uint in 0u, numStages {
+        let row: bool[] = []
+        foreach w: uint in 0u, numWorkers { row.push(false) }
+        reported.push(row)
+    }
+    let stageSum: uint[] = []
+    foreach s: uint in 0u, numStages { stageSum.push(0u) }
+    let workerCkptSum: uint[] = []
+    foreach w: uint in 0u, numWorkers { workerCkptSum.push(0u) }
+
+    // Every healthy worker checkpoints numStages times; the crashed one
+    // checkpoints only cutoffStage times -- a statically known total.
+    let const initialMessages: uint = (numWorkers - 1u) * numStages + cutoffStage
+    let received: uint = 0u
+    while received < initialMessages {
+        select {
+            c << repARx {
+                if c.stage >= numStages || c.workerId >= numWorkers { return 1 }
+                if reported[c.stage][c.workerId] { return 2 }
+                reported[c.stage][c.workerId] = true
+                stageSum[c.stage] = stageSum[c.stage] + c.value
+                workerCkptSum[c.workerId] = workerCkptSum[c.workerId] + c.value
+                received = received + 1u
+            }
+            c << repBRx {
+                if c.stage >= numStages || c.workerId >= numWorkers { return 1 }
+                if reported[c.stage][c.workerId] { return 2 }
+                reported[c.stage][c.workerId] = true
+                stageSum[c.stage] = stageSum[c.stage] + c.value
+                workerCkptSum[c.workerId] = workerCkptSum[c.workerId] + c.value
+                received = received + 1u
+            }
+        }
+    }
+
+    // A stage is "committed" only once every worker has checkpointed it --
+    // before recovery, that must be exactly the stages before the crash.
+    foreach s: uint in 0u, numStages {
+        let count: uint = 0u
+        foreach w: uint in 0u, numWorkers {
+            if reported[s][w] { count = count + 1u }
+        }
+        let isCommitted: bool = count == numWorkers
+        if isCommitted != (s < cutoffStage) { return 3 }
+        if isCommitted {
+            if stageSum[s] != stageOracleSum(s, numWorkers) { return 4 }
+        }
+    }
+
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    let (r3, st3) = p3.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok || st3 != ProcessStatus.Ok {
+        return 5
+    }
+
+    let results: WorkResult[] = [r0, r1, r2]
+    foreach i: uint in 0u, 3u {
+        let res: WorkResult = results[i]
+        if res.stagesDone != numStages { return 6 }
+        if res.partialSum != workerCkptSum[res.workerId] { return 7 }
+        if res.partialSum != foldWorkerStages(res.workerId, 0u, numStages) { return 8 }
+    }
+
+    if r3.stagesDone != cutoffStage { return 9 }
+    if r3.partialSum != workerCkptSum[3u] { return 10 }
+    if r3.partialSum != foldWorkerStages(3u, 0u, cutoffStage) { return 11 }
+
+    // Recovery point comes from the checkpoint table itself (first stage
+    // worker 3 never reported), cross-checked against its own claim.
+    let resumeStart: uint = numStages
+    let found: bool = false
+    foreach s: uint in 0u, numStages {
+        if !found && !reported[s][3u] {
+            resumeStart = s
+            found = true
+        }
+    }
+    if resumeStart != r3.stagesDone { return 12 }
+
+    let resumeChan: channel<Checkpoint> = channel<Checkpoint>(numStages)
+    let pr = spawn resumeWorker(3u, resumeStart, numStages, resumeChan.getSender())
+
+    let const resumeMessages: uint = numStages - resumeStart
+    foreach k: uint in 0u, resumeMessages {
+        let (c, status) = resumeChan.recv()
+        if status != ChannelStatus.Ok { return 13 }
+        if c.stage >= numStages || c.workerId != 3u { return 14 }
+        if reported[c.stage][3u] { return 15 }
+        reported[c.stage][3u] = true
+        stageSum[c.stage] = stageSum[c.stage] + c.value
+        workerCkptSum[3u] = workerCkptSum[3u] + c.value
+    }
+
+    let (resumeSum, stR) = pr.await()
+    if stR != ProcessStatus.Ok { return 16 }
+
+    let finalTotal3: uint = workerCkptSum[3u]
+    if finalTotal3 != foldWorkerStages(3u, 0u, numStages) { return 17 }
+    if r3.partialSum + resumeSum != finalTotal3 { return 18 }
+
+    // Post-recovery, every stage must now be fully committed.
+    foreach s: uint in 0u, numStages {
+        let count: uint = 0u
+        foreach w: uint in 0u, numWorkers {
+            if reported[s][w] { count = count + 1u }
+        }
+        if count != numWorkers { return 19 }
+        if stageSum[s] != stageOracleSum(s, numWorkers) { return 20 }
+    }
+
+    let grandActual: uint = workerCkptSum[0u] + workerCkptSum[1u] + workerCkptSum[2u] + workerCkptSum[3u]
+    let grandOracle: uint = foldWorkerStages(0u, 0u, numStages) + foldWorkerStages(1u, 0u, numStages) +
+        foldWorkerStages(2u, 0u, numStages) + foldWorkerStages(3u, 0u, numStages)
+    if grandActual != grandOracle { return 21 }
+
+    let (_, emptyA) = repA.tryRecv()
+    if emptyA != ChannelStatus.Empty { return 22 }
+    let (_, emptyB) = repB.tryRecv()
+    if emptyB != ChannelStatus.Empty { return 23 }
+    let (_, emptyR) = resumeChan.tryRecv()
+    if emptyR != ChannelStatus.Empty { return 24 }
+
+    return 42
+}

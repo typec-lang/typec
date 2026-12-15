@@ -1,0 +1,144 @@
+//@exit 42
+// Features: variants w/ payload ctors (BarcodeKind), match statement, match
+// expression, is-checks, as! narrowing, sibling import.
+// Theme: barcode symbology dispatch. scan() classifies a raw string into
+// EAN13 / UPCA / CODE39 / QR (each with its own checksum rule) or
+// Malformed(reason). Every valid ctor is narrowed with `as!` and its stored
+// checksum is re-derived from the narrowed payload fields (an algebraic
+// invariant: recompute == stored), then a mixed batch is tallied through
+// BarcodeStats (match statement) and every tally is independently
+// re-derived via is-checks / isValid() / isNumericSymbology() to confirm
+// the partition agrees, rather than checking hand-picked totals.
+from barcode import BarcodeKind, scan, isValid, isNumericSymbology, kindName,
+    describe, ean13Check, upcaCheck, code39Sum, byteFold, BarcodeStats
+
+fn main() -> int {
+    // ---- EAN13: valid (real check-digit example), narrow + re-derive ----
+    let e1 = scan("EAN13:4006381333931")
+    if !(e1 is BarcodeKind.Ean13) { return 1 }
+    let en = (e1 as? BarcodeKind.Ean13)!
+    if en.digits != "400638133393" { return 2 }
+    if ean13Check(en.digits) != (en.checkDigit as uint) { return 3 }
+
+    // ---- EAN13: bad checksum -> Malformed ----
+    let e2 = scan("EAN13:4006381333932")
+    if !(e2 is BarcodeKind.Malformed) { return 4 }
+    let e2m = (e2 as? BarcodeKind.Malformed)!
+    if e2m.reason != "ean13-checksum" { return 5 }
+
+    // ---- EAN13: bad length -> Malformed ----
+    let e3 = scan("EAN13:40063813339")
+    let e3m = (e3 as? BarcodeKind.Malformed)!
+    if e3m.reason != "ean13-length" { return 6 }
+
+    // ---- UPCA: valid (real check-digit example), narrow + re-derive ----
+    let u1 = scan("UPCA:036000291452")
+    if !(u1 is BarcodeKind.Upca) { return 7 }
+    let un = (u1 as? BarcodeKind.Upca)!
+    if un.digits != "03600029145" { return 8 }
+    if upcaCheck(un.digits) != (un.checkDigit as uint) { return 9 }
+
+    // ---- UPCA: bad checksum -> Malformed ----
+    let u2 = scan("UPCA:036000291459")
+    let u2m = (u2 as? BarcodeKind.Malformed)!
+    if u2m.reason != "upca-checksum" { return 10 }
+
+    // ---- CODE39: valid, narrow + re-derive mod-43 checksum ----
+    let c1 = scan("CODE39:HELLO:B")
+    if !(c1 is BarcodeKind.Code39) { return 11 }
+    let cn = (c1 as? BarcodeKind.Code39)!
+    if cn.payload != "HELLO" { return 12 }
+    if code39Sum(cn.payload) != cn.checkIndex { return 13 }
+
+    // ---- CODE39: wrong check char -> Malformed ----
+    let c2 = scan("CODE39:HELLO:C")
+    let c2m = (c2 as? BarcodeKind.Malformed)!
+    if c2m.reason != "code39-checksum" { return 14 }
+
+    // ---- QR: valid, narrow + re-derive XOR-fold checksum ----
+    let q1 = scan("QR:hello:3:98")
+    if !(q1 is BarcodeKind.Qr) { return 15 }
+    let qn = (q1 as? BarcodeKind.Qr)!
+    if qn.version != 3u { return 16 }
+    if byteFold(qn.payload) != qn.fold { return 17 }
+
+    // ---- QR: version out of range -> Malformed ----
+    let q2 = scan("QR:hello:0:98")
+    let q2m = (q2 as? BarcodeKind.Malformed)!
+    if q2m.reason != "qr-version-range" { return 18 }
+
+    // ---- QR: bad fold checksum -> Malformed ----
+    let q3 = scan("QR:hello:3:99")
+    let q3m = (q3 as? BarcodeKind.Malformed)!
+    if q3m.reason != "qr-checksum" { return 19 }
+
+    // ---- unknown tag -> Malformed ----
+    let x1 = scan("XYZ:1234")
+    let x1m = (x1 as? BarcodeKind.Malformed)!
+    if x1m.reason != "unknown-tag" { return 20 }
+
+    // ---- isValid / isNumericSymbology cross-checks ----
+    if !isValid(e1) { return 21 }
+    if isValid(e2) { return 22 }
+    if !isNumericSymbology(e1) { return 23 }
+    if !isNumericSymbology(u1) { return 24 }
+    if isNumericSymbology(c1) { return 25 }
+    if isNumericSymbology(q1) { return 26 }
+
+    // ---- kindName() exact labels ----
+    if kindName(e1) != "EAN13" { return 27 }
+    if kindName(u1) != "UPCA" { return 28 }
+    if kindName(c1) != "CODE39" { return 29 }
+    if kindName(q1) != "QR" { return 30 }
+    if kindName(e2) != "MALFORMED" { return 31 }
+
+    // ---- batch pass through BarcodeStats (match statement) ----
+    let inputs: string[] = [
+        "EAN13:4006381333931", "EAN13:4006381333932", "UPCA:036000291452",
+        "UPCA:036000291459", "CODE39:HELLO:B", "CODE39:HELLO:C",
+        "QR:hello:3:98", "QR:hello:0:98", "QR:hello:3:99", "XYZ:1234"
+    ]
+    let batch: BarcodeKind[] = []
+    foreach inp in inputs {
+        batch.push(scan(inp))
+    }
+
+    let stats = new BarcodeStats()
+    foreach b in batch {
+        stats.record(b)
+    }
+
+    // Invariant 1: per-kind counts partition the batch exactly.
+    let sum = stats.ean13Count + stats.upcaCount + stats.code39Count + stats.qrCount + stats.malformedCount
+    if sum != stats.total { return 32 }
+    if stats.total != batch.length { return 33 }
+
+    // Invariant 2: malformed count re-derived from scratch via `is`.
+    let malformedAgain = 0u
+    foreach b in batch {
+        if b is BarcodeKind.Malformed { malformedAgain = malformedAgain + 1u }
+    }
+    if malformedAgain != stats.malformedCount { return 34 }
+
+    // Invariant 3: valid count re-derived via isValid() must complement it.
+    let validAgain = 0u
+    foreach b in batch {
+        if isValid(b) { validAgain = validAgain + 1u }
+    }
+    if validAgain + stats.malformedCount != stats.total { return 35 }
+
+    // Invariant 4: numeric-symbology count re-derived independently.
+    let numericAgain = 0u
+    foreach b in batch {
+        if isNumericSymbology(b) { numericAgain = numericAgain + 1u }
+    }
+    if numericAgain != stats.ean13Count + stats.upcaCount { return 36 }
+
+    // Invariant 5: describe() must always mention its own kindName() label,
+    // across every ctor in the batch (valid AND malformed alike).
+    foreach b in batch {
+        if !describe(b).contains(kindName(b)) { return 37 }
+    }
+
+    return 42
+}

@@ -1,0 +1,211 @@
+//@exit 42
+// ffi_021_file_hash_djb2 — build deterministic file content, hash it two
+// independent ways (one-shot whole-file read vs a chunked streaming read
+// through the raw std.fs File class), and cross-check both against a pure
+// in-memory djb2 computation that never touches disk. Then exercises the
+// fold-associativity invariant end to end across a real file append
+// (hash(whole-after-append) == fold(hash(whole-before-append), tailBytes)),
+// a split/rejoin fold check purely in memory, and a distinctness sanity
+// check against a second, structurally different file. Also sanity-checks
+// std.os.cwd stability and std.time monotonic non-decreasing ordering
+// around the work. Cleans up every file/dir it creates regardless of
+// outcome.
+//
+// Features: std.fs.fs (mkdir/exists/isDir/isFile/stat/remove, writeText,
+// appendText, readBytes, open/File.read/File.close), std.os (os.cwd),
+// std.time (time.monotonic, Instant), Result/Status pattern matching,
+// sibling library import, deterministic content generation (no
+// randomness, no clock-dependent values).
+
+from std.common import Result, Status
+from std.fs.fs import fs, writeText, appendText
+from std.os import os
+from std.time import time
+from hashlib import DJB2_SEED, djb2Fold, djb2String, buildContent,
+    buildAltContent, hashFileWhole, hashFileChunked
+
+fn main() -> int {
+    let dir = "./ffi021_hash_data"
+    let path1 = dir + "/content.txt"
+    let path2 = dir + "/other.txt"
+    let failCode = 0
+
+    let tStart = time.monotonic()
+
+    // 1. Clean slate: nothing this program creates may pre-exist.
+    if fs.exists(dir) || fs.exists(path1) || fs.exists(path2) {
+        failCode = 1
+    }
+
+    // 2. Create the working directory.
+    if failCode == 0 {
+        match fs.mkdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+        if failCode == 0 && (!fs.exists(dir) || !fs.isDir(dir)) {
+            failCode = 2
+        }
+    }
+
+    let content1 = buildContent(97u)
+
+    // 3. Write content1 and confirm the on-disk size matches the in-memory
+    //    byte length exactly.
+    if failCode == 0 {
+        match writeText(path1, content1) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 3 }
+        }
+        if failCode == 0 {
+            let sizeOk = match fs.stat(path1) {
+                Result.Ok(info) => info.size == content1.bytesLength(),
+                Result.Err(_) => false
+            }
+            if !fs.exists(path1) || !fs.isFile(path1) || !sizeOk {
+                failCode = 3
+            }
+        }
+    }
+
+    // 4. Two independent file-hashing paths must agree: one-shot whole-file
+    //    read vs a 16-byte chunked streaming read (97 is not a multiple of
+    //    16, so the last chunk is deliberately partial).
+    let hash1: uint = 0u
+    if failCode == 0 {
+        let wholeRes = hashFileWhole(path1)
+        let chunkedRes = hashFileChunked(path1, 16u)
+        match wholeRes {
+            Result.Ok(w) {
+                match chunkedRes {
+                    Result.Ok(c) {
+                        if w != c {
+                            failCode = 4
+                        }
+                        hash1 = w
+                    }
+                    Result.Err(_) { failCode = 4 }
+                }
+            }
+            Result.Err(_) { failCode = 4 }
+        }
+    }
+
+    // 5. Both file-derived hashes must equal a pure in-memory computation
+    //    over the exact same content, computed without ever touching disk.
+    if failCode == 0 && hash1 != djb2String(content1) {
+        failCode = 5
+    }
+
+    // 6. Fold-associativity check, purely in memory: splitting content1
+    //    anywhere and continuing the fold from the intermediate state must
+    //    reproduce the same hash as folding it in one shot.
+    if failCode == 0 {
+        let half = content1.length() / 2u
+        let first = content1.substring(0u, half)
+        let second = content1.substring(half, content1.length())
+        if first + second != content1 {
+            failCode = 6
+        }
+        else {
+            let partial = djb2Fold(DJB2_SEED, first.bytes())
+            let combined = djb2Fold(partial, second.bytes())
+            if combined != hash1 {
+                failCode = 6
+            }
+        }
+    }
+
+    // 7. A second, structurally different file must hash to something the
+    //    generator + hasher path also reproduces exactly, and distinctly
+    //    from the first file's hash.
+    let content2 = buildAltContent(89u)
+    let hash2: uint = 0u
+    if failCode == 0 {
+        match writeText(path2, content2) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 7 }
+        }
+        if failCode == 0 {
+            match hashFileWhole(path2) {
+                Result.Ok(w) { hash2 = w }
+                Result.Err(_) { failCode = 7 }
+            }
+            if failCode == 0 && (hash2 != djb2String(content2) || hash2 == hash1) {
+                failCode = 7
+            }
+        }
+    }
+
+    // 8. Append a distinct tail to path1 on disk, then re-hash the whole
+    //    file. The result must equal continuing the fold from the
+    //    pre-append hash over just the tail's bytes — the append-in-place
+    //    analogue of the split/rejoin check in step 6, but now crossing a
+    //    real filesystem write.
+    if failCode == 0 {
+        let tail = buildAltContent(13u)
+        match appendText(path1, tail) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 8 }
+        }
+        if failCode == 0 {
+            let expected = djb2Fold(hash1, tail.bytes())
+            match hashFileWhole(path1) {
+                Result.Ok(w) {
+                    if w != expected {
+                        failCode = 8
+                    }
+                }
+                Result.Err(_) { failCode = 8 }
+            }
+        }
+    }
+
+    // 9. std.os sanity: cwd is non-empty and stable across two calls.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 9
+        }
+    }
+
+    // 10. std.time sanity: the monotonic clock never goes backwards across
+    //     the work this program just did.
+    let tEnd = time.monotonic()
+    if failCode == 0 && tEnd.nanos < tStart.nanos {
+        failCode = 10
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    if fs.exists(path1) {
+        match fs.remove(path1) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(path2) {
+        match fs.remove(path2) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(dir) {
+        match fs.remove(dir) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 11
+    }
+    if failCode == 0 && (fs.exists(path1) || fs.exists(path2) || fs.exists(dir)) {
+        failCode = 12
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

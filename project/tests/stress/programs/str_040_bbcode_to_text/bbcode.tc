@@ -1,0 +1,91 @@
+// bbcode.tc — BBCode-to-plain-text conversion. Recognized tags ([b] [i] [u]
+// [url] [color=..] [size=..]) are stripped; unrecognized ones pass through
+// literally. Reports unclosed-tag and unknown-tag counts as diagnostics.
+let const NOT_FOUND: uint = 0u - 1u
+let const KNOWN_TAGS: string[] = ["b", "i", "u", "url", "color", "size"]
+type ParseResult = struct {
+    text: string,
+    unclosed: uint,
+    unknownCount: uint
+}
+fn isKnownTag(name: string) -> bool = KNOWN_TAGS.contains(name)
+fn isClosingTag(tagContent: string) -> bool =
+    tagContent.length() > 0u && tagContent.charAt(0u) == "/"
+// Base tag name: strips a leading '/' and any "=value" attribute.
+fn tagName(tagContent: string) -> string {
+    let body = if isClosingTag(tagContent) => tagContent.substring(1u, tagContent.length()) else tagContent
+    let eq = body.indexOf("=")
+    if eq == NOT_FOUND { return body }
+    return body.substring(0u, eq)
+}
+// Attribute value after '=' (e.g. "red" from "color=red"), or "" if none.
+fn tagAttr(tagContent: string) -> string {
+    let eq = tagContent.indexOf("=")
+    if eq == NOT_FOUND { return "" }
+    return tagContent.substring(eq + 1u, tagContent.length())
+}
+// Parses a "size=NN" attribute into an int; -1 if absent/malformed/not size.
+fn parseSize(tagContent: string) -> int {
+    if tagName(tagContent) != "size" { return -1 }
+    let attr = tagAttr(tagContent)
+    if attr.isEmpty() || !attr.isNumeric() { return -1 }
+    return attr.toInt()
+}
+fn isValidSize(n: int) -> bool = n >= 8 && n <= 72
+// Stack of open recognized tags tracks well-formedness: mismatched closers
+// are consumed without popping, and anything left open is reported.
+fn stripBBCode(input: string) -> ParseResult {
+    let stack: string[] = []
+    let result = ""
+    let unknownCount: uint = 0u
+    let len: uint = input.length()
+    let i: uint = 0u
+    while i < len {
+        let ch = input.charAt(i)
+        if ch == "[" {
+            let closeIdx = input.indexOf("]", i)
+            if closeIdx == NOT_FOUND {
+                result = result.cat(ch)
+                i = i + 1u
+            } else {
+                let tagContent = input.substring(i + 1u, closeIdx)
+                let name = tagName(tagContent)
+                if isKnownTag(name) {
+                    if isClosingTag(tagContent) {
+                        if stack.length > 0u && stack[stack.length - 1u] == name {
+                            stack.pop()
+                        }
+                    } else {
+                        stack.push(name)
+                    }
+                } else {
+                    result = result.cat("[").cat(tagContent).cat("]")
+                    unknownCount = unknownCount + 1u
+                }
+                i = closeIdx + 1u
+            }
+        } else {
+            result = result.cat(ch)
+            i = i + 1u
+        }
+    }
+    return {text: result, unclosed: stack.length, unknownCount: unknownCount}
+}
+// Splits a "|||"-joined batch of snippets, strips each, rejoins with newlines,
+// and accumulates diagnostics across every segment.
+fn renderBatch(batch: string) -> ParseResult {
+    let segments: string[] = batch.split("|||")
+    let out = ""
+    let totalUnclosed: uint = 0u
+    let totalUnknown: uint = 0u
+    let n: uint = segments.length
+    let i: uint = 0u
+    while i < n {
+        let piece = stripBBCode(segments[i])
+        out = if i == 0u => piece.text else out.cat("\n").cat(piece.text)
+        totalUnclosed = totalUnclosed + piece.unclosed
+        totalUnknown = totalUnknown + piece.unknownCount
+        i = i + 1u
+    }
+    return {text: out, unclosed: totalUnclosed, unknownCount: totalUnknown}
+}

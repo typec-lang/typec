@@ -1,0 +1,78 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Copy-on-write array sim. Checks are algebraic invariants: conservation
+// (sharedCount sums 2 -> 1+1 across a detach), isolation (writes through
+// one handle never perturb another handle's checksum), and the delta rule
+// (sum after a write = sum_before - old + new).
+
+from cow import CowArray, Container, sumOf
+
+fn main() -> int {
+    let a = new CowArray(5u)
+    foreach i: uint in 0u, 5u {
+        if !a.set(i, (i * i) as int) { return 1 }
+    }
+    let initSum = 0 + 1 + 4 + 9 + 16
+    if a.sum() != initSum { return 2 }
+
+    // snapshot is free: same buffer, refcount 2 on both sides
+    let b = a.snapshot()
+    if !a.sharesBufferWith(b) { return 3 }
+    if a.sharedCount() != 2u || b.sharedCount() != 2u { return 4 }
+    if b.sum() != initSum { return 5 }
+
+    // write through `a` detaches: a diverges from b
+    if !a.set(0u, 999) { return 6 }
+    if a.sharesBufferWith(b) { return 7 }
+    if a.sharedCount() != 1u || b.sharedCount() != 1u { return 8 }
+    if a.sum() != initSum - 0 + 999 { return 9 }
+    if b.sum() != initSum { return 10 }
+    let bv0 = b.get(0u)
+    if bv0 == null || bv0! != 0 { return 11 }
+    let av0 = a.get(0u)
+    if av0 == null || av0! != 999 { return 12 }
+
+    // nullable-return contract: out-of-range is null / false, no trap
+    if a.get(50u) != null { return 13 }
+    if a.set(50u, 1) { return 14 }
+    if a.sum() != initSum - 0 + 999 { return 15 }
+
+    // fan-out: second snapshot off the now-private `b`
+    let c = b.snapshot()
+    if b.sharedCount() != 2u || c.sharedCount() != 2u { return 16 }
+    if !b.sharesBufferWith(c) { return 17 }
+
+    // write through `c` detaches it away from `b`
+    if !c.set(1u, 500) { return 18 }
+    if b.sharesBufferWith(c) { return 19 }
+    if b.sharedCount() != 1u || c.sharedCount() != 1u { return 20 }
+    if c.sum() != initSum - 1 + 500 { return 21 }
+    if b.sum() != initSum { return 22 }
+
+    // zero-length preallocation edge case: new T[](0)
+    let empty = new CowArray(0u)
+    if empty.size() != 0u { return 23 }
+    if empty.get(0u) != null { return 24 }
+    if empty.sum() != 0 { return 25 }
+
+    // independent array, own snapshot/detach cycle
+    let d = new CowArray(3u)
+    foreach i: uint in 0u, 3u {
+        if !d.set(i, ((i + 1u) as int) * 10) { return 26 }
+    }
+    let dSum = 10 + 20 + 30
+    if d.sum() != dSum { return 27 }
+    let e = d.snapshot()
+    if !d.set(2u, 0) { return 28 }
+    if e.sharesBufferWith(d) { return 29 }
+    if e.sum() != dSum { return 30 }
+    if d.sum() != dSum - 30 + 0 { return 31 }
+
+    // aggregate through the structural Container[] interface
+    let containers: Container[] = [a, b, c, empty, d, e]
+    let expected = a.sum() + b.sum() + c.sum() + empty.sum() + d.sum() + e.sum()
+    if sumOf(containers) != expected { return 32 }
+
+    return 42
+}

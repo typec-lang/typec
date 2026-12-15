@@ -1,0 +1,86 @@
+// escape.tc — escape-velocity table + radial-trajectory simulator library
+//
+// Escape velocity from a spherical body's surface: v_esc = sqrt(2*mu/r),
+// where mu = G*M is the standard gravitational parameter. A probe launched
+// radially outward escapes to infinity iff its specific mechanical energy
+// E = 0.5*v^2 - mu/r is >= 0 -- exactly the statement that v0 >= v_esc(r0).
+//
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import sqrt
+
+type Body = struct { mu: f64, radius: f64 }
+type EscapeRow = struct { mu: f64, radius: f64, vEsc: f64 }
+type State = struct { r: f64, v: f64 }
+
+type Trajectory = struct {
+    finalR: f64,
+    finalV: f64,
+    maxR: f64,
+    turnedBack: bool,
+    monotoneRise: bool,
+    energyStart: f64,
+    energyEnd: f64
+}
+
+fn escapeVelocity(mu: f64, r: f64) -> f64 = sqrt(2.0 * mu / r)
+
+fn specificEnergy(mu: f64, s: State) -> f64 = 0.5 * s.v * s.v - mu / s.r
+
+fn radialAccel(mu: f64, r: f64) -> f64 = 0.0 - mu / (r * r)
+
+// one semi-implicit ("symplectic") Euler step of purely-radial 1/r^2 gravity:
+// velocity updates first, then position uses the *new* velocity
+fn stepState(mu: f64, dt: f64, s: State) -> State {
+    let a = radialAccel(mu, s.r)
+    let nv = s.v + a * dt
+    let nr = s.r + nv * dt
+    return {r: nr, v: nv}
+}
+
+fn buildEscapeTable(bodies: Body[]) -> EscapeRow[] {
+    let table: EscapeRow[] = []
+    foreach b in bodies {
+        table.push({mu: b.mu, radius: b.radius, vEsc: escapeVelocity(b.mu, b.radius)})
+    }
+    return table
+}
+
+// Launch a probe radially outward from r0 with speed v0 and integrate.
+// Stops early (a) if it plunges back through the center (r <= 0, well past
+// the surface -- avoids the 1/r^2 singularity corrupting the final state)
+// or (b) as soon as it turns back (v <= 0), since everything after the
+// apex is irrelevant to classifying the trajectory as bound vs. escaping.
+fn simulateTrajectory(mu: f64, r0: f64, v0: f64, dt: f64, steps: uint) -> Trajectory {
+    let s: State = {r: r0, v: v0}
+    let maxR = r0
+    let turnedBack = false
+    let monotoneRise = true
+    let energyStart = specificEnergy(mu, s)
+    foreach i: uint in 0u, steps {
+        let ns = stepState(mu, dt, s)
+        if ns.r <= 0.0 { break }
+        if ns.r > maxR { maxR = ns.r }
+        if ns.r < s.r { monotoneRise = false }
+        if ns.v <= 0.0 { turnedBack = true }
+        s = ns
+        if turnedBack { break }
+    }
+    let energyEnd = specificEnergy(mu, s)
+    return {
+        finalR: s.r,
+        finalV: s.v,
+        maxR: maxR,
+        turnedBack: turnedBack,
+        monotoneRise: monotoneRise,
+        energyStart: energyStart,
+        energyEnd: energyEnd
+    }
+}
+
+// Convenience: launch at speedFactor * escape velocity, with the step size
+// scaled to the body's own characteristic surface-crossing time so every
+// body (Moon, Mars, Earth, ...) gets an equally well-resolved simulation.
+fn simulateAtFactor(mu: f64, r0: f64, speedFactor: f64, dt: f64, steps: uint) -> Trajectory {
+    let vEsc = escapeVelocity(mu, r0)
+    return simulateTrajectory(mu, r0, vEsc * speedFactor, dt, steps)
+}

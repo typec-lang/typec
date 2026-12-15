@@ -1,0 +1,77 @@
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+from std.testing.test import TestUnit, UnitSet
+
+// The adversarial complement of gc_foreign_ref_sibling_graft: a foreign
+// reference the dstproc KEEPS must survive the dstproc's own major
+// collections. Every major clears the seen flags and releases whatever the
+// mark did not re-flag -- so if the mark ever fails to reach a live foreign
+// pointer (a map bug, a dropped root), the dstproc itself releases the
+// srcproc's export entry, the srcproc's churn rewrites the cell, and the
+// values read at the end are garbage.
+
+type Payload = {
+    id: uint,
+    sum: uint,
+}
+
+fn sendOne(chd: channel<Payload>) {
+    let p: Payload = {id: 7, sum: 7700}
+    chd.send(p)
+}
+
+fn churn() -> uint {
+    let acc: uint = 0
+    foreach i: uint in 0, 200000 {
+        let junk: Payload = {id: 9999, sum: 9999}
+        acc = acc + junk.id
+    }
+    return acc
+}
+
+fn srcproc(chd: channel<Payload>, chs: channel<uint>, cha: channel<uint>) -> uint {
+    sendOne(chd)
+    let (_go, _s) = chs.recv()
+    let c = churn()
+    cha.send(1u)
+    return c
+}
+
+fn dstproc(chd: channel<Payload>, chs: channel<uint>, cha: channel<uint>) -> uint {
+    let (p, _s) = chd.recv()
+    // Many majors of our own, with p live in a register the whole time.
+    let c = churn()
+    if c != 1999800000u {
+        return 1u
+    }
+    // Only now let the srcproc collect and rewrite; if we wrongly released
+    // its export entry during OUR majors, the payload is gone.
+    chs.send(1u)
+    let (_ok, _s2) = cha.recv()
+    if _s != ChannelStatus.Ok { throw "status not Ok" }
+    return p.id * 10000u + p.sum
+}
+
+fn t_live_across_majors(mut rn: TestUnit) {
+    let chd = channel<Payload>(1)
+    let chs = channel<uint>(1)
+    let cha = channel<uint>(1)
+
+    let hs = spawn srcproc(chd, chs, cha)
+    let hr = spawn dstproc(chd, chs, cha)
+
+    let (r, _sr) = hr.await()
+    let (c, _sc) = hs.await()
+    if _sc != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(c, 1999800000u)
+    if _sr != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(r, 77700u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("gc-foreign-ref-live-across-majors",
+                          "held foreign ref survives the dstproc's majors",
+                          t_live_across_majors)
+    let set = new UnitSet("layer2/gc_foreign_ref_live_across_majors",
+                          "per-cycle foreign sweep keeps live refs", [t1])
+    return set.run()
+}

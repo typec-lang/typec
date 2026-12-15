@@ -1,0 +1,107 @@
+//@exit 42
+// phys_039_gyroscope_precession_rate — steady-state gyroscopic precession.
+// A rotor of moment of inertia I spinning at rate omega, mounted on a pivot
+// via an arm of length r in a gravity field g, precesses about the vertical
+// at Omega = m*g*r / (I*omega): gravity's torque is always perpendicular to
+// the angular-momentum vector L, so L can only turn, never grow or shrink.
+// Checks combine (a) pure-algebra invariants on the closed-form rate itself
+// — doubling spin halves it, doubling arm/mass doubles it, doubling inertia
+// halves it, torque magnitude is orientation-independent — with (b) a real
+// forward-Euler simulation of L sweeping around, checked against that same
+// closed form, at two different step resolutions, plus a zero-step no-op
+// edge case.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from gyro import Vec3, GyroParams, GyroState
+from gyro import makeInitialState, torqueOn, simulate, analyticPrecessionRate
+from gyro import spinAngularMomentum, lengthVec3, fabs
+from gyro import withSpinRate, withArmLength, withMass, withMomentOfInertia
+
+fn main() -> int {
+    let const eps = 1e-9
+    let const simTol = 0.01
+
+    let params: GyroParams = {
+        mass: 1.0, gravity: 9.8, armLength: 0.5,
+        momentOfInertia: 0.02, spinRate: 300.0
+    }
+
+    let lMag0 = spinAngularMomentum(params)
+    let initial: GyroState = makeInitialState(params)
+
+    // check 1: the initial state's angular-momentum vector has magnitude
+    // exactly I*omega, by construction.
+    if fabs(lengthVec3(initial.L) - lMag0) > eps { return 1 }
+
+    // checks 2-3: gravity torque magnitude is m*g*r regardless of which way
+    // the spin axis (and hence the arm) happens to be pointing — a pure
+    // cross-product identity (torque is always perpendicular to a purely
+    // horizontal arm crossed with a purely vertical force).
+    let expectedTorque = params.mass * params.gravity * params.armLength
+    let torqueAtZero = torqueOn(params, initial.L)
+    if fabs(lengthVec3(torqueAtZero) - expectedTorque) > eps { return 2 }
+    let lSideways: Vec3 = {x: 0.0, y: lMag0, z: 0.0}
+    let torqueAtNinety = torqueOn(params, lSideways)
+    if fabs(lengthVec3(torqueAtNinety) - expectedTorque) > eps { return 3 }
+
+    let analyticOmega = analyticPrecessionRate(params)
+    // check 4: the rate must be positive for these (all-positive) inputs.
+    if analyticOmega <= 0.0 { return 4 }
+
+    // --- pure-algebra invariants on the closed-form rate ---
+
+    // check 5: doubling the spin rate halves the precession rate.
+    let fasterSpin = withSpinRate(params, params.spinRate * 2.0)
+    if fabs(analyticPrecessionRate(fasterSpin) * 2.0 - analyticOmega) > eps { return 5 }
+
+    // check 6: doubling the arm length doubles the precession rate.
+    let longerArm = withArmLength(params, params.armLength * 2.0)
+    if fabs(analyticPrecessionRate(longerArm) - analyticOmega * 2.0) > eps { return 6 }
+
+    // check 7: doubling the mass doubles the precession rate.
+    let heavier = withMass(params, params.mass * 2.0)
+    if fabs(analyticPrecessionRate(heavier) - analyticOmega * 2.0) > eps { return 7 }
+
+    // check 8: doubling the moment of inertia halves the precession rate.
+    let biggerRotor = withMomentOfInertia(params, params.momentOfInertia * 2.0)
+    if fabs(analyticPrecessionRate(biggerRotor) * 2.0 - analyticOmega) > eps { return 8 }
+
+    // --- forward-Euler simulation, coarse resolution ---
+    // dt=0.0005s x 20000 steps = 10s of simulated precession, about 1.3
+    // full sweeps at this rate.
+    let const dtCoarse = 0.0005
+    let const stepsCoarse = 20000u
+    let coarse: GyroState = simulate(initial, params, dtCoarse, stepsCoarse)
+
+    // check 9: elapsed simulated time matches step-count * dt.
+    if fabs(coarse.time - 10.0) > 1e-6 { return 9 }
+
+    // check 10: |L| stays essentially flat across the whole run — gravity's
+    // torque never has a component along L, so it can only turn, not grow.
+    if (coarse.lMax - coarse.lMin) / lMag0 > simTol { return 10 }
+
+    // check 11: the accumulated sweep angle tracks the closed-form rate.
+    let expectedAngle = analyticOmega * coarse.time
+    if fabs(coarse.angle - expectedAngle) / expectedAngle > simTol { return 11 }
+
+    // --- forward-Euler simulation, finer resolution, same total time ---
+    let const dtFine = 0.00025
+    let const stepsFine = 40000u
+    let fine: GyroState = simulate(initial, params, dtFine, stepsFine)
+
+    // check 12: the finer run also tracks the closed-form rate.
+    let expectedAngleFine = analyticOmega * fine.time
+    if fabs(fine.angle - expectedAngleFine) / expectedAngleFine > simTol { return 12 }
+
+    // check 13: coarse and fine runs (same physical span) land within a
+    // small window of each other — both are approximating the same motion.
+    if fabs(fine.angle - coarse.angle) > 0.02 { return 13 }
+
+    // --- zero-step edge case: an empty simulation is a strict no-op ---
+    let untouched: GyroState = simulate(initial, params, dtCoarse, 0u)
+    if fabs(untouched.time) > eps { return 14 }
+    if fabs(untouched.angle) > eps { return 14 }
+    if fabs(lengthVec3(untouched.L) - lMag0) > eps { return 14 }
+    if fabs(untouched.lMin - untouched.lMax) > eps { return 14 }
+
+    return 42
+}

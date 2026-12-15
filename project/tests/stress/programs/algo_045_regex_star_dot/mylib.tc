@@ -1,0 +1,160 @@
+// mylib.tc — mini regex engine: literal bytes, '.' (any-char wildcard),
+// and '*' (zero-or-more of the preceding element). Two independent
+// matchers are provided — a token-compiling matcher (isMatch) and a
+// raw-pattern matcher (directMatch) that interprets '*' inline — so main
+// can cross-check them as a differential oracle instead of trusting a
+// single implementation.
+
+let const STAR_BYTE: byte = 42 as byte   // '*'
+let const DOT_BYTE: byte = 46 as byte    // '.'
+
+// A compiled pattern element: either a literal byte or '.' (isDot),
+// optionally quantified by a trailing '*' (isStar).
+type Token = struct {
+    ch: byte,
+    isDot: bool,
+    isStar: bool
+}
+
+fn tokenMatches(tok: Token, b: byte) -> bool = tok.isDot || tok.ch == b
+
+// Parse a raw pattern into tokens. A '*' may only quantify a preceding
+// literal/'.' — a leading '*' is an invalid pattern, so compilation
+// stops early (break) and returns whatever was parsed so far (empty,
+// if '*' was the very first byte).
+fn compilePattern(pattern: byte[]) -> Token[] {
+    let tokens: Token[] = []
+    let n: uint = pattern.length
+    let j: uint = 0u
+    while j < n {
+        let c: byte = pattern[j]
+        if c == STAR_BYTE {
+            break
+        }
+        let isDotFlag: bool = c == DOT_BYTE
+        let hasStar: bool = false
+        let nextIdx: uint = j + 1u
+        if nextIdx < n && pattern[nextIdx] == STAR_BYTE {
+            hasStar = true
+        }
+        tokens.push({ch: c, isDot: isDotFlag, isStar: hasStar})
+        if hasStar {
+            j = j + 2u
+        } else {
+            j = j + 1u
+        }
+    }
+    return tokens
+}
+
+// All-false rows x cols grid, built by explicit push so every cell has a
+// known initial value.
+fn makeGrid(rows: uint, cols: uint) -> bool[][] {
+    let grid: bool[][] = []
+    let r: uint = 0u
+    while r < rows {
+        let row: bool[] = []
+        let c: uint = 0u
+        while c < cols {
+            row.push(false)
+            c = c + 1u
+        }
+        grid.push(row)
+        r = r + 1u
+    }
+    return grid
+}
+
+// Token-based matcher: dp[i][j] = text[0..i) matches tokens[0..j).
+fn isMatch(text: byte[], tokens: Token[]) -> bool {
+    let n: uint = text.length
+    let t: uint = tokens.length
+    let dp: bool[][] = makeGrid(n + 1u, t + 1u)
+    dp[0u][0u] = true
+
+    let i: uint = 0u
+    while i <= n {
+        let j: uint = 0u
+        while j <= t {
+            if i == 0u && j == 0u {
+                // base case already set above
+                j = j + 1u
+                continue
+            }
+            if j == 0u {
+                // non-empty text can never match an empty token stream
+                j = j + 1u
+                continue
+            }
+            let tok: Token = tokens[j - 1u]
+            if tok.isStar {
+                let zeroCase: bool = dp[i][j - 1u]
+                let oneOrMoreCase: bool = false
+                if i > 0u && tokenMatches(tok, text[i - 1u]) {
+                    oneOrMoreCase = dp[i - 1u][j]
+                }
+                dp[i][j] = zeroCase || oneOrMoreCase
+            } else {
+                if i > 0u && tokenMatches(tok, text[i - 1u]) {
+                    dp[i][j] = dp[i - 1u][j - 1u]
+                }
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    return dp[n][t]
+}
+
+// Raw-pattern matcher: dp[i][j] = text[0..i) matches pattern[0..j), where
+// pattern[j-1] == '*' quantifies pattern[j-2] inline. Deliberately
+// independent from isMatch (no token compilation) — used by main as a
+// differential oracle over the same inputs.
+fn directMatch(text: byte[], pattern: byte[]) -> bool {
+    let n: uint = text.length
+    let m: uint = pattern.length
+    let dp: bool[][] = makeGrid(n + 1u, m + 1u)
+    dp[0u][0u] = true
+
+    let j0: uint = 2u
+    while j0 <= m {
+        if pattern[j0 - 1u] == STAR_BYTE {
+            dp[0u][j0] = dp[0u][j0 - 2u]
+        }
+        j0 = j0 + 1u
+    }
+
+    let i: uint = 1u
+    while i <= n {
+        let j: uint = 1u
+        while j <= m {
+            if pattern[j - 1u] == STAR_BYTE {
+                let prevMatches: bool = pattern[j - 2u] == DOT_BYTE || pattern[j - 2u] == text[i - 1u]
+                dp[i][j] = dp[i][j - 2u] || (prevMatches && dp[i - 1u][j])
+            } else {
+                let curMatches: bool = pattern[j - 1u] == DOT_BYTE || pattern[j - 1u] == text[i - 1u]
+                dp[i][j] = curMatches && dp[i - 1u][j - 1u]
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    return dp[n][m]
+}
+
+// Number of '*'-quantified tokens in a compiled pattern.
+fn countStars(tokens: Token[]) -> uint {
+    let count: uint = 0u
+    let idx: uint = 0u
+    while idx < tokens.length {
+        if !tokens[idx].isStar {
+            idx = idx + 1u
+            continue
+        }
+        count = count + 1u
+        idx = idx + 1u
+    }
+    return count
+}

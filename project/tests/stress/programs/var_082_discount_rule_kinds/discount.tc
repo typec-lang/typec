@@ -1,0 +1,148 @@
+// discount.tc — a small discount-rule engine.
+//
+// DiscountRule is a variant with payload ctors for the discount kinds a
+// checkout engine would apply to an order line: PercentOff, FlatOff,
+// BuyXGetYFree, ThresholdBonus, and Invalid (a rule that failed a
+// construction-time validity check). Each `make*` constructor performs a
+// real validation and downgrades to Invalid on failure instead of
+// crashing or producing nonsense math (e.g. dividing by a zero buy-quantity).
+
+type DiscountRule = variant {
+    PercentOff(pct: uint),
+    FlatOff(amount: uint),
+    BuyXGetYFree(buyQty: uint, freeQty: uint, unitPrice: uint),
+    ThresholdBonus(threshold: uint, bonusPct: uint),
+    Invalid(reason: string)
+}
+
+type OrderLine = struct {
+    subtotal: uint,
+    qty: uint,
+    unitPrice: uint
+}
+
+fn makePercentOff(pct: uint) -> DiscountRule {
+    if pct > 100u {
+        return DiscountRule.Invalid("percent out of range")
+    }
+    return DiscountRule.PercentOff(pct)
+}
+
+fn makeFlatOff(amount: uint) -> DiscountRule {
+    if amount == 0u {
+        return DiscountRule.Invalid("flat amount is zero")
+    }
+    return DiscountRule.FlatOff(amount)
+}
+
+fn makeBuyXGetY(buyQty: uint, freeQty: uint, unitPrice: uint) -> DiscountRule {
+    if buyQty == 0u || freeQty == 0u || freeQty >= buyQty {
+        return DiscountRule.Invalid("bogo: bad quantities")
+    }
+    return DiscountRule.BuyXGetYFree(buyQty, freeQty, unitPrice)
+}
+
+fn makeThresholdBonus(threshold: uint, bonusPct: uint) -> DiscountRule {
+    if bonusPct > 100u {
+        return DiscountRule.Invalid("threshold bonus out of range")
+    }
+    return DiscountRule.ThresholdBonus(threshold, bonusPct)
+}
+
+// True for any rule that survived construction (not downgraded to Invalid).
+fn isActive(rule: DiscountRule) -> bool = !(rule is DiscountRule.Invalid)
+
+// -- shared discount math, reused by both the match-expression path
+//    (applyDiscount) and the match-statement path (Ledger.record) --
+
+fn percentDiscount(pct: uint, subtotal: uint) -> uint = subtotal * pct / 100u
+
+fn flatDiscount(amount: uint, subtotal: uint) -> uint =
+    if amount > subtotal => subtotal else amount
+
+fn bogoDiscount(buyQty: uint, freeQty: uint, unitPrice: uint, qty: uint, subtotal: uint) -> uint {
+    let groups = qty / buyQty
+    let raw = groups * freeQty * unitPrice
+    return if raw > subtotal => subtotal else raw
+}
+
+fn thresholdDiscount(threshold: uint, bonusPct: uint, subtotal: uint) -> uint {
+    return if subtotal >= threshold => (subtotal * bonusPct / 100u) else 0u
+}
+
+// Discount amount for a rule applied to a line — match EXPRESSION.
+fn applyDiscount(rule: DiscountRule, line: OrderLine) -> uint {
+    return match rule {
+        DiscountRule.PercentOff(pct) => percentDiscount(pct, line.subtotal),
+        DiscountRule.FlatOff(amount) => flatDiscount(amount, line.subtotal),
+        DiscountRule.BuyXGetYFree(buyQty, freeQty, unitPrice) =>
+            bogoDiscount(buyQty, freeQty, unitPrice, line.qty, line.subtotal),
+        DiscountRule.ThresholdBonus(threshold, bonusPct) =>
+            thresholdDiscount(threshold, bonusPct, line.subtotal),
+        DiscountRule.Invalid(_) => 0u
+    }
+}
+
+// Short label for a rule kind — another match EXPRESSION.
+fn kindLabel(rule: DiscountRule) -> string {
+    return match rule {
+        DiscountRule.PercentOff(_) => "percent",
+        DiscountRule.FlatOff(_) => "flat",
+        DiscountRule.BuyXGetYFree(_, _, _) => "bogo",
+        DiscountRule.ThresholdBonus(_, _) => "threshold",
+        DiscountRule.Invalid(_) => "invalid"
+    }
+}
+
+// Batch tally, consumed via a match STATEMENT (mirrors applyDiscount()
+// which uses a match EXPRESSION over the same variant).
+type Ledger = class {
+    let percentCount: uint
+    let flatCount: uint
+    let bogoCount: uint
+    let thresholdCount: uint
+    let invalidCount: uint
+    let totalDiscount: uint
+    let totalLines: uint
+
+    mut fn init() {
+        this.percentCount = 0u
+        this.flatCount = 0u
+        this.bogoCount = 0u
+        this.thresholdCount = 0u
+        this.invalidCount = 0u
+        this.totalDiscount = 0u
+        this.totalLines = 0u
+    }
+
+    mut fn record(rule: DiscountRule, line: OrderLine) -> void {
+        match rule {
+            DiscountRule.PercentOff(pct) {
+                this.percentCount = this.percentCount + 1u
+                this.totalDiscount = this.totalDiscount + percentDiscount(pct, line.subtotal)
+            }
+            DiscountRule.FlatOff(amount) {
+                this.flatCount = this.flatCount + 1u
+                this.totalDiscount = this.totalDiscount + flatDiscount(amount, line.subtotal)
+            }
+            DiscountRule.BuyXGetYFree(buyQty, freeQty, unitPrice) {
+                this.bogoCount = this.bogoCount + 1u
+                this.totalDiscount = this.totalDiscount +
+                    bogoDiscount(buyQty, freeQty, unitPrice, line.qty, line.subtotal)
+            }
+            DiscountRule.ThresholdBonus(threshold, bonusPct) {
+                this.thresholdCount = this.thresholdCount + 1u
+                this.totalDiscount = this.totalDiscount +
+                    thresholdDiscount(threshold, bonusPct, line.subtotal)
+            }
+            DiscountRule.Invalid(_) {
+                this.invalidCount = this.invalidCount + 1u
+            }
+        }
+        this.totalLines = this.totalLines + 1u
+    }
+
+    fn total() -> uint =
+        this.percentCount + this.flatCount + this.bogoCount +
+        this.thresholdCount + this.invalidCount
+}

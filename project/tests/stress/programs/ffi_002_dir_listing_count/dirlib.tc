@@ -1,0 +1,104 @@
+// dirlib.tc — deterministic directory-tree seeding, listing, and cleanup
+// helpers backing the ffi_002_dir_listing_count stress program.
+//
+// Exercises std.fs (mkdir/listDir/stat/isFile/remove/writeText) and
+// std.time (fixed-instant calendar arithmetic — never wall-clock reads),
+// so every result is identical on every run.
+
+from std.common import Result, Status
+from std.fs.fs import fs, writeText
+from std.time import Instant, NANOS_PER_SEC, SECS_PER_DAY, diffDays, formatISO8601, parseISO8601
+
+// Triangular number: 1 + 2 + ... + n. seedFiles below writes file i with
+// (i + 1) bytes, so the total bytes written for `n` files is triangular(n).
+fn triangular(n: uint) -> uint {
+    return n * (n + 1u) / 2u
+}
+
+// Create `count` files directly inside `dir`, named "<prefix><i>.txt" for
+// i in [0, count), file i holding (i + 1) repetitions of "x". Returns the
+// total number of bytes written on success.
+fn seedFiles(dir: string, prefix: string, count: uint) -> Result<uint, int> {
+    let total: uint = 0u
+    foreach i: uint in 0u, count {
+        let size = i + 1u
+        let path = dir + "/" + prefix + i + ".txt"
+        match writeText(path, "x".repeat(size)) {
+            Status.Done() { total = total + size }
+            Status.Failed(code) { return Result.Err(code) }
+        }
+    }
+    return Result.Ok(total)
+}
+
+// Number of entries (files and subdirectories alike) directly inside `dir`.
+fn listCount(dir: string) -> Result<uint, int> {
+    let outcome: Result<uint, int> = Result.Ok(0u)
+    match fs.listDir(dir) {
+        Result.Ok(entries) { outcome = Result.Ok(entries.length) }
+        Result.Err(code) { outcome = Result.Err(code) }
+    }
+    return outcome
+}
+
+// Sum the sizes of the regular files (skipping subdirectories) directly
+// inside `dir`, re-derived by re-listing and re-stat'ing from disk — this
+// is independent of whatever seedFiles' own bookkeeping claimed.
+fn sumFileSizes(dir: string) -> Result<uint, int> {
+    let names: string[] = []
+    match fs.listDir(dir) {
+        Result.Ok(entries) { names = entries }
+        Result.Err(code) { return Result.Err(code) }
+    }
+    let total: uint = 0u
+    foreach name in names {
+        let full = dir + "/" + name
+        if fs.isFile(full) {
+            match fs.stat(full) {
+                Result.Ok(info) { total = total + info.size }
+                Result.Err(code) { return Result.Err(code) }
+            }
+        }
+    }
+    return Result.Ok(total)
+}
+
+// Remove the `count` files seeded by seedFiles (same naming scheme), then
+// remove `dir` itself (must be empty by then). Status.Done() on success.
+fn cleanupSeeded(dir: string, prefix: string, count: uint) -> Status<int> {
+    foreach i: uint in 0u, count {
+        let path = dir + "/" + prefix + i + ".txt"
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(code) { return Status.Failed(code) }
+        }
+    }
+    return fs.remove(dir)
+}
+
+// Pure calendar-arithmetic invariant, built from a FIXED base instant
+// (never time.now()/time.monotonic()) so it is identical on every run.
+// Models a retention window of `days` days: the day-count from open to
+// close matches `days` exactly, and the open timestamp's ISO-8601 form
+// round-trips through parsing back to the same instant.
+fn retentionWindowHolds(days: uint) -> bool {
+    let const baseSecs: uint = 1700000000u
+    let opened: Instant = {nanos: baseSecs * NANOS_PER_SEC}
+    let closed: Instant = {nanos: (baseSecs + days * SECS_PER_DAY) * NANOS_PER_SEC}
+
+    if diffDays(opened, closed) != days as int {
+        return false
+    }
+
+    let stamp = formatISO8601(opened)
+    if stamp.length() != 20u {
+        return false
+    }
+
+    let ok = false
+    match parseISO8601(stamp) {
+        Result.Ok(back) { ok = back.nanos == opened.nanos }
+        Result.Err(_) { ok = false }
+    }
+    return ok
+}

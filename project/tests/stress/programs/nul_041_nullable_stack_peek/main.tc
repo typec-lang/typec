@@ -1,0 +1,116 @@
+//@exit 42
+// Theme: nullable_stack_peek — three scalar stacks (int?/f64?/bool?) whose
+// peek()/peekBelow() never pop, plus a CheckpointStack of nominal objects
+// linked through a nullable `parent` field, walked with `?.` chains.
+// Features: nullable BASIC types int?/f64?/bool?, ?? defaulting, ! denull,
+// ?. optional-chain field access, and null checks with BOTH branches doing
+// real, distinguishing work.
+from stacklib import IntStack, F64Stack, BoolStack, Checkpoint, CheckpointStack, recordStep, isEscalating, describeAncestry
+
+fn main() -> int {
+    let capacity: uint = 4u
+    let codes = new IntStack(capacity)
+    let mags = new F64Stack(capacity)
+    let bounds = new BoolStack(capacity)
+
+    // ---- Phase 1: empty-stack peek is null on all three scalar stacks,
+    // and ?? recovers a caller-chosen default for each ----------------------
+    if codes.peek() != null || mags.peek() != null || bounds.peek() != null { return 1 }
+    if (codes.peek() ?? -1) != -1 { return 2 }
+    if (mags.peek() ?? -1.0) != -1.0 { return 3 }
+    if (bounds.peek() ?? true) != true { return 4 }
+
+    // ---- Phase 2: record a rising sequence, all in bounds ------------------
+    if !recordStep(codes, mags, bounds, 1, 1.0, 0.0, 10.0) { return 5 }
+    if !recordStep(codes, mags, bounds, 2, 2.5, 0.0, 10.0) { return 6 }
+    if !recordStep(codes, mags, bounds, 3, 4.0, 0.0, 10.0) { return 7 }
+
+    // peekBelow: 0 = newest, 1 = middle, 2 = oldest — nothing is popped
+    let newest = mags.peekBelow(0u)
+    let middle = mags.peekBelow(1u)
+    let oldest = mags.peekBelow(2u)
+    if newest == null || middle == null || oldest == null {
+        return 8
+    } else {
+        if newest != 4.0 || middle != 2.5 || oldest != 1.0 { return 9 }
+    }
+    if mags.peekBelow(3u) != null { return 10 }   // one slot past anything pushed
+
+    if !isEscalating(mags, 2u) { return 11 }
+    let lastBound = bounds.peek()
+    if lastBound == null {
+        return 12
+    } else {
+        if lastBound != true { return 13 }
+    }
+
+    // ---- Phase 3: an out-of-bounds, non-rising reading breaks both checks -
+    if !recordStep(codes, mags, bounds, 4, 3.0, 0.0, 2.0) { return 14 }
+    if isEscalating(mags, 2u) { return 15 }
+    let brokenBound = bounds.peek()
+    if brokenBound == null {
+        return 16
+    } else {
+        if brokenBound != false { return 17 }
+    }
+    // once escalation breaks, extra lookback still reads false, never a crash
+    if isEscalating(mags, 99u) { return 18 }
+
+    // ---- Phase 4: capacity is honestly enforced on all three stacks --------
+    if recordStep(codes, mags, bounds, 5, 9.0, 0.0, 10.0) { return 19 }
+    if codes.size != capacity || mags.size != capacity || bounds.size != capacity { return 20 }
+
+    // ---- Phase 5: nested checkpoints + ?. chains through nullable parents -
+    let cps = new CheckpointStack(3u)
+    if !cps.enter("root", 1.0) || !cps.enter("mid", 2.0) || !cps.enter("leaf", 3.0) { return 21 }
+    if cps.enter("overflow", 4.0) { return 22 }   // capacity 3 — already full
+
+    let top = cps.peek()
+    if top == null {
+        return 23
+    } else {
+        if top!.label != "leaf" || top!.magnitude != 3.0 { return 24 }
+    }
+
+    let midLabel = top?.parent?.label ?? "(none)"
+    let rootLabel = top?.parent?.parent?.label ?? "(none)"
+    let beyondRoot = top?.parent?.parent?.parent?.label ?? "(none)"
+    if midLabel != "mid" || rootLabel != "root" || beyondRoot != "(none)" { return 25 }
+
+    if describeAncestry(top, 0u) != "leaf" { return 26 }
+    if describeAncestry(top, 1u) != "leaf>mid" { return 27 }
+    if describeAncestry(top, 5u) != "leaf>mid>root" { return 28 }
+    if describeAncestry(null, 3u) != "(none)" { return 29 }
+
+    // ---- Phase 6: LIFO unwind, then the empty stack round-trips to null ---
+    let poppedLeaf = cps.leave()
+    if poppedLeaf == null {
+        return 30
+    } else {
+        if poppedLeaf!.label != "leaf" { return 31 }
+    }
+    let afterLeaf = cps.peek()
+    if afterLeaf == null {
+        return 32
+    } else {
+        if afterLeaf!.label != "mid" { return 33 }
+    }
+    let poppedMid = cps.leave()
+    let poppedRoot = cps.leave()
+    if poppedMid == null || poppedRoot == null {
+        return 34
+    } else {
+        if poppedMid!.label != "mid" || poppedRoot!.label != "root" { return 35 }
+    }
+
+    // stack is now empty: BOTH branches of the null check exercised again
+    let afterAll = cps.peek()
+    if afterAll == null {
+        // expected: fully unwound, nothing left to peek at
+    } else {
+        return 36
+    }
+    if cps.leave() != null { return 37 }
+
+    return 42
+}

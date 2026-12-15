@@ -1,0 +1,166 @@
+// mylib.tc — simulated environment-variable resolution with typed
+// defaults, modeled the way a real process reads its environment: every
+// stored variable is a plain string (EnvVar), lookups miss to null, and
+// typed accessors (int?/f64?/bool?) parse on demand, folding "absent" and
+// "malformed" into the same null result. A higher-priority override
+// store shadows a base store key-by-key; a key present-but-malformed in
+// the override does NOT fall through to the base's valid value — it
+// falls all the way to the compiled-in default, same as a real broken
+// override would (param is named `over`, "override" is a reserved word).
+
+type EnvVar = struct { key: string, value: string }
+type EnvStore = struct { vars: EnvVar[] }
+
+fn lookup(store: EnvStore, key: string) -> string? {
+    foreach v in store.vars {
+        if v.key == key { return v.value }
+    }
+    return null
+}
+
+// `over` wins whenever it defines the key at all; otherwise falls
+// through to base.
+fn lookupLayered(base: EnvStore, over: EnvStore, key: string) -> string? {
+    let ov = lookup(over, key)
+    if ov != null {
+        return ov
+    } else {
+        return lookup(base, key)
+    }
+}
+
+fn parseEnvInt(raw: string?) -> int? {
+    if raw == null {
+        return null
+    } else {
+        let s = raw!
+        let digits = s
+        if s.startsWith("-") { digits = s.substring(1u, s.length()) }
+        if digits.isEmpty() || !digits.isNumeric() { return null }
+        return s.toInt()
+    }
+}
+
+fn parseEnvFloat(raw: string?) -> f64? {
+    if raw == null {
+        return null
+    } else {
+        let s = raw!
+        let body = s
+        if s.startsWith("-") { body = s.substring(1u, s.length()) }
+        if body.isEmpty() { return null }
+        let dot = body.indexOf(".")
+        if dot >= body.length() {
+            if !body.isNumeric() { return null }
+            return s.toFloat()
+        } else {
+            let intPart = body.substring(0u, dot)
+            let fracPart = body.substring(dot + 1u, body.length())
+            if intPart.isEmpty() || fracPart.isEmpty() { return null }
+            if !intPart.isNumeric() || !fracPart.isNumeric() { return null }
+            return s.toFloat()
+        }
+    }
+}
+
+fn parseEnvBool(raw: string?) -> bool? {
+    if raw == null {
+        return null
+    } else {
+        let s = raw!
+        if s == "1" || s == "true" { return true }
+        if s == "0" || s == "false" { return false }
+        return null
+    }
+}
+
+fn envInt(base: EnvStore, over: EnvStore, key: string) -> int? = parseEnvInt(lookupLayered(base, over, key))
+fn envFloat(base: EnvStore, over: EnvStore, key: string) -> f64? = parseEnvFloat(lookupLayered(base, over, key))
+fn envBool(base: EnvStore, over: EnvStore, key: string) -> bool? = parseEnvBool(lookupLayered(base, over, key))
+
+type Settings = struct {
+    workerCount: int, timeoutSec: f64, debugMode: bool,
+    retryLimit: int, backoffMs: f64
+}
+
+let const DEFAULT_WORKER_COUNT: int = 4
+let const MAX_WORKER_COUNT: int = 64
+let const DEFAULT_TIMEOUT_SEC: f64 = 30.0
+let const DEFAULT_DEBUG_MODE: bool = false
+let const DEFAULT_RETRY_LIMIT: int = 3
+let const DEFAULT_BACKOFF_MS: f64 = 250.0
+let const DEFAULT_PORT: int = 8080
+
+fn resolveSettings(base: EnvStore, over: EnvStore) -> Settings {
+    let wc = envInt(base, over, "WORKER_COUNT") ?? DEFAULT_WORKER_COUNT
+    let clampedWc = if wc < 1 => 1 else if wc > MAX_WORKER_COUNT => MAX_WORKER_COUNT else wc
+    return {
+        workerCount: clampedWc,
+        timeoutSec: envFloat(base, over, "TIMEOUT_SEC") ?? DEFAULT_TIMEOUT_SEC,
+        debugMode: envBool(base, over, "DEBUG") ?? DEFAULT_DEBUG_MODE,
+        retryLimit: envInt(base, over, "RETRY_LIMIT") ?? DEFAULT_RETRY_LIMIT,
+        backoffMs: envFloat(base, over, "BACKOFF_MS") ?? DEFAULT_BACKOFF_MS
+    }
+}
+
+fn retryBudgetMs(s: Settings) -> f64 = (s.retryLimit as f64) * s.backoffMs
+
+fn totalRetryBudget(list: Settings[]) -> f64 {
+    let total = 0.0
+    foreach s in list { total = total + retryBudgetMs(s) }
+    return total
+}
+
+fn manualMin(a: int, b: int) -> int = if a < b => a else b
+
+fn effectiveConcurrency(s: Settings, requestCap: int) -> int {
+    let capped = manualMin(s.workerCount, requestCap)
+    return if capped < 1 => 1 else capped
+}
+
+type Auth = struct { user: string, token: string? }
+type Endpoint = struct { host: string, port: int?, tls: bool?, auth: Auth? }
+
+fn resolveAuth(base: EnvStore, over: EnvStore) -> Auth? {
+    let userRaw = lookupLayered(base, over, "SERVICE_USER")
+    if userRaw == null {
+        return null
+    } else {
+        return {user: userRaw!, token: lookupLayered(base, over, "SERVICE_TOKEN")}
+    }
+}
+
+// Endpoint exists iff SERVICE_HOST resolves at all; port/tls/auth stay
+// independently optional.
+fn resolveEndpoint(base: EnvStore, over: EnvStore) -> Endpoint? {
+    let hostRaw = lookupLayered(base, over, "SERVICE_HOST")
+    if hostRaw == null {
+        return null
+    } else {
+        return {host: hostRaw!, port: envInt(base, over, "SERVICE_PORT"),
+            tls: envBool(base, over, "SERVICE_TLS"), auth: resolveAuth(base, over)}
+    }
+}
+
+fn effectivePort(ep: Endpoint?) -> int = ep?.port ?? DEFAULT_PORT
+fn usesTls(ep: Endpoint?) -> bool = ep?.tls ?? false
+
+fn classifyPort(port: int?) -> string {
+    if port == null {
+        return "default"
+    } else {
+        let p = port!
+        return if p >= 1 && p <= 65535 => "valid" else "out-of-range"
+    }
+}
+
+fn describeEndpoint(ep: Endpoint?) -> string {
+    if ep == null {
+        return "disabled"
+    } else {
+        let const e = ep!
+        let scheme = if usesTls(ep) => "https" else "http"
+        let authPart = if e.auth == null => "" else e.auth!.user + "@"
+        return scheme + "://" + authPart + e.host + ":" + effectivePort(ep)
+    }
+}

@@ -1,0 +1,108 @@
+//@exit 42
+// Features: structural structs of floats (Body/RocheLimits), a mixed-field
+// struct (OrbitState), struct-returning functions (computeRocheLimits,
+// simulateTidalInfall), a discrete tidal-decay simulation loop, f64
+// arithmetic, foreach/while loops, sibling import. Checks are algebraic
+// invariants of the Roche-limit formulas rather than hardcoded magic
+// numbers (equivalence of the two rigid-limit derivations, the fluid/rigid
+// ordering, density- and radius-scaling laws, and simulation-vs-closed-form
+// agreement).
+from roche import Body, RocheLimits, OrbitState, rocheRigidByDensity, rocheRigidByMass, rocheFluid, computeRocheLimits, distanceAfterSteps, simulateTidalInfall
+from std.math import absF
+
+fn main() -> int {
+    let const EPS: f64 = 1e-6
+
+    // Earth-like primary; a handful of satellite candidates spanning rocky,
+    // icy, and dense compositions. Densities are real astronomical mean
+    // densities (kg/m^3) so bodyMass() also comes out near the real masses,
+    // but the checks below hold regardless of the exact numbers used.
+    let earth: Body = {radius: 6.371e6, density: 5514.0}
+    let moon: Body = {radius: 1.737e6, density: 3344.0}
+    let iceMoon: Body = {radius: 2.0e5, density: 917.0}
+    let ironMoon: Body = {radius: 6.0e5, density: 8000.0}
+
+    let satellites: Body[] = [moon, iceMoon, ironMoon]
+
+    // 1. Density-form and mass-form rigid Roche limits must agree: mass is
+    //    (4/3) pi r^3 rho, so the r_satellite^3 factor introduced by the
+    //    mass form exactly cancels against the r_primary^3 hidden inside
+    //    M_primary, leaving the density-only expression.
+    foreach sat in satellites {
+        let byDensity = rocheRigidByDensity(earth, sat)
+        let byMass = rocheRigidByMass(earth, sat)
+        let relErr = absF(byDensity - byMass) / byDensity
+        if relErr > EPS { return 1 }
+    }
+
+    // 2. Fluid limit must exceed rigid limit for every pair: the fluid
+    //    coefficient cubed (2.44^3 ~= 14.5) dwarfs the rigid formula's
+    //    factor of 2, regardless of the density ratio.
+    foreach sat in satellites {
+        let limits: RocheLimits = computeRocheLimits(earth, sat)
+        if limits.fluid <= limits.rigid { return 2 }
+    }
+
+    // 3. Density-ratio scaling law: multiplying the satellite's density by
+    //    exactly 8 must shrink the rigid Roche limit by exactly a factor
+    //    of 2 (cbrt(1/8) = 1/2), holding both radii fixed.
+    let base: Body = {radius: 2.0e5, density: 1000.0}
+    let denser: Body = {radius: 2.0e5, density: 8000.0}
+    let dBase = rocheRigidByDensity(earth, base)
+    let dDenser = rocheRigidByDensity(earth, denser)
+    if absF(dBase / dDenser - 2.0) > EPS { return 3 }
+
+    // 4. Radius scaling law: doubling the primary's radius (density fixed)
+    //    exactly doubles the rigid Roche limit, since the density-only
+    //    formula is linear in R_primary.
+    let earthDouble: Body = {radius: earth.radius * 2.0, density: earth.density}
+    let dSingle = rocheRigidByDensity(earth, moon)
+    let dDouble = rocheRigidByDensity(earthDouble, moon)
+    if absF(dDouble / dSingle - 2.0) > EPS { return 4 }
+
+    // 5. Tidal-infall simulation: an icy moonlet starting well outside the
+    //    Roche limit, decaying by a fixed 3% per step, must cross the limit
+    //    at some step and stop there with a distance matching the
+    //    closed-form geometric-decay formula for however many steps it
+    //    actually took.
+    let startDistance: f64 = 5.0e7
+    let decayFactor: f64 = 0.97
+    let maxSteps: uint = 500u
+    let result: OrbitState = simulateTidalInfall(earth, iceMoon, startDistance, decayFactor, maxSteps)
+
+    if !result.broken { return 5 }
+    let predicted = distanceAfterSteps(startDistance, decayFactor, result.elapsed)
+    if absF(predicted - result.distance) > EPS { return 6 }
+
+    let limit = rocheRigidByDensity(earth, iceMoon)
+    if result.distance > limit { return 7 }
+
+    // The step just before breakup must still have been outside the limit
+    // -- the simulation must not stop early.
+    if result.elapsed > 0u {
+        let priorDistance = distanceAfterSteps(startDistance, decayFactor, result.elapsed - 1u)
+        if priorDistance <= limit { return 8 }
+    }
+
+    // 6. Negative control: a satellite that starts well outside the Roche
+    //    limit with decayFactor == 1.0 (no decay at all) must never break
+    //    within the step budget, and must exhaust the full budget.
+    let farResult: OrbitState = simulateTidalInfall(earth, moon, 4.0e8, 1.0, 50u)
+    if farResult.broken { return 9 }
+    if farResult.elapsed != 50u { return 9 }
+    if absF(farResult.distance - 4.0e8) > EPS { return 9 }
+
+    // 7. Manual step-by-step cross-check for the first five steps of the
+    //    icy-moon infall: strictly monotonic decrease, and exact agreement
+    //    with the library's closed-form distanceAfterSteps at every step.
+    let manualDistance = startDistance
+    foreach i: uint in 0u, 5u {
+        let next = manualDistance * decayFactor
+        if next >= manualDistance { return 10 }
+        manualDistance = next
+        let expected = distanceAfterSteps(startDistance, decayFactor, i + 1u)
+        if absF(expected - manualDistance) > EPS { return 10 }
+    }
+
+    return 42
+}

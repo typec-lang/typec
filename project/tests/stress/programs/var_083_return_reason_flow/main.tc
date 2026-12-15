@@ -1,0 +1,138 @@
+//@exit 42
+// Features: variant with payload ctors (ReturnReason, 4 constructors), match
+// expression (refundAmount, shouldRestock, classify), match statement
+// (BatchTally.record), is-checks (direct `is` in main, sumDefectiveSeverity,
+// countEscalations), as! narrowing (sumDefectiveSeverity, countEscalations),
+// sibling import.
+// Theme: a retail return-processing pipeline. Six return requests, one per
+// interesting reason shape, flow through independent match-expression helpers
+// (refund math, restock eligibility, category label) and a match-statement
+// tally class. main cross-checks every result against algebraic invariants:
+// per-item and total refund cents against hand-derived expectations, restock
+// count, defective-severity sums via is+as! narrowing, tally counts summing
+// to the batch size, and classify labels agreeing with the tally counts.
+from mylib import ReturnReason, ReturnRequest, BatchTally
+from mylib import refundAmount, shouldRestock, classify
+from mylib import totalRefund, restockCount, sumDefectiveSeverity, countEscalations, roundCents
+
+fn buildRequests() -> ReturnRequest[] {
+    let requests: ReturnRequest[] = []
+    requests.push({orderId: 1u, itemPrice: 100.0, reason: ReturnReason.Defective("cracked screen", 5u)})
+    requests.push({orderId: 2u, itemPrice: 50.0, reason: ReturnReason.ChangedMind()})
+    requests.push({orderId: 3u, itemPrice: 75.0, reason: ReturnReason.WrongItem("SKU-A", "SKU-B")})
+    requests.push({orderId: 4u, itemPrice: 200.0, reason: ReturnReason.Late(3u)})
+    requests.push({orderId: 5u, itemPrice: 40.0, reason: ReturnReason.Defective("scratched case", 2u)})
+    requests.push({orderId: 6u, itemPrice: 150.0, reason: ReturnReason.Late(12u)})
+    return requests
+}
+
+fn main() -> int {
+    let requests = buildRequests()
+
+    // Check 1: per-item refund (in cents, to sidestep float-equality noise)
+    // matches hand-derived expectations for each reason shape.
+    //   #1 Defective        -> full refund            : 100.00 -> 10000
+    //   #2 ChangedMind      -> 80%                     :  50.00*0.8 -> 4000
+    //   #3 WrongItem        -> full refund             :  75.00 -> 7500
+    //   #4 Late(3)          -> 1 - 0.05*3 = 0.85        : 200.00*0.85 -> 17000
+    //   #5 Defective        -> full refund             :  40.00 -> 4000
+    //   #6 Late(12)         -> 1 - 0.05*12 = 0.40, floored at 0.50 -> 75.00 -> 7500
+    let expectedCents: uint[] = [10000u, 4000u, 7500u, 17000u, 4000u, 7500u]
+    foreach idx, req in requests {
+        let cents = roundCents(refundAmount(req))
+        if cents != expectedCents[idx] {
+            return 1
+        }
+    }
+
+    // Check 2: total refund (in cents) equals the sum of the per-item
+    // expectations above.
+    let expectedTotal: uint = 10000u + 4000u + 7500u + 17000u + 4000u + 7500u
+    let totalCents = roundCents(totalRefund(requests))
+    if totalCents != expectedTotal {
+        return 2
+    }
+
+    // Check 3: restockable count. Only the two Defective items (#1, #5) are
+    // blocked, so 6 - 2 = 4 should be restockable.
+    let restockable = restockCount(requests)
+    if restockable != 4u {
+        return 3
+    }
+
+    // Check 4: direct is-checks narrow both ways.
+    if !(requests[0u].reason is ReturnReason.Defective) {
+        return 4
+    }
+    if requests[1u].reason is ReturnReason.Defective {
+        return 5
+    }
+    if !(requests[3u].reason is ReturnReason.Late) {
+        return 6
+    }
+
+    // Check 5: as! narrowing (bound to a let, not read inline) after an
+    // is-check pulls the right payload — order #1 is severity 5.
+    if requests[0u].reason is ReturnReason.Defective {
+        let d = (requests[0u].reason as? ReturnReason.Defective)!
+        if d.severity != 5u || d.description != "cracked screen" {
+            return 7
+        }
+    }
+
+    // Check 6: is+as! narrowing helper sums severities across the whole
+    // batch — only #1 (5) and #5 (2) are Defective, so 5 + 2 = 7.
+    let severitySum = sumDefectiveSeverity(requests)
+    if severitySum != 7u {
+        return 8
+    }
+
+    // Check 7: escalation count (severity >= 4) via the same is+as! pattern
+    // — only #1 (severity 5) qualifies.
+    let escalations = countEscalations(requests)
+    if escalations != 1u {
+        return 9
+    }
+
+    // Check 8: the match-statement tally agrees with the known reason
+    // distribution (2 Defective, 1 ChangedMind, 1 WrongItem, 2 Late) and its
+    // component counts sum to the batch size.
+    let tally = new BatchTally()
+    foreach req in requests {
+        tally.record(req.reason)
+    }
+    if tally.defectiveCount != 2u { return 10 }
+    if tally.changedMindCount != 1u { return 11 }
+    if tally.wrongItemCount != 1u { return 12 }
+    if tally.lateCount != 2u { return 13 }
+    let tallySum = tally.defectiveCount + tally.changedMindCount + tally.wrongItemCount + tally.lateCount
+    if tallySum != tally.logCount || tally.logCount != 6u {
+        return 14
+    }
+
+    // Check 9: the match-expression classify() labels agree with the
+    // match-statement tally's category counts — two independently written
+    // paths (expression-form vs statement-form match) must reach the same
+    // conclusion.
+    let labels: string[] = []
+    foreach req in requests {
+        labels.push(classify(req.reason))
+    }
+    let expectedLabels: string[] = ["DEFECTIVE", "CHANGED_MIND", "WRONG_ITEM", "LATE", "DEFECTIVE", "LATE"]
+    foreach idx, label in labels {
+        if label != expectedLabels[idx] {
+            return 15
+        }
+    }
+    let defectiveLabelCount: uint = 0u
+    foreach label in labels {
+        if label == "DEFECTIVE" {
+            defectiveLabelCount = defectiveLabelCount + 1u
+        }
+    }
+    if defectiveLabelCount != tally.defectiveCount {
+        return 16
+    }
+
+    return 42
+}

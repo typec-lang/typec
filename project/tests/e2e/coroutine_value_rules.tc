@@ -1,0 +1,45 @@
+// Runtime guard: a coroutine's values follow the SAME rules as a function's — ONE resume path
+// (`c(args)` in any position, `foreach v in c`) and one "value leaves the body" path (`yield` shares
+// lower_ret_values with `return`):
+//   - `yield 1` from a `-> f64` cfn is coerced to the declared slot (it yielded raw int bits);
+//   - `yield {a: null}` for `-> {a: int?}` builds the literal against the yield type (BNT bit kept);
+//   - `foreach v in c` over a `-> int?` cfn sees the null (the foreach resume dropped GET_RET_NB);
+//   - `return c()` from a fn returning the coroutine's tuple forwards ALL values (it forwarded one);
+//   - a resumed argument arrives with a DEFINITE null bit (SET_ARG_NB copies the register's bit, so a
+//     non-null value is cleared first — a stale bit from the previous resume made 7 arrive null).
+//@exit 42
+//@nogc — `holes` allocates its struct INSIDE the coroutine body; typev's tvgc_mark_roots scans only
+// core->active_regfile, so a collection there loses the caller's frame (a VM limit;
+// the reference-compiled binary crashes identically under TV_GC_STRESS=1)
+
+type H = { a: int? }
+cfn halves() -> f64 { yield 1  yield 2  return 3 }
+cfn holes() -> H { yield { a: null }  return { a: 5 } }
+cfn opt() -> int? { yield 5  yield null  return 9 }
+cfn pairs() -> (uint, uint) { yield (1u, 2u)  return (3u, 4u) }
+fn next(c: coro() -> (uint, uint)) -> (uint, uint) { return c() }
+cfn echo(x: int?) -> int { let a = yield x ?? -1  let b = yield a ?? -2  return b ?? -3 }
+
+fn main() -> int {
+    let h = coro halves
+    if (h() as f64) != 1.0 || (h() as f64) != 2.0 { return 1 }
+    let g = coro holes
+    let first = g()
+    if first.a != null { return 2 }
+    if g().a != 5 { return 3 }
+    let o = coro opt
+    let nulls = 0
+    let sum = 0
+    foreach v in o() { if v == null { nulls += 1 } else { sum += v } }
+    if nulls != 1 || sum != 14 { return 4 }
+    let p = coro pairs
+    let (a, b) = next(p)
+    if a != 1u || b != 2u { return 5 }
+    let (c, d) = next(p)
+    if c != 3u || d != 4u { return 6 }
+    let e = coro echo
+    if (e(null) as int) != -1 { return 7 }
+    if (e(7) as int) != 7 { return 8 }
+    if (e(null) as int) != -3 { return 9 }
+    return 42
+}

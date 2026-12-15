@@ -1,0 +1,90 @@
+from std.testing.test import TestUnit, UnitSet
+
+// TCP-ish 3-way handshake state machine.
+// States: Closed -> SynSent -> Established (client) and segments drive transitions.
+// Segment variant {Syn, SynAck, Ack, Rst, Fin}. Invalid segments are ignored unless
+// they reset. Assert ESTABLISHED reached, plus reset/teardown paths.
+// Mix: enum (states), variant (segments), class (Connection), match (transition).
+
+type ConnState = enum {
+    Closed,
+    SynSent,
+    Established,
+    Closing
+}
+
+type Seg = variant {
+    Syn(),
+    SynAck(),
+    Ack(),
+    Rst(),
+    Fin()
+}
+
+type Connection = class {
+    let state: ConnState
+    let resets: uint
+
+    mut fn init() -> void {
+        this.state = ConnState.Closed
+        this.resets = 0u
+    }
+
+    mut fn open() -> void {
+        // client actively opens: sends SYN, moves to SynSent
+        if this.state == ConnState.Closed {
+            this.state = ConnState.SynSent
+        }
+    }
+
+    mut fn recv(s: Seg) -> void {
+        if s is Seg.Rst {
+            this.state = ConnState.Closed
+            this.resets = this.resets + 1u
+            return
+        }
+        if this.state == ConnState.SynSent {
+            if s is Seg.SynAck {
+                // got SYN-ACK; reply with ACK -> Established
+                this.state = ConnState.Established
+            }
+        } else if this.state == ConnState.Established {
+            if s is Seg.Fin {
+                this.state = ConnState.Closing
+            }
+        }
+    }
+
+    fn isEstablished() -> bool = this.state == ConnState.Established
+}
+
+fn t_handshake(mut rn: TestUnit) {
+    let c = new Connection()
+    c.open()
+    rn.assertEq(c.state == ConnState.SynSent, true)
+    c.recv(Seg.SynAck())
+    rn.assertEq(c.isEstablished(), true)
+
+    // teardown
+    c.recv(Seg.Fin())
+    rn.assertEq(c.state == ConnState.Closing, true)
+
+    // reset path: a fresh conn, open, then RST -> back to Closed, reset counted
+    let c2 = new Connection()
+    c2.open()
+    c2.recv(Seg.Rst())
+    rn.assertEq(c2.state == ConnState.Closed, true)
+    rn.assertEq(c2.resets, 1u)
+
+    // stray ACK in SynSent does nothing (no SynAck yet)
+    let c3 = new Connection()
+    c3.open()
+    c3.recv(Seg.Ack())
+    rn.assertEq(c3.isEstablished(), false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-protocol-handshake", "TCP-ish handshake", t_handshake)
+    let set = new UnitSet("layer2/fsm_protocol_handshake", "handshake FSM", [t1])
+    return set.run()
+}

@@ -1,0 +1,185 @@
+// Spec 3.7: "A callback's captured references are part of its reachable graph." and "Unknown
+// callback effects cannot be assumed harmless." A function value called with a `mut` argument may
+// put something it captured into that argument: a later write there may be a write of the capture.
+// Spec 3.7: "Storing a reference into a field or into a collection makes it reachable through that
+// storage and through every object that reaches that storage."
+type St = struct { n: int }
+type Hk = struct { k: fn(St) -> void }
+type Two = class {
+    let a: St[]
+    let b: St[]
+    mut fn init(mut *a: St[], mut *b: St[]) { this.a = a  this.b = b }
+    mut fn swap() -> void { let t = this.a  this.a = this.b  this.b = t }
+}
+type Unit = class {
+    let items: St[]
+    let f: fn(mut Unit) -> void
+    mut fn init(mut *f: fn(mut Unit) -> void) { this.items = []  this.f = f }
+    mut fn run() -> void { this.f(this)  this.items[0u].n = 1 }       /// @NoError
+}
+type Sink = interface { mut fn take(mut h: Hk) -> void  mut fn fire() -> void }
+fn callWith(mut g: fn(mut St[]) -> void, mut xs: St[]) -> void { g(xs) }                 /// @NoError
+fn fill(mut *g: fn(mut St[]) -> void) -> St[] { let xs: St[] = []  g(xs)  return xs }     /// @NoError
+fn mkCall(mut k: fn(St) -> void) -> St { let n: St = {n: 0}  k(n)  return n }
+
+// The function value may have captured `p`, which is not `mut`, and pushed it into `xs`.
+fn writesWhatTheCallbackKept(p: St, mut g: fn(mut St[]) -> void) -> void {
+    let xs: St[] = []
+    g(xs)                                           /// @NoError
+    xs[0u].n = 1                                    // @NoWarn(TCW30802)
+}
+// No parameter is protected: the callers answer for what they capture.
+fn noProtectedParameter(mut g: fn(mut St[]) -> void) -> void {
+    let xs: St[] = []
+    g(xs)                                           /// @NoError
+    xs[0u].n = 1                                    /// @NoError
+}
+// The array is written, not what the function value put in it.
+fn writesTheArrayOnly(p: St, mut g: fn(mut St[]) -> void) -> void {
+    let xs: St[] = []
+    g(xs)                                           /// @NoError
+    xs.push({n: 2})                                 /// @NoError
+}
+// A function value that is not `mut`: the body that hands it over answers for what it captured.
+fn unmarkedCallback(g: fn(mut St[]) -> void) -> void {
+    let xs: St[] = []
+    g(xs)                                           /// @NoError
+    xs[0u].n = 1                                    /// @NoError
+}
+fn callerKeepsItsParameter(q: St) -> void {
+    noProtectedParameter(fn(mut ys: St[]) -> void { ys.push(q) })       /// @Error(TCE30002)
+}
+fn callerKeepsANewObject(q: St) -> void {
+    noProtectedParameter(fn(mut ys: St[]) -> void { ys.push({n: 3}) })  /// @NoError
+}
+fn calleeCallsCallerWrites(q: St) -> void {
+    let xs: St[] = []
+    callWith(fn(mut ys: St[]) -> void { ys.push(q) }, xs)               /// @NoError
+    xs[0u].n = 1                                    /// @Error(TCE30002)
+}
+fn calleeCallsCallerWritesANewObject(q: St) -> void {
+    let xs: St[] = []
+    callWith(fn(mut ys: St[]) -> void { ys.push({n: 4}) }, xs)          /// @NoError
+    xs[0u].n = 1                                    /// @NoError
+}
+fn keptComesBackInTheResult(q: St) -> void {
+    let r = fill(fn(mut ys: St[]) -> void { ys.push(q) })               /// @NoError
+    r[0u].n = 1                                     /// @Error(TCE30002)
+}
+fn newObjectComesBackInTheResult(q: St) -> void {
+    let r = fill(fn(mut ys: St[]) -> void { ys.push({n: 5}) })          /// @NoError
+    r[0u].n = 1                                     /// @NoError
+}
+fn objectCallsItsFunctionWithItself(q: St) -> void {
+    let u = new Unit(fn(mut me: Unit) -> void { me.items.push(q) })     /// @NoError
+    u.run()                                         /// @Error(TCE30002)
+}
+fn objectCallsItsFunctionNewObject(q: St) -> void {
+    let u = new Unit(fn(mut me: Unit) -> void { me.items.push({n: 1}) })   /// @NoError
+    u.run()                                         /// @NoError
+}
+
+// A lambda that stores its argument: the calls put the actual argument in the storage.
+fn lambdaStoresANewObject() -> void {
+    let xs: St[] = []
+    /// @Error(TCE30019)
+    let add = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+    add({n: 1})                                     /// @NoError
+    xs[0u].n = 5                                    /// @NoError
+}
+fn lambdaStoresTheParameter(p: St) -> void {
+    let xs: St[] = []
+    /// @Error(TCE30019)
+    let add = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+    add(p)                                          /// @NoError
+    xs[0u].n = 5                                    /// @Error(TCE30002)
+}
+fn lambdaStoresInOrder(p: St) -> void {
+    let xs: St[] = [{n: 0}]
+    /// @Error(TCE30019)
+    let add = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+    add({n: 1})                                     /// @NoError
+    xs[0u].n = 5                                    /// @NoError
+    add(p)                                          /// @NoError
+    xs[1u].n = 5                                    /// @Error(TCE30002)
+}
+fn lambdaWritesItsOwnParameter() -> void {
+    let xs: St[] = []
+    let add = fn(x: St) -> void { /// @Error(TCE30019)
+        xs.push(x)   /// @Error(TCE30002) // closure capture write
+        xs[0u].n = 5                                /// @Error(TCE30002)
+    }
+}
+fn calleeCallsTheLambdaWithANewObject() -> void {
+    let xs: St[] = []
+    /// @Error(TCE30019)
+    mkCall(fn(x: St) -> void { xs.push(x) })   /// @Error(TCE30002) // closure capture write
+    xs[0u].n = 1                                    /// @NoError
+}
+
+// The fields of a made object that its `init` fills from two arguments hold two storages.
+fn twoArrays(p: St) -> void {
+    let xs: St[] = []
+    let ys: St[] = [{n: 0}]
+    let t = new Two(xs, ys)
+    t.a.push(p)                                     /// @NoError
+    t.b[0u].n = 1                                   /// @NoError
+    ys[0u].n = 1                                    /// @NoError
+}
+fn oneArrayTwice(p: St) -> void {
+    let xs: St[] = [{n: 0}]
+    let t = new Two(xs, xs)
+    t.a.push(p)                                     /// @NoError
+    t.b[0u].n = 1                                   /// @Error(TCE30002)
+}
+fn twoNamesOfOneArray(p: St) -> void {
+    let xs: St[] = [{n: 0}]
+    let zs = xs
+    let t = new Two(xs, zs)
+    t.a.push(p)                                     /// @NoError
+    t.b[0u].n = 1                                   /// @Error(TCE30002)
+}
+fn throughTheArgument(p: St) -> void {
+    let xs: St[] = []
+    let ys: St[] = [{n: 0}]
+    let t = new Two(xs, ys)
+    t.a.push(p)                                     /// @NoError
+    xs[0u].n = 1                                    /// @Error(TCE30002)
+}
+fn methodSwapsTheFields(p: St) -> void {
+    let xs: St[] = []
+    let ys: St[] = [{n: 0}]
+    let t = new Two(xs, ys)
+    t.swap()
+    t.a.push(p)                                     /// @NoError
+    t.b[0u].n = 1                                   /// @Error(TCE30002)
+}
+fn fieldAssignedFromOutside(p: St) -> void {
+    let xs: St[] = []
+    let ys: St[] = [{n: 0}]
+    let t = new Two(xs, ys)
+    t.b = t.a
+    t.a.push(p)                                     /// @NoError
+    t.b[0u].n = 1                                   /// @Error(TCE30002)
+}
+
+// A lambda stored into an object that code the analysis cannot see already holds: that code may
+// call it with anything.
+fn storedAfterTheObjectWasGiven(p: St, mut s: Sink) -> void {
+    let xs: St[] = []
+    let h: Hk = { k: fn(x: St) -> void {} }
+    s.take(h)
+    /// @Error(TCE30019)
+    h.k = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+    s.fire()
+    xs[0u].n = 1                                    // @NoWarn(TCW30802)
+}
+fn storedAfterGivenToAFunctionValue(p: St, mut take: fn(mut Hk) -> void, mut fire: fn() -> void) -> void {
+    let xs: St[] = []
+    let h: Hk = { k: fn(x: St) -> void {} }
+    take(h)
+    /// @Error(TCE30019)
+    h.k = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+    fire()
+    xs[0u].n = 1                                    // @NoWarn(TCW30802)
+}

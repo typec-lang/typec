@@ -1,0 +1,62 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// proc_await_all_fanout — a table is split into slices, one reader process for each slice, and
+// process.awaitAll collects their partial sums. Features: processes, process.awaitAll with the
+// status check at each index, the end of sharing (the table is written again after the wait),
+// a generic helper used with a value type and with void.
+
+fn sumSlice(xs: uint[], from: uint, to: uint) -> uint {
+    let t = 0u
+    let i = from
+    while i < to {
+        t = t + xs[i]
+        i = i + 1u
+    }
+    return t
+}
+
+fn touch(xs: uint[]) -> void {
+    if xs.length == 0u { throw "empty table" }
+}
+
+fn okCount<T>(hs: process<T>[]) -> uint {
+    let (results, statuses) = process.awaitAll(hs)
+    let n = 0u
+    foreach s in statuses { if s == ProcessStatus.Ok { n = n + 1u } }
+    return n
+}
+
+fn t_fanout(mut rn: TestUnit) {
+    let table: uint[] = []
+    foreach i in 0u, 40u { table.push(i + 1u) }
+
+    let readers: process<uint>[] = []
+    foreach k in 0u, 4u { readers.push(spawn sumSlice(table, k * 10u, k * 10u + 10u)) }
+    let (parts, statuses) = process.awaitAll(readers)
+    rn.assertEq(parts.length, 4u)
+    rn.assertEq(statuses.length, 4u)
+
+    let total = 0u
+    let i = 0u
+    while i < statuses.length {
+        rn.assertEq(statuses[i] == ProcessStatus.Ok, true)
+        if statuses[i] == ProcessStatus.Ok { total = total + parts[i] }
+        i = i + 1u
+    }
+    rn.assertEq(total, 820u)
+    if statuses[0u] == ProcessStatus.Ok { rn.assertEq(parts[0u], 55u) }
+
+    table.push(41u)
+    rn.assertEq(table.length, 41u)
+
+    rn.assertEq(okCount<uint>([spawn sumSlice(table, 0u, 41u), spawn sumSlice(table, 40u, 41u)]), 2u)
+    let none: uint[] = []
+    rn.assertEq(okCount<void>([spawn touch(table), spawn touch(none), spawn touch(table)]), 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("proc-await-all-fanout", "4 readers, awaitAll, reduce, write again", t_fanout)
+    let set = new UnitSet("layer2/proc_await_all_fanout", "awaitAll fan-out", [t1])
+    return set.run()
+}

@@ -1,0 +1,124 @@
+// fnamelib.tc — filename & path sanitization engine.
+//
+// sanitizeFilename() strips characters that are invalid across common
+// filesystems (and spaces), collapses runs of them into a single "_", trims
+// trailing junk, and falls back to "unnamed" if nothing survives. splitExt()
+// separates the extension; isReservedName() flags legacy device names
+// case-insensitively; dedupeName() finds a free name against a registry;
+// sanitizePath() applies all of the above component-by-component to a
+// whole "/"-separated path, also neutralizing "." and ".." segments.
+//
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+
+let const INVALID_CHARS: string = "<>:\"/\\|?*"
+let const RESERVED: string[] = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "LPT1", "LPT2", "LPT3"]
+
+fn isInvalidChar(c: string) -> bool = INVALID_CHARS.indexOf(c) < INVALID_CHARS.length()
+
+// Glue an array of pieces together with `sep` between each one.
+fn joinWithSep(parts: string[], sep: string) -> string {
+    let result = ""
+    foreach i, p in parts {
+        result = if i == 0u => result.cat(p) else result.cat(sep).cat(p)
+    }
+    return result
+}
+
+// Drop trailing underscores/dots — filesystems reject names ending in either.
+fn stripTrailingJunk(s: string) -> string {
+    let n = s.length()
+    let end = n
+    while end > 0u && (s.charAt(end - 1u) == "_" || s.charAt(end - 1u) == ".") {
+        end = end - 1u
+    }
+    return s.substring(0u, end)
+}
+
+// Replace every invalid character (and space) with "_", collapsing runs of
+// them (whether original or substituted) into a single "_"; strip trailing
+// junk; fall back to "unnamed" if nothing survives.
+fn sanitizeFilename(name: string) -> string {
+    let trimmed = name.trim()
+    let n = trimmed.length()
+    let result = ""
+    let i: uint = 0u
+    let lastWasUnderscore = false
+    while i < n {
+        let c = trimmed.charAt(i)
+        let outChar = if isInvalidChar(c) || c == " " => "_" else c
+        if !(outChar == "_" && lastWasUnderscore) {
+            result = result.cat(outChar)
+        }
+        lastWasUnderscore = outChar == "_"
+        i = i + 1u
+    }
+    result = stripTrailingJunk(result)
+    if result.length() == 0u { return "unnamed" }
+    return result
+}
+
+// Split "a.b.c" into base="a.b", ext="c". No dot at all => (name, "").
+fn splitExt(name: string) -> (string, string) {
+    let parts = name.split(".")
+    if parts.length <= 1u { return (name, "") }
+    let ext = parts[parts.length - 1u]
+    let base = joinWithSep(parts.slice(0u, parts.length - 1u), ".")
+    return (base, ext)
+}
+
+// Case-insensitive check against reserved device names; extension ignored.
+fn isReservedName(name: string) -> bool {
+    let (base, _) = splitExt(name)
+    return RESERVED.contains(base.toUpperCase())
+}
+
+// Extract the numeric suffix from a "stem_N[.ext]" name, or -1 if the name
+// has no trailing "_N" group (no underscore, or non-numeric last group).
+fn extractDedupeSuffix(name: string) -> int {
+    let (base, _) = splitExt(name)
+    let parts = base.split("_")
+    if parts.length < 2u { return -1 }
+    let last = parts[parts.length - 1u]
+    if !last.isNumeric() { return -1 }
+    return last.toInt()
+}
+
+// Return `candidate` unmodified if it's not already in `existing`; otherwise
+// append "_1", "_2", ... (before the extension) until a free name is found.
+// `existing` has finitely many entries, so trying suffixes 1..length+1 is
+// guaranteed (pigeonhole) to land on a free one; the trailing return is an
+// unreachable fallback only the type checker needs to see.
+fn dedupeName(existing: string[], candidate: string) -> string {
+    if !existing.contains(candidate) { return candidate }
+    let (base, ext) = splitExt(candidate)
+    let hasExt = ext.length() > 0u
+    let bound = existing.length + 1u
+    let i: uint = 1u
+    while i <= bound {
+        let stem = base.cat("_").cat("" + (i as int))
+        let attempt = if hasExt => stem.cat(".").cat(ext) else stem
+        if !existing.contains(attempt) { return attempt }
+        i = i + 1u
+    }
+    return candidate.cat("_dup")
+}
+
+// Sanitize a whole "/"-separated path: drop empty and "." segments, replace
+// ".." segments with "_" (no parent traversal survives), sanitize every
+// other segment, and preserve a leading "/" if the input had one.
+fn sanitizePath(path: string) -> string {
+    let leadingSlash = path.length() > 0u && path.charAt(0u) == "/"
+    let rawParts = path.split("/")
+    let cleanParts: string[] = []
+    foreach part in rawParts {
+        if part.length() == 0u || part == "." {
+            continue
+        }
+        let piece = if part == ".." => "_" else sanitizeFilename(part)
+        if piece.length() > 0u {
+            cleanParts.push(piece)
+        }
+    }
+    let joined = joinWithSep(cleanParts, "/")
+    return if leadingSlash => "/".cat(joined) else joined
+}

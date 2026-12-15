@@ -1,0 +1,71 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Distributed average. Each worker process sums a slice AND counts its elements,
+// returning both in a flat STRUCT (a single struct payload is a safe await return;
+// nested tuples via await are not). The coordinator awaits each worker, sums the
+// sub-sums and sub-counts, and computes the overall mean as an f64. Sum and count
+// are both associative aggregates, so the mean is interleaving-independent. The
+// mean is asserted with assert_f64_eq_pre against a hand-computed exact rational.
+// Mix: processes/channels (await struct payload) + structs (Partial) + f64
+// arithmetic + closures (none) + classes (none).
+
+type Partial = {
+    sum: uint,
+    count: uint
+}
+
+fn sliceStats(data: uint[], start: uint, end: uint) -> Partial {
+    let s: uint = 0u
+    let i: uint = start
+    while i < end {
+        s = s + data[i]
+        i = i + 1u
+    }
+    let p: Partial = { sum: s, count: end - start }
+    return p
+}
+
+fn t_workers_average_pre(mut rn: TestUnit) {
+    // 10 values: 2,4,6,...,20  sum = 110, count = 10, mean = 11.0
+    let data: uint[] = [2u, 4u, 6u, 8u, 10u, 12u, 14u, 16u, 18u, 20u]
+    let n: uint = data.length
+
+    let p0 = spawn sliceStats(data, 0u, 3u)
+    let p1 = spawn sliceStats(data, 3u, 7u)
+    let p2 = spawn sliceStats(data, 7u, n)
+
+    let totalSum: uint = 0u
+    let totalCount: uint = 0u
+
+    let (a, sa) = p0.await()
+    rn.assertEq(sa == ProcessStatus.Ok, true)
+    if sa != ProcessStatus.Ok { throw "status not Ok" }
+    totalSum = totalSum + a.sum
+    totalCount = totalCount + a.count
+
+    let (b, sb) = p1.await()
+    rn.assertEq(sb == ProcessStatus.Ok, true)
+    if sb != ProcessStatus.Ok { throw "status not Ok" }
+    totalSum = totalSum + b.sum
+    totalCount = totalCount + b.count
+
+    let (c, sc) = p2.await()
+    rn.assertEq(sc == ProcessStatus.Ok, true)
+    if sc != ProcessStatus.Ok { throw "status not Ok" }
+    totalSum = totalSum + c.sum
+    totalCount = totalCount + c.count
+
+    rn.assertEq(totalSum, 110u)
+    rn.assertEq(totalCount, 10u)
+
+    let mean: f64 = (totalSum as f64) / (totalCount as f64)
+    // 110 / 10 = 11.0 exactly
+    rn.assertF64EqPre(mean, (11u as f64), (1u as f64) / (10000u as f64))
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-average-pre", "distribute count+sum, compute average", t_workers_average_pre)
+    let set = new UnitSet("layer2/pipe_workers_average_pre", "pipe workers average pre", [t1])
+    return set.run()
+}

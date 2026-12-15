@@ -1,0 +1,48 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// Parent spawns a grandchild (whose wrapper lives on the parent's GC heap),
+// signals readiness, then exits while the grandchild is still blocked. The
+// grandchild's wrapper must be adopted by main (parent-and-grandchild handoff).
+// Deterministic outcomes: parent awaits Ok, then releasing the grandchild
+// yields its result == 42.
+fn grandchild(gate: channel<uint>, result_ch: channel<uint>) -> uint {
+    let (go, status) = gate.recv()
+    result_ch.send(42)
+    if status != ChannelStatus.Ok { throw "status not Ok" }
+    return go
+}
+
+fn parent(*gate: channel<uint>, *result_ch: channel<uint>, ready: channel<uint>) -> uint {
+    let kid = spawn grandchild(gate, result_ch)
+    ready.send(1)
+    // Die immediately while the grandchild is still blocked on gate.
+    return 0
+}
+
+fn t_parent_dies_first(mut rn: TestUnit) {
+    let gate = channel<uint>()
+    let result_ch = channel<uint>()
+    let ready = channel<uint>()
+
+    let p = spawn parent(gate, result_ch, ready)
+
+    // Wait for the parent to confirm it spawned the grandchild.
+    let (r, rs) = ready.recv()
+
+    // Await the parent — it has exited; its grandchild wrapper is adopted.
+    let (pResult, pStatus) = p.await()
+    rn.assertEq(pStatus == ProcessStatus.Ok, true)
+
+    // Now release the grandchild and collect its result.
+    gate.send(1)
+    let (gcResult, gcStatus) = result_ch.recv()
+    if gcStatus != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(gcResult, 42u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parent-dies-first", "grandchild wrapper adopted after parent exit", t_parent_dies_first)
+    let set = new UnitSet("layer2/process_parent_dies_first", "parent dies first", [t1])
+    return set.run()
+}

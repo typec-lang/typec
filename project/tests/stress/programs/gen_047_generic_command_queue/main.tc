@@ -1,0 +1,190 @@
+//@exit 42
+// Features: a generic class (CommandQueue<T>, explicitly instantiated as
+// CommandQueue<int>/<string>/<uint> — three monomorphizations of the same
+// class), generic functions with BOTH explicit (newCommandQueue<string>(),
+// totalScore<int>(...), peakScore<uint>(...)) and inferred
+// (enqueueBatch(q, batch), mergeQueues(a, b), drainInPriorityOrder(q),
+// cancelMatching(q, pred), isDescByPriority(...), sumPriorities(...))
+// instantiation, and union-constrained generics (T: int | uint) dispatched
+// through overloaded per-type helpers (totalScore/peakScore). Checks are
+// algebraic/structural invariants of the priority-queue discipline (sorted
+// order, sum preservation under merge/drain, tie-order stability) checked
+// against independent non-generic reference implementations, not magic
+// constants.
+from mylib import Command, CommandQueue, newCommandQueue, enqueueBatch, drainInPriorityOrder, mergeQueues, cancelMatching, isDescByPriority, containsId, sumPriorities, totalScore, peakScore
+
+// Independent (non-generic) numeric oracles used to cross-check the
+// union-constrained totalScore/peakScore results.
+local fn sumOfInt(arr: int[]) -> int {
+    let total = 0
+    foreach v in arr {
+        total = total + v
+    }
+    return total
+}
+
+local fn maxOfInt(arr: int[]) -> int {
+    let best = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        if arr[i] > best { best = arr[i] }
+        i = i + 1u
+    }
+    return best
+}
+
+local fn sumOfUint(arr: uint[]) -> uint {
+    let total = 0u
+    foreach v in arr {
+        total = total + v
+    }
+    return total
+}
+
+local fn maxOfUint(arr: uint[]) -> uint {
+    let best = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        if arr[i] > best { best = arr[i] }
+        i = i + 1u
+    }
+    return best
+}
+
+fn main() -> int {
+    // 1. A fresh queue is empty.
+    let q = new CommandQueue<int>()
+    if !q.isEmpty() || q.size() != 0u { return 1 }
+
+    // 2. Batch-load 5 commands (scrambled priority order); the queue must
+    //    self-sort into strict descending-priority order.
+    let priorities1: int[] = [3, 7, 1, 9, 5]
+    let batch1: Command<int>[] = [
+        {id: 1u, priority: 3, payload: 30},
+        {id: 2u, priority: 7, payload: 70},
+        {id: 3u, priority: 1, payload: 10},
+        {id: 4u, priority: 9, payload: 90},
+        {id: 5u, priority: 5, payload: 50}
+    ]
+    enqueueBatch(q, batch1)
+    if q.size() != 5u { return 2 }
+    if !isDescByPriority(q.snapshot()) { return 3 }
+    if q.peekHighest().priority != maxOfInt(priorities1) { return 4 }
+
+    // 3. Tie-order stability: two NEW commands sharing the new max priority
+    //    must dequeue in the order they were enqueued (FIFO among ties).
+    q.enqueue({id: 10u, priority: 10, payload: 100})
+    q.enqueue({id: 11u, priority: 10, payload: 110})
+    if q.size() != 7u { return 5 }
+    let tie1 = q.dequeueHighest()
+    if tie1.id != 10u { return 6 }
+    let tie2 = q.dequeueHighest()
+    if tie2.id != 11u { return 7 }
+    if q.size() != 5u { return 8 }
+
+    // 4. cancel(id): removes exactly the matching command; a missing id is
+    //    a no-op that reports false.
+    if !q.cancel(2u) { return 9 }
+    if q.size() != 4u { return 10 }
+    if containsId(q.snapshot(), 2u) { return 11 }
+    if q.cancel(999u) { return 12 }
+    if q.size() != 4u { return 13 }
+
+    // 5. cancelMatching: predicate-based bulk cancellation, cross-checked
+    //    against an independently computed expected count.
+    let remaining = q.snapshot()
+    let expectedCancels: uint = 0u
+    foreach cmd in remaining {
+        if cmd.payload > 40 { expectedCancels = expectedCancels + 1u }
+    }
+    let overForty = fn(p: int) -> bool = p > 40
+    let removedCount = cancelMatching(q, overForty)
+    if removedCount != expectedCancels { return 14 }
+    if q.size() != 4u - removedCount { return 15 }
+    foreach cmd in q.snapshot() {
+        if cmd.payload > 40 { return 16 }
+    }
+
+    // 6. mergeQueues: non-destructive on both inputs; total priority sum
+    //    is preserved (an algebraic invariant independent of final order).
+    let qa = new CommandQueue<int>()
+    enqueueBatch(qa, [{id: 100u, priority: 2, payload: 20}, {id: 101u, priority: 8, payload: 80}])
+    let qb = new CommandQueue<int>()
+    enqueueBatch(qb, [
+        {id: 200u, priority: 6, payload: 60},
+        {id: 201u, priority: 4, payload: 40},
+        {id: 202u, priority: 1, payload: 10}
+    ])
+    let sumBefore = sumPriorities(qa.snapshot()) + sumPriorities(qb.snapshot())
+    let merged = mergeQueues(qa, qb)
+    if qa.size() != 2u || qb.size() != 3u { return 17 }
+    if merged.size() != 5u { return 18 }
+    if !isDescByPriority(merged.snapshot()) { return 19 }
+    if sumPriorities(merged.snapshot()) != sumBefore { return 20 }
+
+    // 7. drainInPriorityOrder: drains everything, in sorted order, and the
+    //    priority sum still matches the pre-merge total.
+    let drained = drainInPriorityOrder(merged)
+    if drained.length != 5u { return 21 }
+    if !isDescByPriority(drained) { return 22 }
+    if !merged.isEmpty() { return 23 }
+    if sumPriorities(drained) != sumBefore { return 24 }
+
+    // 8. Union-constrained totalScore/peakScore over int[]: explicit and
+    //    inferred instantiation must agree with each other and with an
+    //    independent, non-generic reference.
+    let totalExplicit = totalScore<int>(priorities1)
+    let totalInferred = totalScore(priorities1)
+    if totalExplicit != totalInferred { return 25 }
+    if totalExplicit != sumOfInt(priorities1) { return 26 }
+    let peakExplicit = peakScore<int>(priorities1)
+    let peakInferred = peakScore(priorities1)
+    if peakExplicit != peakInferred { return 27 }
+    if peakExplicit != maxOfInt(priorities1) { return 28 }
+
+    // 9. Same union-constrained generics monomorphized for uint (a
+    //    repeated max value exercises the "at least one occurrence" case).
+    let loads: uint[] = [4u, 9u, 2u, 9u, 5u]
+    let uTotal = totalScore(loads)
+    if uTotal != sumOfUint(loads) { return 29 }
+    let uPeak = peakScore<uint>(loads)
+    if uPeak != maxOfUint(loads) { return 30 }
+    if totalScore<uint>(loads) != uTotal { return 31 }
+    if peakScore(loads) != uPeak { return 32 }
+
+    // 10. CommandQueue<string>: a third monomorphization with a
+    //     non-numeric payload, explicit generic-function instantiation.
+    let logPriorities: int[] = [2, 9, 5]
+    let logs: Command<string>[] = [
+        {id: 1u, priority: 2, payload: "info: start"},
+        {id: 2u, priority: 9, payload: "error: disk full"},
+        {id: 3u, priority: 5, payload: "warn: low memory"}
+    ]
+    let qs = newCommandQueue<string>()
+    enqueueBatch(qs, logs)
+    if qs.size() != 3u { return 33 }
+    if !isDescByPriority(qs.snapshot()) { return 34 }
+    if qs.peekHighest().priority != maxOfInt(logPriorities) { return 35 }
+    let drainedLogs = drainInPriorityOrder(qs)
+    if drainedLogs.length != 3u { return 36 }
+    if !isDescByPriority(drainedLogs) { return 37 }
+    if !qs.isEmpty() { return 38 }
+    if sumPriorities(drainedLogs) != sumOfInt(logPriorities) { return 39 }
+
+    // 11. CommandQueue<uint>: a fourth monomorphization, quick smoke pass.
+    let uintPriorities: int[] = [4, 8, 6]
+    let qu = new CommandQueue<uint>()
+    enqueueBatch(qu, [
+        {id: 1u, priority: 4, payload: 40u},
+        {id: 2u, priority: 8, payload: 80u},
+        {id: 3u, priority: 6, payload: 60u}
+    ])
+    if qu.size() != 3u { return 40 }
+    if !isDescByPriority(qu.snapshot()) { return 41 }
+    if qu.peekHighest().priority != maxOfInt(uintPriorities) { return 43 }
+    let drainedU = drainInPriorityOrder(qu)
+    if drainedU.length != 3u { return 44 }
+    if !qu.isEmpty() { return 45 }
+
+    return 42
+}

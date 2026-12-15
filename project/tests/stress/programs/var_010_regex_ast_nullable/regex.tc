@@ -1,0 +1,124 @@
+// regex.tc — a tiny regular-expression engine over an explicit AST, built
+// on Brzozowski derivatives. `Regex` is the variant AST (Empty = matches
+// no strings, Eps = matches only the empty string, Char = one literal
+// codepoint, Concat/Alt/Star = the usual combinators). `nullable(r)`
+// answers "does r match the empty string?" and is both a base case and a
+// building block: `derive(r, c)` computes the residual regex that must
+// match the REST of the input after consuming one char `c`, and its
+// Concat case only branches into the trailing regex when the left side
+// is nullable (`ab` -> after consuming the whole left side, what's left
+// to match is governed by whether the left side could already have
+// stopped). `matches(r, s)` folds derive across every char of `s` and
+// finishes with a single nullable() check — the classic derivative
+// matcher. `size`/`Counter` give independent structural node-counts used
+// to cross-check derivative results without re-deriving by hand.
+
+type Regex = variant {
+    Empty(),                          // matches nothing
+    Eps(),                            // matches only ""
+    Char(c: string),                  // matches exactly one codepoint c
+    Concat(lhs: Regex, rhs: Regex),   // lhs followed by rhs
+    Alt(lhs: Regex, rhs: Regex),      // lhs or rhs
+    Star(inner: Regex)                // zero or more repetitions of inner
+}
+
+// ---- builders --------------------------------------------------------
+fn lit(c: string) -> Regex = Regex.Char(c)
+fn then(*a: Regex, *b: Regex) -> Regex = Regex.Concat(a, b)
+fn either(*a: Regex, *b: Regex) -> Regex = Regex.Alt(a, b)
+fn star(*a: Regex) -> Regex = Regex.Star(a)
+fn opt(*a: Regex) -> Regex = either(a, Regex.Eps())      // a?
+fn plus1(*a: Regex) -> Regex = then(a, star(a))          // a+ == a a*
+
+// ---- nullable: does r accept the empty string? (match EXPRESSION) ----
+fn nullable(r: Regex) -> bool = match r {
+    Regex.Empty() => false,
+    Regex.Eps() => true,
+    Regex.Char(_) => false,
+    Regex.Concat(l, rhs) => nullable(l) && nullable(rhs),
+    Regex.Alt(l, rhs) => nullable(l) || nullable(rhs),
+    Regex.Star(_) => true
+}
+
+// ---- derive: residual regex after consuming one char c (match EXPR) --
+fn derive(*r: Regex, c: string) -> Regex = match r {
+    Regex.Empty() => Regex.Empty(),
+    Regex.Eps() => Regex.Empty(),
+    Regex.Char(ch) => if ch == c => Regex.Eps() else Regex.Empty(),
+    Regex.Concat(l, rhs) => if nullable(l) => either(then(derive(l, c), rhs), derive(rhs, c)) else then(derive(l, c), rhs),
+    Regex.Alt(l, rhs) => either(derive(l, c), derive(rhs, c)),
+    Regex.Star(inner) => then(derive(inner, c), star(inner))
+}
+
+// Full-string match: fold derive across every char, then check nullable.
+fn matches(r: Regex, s: string) -> bool {
+    let cur = r
+    let n = s.length()
+    foreach i: uint in 0u, n {
+        cur = derive(cur, s.charAt(i))
+    }
+    return nullable(cur)
+}
+
+// ---- size: independent structural node count (match EXPRESSION) -----
+fn size(r: Regex) -> uint = match r {
+    Regex.Empty() => 1u,
+    Regex.Eps() => 1u,
+    Regex.Char(_) => 1u,
+    Regex.Concat(l, rhs) => 1u + size(l) + size(rhs),
+    Regex.Alt(l, rhs) => 1u + size(l) + size(rhs),
+    Regex.Star(inner) => 1u + size(inner)
+}
+
+// Per-constructor tally, computed by recursive descent with a match
+// STATEMENT (void-returning, mutates `this`, no `=>`). Independently
+// re-derives the same total that `size()` computes, so the two can be
+// cross-checked against each other as a structural invariant.
+type Counter = class {
+    let empties: uint
+    let epss: uint
+    let chars: uint
+    let concats: uint
+    let alts: uint
+    let stars: uint
+
+    mut fn init() {
+        this.empties = 0u
+        this.epss = 0u
+        this.chars = 0u
+        this.concats = 0u
+        this.alts = 0u
+        this.stars = 0u
+    }
+
+    fn total() -> uint =
+        this.empties + this.epss + this.chars + this.concats + this.alts + this.stars
+
+    mut fn tally(r: Regex) -> void {
+        match r {
+            Regex.Empty() {
+                this.empties = this.empties + 1u
+            }
+            Regex.Eps() {
+                this.epss = this.epss + 1u
+            }
+            Regex.Char(_) {
+                this.chars = this.chars + 1u
+            }
+            Regex.Concat(l, rhs) {
+                this.concats = this.concats + 1u
+                this.tally(l)
+                this.tally(rhs)
+            }
+            Regex.Alt(l, rhs) {
+                this.alts = this.alts + 1u
+                this.tally(l)
+                this.tally(rhs)
+            }
+            Regex.Star(inner) {
+                this.stars = this.stars + 1u
+                this.tally(inner)
+            }
+        }
+    }
+}

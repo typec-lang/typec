@@ -1,0 +1,179 @@
+// guardgrid.tc — a "null guard matrix" over a sparse grid of sensor cells.
+// A Cell is itself optional (a sensor slot may be unpopulated), and carries
+// a nullable Reading (a sensor may be wired but never taken a sample), a
+// nullable active flag (liveness may be unknown), and a nullable code
+// (diagnostic code may be absent). classifyCell walks the full null/value
+// guard matrix over these three independent axes and returns one of ten
+// classes (0..9) — every branch below is load-bearing, both the null arm
+// and the value arm always do real, distinct work.
+
+type Reading = struct {
+    value: f64?,
+    note: string
+}
+
+type Cell = struct {
+    reading: Reading?,
+    active: bool?,
+    code: int?
+}
+
+type ClassCase = struct {
+    cell: Cell?,
+    expected: int
+}
+
+// 2-level ?. chain: Cell? -> Reading? -> f64?, flattened to f64? in one hop.
+fn cellValue(c: Cell?) -> f64? = c?.reading?.value
+
+// ?. followed by ?? : missing cell or missing code both fall back to `def`.
+fn codeOrDefault(c: Cell?, def: int) -> int = c?.code ?? def
+
+// The guard matrix itself: (cell present?) x (reading present?) x
+// (value present?) x (active known?) x (active true/false) x (value
+// sign) — ten reachable classes, each branch below genuinely distinct.
+fn classifyCell(c: Cell?) -> int {
+    if c == null {
+        return 0
+    } else {
+        let const cell = c!
+        if cell.reading == null {
+            if cell.active == null {
+                return 1
+            } else {
+                if cell.active! {
+                    return 2
+                } else {
+                    return 3
+                }
+            }
+        } else {
+            let const r = cell.reading!
+            if r.value == null {
+                return 4
+            } else {
+                let v = r.value!
+                if cell.active == null {
+                    if v < 0.0 {
+                        return 5
+                    } else {
+                        return 6
+                    }
+                } else {
+                    if cell.active! {
+                        if v < 0.0 {
+                            return 7
+                        } else {
+                            return 8
+                        }
+                    } else {
+                        return 9
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Sum of readings that actually exist; missing readings contribute 0.0
+// rather than breaking the reduction.
+fn rowValidSum(row: Cell?[]) -> f64 {
+    let sum = 0.0
+    foreach c in row {
+        sum = sum + (cellValue(c) ?? 0.0)
+    }
+    return sum
+}
+
+// Count of cells that have a live numeric reading.
+fn rowValidCount(row: Cell?[]) -> int {
+    let count = 0
+    foreach c in row {
+        if cellValue(c) == null {
+            // no reading here -- not counted, but scanning continues
+        } else {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+// First live reading in scan order, or null if the whole row is empty.
+fn firstNonNullValue(row: Cell?[]) -> f64? {
+    foreach c in row {
+        let v = cellValue(c)
+        if v == null {
+            // keep scanning -- this slot just has nothing to report
+        } else {
+            return v
+        }
+    }
+    return null
+}
+
+// Histogram of classifyCell buckets (0..9) across an entire grid.
+fn matrixHistogram(grid: Cell?[][]) -> int[] {
+    let counts: int[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    foreach row in grid {
+        foreach c in row {
+            let k = classifyCell(c) as uint
+            counts[k] = counts[k] + 1
+        }
+    }
+    return counts
+}
+
+// Linear index (row-major) of the first "active + negative reading" fault
+// (class 7), or null if the grid has none.
+fn scanFault(grid: Cell?[][]) -> int? {
+    if grid.length == 0u {
+        return null
+    } else {
+        let cols = grid[0].length
+        foreach ridx, row in grid {
+            foreach cidx, c in row {
+                if classifyCell(c) == 7 {
+                    return (ridx * cols + cidx) as int
+                }
+            }
+        }
+        return null
+    }
+}
+
+// Every diagonal cell that exists and has a known active flag must be
+// active; a missing cell or an unknown flag is skipped, not a violation.
+fn diagAgreement(grid: Cell?[][]) -> bool {
+    foreach idx, row in grid {
+        let c = row[idx]
+        if c == null {
+            // no sensor on the diagonal here -- can't disagree
+        } else {
+            if c!.active == null {
+                // liveness unknown -- can't disagree either
+            } else {
+                if !c!.active! {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Sum of diagonal readings, missing ones treated as 0.0.
+fn gridTrace(grid: Cell?[][]) -> f64 {
+    let sum = 0.0
+    foreach idx, row in grid {
+        sum = sum + (cellValue(row[idx]) ?? 0.0)
+    }
+    return sum
+}
+
+fn sumInts(arr: int[]) -> int {
+    let s = 0
+    foreach v in arr {
+        s = s + v
+    }
+    return s
+}

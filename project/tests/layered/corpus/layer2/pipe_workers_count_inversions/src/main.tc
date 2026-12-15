@@ -1,0 +1,103 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Count array inversions (pairs i<j with a[i] > a[j]) in parallel by the merge-sort
+// decomposition: split into two halves; each worker process counts the inversions
+// WITHIN its half and returns a Half struct {count, sorted[]} (flat single value
+// via await — the sorted array lets the coordinator count CROSSING inversions). The
+// coordinator merges the two sorted halves, counting crossing inversions (a left
+// element greater than a right element it is merged after). total = leftCount +
+// rightCount + crossing. The decomposition is exact and the per-half work is
+// independent, so the total is deterministic. Mix: processes/channels (await a
+// struct holding an array) + structs (Half) + the merge-count algorithm + flat await.
+
+type Half = {
+    count: uint,
+    sorted: uint[],
+}
+
+// O(k^2) local inversion count + insertion-sorted copy of the slice
+fn localHalf(data: uint[], start: uint, end: uint) -> Half {
+    let count: uint = 0u
+    // count inversions within the slice
+    let i: uint = start
+    while i < end {
+        let j: uint = i + 1u
+        while j < end {
+            if data[i] > data[j] {
+                count = count + 1u
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+    // build a sorted copy (insertion sort) of data[start..end)
+    let sorted: uint[] = []
+    let k: uint = start
+    while k < end {
+        sorted.push(data[k])
+        k = k + 1u
+    }
+    let a: uint = 1u
+    while a < sorted.length {
+        let key: uint = sorted[a]
+        let b: int = (a as int) - 1
+        while b >= 0 && sorted[b as uint] > key {
+            sorted[(b + 1) as uint] = sorted[b as uint]
+            b = b - 1
+        }
+        sorted[(b + 1) as uint] = key
+        a = a + 1u
+    }
+    let h: Half = {count, sorted}
+    return h
+}
+
+// count crossing inversions while merging two sorted arrays
+fn crossingInversions(left: uint[], right: uint[]) -> uint {
+    let cross: uint = 0u
+    let i: uint = 0u
+    let j: uint = 0u
+    while i < left.length && j < right.length {
+        if left[i] <= right[j] {
+            i = i + 1u
+        } else {
+            // left[i] > right[j]: all remaining left elements form inversions with right[j]
+            cross = cross + (left.length - i)
+            j = j + 1u
+        }
+    }
+    return cross
+}
+
+fn t_workers_count_inversions(mut rn: TestUnit) {
+    // [3,1,2,5,4,0] has 8 inversions
+    let data: uint[] = [3u, 1u, 2u, 5u, 4u, 0u]
+    let n: uint = data.length
+    let mid: uint = n / 2u
+
+    let pL = spawn localHalf(data, 0u, mid)
+    let pR = spawn localHalf(data, mid, n)
+
+    let (l, sl) = pL.await()
+    rn.assertEq(sl == ProcessStatus.Ok, true)
+    let (r, sr) = pR.await()
+    rn.assertEq(sr == ProcessStatus.Ok, true)
+
+    if sr != ProcessStatus.Ok { throw "status not Ok" }
+    if sl != ProcessStatus.Ok { throw "status not Ok" }
+    let cross: uint = crossingInversions(l.sorted, r.sorted)
+    let total: uint = l.count + r.count + cross
+
+    // left [3,1,2] = 2 ; right [5,4,0] = 3 ; crossing = 3 ; total = 8
+    rn.assertEq(l.count, 2u)
+    rn.assertEq(r.count, 3u)
+    rn.assertEq(cross, 3u)
+    rn.assertEq(total, 8u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-count-inversions", "distribute inversion counting with merge crossing", t_workers_count_inversions)
+    let set = new UnitSet("layer2/pipe_workers_count_inversions", "pipe workers count inversions", [t1])
+    return set.run()
+}

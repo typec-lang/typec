@@ -1,0 +1,158 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_event_sourcing — an event-sourced shopping-cart aggregate. Events are a
+// variant (ItemAdded/ItemRemoved/Checkout). The aggregate (class) is rebuilt by
+// recursively replaying the event log. Projections are closures computing
+// derived read-models (total qty, distinct items). A Result variant captures an
+// invalid replay (remove-before-add). A worker process echoes the projected
+// total. Asserts the rebuilt state + a projection + an error replay.
+//
+// Features: variant, class aggregate, closures (projections), recursion (replay),
+// Result variant, processes/channel, BNT.
+
+type Event = variant {
+    ItemAdded(sku: uint, qty: uint),
+    ItemRemoved(sku: uint, qty: uint),
+    Checkout()
+}
+
+type ReplayResult = variant {
+    Ok(totalQty: uint, distinct: uint, checkedOut: bool),
+    Err(reason: uint)   // reason code: 1=remove-before-add
+}
+
+type Cart = class {
+    let skus: uint[]
+    let qtys: uint[]
+    let checkedOut: bool
+    mut fn init() {
+        this.skus = []
+        this.qtys = []
+        this.checkedOut = false
+    }
+    mut fn indexOfSku(sku: uint) -> int {
+        let i: uint = 0u
+        while i < this.skus.length {
+            if this.skus[i] == sku { return i as int }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn add(sku: uint, qty: uint) -> void {
+        let idx = this.indexOfSku(sku)
+        if idx < 0 {
+            this.skus.push(sku)
+            this.qtys.push(qty)
+        } else {
+            let u = idx as uint
+            this.qtys[u] = this.qtys[u] + qty
+        }
+    }
+    // returns false if remove is invalid (sku not present / underflow)
+    mut fn remove(sku: uint, qty: uint) -> bool {
+        let idx = this.indexOfSku(sku)
+        if idx < 0 { return false }
+        let u = idx as uint
+        if qty > this.qtys[u] { return false }
+        this.qtys[u] = this.qtys[u] - qty
+        return true
+    }
+    mut fn totalQty() -> uint {
+        let s = 0u
+        let i: uint = 0u
+        while i < this.qtys.length {
+            s = s + this.qtys[i]
+            i = i + 1u
+        }
+        return s
+    }
+    mut fn distinctNonZero() -> uint {
+        let c = 0u
+        let i: uint = 0u
+        while i < this.qtys.length {
+            if this.qtys[i] > 0u { c = c + 1u }
+            i = i + 1u
+        }
+        return c
+    }
+}
+
+// recursive replay of the log from index `i`. Returns Err code on invalid remove.
+fn replayFrom(mut cart: Cart, log: Event[], i: uint) -> ReplayResult {
+    if i >= log.length {
+        return ReplayResult.Ok(cart.totalQty(), cart.distinctNonZero(), cart.checkedOut)
+    }
+    let e = log[i]
+    if e is Event.ItemAdded {
+        let a = (e as? Event.ItemAdded)!
+        cart.add(a.sku, a.qty)
+    } else if e is Event.ItemRemoved {
+        let r = (e as? Event.ItemRemoved)!
+        let ok = cart.remove(r.sku, r.qty)
+        if !ok { return ReplayResult.Err(1u) }
+    } else {
+        cart.checkedOut = true
+    }
+    return replayFrom(cart, log, i + 1u)
+}
+
+// worker process echoes a projected total (flat scalar)
+fn echoTotal(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_es(mut rn: TestUnit) {
+    // valid event log
+    let log: Event[] = []
+    log.push(Event.ItemAdded(100u, 2u))   // sku100 qty2
+    log.push(Event.ItemAdded(200u, 5u))   // sku200 qty5
+    log.push(Event.ItemAdded(100u, 1u))   // sku100 qty3
+    log.push(Event.ItemRemoved(200u, 2u)) // sku200 qty3
+    log.push(Event.Checkout())
+
+    let cart = new Cart()
+    let res = replayFrom(cart, log, 0u)
+    rn.assertEq(res is ReplayResult.Ok, true)
+    let ok = (res as? ReplayResult.Ok)!
+    // total: sku100=3, sku200=3 -> 6 ; distinct nonzero = 2 ; checkedOut = true
+    rn.assertEq(ok.totalQty, 6u)
+    rn.assertEq(ok.distinct, 2u)
+    rn.assertEq(ok.checkedOut, true)
+
+    // projection closures over the rebuilt cart
+    let heavyCount = fn(threshold: uint) -> uint {
+        let c = 0u
+        let i: uint = 0u
+        while i < cart.qtys.length {
+            if cart.qtys[i] >= threshold { c = c + 1u }
+            i = i + 1u
+        }
+        return c
+    }
+    rn.assertEq(heavyCount(3u), 2u)   // both skus have qty 3
+    rn.assertEq(heavyCount(4u), 0u)
+
+    // invalid log: remove before add
+    let badLog: Event[] = []
+    badLog.push(Event.ItemRemoved(999u, 1u))
+    let cart2 = new Cart()
+    let res2 = replayFrom(cart2, badLog, 0u)
+    rn.assertEq(res2 is ReplayResult.Err, true)
+    let err = (res2 as? ReplayResult.Err)!
+    rn.assertEq(err.reason, 1u)
+
+    // worker process echoes the projected total
+    let ch = channel<uint>(1)
+    spawn echoTotal(ch, ok.totalQty)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 6u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-event-sourcing", "event variant+aggregate+projections+replay recursion+Result", t_es)
+    let set = new UnitSet("layer2/mix_event_sourcing", "event sourcing kitchen sink", [t1])
+    return set.run()
+}

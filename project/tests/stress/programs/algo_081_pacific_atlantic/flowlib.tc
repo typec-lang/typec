@@ -1,0 +1,188 @@
+// flowlib — Pacific/Atlantic water-flow reachability over a flat-array height
+// grid (row-major, index = y*w+x). Two INDEPENDENT algorithms compute the
+// same "can this cell drain to ocean X" set: reachBFS (multi-source reverse
+// BFS, explicit stack) and reachRelax (fixed-point relaxation, plain nested
+// loops, no stack). A cell is reachable to an ocean if a chain of cells runs
+// from that ocean's border out to the cell, each step non-increasing in
+// height (water could flow the other way, down to the border).
+// Features: arrays, while/break/continue, nested loops, uint indexing
+
+fn idx(w: uint, x: uint, y: uint) -> uint = y * w + x
+
+// Deterministic textured terrain: a gentle rising trend plus a modulo bump
+// so the grid has real peaks, valleys and plateaus (not a plain ramp).
+fn buildHeights(w: uint, h: uint) -> uint[] {
+    let g: uint[] = []
+    let y: uint = 0u
+    while y < h {
+        let x: uint = 0u
+        while x < w {
+            let bump = (x * y) % 7u
+            g.push((x * 3u + y * 5u + bump) % 13u)
+            x = x + 1u
+        }
+        y = y + 1u
+    }
+    return g
+}
+
+// Mark every cell on the requested border(s) as reachable (shared by both
+// algorithms below so they start from an identical seed set).
+fn seedBorder(mut mark: uint[], w: uint, h: uint, top: bool, left: bool, bottom: bool, right: bool) -> void {
+    let x: uint = 0u
+    while x < w {
+        if top { mark[idx(w, x, 0u)] = 1u }
+        if bottom { mark[idx(w, x, h - 1u)] = 1u }
+        x = x + 1u
+    }
+    let y: uint = 0u
+    while y < h {
+        if left { mark[idx(w, 0u, y)] = 1u }
+        if right { mark[idx(w, w - 1u, y)] = 1u }
+        y = y + 1u
+    }
+}
+
+// Multi-source reverse BFS from the requested ocean border(s), explicit stack.
+fn reachBFS(heights: uint[], w: uint, h: uint, top: bool, left: bool, bottom: bool, right: bool) -> uint[] {
+    let mark: uint[] = new uint[](w * h, 0u)
+    seedBorder(mark, w, h, top, left, bottom, right)
+
+    let stackX: uint[] = []
+    let stackY: uint[] = []
+    let y: uint = 0u
+    while y < h {
+        let x: uint = 0u
+        while x < w {
+            if mark[idx(w, x, y)] == 1u {
+                stackX.push(x)
+                stackY.push(y)
+            }
+            x = x + 1u
+        }
+        y = y + 1u
+    }
+
+    while true {
+        if stackX.length == 0u {
+            break
+        }
+        let cx = stackX.pop()
+        let cy = stackY.pop()
+        let cur = heights[idx(w, cx, cy)]
+
+        if cx > 0u {
+            let ni = idx(w, cx - 1u, cy)
+            if mark[ni] == 0u && heights[ni] >= cur {
+                mark[ni] = 1u
+                stackX.push(cx - 1u)
+                stackY.push(cy)
+            }
+        }
+        if cx + 1u < w {
+            let ni = idx(w, cx + 1u, cy)
+            if mark[ni] == 0u && heights[ni] >= cur {
+                mark[ni] = 1u
+                stackX.push(cx + 1u)
+                stackY.push(cy)
+            }
+        }
+        if cy > 0u {
+            let ni = idx(w, cx, cy - 1u)
+            if mark[ni] == 0u && heights[ni] >= cur {
+                mark[ni] = 1u
+                stackX.push(cx)
+                stackY.push(cy - 1u)
+            }
+        }
+        if cy + 1u < h {
+            let ni = idx(w, cx, cy + 1u)
+            if mark[ni] == 0u && heights[ni] >= cur {
+                mark[ni] = 1u
+                stackX.push(cx)
+                stackY.push(cy + 1u)
+            }
+        }
+    }
+
+    return mark
+}
+
+// Independent 2nd algorithm: fixed-point relaxation, no stack at all. A
+// still-unmarked cell becomes marked once some neighbor is already marked
+// AND that neighbor's height is <= this cell's (this cell can flow down
+// into it). Repeat full sweeps until one changes nothing.
+fn reachRelax(heights: uint[], w: uint, h: uint, top: bool, left: bool, bottom: bool, right: bool) -> uint[] {
+    let mark: uint[] = new uint[](w * h, 0u)
+    seedBorder(mark, w, h, top, left, bottom, right)
+
+    let changed = true
+    while changed {
+        changed = false
+        let y: uint = 0u
+        while y < h {
+            let x: uint = 0u
+            while x < w {
+                let cell = idx(w, x, y)
+                if mark[cell] == 1u {
+                    x = x + 1u
+                    continue
+                }
+                let here = heights[cell]
+                let becomesReachable =
+                    (x > 0u && mark[idx(w, x - 1u, y)] == 1u && heights[idx(w, x - 1u, y)] <= here) ||
+                    (x + 1u < w && mark[idx(w, x + 1u, y)] == 1u && heights[idx(w, x + 1u, y)] <= here) ||
+                    (y > 0u && mark[idx(w, x, y - 1u)] == 1u && heights[idx(w, x, y - 1u)] <= here) ||
+                    (y + 1u < h && mark[idx(w, x, y + 1u)] == 1u && heights[idx(w, x, y + 1u)] <= here)
+                if becomesReachable {
+                    mark[cell] = 1u
+                    changed = true
+                }
+                x = x + 1u
+            }
+            y = y + 1u
+        }
+    }
+
+    return mark
+}
+
+fn countMarks(mark: uint[]) -> uint {
+    let n: uint = 0u
+    let i: uint = 0u
+    while i < mark.length {
+        if mark[i] == 1u {
+            n = n + 1u
+        }
+        i = i + 1u
+    }
+    return n
+}
+
+fn intersectionCount(a: uint[], b: uint[]) -> uint {
+    let n: uint = 0u
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] == 1u && b[i] == 1u {
+            n = n + 1u
+        }
+        i = i + 1u
+    }
+    return n
+}
+
+fn arraysEqual(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let ok = true
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] != b[i] {
+            ok = false
+            break
+        }
+        i = i + 1u
+    }
+    return ok
+}

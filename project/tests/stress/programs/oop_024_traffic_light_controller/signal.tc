@@ -1,0 +1,242 @@
+// signal.tc — a two-approach traffic intersection controller for
+// oop_024_traffic_light_controller.
+//
+// `Signal` is the interface every light exposes: phase queries plus a
+// per-tick `advance()` that any caller can drive without knowing which
+// concrete light backs it. Ticks-held-vs-allotted bookkeeping is factored
+// into `CountdownOps`, and per-instance phase-change bookkeeping is
+// factored into `FlipStatsOps` — both impl bundles are shared by both
+// light classes (VehicleLight, PedestrianLight), each of which also
+// tracks its own class-wide build count and total-flip
+// count. `IntersectionController` owns a single master phase clock and
+// drives all three lights from fixed lookup tables, so mutual exclusion
+// between the two vehicle approaches (and pedestrian-crossing safety) is
+// a structural property of the tables, not a coincidence of timing.
+
+type Phase = enum as byte {
+    Stop = 0,
+    Caution = 1,
+    Go = 2
+}
+
+type Signal = interface {
+    fn phaseId() -> Phase
+    fn holdTime() -> uint
+    fn phaseDuration() -> uint
+    mut fn advance() -> bool
+    mut fn setPhase(p: Phase, duration: uint) -> bool
+}
+
+// Ticks-held-vs-allotted bookkeeping, reused by every light. tickHold()
+// advances the local clock by one unit and reports whether the current
+// phase has now run its full allotted duration.
+type CountdownOps = impl (held: uint, allotted: uint) {
+    mut fn tickHold() -> bool {
+        this.held = this.held + 1u
+        return this.held >= this.allotted
+    }
+    mut fn resetHold(newAllotted: uint) -> void {
+        this.held = 0u
+        this.allotted = newAllotted
+    }
+}
+
+// Per-instance phase-change counter, reused by every light.
+type FlipStatsOps = impl (localFlips: uint) {
+    mut fn recordFlip() -> void {
+        this.localFlips = this.localFlips + 1u
+    }
+    fn flipCount() -> uint = this.localFlips
+}
+
+// The running numbers kept for VehicleLight as a whole: main creates one and hands it to every VehicleLight.
+type VehicleLightStats = class {
+    let count: uint = 0u
+    let totalFlips: uint = 0u
+}
+
+// A vehicle-lane light: three phases (Stop/Caution/Go), i.e. red/yellow/
+// green. Counters are class-wide: every VehicleLight instance,
+// across every intersection ever built, shares the same `count` /
+// `totalFlips`.
+type VehicleLight = class Signal {
+    let label: string
+    let phase: Phase
+    let held: uint
+    let allotted: uint
+    let localFlips: uint
+    let vehicleLightStats: VehicleLightStats
+
+    impl CountdownOps(held, allotted)
+    impl FlipStatsOps(localFlips)
+
+    mut fn init(mut *vehicleLightStats: VehicleLightStats, label: string, phase: Phase, duration: uint) {
+        this.vehicleLightStats = vehicleLightStats
+        this.label = label
+        this.phase = phase
+        this.held = 0u
+        this.allotted = duration
+        this.localFlips = 0u
+        vehicleLightStats.count = vehicleLightStats.count + 1u
+    }
+
+    fn phaseId() -> Phase = this.phase
+    fn holdTime() -> uint = this.held
+    fn phaseDuration() -> uint = this.allotted
+    mut fn advance() -> bool = this.tickHold()
+
+    mut fn setPhase(p: Phase, duration: uint) -> bool {
+        let changed = this.phase != p
+        this.phase = p
+        this.resetHold(duration)
+        if changed {
+            this.recordFlip()
+            this.vehicleLightStats.totalFlips = this.vehicleLightStats.totalFlips + 1u
+        }
+        return changed
+    }
+
+    static fn getCount(vehicleLightStats: VehicleLightStats) -> uint = vehicleLightStats.count
+    static fn getTotalFlips(vehicleLightStats: VehicleLightStats) -> uint = vehicleLightStats.totalFlips
+}
+
+// The running numbers kept for PedestrianLight as a whole: main creates one and hands it to every PedestrianLight.
+type PedestrianLightStats = class {
+    let count: uint = 0u
+    let totalFlips: uint = 0u
+}
+
+// A pedestrian crosswalk light: only Stop ("don't walk") and Go ("walk")
+// are ever assigned to it, but it shares the exact same phase-bookkeeping
+// bundles as VehicleLight. Its counters live in entirely separate
+// storage from VehicleLight's (distinct class, distinct state).
+type PedestrianLight = class Signal {
+    let label: string
+    let phase: Phase
+    let held: uint
+    let allotted: uint
+    let localFlips: uint
+    let pedestrianLightStats: PedestrianLightStats
+
+    impl CountdownOps(held, allotted)
+    impl FlipStatsOps(localFlips)
+
+    mut fn init(mut *pedestrianLightStats: PedestrianLightStats, label: string, phase: Phase, duration: uint) {
+        this.pedestrianLightStats = pedestrianLightStats
+        this.label = label
+        this.phase = phase
+        this.held = 0u
+        this.allotted = duration
+        this.localFlips = 0u
+        pedestrianLightStats.count = pedestrianLightStats.count + 1u
+    }
+
+    fn phaseId() -> Phase = this.phase
+    fn holdTime() -> uint = this.held
+    fn phaseDuration() -> uint = this.allotted
+    mut fn advance() -> bool = this.tickHold()
+
+    mut fn setPhase(p: Phase, duration: uint) -> bool {
+        let changed = this.phase != p
+        this.phase = p
+        this.resetHold(duration)
+        if changed {
+            this.recordFlip()
+            this.pedestrianLightStats.totalFlips = this.pedestrianLightStats.totalFlips + 1u
+        }
+        return changed
+    }
+
+    fn isWalkPhase() -> bool = this.phase == Phase.Go
+
+    static fn getCount(pedestrianLightStats: PedestrianLightStats) -> uint = pedestrianLightStats.count
+    static fn getTotalFlips(pedestrianLightStats: PedestrianLightStats) -> uint = pedestrianLightStats.totalFlips
+}
+
+// A single two-approach intersection: an NS vehicle lane, an EW vehicle
+// lane, and one pedestrian crosswalk that parallels EW's stop windows.
+// One master phase index (0..3) drives all three lights from fixed
+// lookup tables:
+//
+//   master phase:      0        1          2        3
+//   NS vehicle lane:  Go     Caution      Stop     Stop
+//   EW vehicle lane:  Stop     Stop        Go     Caution
+//   pedestrian xing:  Stop     Stop        Go       Go
+//
+// "NS and EW never both flow" and "pedestrians only walk while NS is
+// stopped" are therefore structural properties of these tables, never an
+// emergent coincidence of durations.
+type IntersectionController = class {
+    let nsLight: VehicleLight
+    let ewLight: VehicleLight
+    let pedLight: PedestrianLight
+    let lights: Signal[]
+    let nsTable: Phase[]
+    let ewTable: Phase[]
+    let pedTable: Phase[]
+    let durations: uint[]
+    let masterPhase: uint
+    let masterHeld: uint
+    let ticks: uint
+
+    mut fn init(mut *vehicleLightStats: VehicleLightStats, mut *pedestrianLightStats: PedestrianLightStats) {
+        this.nsTable = [Phase.Go, Phase.Caution, Phase.Stop, Phase.Stop]
+        this.ewTable = [Phase.Stop, Phase.Stop, Phase.Go, Phase.Caution]
+        this.pedTable = [Phase.Stop, Phase.Stop, Phase.Go, Phase.Go]
+        this.durations = [5u, 2u, 5u, 2u]
+        this.masterPhase = 0u
+        this.masterHeld = 0u
+        this.ticks = 0u
+
+        this.nsLight = new VehicleLight(vehicleLightStats, "NS", this.nsTable[0u], this.durations[0u])
+        this.ewLight = new VehicleLight(vehicleLightStats, "EW", this.ewTable[0u], this.durations[0u])
+        this.pedLight = new PedestrianLight(pedestrianLightStats, "PED", this.pedTable[0u], this.durations[0u])
+
+        this.lights = []
+        this.lights.push(this.nsLight)
+        this.lights.push(this.ewLight)
+        this.lights.push(this.pedLight)
+    }
+
+    fn lightCount() -> uint = this.lights.length
+    fn *getLight(index: uint) -> Signal = this.lights[index]
+    fn *nsLightRef() -> VehicleLight = this.nsLight
+    fn *ewLightRef() -> VehicleLight = this.ewLight
+    fn *pedLightRef() -> PedestrianLight = this.pedLight
+    fn heldTime() -> uint = this.masterHeld
+    fn totalTicks() -> uint = this.ticks
+
+    // Pushes every light to the phase (and duration) the current master
+    // index dictates. Called once from init() indirectly (via direct
+    // field assignment above) and again every time the master clock
+    // rolls to a new phase.
+    mut fn applyPhase() -> void {
+        let d = this.durations[this.masterPhase]
+        this.nsLight.setPhase(this.nsTable[this.masterPhase], d)
+        this.ewLight.setPhase(this.ewTable[this.masterPhase], d)
+        this.pedLight.setPhase(this.pedTable[this.masterPhase], d)
+    }
+
+    // Advances the master clock by one unit. Every light in `lights`
+    // (reached purely through the `Signal` interface) gets its own local
+    // countdown ticked too, kept in lockstep with the master clock by
+    // applyPhase(). When the current master phase's full duration has
+    // elapsed, the clock rolls to the next table row. Returns true iff
+    // this tick rolled the master phase forward.
+    mut fn tick() -> bool {
+        this.masterHeld = this.masterHeld + 1u
+        this.ticks = this.ticks + 1u
+        foreach l in this.lights {
+            l.advance()
+        }
+        if this.masterHeld >= this.durations[this.masterPhase] {
+            this.masterPhase = (this.masterPhase + 1u) % this.durations.length
+            this.masterHeld = 0u
+            this.applyPhase()
+            return true
+        }
+        return false
+    }
+}
+
+fn buildIntersection(mut *vehicleLightStats: VehicleLightStats, mut *pedestrianLightStats: PedestrianLightStats) -> IntersectionController = new IntersectionController(vehicleLightStats, pedestrianLightStats)

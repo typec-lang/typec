@@ -1,0 +1,115 @@
+//@exit 42
+// Features: generic class ValidatorStack<T: int | uint>, generic struct
+// Rule<T>, generic functions (rangeRule, nonDecreasingRule, sumCapRule,
+// newValidatorStack, pushAll, drainValid) with both explicit (`new
+// ValidatorStack<int>()`, `newValidatorStack<uint>()`, `rangeRule<int>(...)`)
+// and inferred (`rangeRule(0, 50)`, `pushAll(vs, script)`) instantiation,
+// and union-constrained generics (T: int | uint) dispatched through
+// overloaded per-type helpers inside the library. Domain: an audit-trail
+// admission stack — checks compare the library against independently
+// written reference simulations, plus structural invariants (LIFO drain
+// order, dry-run non-mutation, rule-order-independent equivalence).
+from valstack import ValidatorStack, rangeRule, nonDecreasingRule, sumCapRule, newValidatorStack, pushAll, drainValid
+
+local fn simRangeNonDecr(script: int[], lo: int, hi: int, floor: int) -> int[] {
+    let out: int[] = []
+    foreach v in script {
+        let inRange = v >= lo && v <= hi
+        let ok = if out.length == 0u => v >= floor else v >= out[out.length - 1u]
+        if inRange && ok { out.push(v) }
+    }
+    return out
+}
+
+local fn simSumCap(values: uint[], cap: uint) -> uint[] {
+    let out: uint[] = []
+    let sum: uint = 0u
+    foreach v in values {
+        if sum + v <= cap {
+            out.push(v)
+            sum = sum + v
+        }
+    }
+    return out
+}
+
+local fn eqInt(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a { if v != b[i] { return false } }
+    return true
+}
+
+local fn eqUint(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a { if v != b[i] { return false } }
+    return true
+}
+
+local fn revInt(arr: int[]) -> int[] {
+    let out: int[] = []
+    let i: uint = arr.length
+    while i > 0u {
+        i = i - 1u
+        out.push(arr[i])
+    }
+    return out
+}
+
+fn main() -> int {
+    // 1. Explicit generic class instantiation; a fresh, ruleless stack
+    //    accepts everything unchanged (pass-through invariant).
+    let vs0 = new ValidatorStack<int>()
+    if !vs0.isEmpty() || vs0.ruleCount() != 0u { return 1 }
+    let raw: int[] = [7, -3, 0, 1000]
+    if pushAll(vs0, raw) != raw.length { return 2 }
+    if !eqInt(vs0.toArray(), raw) { return 3 }
+
+    // 2. Range[0,50] (inferred T) + NonDecreasing floor=0 (explicit T) on a
+    //    fresh stack — cross-checked against an independent reference sim.
+    let vs = new ValidatorStack<int>()
+    vs.addRule(rangeRule(0, 50))
+    vs.addRule(nonDecreasingRule<int>(0))
+    if vs.ruleCount() != 2u { return 4 }
+    let script: int[] = [5, 10, 8, 20, -1, 60, 50, 50, 45, 51]
+    let accepted = pushAll(vs, script)
+    let expect1 = simRangeNonDecr(script, 0, 50, 0)
+    if accepted != expect1.length { return 5 }
+    if !eqInt(vs.toArray(), expect1) { return 6 }
+    if vs.rejectionCount() != script.length - accepted { return 7 }
+
+    // 3. Dry-run must never mutate; LIFO drain equals the exact reverse of
+    //    the accepted sequence, and leaves the stack empty.
+    let sizeBefore = vs.size()
+    vs.wouldAccept(999)
+    if vs.size() != sizeBefore { return 8 }
+    let preDrain = [...vs.toArray()]
+    let drained = drainValid(vs)
+    if !eqInt(drained, revInt(preDrain)) { return 9 }
+    if !vs.isEmpty() { return 10 }
+
+    // 4. Explicit no-arg factory + explicit rule instantiation, uint
+    //    SumCap stack, cross-checked against a second reference sim.
+    let vs2 = newValidatorStack<uint>()
+    vs2.addRule(sumCapRule<uint>(40u))
+    let uvalues: uint[] = [10u, 15u, 5u, 20u, 8u, 3u, 12u]
+    let uaccepted = pushAll(vs2, uvalues)
+    let expect2 = simSumCap(uvalues, 40u)
+    if uaccepted != expect2.length { return 11 }
+    if !eqUint(vs2.toArray(), expect2) { return 12 }
+    let total: uint = 0u
+    foreach v in expect2 { total = total + v }
+    if vs2.wouldAccept(40u - total + 1u) { return 13 }   // would overflow the cap
+
+    // 5. Explicit vs. inferred rule construction must behave identically.
+    let vsA = newValidatorStack<int>()
+    vsA.addRule(rangeRule<int>(-10, 10))
+    let vsB = newValidatorStack<int>()
+    vsB.addRule(rangeRule(-10, 10))
+    let probes: int[] = [-20, -10, -5, 0, 10, 11, 200]
+    foreach p in probes {
+        if vsA.wouldAccept(p) != vsB.wouldAccept(p) { return 14 }
+        if vsA.wouldAccept(p) != (p >= -10 && p <= 10) { return 15 }
+    }
+
+    return 42
+}

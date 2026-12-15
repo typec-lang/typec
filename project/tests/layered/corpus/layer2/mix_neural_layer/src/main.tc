@@ -1,0 +1,94 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_neural_layer — generic Vec<T>/Matrix + activation closures + forward pass +
+// a process computing a neuron block. A dense layer computes y = act(W x + b).
+// Weights are a generic Matrix<f64>; the activation is a closure (relu). A worker
+// process computes one neuron's pre-activation dot product. Asserts output values
+// with exact f64 identities (chosen to be representable).
+
+type Vec<T> = class {
+    let data: T[]
+    mut fn init(*data: T[]) {
+        this.data = data
+    }
+    fn len() -> uint = this.data.length
+    fn *at(i: uint) -> T = this.data[i]
+}
+
+type Matrix<T> = class {
+    let rows: uint
+    let cols: uint
+    let data: T[]   // row-major
+    mut fn init(rows: uint, cols: uint, *data: T[]) {
+        this.rows = rows
+        this.cols = cols
+        this.data = data
+    }
+    fn *get(r: uint, c: uint) -> T = this.data[r * this.cols + c]
+}
+
+// dot product of matrix row r with vector x
+fn rowDot(w: Matrix<f64>, r: uint, x: Vec<f64>) -> f64 {
+    let s = 0.0
+    let c: uint = 0u
+    while c < w.cols {
+        s = s + w.get(r, c) * x.at(c)
+        c = c + 1u
+    }
+    return s
+}
+
+// forward pass: y[r] = act(rowDot(W,r,x) + b[r])
+fn forward(w: Matrix<f64>, b: Vec<f64>, x: Vec<f64>, act: fn(f64) -> f64) -> f64[] {
+    let out: f64[] = []
+    let r: uint = 0u
+    while r < w.rows {
+        let pre = rowDot(w, r, x) + b.at(r)
+        out.push(act(pre))
+        r = r + 1u
+    }
+    return out
+}
+
+// worker process: pre-activation of one neuron (dot of 3 weights with 3 inputs + bias)
+fn neuronPre(ch: channel<f64>, w0: f64, w1: f64, w2: f64, x0: f64, x1: f64, x2: f64, bias: f64) -> void {
+    ch.send(w0 * x0 + w1 * x1 + w2 * x2 + bias)
+}
+
+fn t_nn(mut rn: TestUnit) {
+    // W = [[1, 2, 0], [0, 1, 1]] (2x3), b = [1, -3], x = [2, 1, 4]
+    let w = new Matrix<f64>(2u, 3u, [1.0, 2.0, 0.0, 0.0, 1.0, 3.0])
+    let b = new Vec<f64>([1.0, (0 as f64) - 3.0])
+    let x = new Vec<f64>([2.0, 1.0, 4.0])
+
+    // relu activation
+    let relu = fn(z: f64) -> f64 { return if z > 0.0 => z else 0.0 }
+
+    // y0 pre = 1*2 + 2*1 + 0*4 + 1 = 5 ; relu(5) = 5
+    // y1 pre = 0*2 + 1*1 + 3*4 - 3 = 10 ; relu(10) = 10
+    let y = forward(w, b, x, relu)
+    rn.assertEq(y.length, 2u)
+    rn.assertEq(y[0u], 5.0)
+    rn.assertEq(y[1u], 10.0)
+
+    // identity activation gives the raw pre-activation
+    let identity = fn(z: f64) -> f64 { return z }
+    let yid = forward(w, b, x, identity)
+    rn.assertEq(yid[0u], 5.0)
+    rn.assertEq(yid[1u], 10.0)
+
+    // worker process computes neuron 1's pre-activation: should be 10
+    let ch = channel<f64>(2)
+    spawn neuronPre(ch, 0.0, 1.0, 3.0, 2.0, 1.0, 4.0, (0 as f64) - 3.0)
+    let (pre, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(pre, 10.0)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-neural-layer", "generic vec/matrix+activation closures+forward+process", t_nn)
+    let set = new UnitSet("layer2/mix_neural_layer", "neural layer kitchen sink", [t1])
+    return set.run()
+}

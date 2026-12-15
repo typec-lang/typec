@@ -1,0 +1,149 @@
+// ledger.tc — compound-interest ledger core for oop_055_compound_interest_ledger.
+//
+// One structural `InterestBearing` interface, one impl bundle (Ledgerable)
+// providing the single compounding formula, and two nominally distinct
+// account classes (SavingsAccount, FixedDepositAccount) that reuse the
+// bundle verbatim while keeping independent per-class tallies
+// (next id, accounts opened, interest accrued in cents). FixedDeposit
+// additionally tracks an early-withdrawal penalty tally that Savings never
+// touches.
+
+type InterestBearing = interface {
+    fn accountId() -> uint
+    fn balanceCents() -> uint
+    fn rateBps() -> uint
+    mut fn accrue(periods: uint) -> void
+}
+
+// Shared compounding core: one period of interest on whatever (balance,
+// rate) fields the host class supplies. Returns the interest earned this
+// call so callers can tally it themselves.
+type Ledgerable = impl (balance: uint, rate: uint) {
+    mut fn compoundOnce() -> uint {
+        let interest = (this.balance * this.rate) / 10000u
+        this.balance = this.balance + interest
+        return interest
+    }
+}
+
+// The running numbers kept for SavingsAccount as a whole: main creates one and hands it to every SavingsAccount.
+type SavingsAccountStats = class {
+    let nextId: uint = 1u
+    let totalOpened: uint = 0u
+    let totalInterestCents: uint = 0u
+}
+
+type SavingsAccount = class InterestBearing {
+    let id: uint
+    let balance: uint
+    let rate: uint
+    let savingsAccountStats: SavingsAccountStats
+    impl Ledgerable(balance, rate)
+
+    mut fn init(mut *savingsAccountStats: SavingsAccountStats, initialCents: uint, rateBps: uint) {
+        this.savingsAccountStats = savingsAccountStats
+        this.id = savingsAccountStats.nextId
+        savingsAccountStats.nextId = savingsAccountStats.nextId + 1u
+        this.balance = initialCents
+        this.rate = rateBps
+        savingsAccountStats.totalOpened = savingsAccountStats.totalOpened + 1u
+    }
+
+    fn accountId() -> uint = this.id
+    fn balanceCents() -> uint = this.balance
+    fn rateBps() -> uint = this.rate
+
+    mut fn accrue(periods: uint) -> void {
+        foreach p: uint in 0u, periods {
+            let interest = this.compoundOnce()
+            this.savingsAccountStats.totalInterestCents = this.savingsAccountStats.totalInterestCents + interest
+        }
+    }
+}
+
+// The running numbers kept for FixedDepositAccount as a whole: main creates one and hands it to every FixedDepositAccount.
+type FixedDepositAccountStats = class {
+    let nextId: uint = 1u
+    let totalOpened: uint = 0u
+    let totalInterestCents: uint = 0u
+    let totalPenaltyCents: uint = 0u
+}
+
+// A term deposit: interest accrues the same way, but settling before
+// `termPeriods` have elapsed clips the balance by a penalty (bps of
+// balance) — tracked in its own tally, independent of Savings.
+type FixedDepositAccount = class InterestBearing {
+    let id: uint
+    let balance: uint
+    let rate: uint
+    let termPeriods: uint
+    let elapsedPeriods: uint
+    let penaltyBps: uint
+    let fixedDepositAccountStats: FixedDepositAccountStats
+    impl Ledgerable(balance, rate)
+
+    mut fn init(mut *fixedDepositAccountStats: FixedDepositAccountStats, initialCents: uint, rateBps: uint, termPeriods: uint, penaltyBps: uint) {
+        this.fixedDepositAccountStats = fixedDepositAccountStats
+        this.id = fixedDepositAccountStats.nextId
+        fixedDepositAccountStats.nextId = fixedDepositAccountStats.nextId + 1u
+        this.balance = initialCents
+        this.rate = rateBps
+        this.termPeriods = termPeriods
+        this.elapsedPeriods = 0u
+        this.penaltyBps = penaltyBps
+        fixedDepositAccountStats.totalOpened = fixedDepositAccountStats.totalOpened + 1u
+    }
+
+    fn accountId() -> uint = this.id
+    fn balanceCents() -> uint = this.balance
+    fn rateBps() -> uint = this.rate
+    fn matured() -> bool = this.elapsedPeriods >= this.termPeriods
+
+    mut fn accrue(periods: uint) -> void {
+        foreach p: uint in 0u, periods {
+            let interest = this.compoundOnce()
+            this.fixedDepositAccountStats.totalInterestCents = this.fixedDepositAccountStats.totalInterestCents + interest
+            this.elapsedPeriods = this.elapsedPeriods + 1u
+        }
+    }
+
+    // Settles the account: applies an early-withdrawal penalty if not yet
+    // matured, then returns the final payout.
+    mut fn settle() -> uint {
+        if !this.matured() {
+            let penalty = (this.balance * this.penaltyBps) / 10000u
+            this.balance = this.balance - penalty
+            this.fixedDepositAccountStats.totalPenaltyCents = this.fixedDepositAccountStats.totalPenaltyCents + penalty
+        }
+        return this.balance
+    }
+}
+
+// -- helpers operating purely through the InterestBearing interface --
+
+fn totalBalance(accounts: InterestBearing[]) -> uint {
+    let total = 0u
+    foreach acc in accounts {
+        total = total + acc.balanceCents()
+    }
+    return total
+}
+
+fn accrueAll(mut accounts: InterestBearing[], periods: uint) -> void {
+    foreach acc in accounts {
+        acc.accrue(periods)
+    }
+}
+
+// Balance-weighted average rate, in bps, across mixed account types.
+fn weightedAverageRateBps(accounts: InterestBearing[]) -> uint {
+    let weighted = 0u
+    let total = 0u
+    foreach acc in accounts {
+        let b = acc.balanceCents()
+        weighted = weighted + b * acc.rateBps()
+        total = total + b
+    }
+    if total == 0u { return 0u }
+    return weighted / total
+}

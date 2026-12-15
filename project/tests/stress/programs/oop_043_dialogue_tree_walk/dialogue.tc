@@ -1,0 +1,239 @@
+// dialogue.tc — a tiny branching-dialogue engine for
+// oop_043_dialogue_tree_walk.
+//
+// Every node (a spoken line, or a terminal ending) implements the
+// structural `Node` interface. Two impl bundles are mixed DIFFERENTLY
+// across the two concrete classes, exactly like a real dialogue-tool SDK:
+//   Visitable  = per-node visit counter          (used by LineNode AND EndingNode)
+//   Moody      = readable/settable mood field    (used by LineNode only;
+//                EndingNode implements the same interface slots by hand)
+// `DialogueTree` walks the graph one `choose(idx)` at a time, threading a
+// running "trust" score through chosen edges, latching once an ending is
+// reached, and rejecting out-of-range choices without touching state.
+
+type Node = interface {
+    fn id() -> uint
+    fn speakerName() -> string
+    fn mood() -> string
+    fn line() -> string
+    fn isEnding() -> bool
+    fn isGoodEnding() -> bool
+    fn isBadEnding() -> bool
+    fn optionCount() -> uint
+    fn optionLabel(idx: uint) -> string
+    fn nextId(idx: uint) -> uint
+    fn trustDelta(idx: uint) -> int
+    fn visitCount() -> uint
+    mut fn recordVisit() -> void
+    mut fn onArrive() -> void
+    mut fn changeMood(m: string) -> void
+}
+
+// Reusable per-node visit-counting mixin.
+type Visitable = impl (visits: uint) {
+    mut fn recordVisit() -> void { this.visits = this.visits + 1u }
+    fn visitCount() -> uint = this.visits
+}
+
+// Reusable mood-state mixin (readable + settable).
+type Moody = impl (moodState: string) {
+    fn mood() -> string = this.moodState
+    mut fn changeMood(m: string) -> void { this.moodState = m }
+}
+
+// The running numbers kept for LineNode as a whole: main creates one and hands it to every LineNode.
+type LineNodeStats = class {
+    let created: uint = 0u
+}
+
+// A spoken line with a fixed set of labeled options, each leading to
+// another node id and carrying a trust delta.
+type LineNode = class Node {
+    let nodeId: uint
+    let speaker: string
+    let moodState: string
+    let text: string
+    let labels: string[]
+    let nextIds: uint[]
+    let deltas: int[]
+    let visits: uint
+
+    impl Visitable(visits)
+    impl Moody(moodState)
+
+    mut fn init(mut lineNodeStats: LineNodeStats, nodeId: uint, speaker: string, moodState: string, text: string, *labels: string[], *nextIds: uint[], *deltas: int[]) {
+        this.nodeId = nodeId
+        this.speaker = speaker
+        this.moodState = moodState
+        this.text = text
+        this.labels = labels
+        this.nextIds = nextIds
+        this.deltas = deltas
+        this.visits = 0u
+        lineNodeStats.created = lineNodeStats.created + 1u
+    }
+
+    fn id() -> uint = this.nodeId
+    fn speakerName() -> string = this.speaker
+    fn line() -> string = this.text
+    fn isEnding() -> bool = false
+    fn isGoodEnding() -> bool = false
+    fn isBadEnding() -> bool = false
+    fn optionCount() -> uint = this.labels.length
+    fn optionLabel(idx: uint) -> string = this.labels[idx]
+    fn nextId(idx: uint) -> uint = this.nextIds[idx]
+    fn trustDelta(idx: uint) -> int = this.deltas[idx]
+    mut fn onArrive() -> void { }
+}
+
+// The running numbers kept for EndingNode as a whole: main creates one and hands it to every EndingNode.
+type EndingNodeStats = class {
+    let created: uint = 0u
+    let goodEndingsReached: uint = 0u
+    let badEndingsReached: uint = 0u
+}
+
+// A terminal node. No options; classified good/bad for tallying, and it
+// hand-rolls mood support instead of mixing in `Moody` (a different mix
+// than LineNode, on purpose).
+type EndingNode = class Node {
+    let nodeId: uint
+    let speaker: string
+    let moodState: string
+    let text: string
+    let good: bool
+    let bad: bool
+    let visits: uint
+    let endingNodeStats: EndingNodeStats
+
+    impl Visitable(visits)
+
+    mut fn init(mut *endingNodeStats: EndingNodeStats, nodeId: uint, speaker: string, moodState: string, text: string, good: bool, bad: bool) {
+        this.endingNodeStats = endingNodeStats
+        this.nodeId = nodeId
+        this.speaker = speaker
+        this.moodState = moodState
+        this.text = text
+        this.good = good
+        this.bad = bad
+        this.visits = 0u
+        endingNodeStats.created = endingNodeStats.created + 1u
+    }
+
+    fn id() -> uint = this.nodeId
+    fn speakerName() -> string = this.speaker
+    fn mood() -> string = this.moodState
+    mut fn changeMood(m: string) -> void { this.moodState = m }
+    fn line() -> string = this.text
+    fn isEnding() -> bool = true
+    fn isGoodEnding() -> bool = this.good
+    fn isBadEnding() -> bool = this.bad
+    fn optionCount() -> uint = 0u
+    fn optionLabel(idx: uint) -> string = ""
+    fn nextId(idx: uint) -> uint = this.nodeId
+    fn trustDelta(idx: uint) -> int = 0
+
+    mut fn onArrive() -> void {
+        if this.good {
+            this.endingNodeStats.goodEndingsReached = this.endingNodeStats.goodEndingsReached + 1u
+        }
+        if this.bad {
+            this.endingNodeStats.badEndingsReached = this.endingNodeStats.badEndingsReached + 1u
+        }
+    }
+}
+
+// The running numbers kept for DialogueTree as a whole: main creates one and hands it to every DialogueTree.
+type DialogueTreeStats = class {
+    let treesCreated: uint = 0u
+}
+
+// Walks a graph of `Node`s one choice at a time, entirely through the
+// `Node` interface — never a concrete LineNode/EndingNode type.
+type DialogueTree = class {
+    let nodes: Node[]
+    let currentId: uint
+    let trust: int
+    let steps: uint
+    let finished: bool
+
+    mut fn init(mut dialogueTreeStats: DialogueTreeStats, mut *nodes: Node[], startId: uint) {
+        this.nodes = nodes
+        this.currentId = startId
+        this.trust = 0
+        this.steps = 0u
+        this.finished = false
+        dialogueTreeStats.treesCreated = dialogueTreeStats.treesCreated + 1u
+        this.arrive()
+    }
+
+    fn *findNode(nid: uint) -> Node {
+        foreach n in this.nodes {
+            if n.id() == nid {
+                return n
+            }
+        }
+        return this.nodes[0u]
+    }
+
+    mut fn arrive() -> void {
+        let node = this.findNode(this.currentId)
+        node.recordVisit()
+        node.onArrive()
+        this.steps = this.steps + 1u
+        if node.isEnding() {
+            this.finished = true
+        }
+    }
+
+    // Take option `idx` at the current node. Returns false (state
+    // untouched) if the tree already finished or `idx` is out of range.
+    mut fn choose(idx: uint) -> bool {
+        if this.finished {
+            return false
+        }
+        let node = this.findNode(this.currentId)
+        if idx >= node.optionCount() {
+            return false
+        }
+        this.trust = this.trust + node.trustDelta(idx)
+        this.currentId = node.nextId(idx)
+        this.arrive()
+        return true
+    }
+
+    fn isFinished() -> bool = this.finished
+    fn currentTrust() -> int = this.trust
+    fn stepCount() -> uint = this.steps
+}
+
+// -- library helpers operating purely through the Node interface --
+
+fn sumOptionCounts(nodes: Node[]) -> uint {
+    let total = 0u
+    foreach n in nodes {
+        total = total + n.optionCount()
+    }
+    return total
+}
+
+// A small gatekeeper conversation: 2 line nodes, 3 endings (1 good, 2 bad).
+fn buildGreetingTree(mut lineNodeStats: LineNodeStats, mut *endingNodeStats: EndingNodeStats, mut dialogueTreeStats: DialogueTreeStats) -> (DialogueTree, Node[]) {
+    let n2 = new EndingNode(endingNodeStats, 2u, "Guard", "content", "The guard waves you through with a smile.", true, false)
+    let n3 = new EndingNode(endingNodeStats, 3u, "Guard", "annoyed", "The guard shrugs and lets you pass reluctantly.", false, true)
+    let n4 = new EndingNode(endingNodeStats, 4u, "Guard", "hostile", "The guard draws his sword and blocks the gate!", false, true)
+    let n1 = new LineNode(lineNodeStats, 1u, "Guard", "wary", "Hmm. State your business in town.", ["I'm here to trade goods.", "Just passing through."], [2u, 3u], [2, -1])
+    let n0 = new LineNode(lineNodeStats, 0u, "Guard", "stern", "Halt! Who goes there?", ["I am a traveler, may I pass?", "None of your business."], [1u, 4u], [1, -3])
+    let nodes: Node[] = [n0, n1, n2, n3, n4]
+    let tree = new DialogueTree(dialogueTreeStats, nodes, 0u)
+    return (tree, nodes)
+}
+
+// A merchant haggle: 1 line node with a self-loop, 1 good ending.
+fn buildMerchantTree(mut lineNodeStats: LineNodeStats, mut *endingNodeStats: EndingNodeStats, mut dialogueTreeStats: DialogueTreeStats) -> (DialogueTree, Node[]) {
+    let n1 = new EndingNode(endingNodeStats, 1u, "Merchant", "pleased", "Deal struck! The merchant hands you the goods.", true, false)
+    let n0 = new LineNode(lineNodeStats, 0u, "Merchant", "shrewd", "The merchant eyes your coin purse. Care to haggle?", ["Offer less.", "Accept the price."], [0u, 1u], [-1, 4])
+    let nodes: Node[] = [n0, n1]
+    let tree = new DialogueTree(dialogueTreeStats, nodes, 0u)
+    return (tree, nodes)
+}

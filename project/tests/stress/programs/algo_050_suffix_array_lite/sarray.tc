@@ -1,0 +1,324 @@
+// sarray.tc — suffix array construction (prefix-doubling), Kasai's LCP
+// algorithm, and suffix-array pattern search over small symbol arrays.
+// A naive full-suffix-comparison sort is provided as an independent
+// differential oracle for the doubling construction.
+
+// Deterministic small-alphabet text (LCG, alphabet {0,1,2}) — a small
+// alphabet keeps repeats/overlaps common so the suffix array + LCP
+// structure is actually interesting.
+fn makeText(n: uint, seed: uint) -> uint[] {
+    let out: uint[] = []
+    let state = seed
+    let i = 0u
+    while i < n {
+        state = (state * 1103515245u + 12345u) % 2147483648u
+        out.push((state >> 16u) % 3u)
+        i = i + 1u
+    }
+    return out
+}
+
+// Full lexicographic comparison of the two suffixes starting at i and j.
+// A suffix that runs out first (is a proper prefix of the other) is smaller.
+fn compareSuffixFull(text: uint[], i: uint, j: uint) -> int {
+    let n = text.length
+    let a = i
+    let b = j
+    while a < n && b < n {
+        if text[a] != text[b] {
+            return if text[a] < text[b] => -1 else 1
+        }
+        a = a + 1u
+        b = b + 1u
+    }
+    if a < n {
+        return 1
+    }
+    if b < n {
+        return -1
+    }
+    return 0
+}
+
+// Oracle construction: insertion-sort the n suffix start positions using
+// compareSuffixFull directly. O(n^2) suffix comparisons, each up to O(n) —
+// slow but structurally independent of the doubling algorithm below.
+fn naiveSuffixArray(text: uint[]) -> uint[] {
+    let n = text.length
+    let sa: uint[] = new uint[](n, 0u)
+    let i = 0u
+    while i < n {
+        sa[i] = i
+        i = i + 1u
+    }
+    let k = 1u
+    while k < n {
+        let key = sa[k]
+        let j = k
+        while j > 0u && compareSuffixFull(text, sa[j - 1u], key) > 0 {
+            sa[j] = sa[j - 1u]
+            j = j - 1u
+        }
+        sa[j] = key
+        k = k + 1u
+    }
+    return sa
+}
+
+// Rank of the block starting at pos+k, or -1 (sentinel: "ran off the end",
+// always smaller than any real rank).
+fn secondRank(rank: int[], pos: uint, k: uint, n: uint) -> int {
+    if pos + k < n {
+        return rank[pos + k]
+    }
+    return -1
+}
+
+// Order two suffixes by their current 2k-length block rank pair.
+fn compareByRank(rank: int[], a: uint, b: uint, k: uint, n: uint) -> int {
+    if rank[a] != rank[b] {
+        return if rank[a] < rank[b] => -1 else 1
+    }
+    let ra = secondRank(rank, a, k, n)
+    let rb = secondRank(rank, b, k, n)
+    if ra == rb {
+        return 0
+    }
+    return if ra < rb => -1 else 1
+}
+
+// In-place insertion sort of sa by current (rank[.], rank[.+k]) pairs.
+fn insertionSortByRank(mut sa: uint[], rank: int[], k: uint, n: uint) -> void {
+    let idx = 1u
+    while idx < n {
+        let key = sa[idx]
+        let j = idx
+        while j > 0u && compareByRank(rank, sa[j - 1u], key, k, n) > 0 {
+            sa[j] = sa[j - 1u]
+            j = j - 1u
+        }
+        sa[j] = key
+        idx = idx + 1u
+    }
+}
+
+// Prefix-doubling suffix array construction: sort by 1-char blocks, then
+// 2, 4, 8, ... char blocks, re-ranking each round, until the block length
+// reaches n. O(n log n) sorts of O(n log n) comparisons each.
+fn suffixArrayDoubling(text: uint[]) -> uint[] {
+    let n = text.length
+    let sa: uint[] = new uint[](n, 0u)
+    if n == 0u {
+        return sa
+    }
+    let rank: int[] = new int[](n, 0)
+    let tmp: int[] = new int[](n, 0)
+    let i = 0u
+    while i < n {
+        sa[i] = i
+        rank[i] = text[i] as int
+        i = i + 1u
+    }
+    let k = 1u
+    while true {
+        insertionSortByRank(sa, rank, k, n)
+        tmp[sa[0u]] = 0
+        let idx = 1u
+        while idx < n {
+            let prev = sa[idx - 1u]
+            let cur = sa[idx]
+            if compareByRank(rank, prev, cur, k, n) == 0 {
+                tmp[cur] = tmp[prev]
+            } else {
+                tmp[cur] = tmp[prev] + 1
+            }
+            idx = idx + 1u
+        }
+        i = 0u
+        while i < n {
+            rank[i] = tmp[i]
+            i = i + 1u
+        }
+        if k >= n {
+            break
+        }
+        k = k * 2u
+    }
+    return sa
+}
+
+// Kasai's algorithm: LCP[i] = common-prefix length of the suffixes at
+// SA-rank i-1 and SA-rank i (LCP[0] := 0 by convention). Linear time,
+// driven by the inverse-rank array of sa.
+fn kasaiLCP(text: uint[], sa: uint[]) -> uint[] {
+    let n = text.length
+    let lcp: uint[] = new uint[](n, 0u)
+    if n == 0u {
+        return lcp
+    }
+    let rankOf: uint[] = new uint[](n, 0u)
+    let i = 0u
+    while i < n {
+        rankOf[sa[i]] = i
+        i = i + 1u
+    }
+    let h = 0u
+    i = 0u
+    while i < n {
+        if rankOf[i] > 0u {
+            let j = sa[rankOf[i] - 1u]
+            while i + h < n && j + h < n && text[i + h] == text[j + h] {
+                h = h + 1u
+            }
+            lcp[rankOf[i]] = h
+            if h > 0u {
+                h = h - 1u
+            }
+        } else {
+            h = 0u
+        }
+        i = i + 1u
+    }
+    return lcp
+}
+
+// Brute-force LCP of the suffixes at adjacent SA slots idx-1, idx (idx >= 1)
+// — the oracle Kasai's result is checked against.
+fn bruteLCPAt(text: uint[], sa: uint[], idx: uint) -> uint {
+    let n = text.length
+    let a = sa[idx - 1u]
+    let b = sa[idx]
+    let len = 0u
+    while a + len < n && b + len < n && text[a + len] == text[b + len] {
+        len = len + 1u
+    }
+    return len
+}
+
+// Compare pat against the first pat.length symbols of the suffix at i
+// (a suffix shorter than pat that matches so far still compares "less").
+fn compareWithPattern(text: uint[], i: uint, pat: uint[]) -> int {
+    let n = text.length
+    let m = pat.length
+    let t = 0u
+    while t < m {
+        if i + t >= n {
+            return -1
+        }
+        if text[i + t] != pat[t] {
+            return if text[i + t] < pat[t] => -1 else 1
+        }
+        t = t + 1u
+    }
+    return 0
+}
+
+// Binary search over the (sorted) suffix array for the [lo, hi) slot range
+// whose suffixes all start with pat. Occurrence positions are sa[lo..hi).
+fn saSearchRange(text: uint[], sa: uint[], pat: uint[]) -> (uint, uint) {
+    let n = sa.length
+    let lo = 0u
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u
+        if compareWithPattern(text, sa[mid], pat) < 0 {
+            lo = mid + 1u
+        } else {
+            hi = mid
+        }
+    }
+    let lowerBound = lo
+    hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u
+        if compareWithPattern(text, sa[mid], pat) <= 0 {
+            lo = mid + 1u
+        } else {
+            hi = mid
+        }
+    }
+    return (lowerBound, lo)
+}
+
+// Brute-force substring search (all overlapping occurrences, ascending).
+fn naiveSearch(text: uint[], pat: uint[]) -> uint[] {
+    let out: uint[] = []
+    let n = text.length
+    let m = pat.length
+    if m == 0u || m > n {
+        return out
+    }
+    let s = 0u
+    while s + m <= n {
+        let ok = true
+        let k = 0u
+        while k < m {
+            if text[s + k] != pat[k] {
+                ok = false
+                break
+            }
+            k = k + 1u
+        }
+        if ok {
+            out.push(s)
+        }
+        s = s + 1u
+    }
+    return out
+}
+
+// In-place insertion sort of a plain uint[] (ascending).
+fn sortUintArray(mut arr: uint[]) -> void {
+    let n = arr.length
+    let k = 1u
+    while k < n {
+        let key = arr[k]
+        let j = k
+        while j > 0u && arr[j - 1u] > key {
+            arr[j] = arr[j - 1u]
+            j = j - 1u
+        }
+        arr[j] = key
+        k = k + 1u
+    }
+}
+
+// True iff arr is exactly a permutation of 0..n-1.
+fn isPermutation(arr: uint[], n: uint) -> bool {
+    if arr.length != n {
+        return false
+    }
+    let seen: bool[] = new bool[](n, false)
+    let i = 0u
+    while i < n {
+        seen[i] = false
+        i = i + 1u
+    }
+    i = 0u
+    while i < n {
+        let v = arr[i]
+        if v >= n {
+            return false
+        }
+        if seen[v] {
+            return false
+        }
+        seen[v] = true
+        i = i + 1u
+    }
+    return true
+}
+
+fn arraysEqual(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let i = 0u
+    while i < a.length {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}

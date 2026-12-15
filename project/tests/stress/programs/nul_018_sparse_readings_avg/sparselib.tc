@@ -1,0 +1,138 @@
+// sparselib.tc — sparse sensor-reading utilities. Readings arrive as f64?
+// series with gaps (missing samples are null, not zero); calibration is a
+// nullable struct field; per-slot threshold overrides are int?; an "online"
+// flag per sensor is bool?. Every aggregate below is null-aware: gaps are
+// skipped rather than corrupted into bogus zeros.
+
+type Calibration = struct { offset: f64?, verified: bool? }
+type SensorSlot = struct { label: string, calibration: Calibration?, thresholdOverride: int?, samples: f64?[] }
+
+// Sum + count of the non-null samples. Both branches of the null check do
+// real work: the null branch simply contributes nothing to the running total.
+fn sumAndCount(samples: f64?[]) -> (f64, uint) {
+    let sum = 0.0
+    let count = 0u
+    foreach s in samples {
+        if s == null {
+            // gap: contributes nothing
+        } else {
+            sum = sum + s!
+            count = count + 1u
+        }
+    }
+    return (sum, count)
+}
+
+// Average of the non-null samples, or null if every slot is a gap.
+fn average(samples: f64?[]) -> f64? {
+    let (sum, count) = sumAndCount(samples)
+    if count == 0u { return null }
+    return sum / (count as f64)
+}
+
+// Population variance of the non-null samples, or null if fewer than two
+// valid readings exist (variance needs at least two points here).
+fn varianceOrNull(samples: f64?[]) -> f64? {
+    let mean = average(samples)
+    if mean == null { return null }
+    let (_, count) = sumAndCount(samples)
+    if count < 2u { return null }
+    let m = mean!
+    let acc = 0.0
+    foreach s in samples {
+        if s == null {
+            // gap: skipped
+        } else {
+            let d = s! - m
+            acc = acc + d * d
+        }
+    }
+    return acc / (count as f64)
+}
+
+// Longest run of consecutive gaps (null samples) in the series.
+fn longestGap(samples: f64?[]) -> uint {
+    let best = 0u
+    let cur = 0u
+    foreach s in samples {
+        if s == null {
+            cur = cur + 1u
+            if cur > best { best = cur }
+        } else {
+            cur = 0u
+        }
+    }
+    return best
+}
+
+// Carry the last valid reading forward through gaps; leading gaps (no
+// prior valid reading yet) use `fallback`. Never mutates the input.
+fn fillForward(samples: f64?[], fallback: f64) -> f64[] {
+    let out: f64[] = []
+    let last = fallback
+    foreach s in samples {
+        if s == null {
+            out.push(last)
+        } else {
+            last = s!
+            out.push(last)
+        }
+    }
+    return out
+}
+
+// Clamp a nullable reading into [lo, hi]; a gap stays a gap.
+fn clampOptional(v: f64?, lo: f64, hi: f64) -> f64? {
+    if v == null { return null }
+    let x = v!
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+// Count samples whose absolute deviation from `mean` exceeds `pct` percent
+// of it. Gaps are skipped (both branches of the null check are meaningful).
+fn countOutliers(samples: f64?[], mean: f64, pct: int) -> uint {
+    let bound = mean * (pct as f64) / 100.0
+    let n = 0u
+    foreach s in samples {
+        if s == null {
+            // gap: cannot be an outlier
+        } else {
+            let d = s! - mean
+            let ad = if d < 0.0 => 0.0 - d else d
+            if ad > bound { n = n + 1u }
+        }
+    }
+    return n
+}
+
+// A missing calibration flag reads as "not calibrated".
+fn isCalibrated(flag: bool?) -> bool = flag ?? false
+
+// Count how many flags resolve true; an unknown (null) flag counts as false.
+fn activeCount(flags: bool?[]) -> uint {
+    let n = 0u
+    foreach f in flags {
+        if f == null {
+            // unknown: treated as inactive
+        } else {
+            if f! { n = n + 1u }
+        }
+    }
+    return n
+}
+
+// Per-slot threshold: an explicit override wins, else the network default.
+fn thresholdFor(custom: int?, globalDefault: int) -> int = custom ?? globalDefault
+
+prototype SensorSlot {
+    mut fn avgValue() -> f64? = average(this.samples)
+
+    mut fn gapCount() -> uint {
+        let (_, count) = sumAndCount(this.samples)
+        return this.samples.length - count
+    }
+
+    mut fn effectiveThreshold(globalDefault: int) -> int = thresholdFor(this.thresholdOverride, globalDefault)
+}

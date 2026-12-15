@@ -1,0 +1,83 @@
+// snell.tc — vector-form Snell's law for a horizontally-stratified medium.
+// Every interface is a plane whose normal is the z-axis, so a unit ray
+// direction (dx, dz) doubles as (sin(theta), cos(theta)) with theta the
+// angle from the normal. That makes the physics explicit in the code: the
+// tangential component dx times the local index n is Bouguer's invariant
+// (the stratified-media generalization of Snell's law), conserved across
+// every interface in a stack unless total internal reflection (TIR) occurs.
+from std.math import sqrt, sin, cos, absF, PI
+
+type Vec2 = struct { x: f64, z: f64 }
+type Medium = struct { n: f64 }
+type RayState = struct { pos: Vec2, dir: Vec2 }
+type Interaction = struct { dir: Vec2, reflected: bool }
+
+fn degToRad(deg: f64) -> f64 = deg * PI / 180.0
+
+// Unit direction from an incidence angle (radians) measured off the normal.
+fn dirFromAngle(theta: f64) -> Vec2 = {x: sin(theta), z: cos(theta)}
+
+fn magnitude(v: Vec2) -> f64 = sqrt(v.x * v.x + v.z * v.z)
+
+// Vector-form Snell's law at one planar interface, normal (0, 1). Preserves
+// the propagation sign (dirIn.z's sign) so the same function works whether
+// the ray is being traced forward or retraced backward through a stack.
+// On total internal reflection, mirrors dirIn about the interface instead
+// (the law of reflection: same tangential component, flipped normal one).
+fn refract(dirIn: Vec2, n1: f64, n2: f64) -> Interaction {
+    let ratio = n1 / n2
+    let sinT = ratio * dirIn.x
+    let sin2T = sinT * sinT
+    if sin2T > 1.0 {
+        let reflectedDir: Vec2 = {x: dirIn.x, z: 0.0 - dirIn.z}
+        return {dir: reflectedDir, reflected: true}
+    }
+    let sign = if dirIn.z >= 0.0 => 1.0 else 0.0 - 1.0
+    let cosT = sign * sqrt(1.0 - sin2T)
+    let transDir: Vec2 = {x: sinT, z: cosT}
+    return {dir: transDir, reflected: false}
+}
+
+// Straight-line propagation inside one homogeneous layer, stepping `thickness`
+// along z at the ray's current direction.
+fn advance(*state: RayState, thickness: f64) -> RayState {
+    let t = thickness / state.dir.z
+    let newPos: Vec2 = {x: state.pos.x + state.dir.x * t, z: state.pos.z + state.dir.z * t}
+    return {pos: newPos, dir: state.dir}
+}
+
+// March a ray through a stack of `layers`, refracting at every interface.
+// Assumes the caller picked a profile that never hits TIR mid-stack.
+fn marchStack(startPos: Vec2, startDir: Vec2, layers: Medium[], thickness: f64) -> RayState {
+    let state: RayState = {pos: {x: startPos.x, z: startPos.z}, dir: {x: startDir.x, z: startDir.z}}
+    let i: uint = 0u
+    while i < layers.length - 1u {
+        state = advance(state, thickness)
+        let inter = refract(state.dir, layers[i].n, layers[i + 1u].n)
+        state = {pos: state.pos, dir: inter.dir}
+        i = i + 1u
+    }
+    return state
+}
+
+// Bouguer's invariant: n * sin(theta) == n * dx.
+fn bouguer(n: f64, dir: Vec2) -> f64 = n * dir.x
+
+// Track the invariant across every interface of the stack and report the
+// largest deviation from its starting value (should be ~0 for a correct,
+// non-TIR march, regardless of how many layers or what their indices are).
+fn maxBouguerDeviation(startDir: Vec2, layers: Medium[]) -> f64 {
+    let dir = { ...startDir }
+    let target = bouguer(layers[0u].n, dir)
+    let maxDev = 0.0
+    let i: uint = 0u
+    while i < layers.length - 1u {
+        let inter = refract(dir, layers[i].n, layers[i + 1u].n)
+        dir = inter.dir
+        let inv = bouguer(layers[i + 1u].n, dir)
+        let dev = absF(inv - target)
+        if dev > maxDev { maxDev = dev }
+        i = i + 1u
+    }
+    return maxDev
+}

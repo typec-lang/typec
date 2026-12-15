@@ -1,0 +1,173 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Recursive grammar for comma-separated lists where an element is either a number or
+// a parenthesized SUB-LIST:
+//   list  -> elem (',' elem)*
+//   elem  -> number | '(' list ')'
+// Parse into a Node variant tree (Leaf | List), then recursively count leaves and
+// compute tree depth. Asserts are hand-derived on fixed inputs.
+// Mix: variant (Node), class (Parser), recursion (parseList/parseElem + counters),
+// is/as!, closures (isDigit), deterministic counts and depths.
+
+type Node = variant {
+    Leaf(v: int),
+    List(items: Node[])
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+
+type Parser = class {
+    let src: string
+    let pos: uint
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+    }
+    mut fn skip() -> void {
+        let n = this.src.length()
+        while this.pos < n && this.src.charCodeAt(this.pos) == 32u {
+            this.pos = this.pos + 1u
+        }
+    }
+    mut fn peek() -> uint {
+        this.skip()
+        if this.pos >= this.src.length() {
+            return 0u
+        }
+        return this.src.charCodeAt(this.pos)
+    }
+    mut fn parseElem() -> Node {
+        this.skip()
+        let c = this.peek()
+        if c == 40u {  // '(' -> nested list
+            this.pos = this.pos + 1u   // consume '('
+            let inner = this.parseList()
+            this.skip()
+            if this.peek() == 41u {     // consume ')'
+                this.pos = this.pos + 1u
+            }
+            return inner
+        }
+        // number
+        let n = this.src.length()
+        let v = 0
+        while this.pos < n && isDigit(this.src.charCodeAt(this.pos)) {
+            v = v * 10 + ((this.src.charCodeAt(this.pos) - 48u) as int)
+            this.pos = this.pos + 1u
+        }
+        return Node.Leaf(v)
+    }
+    mut fn parseList() -> Node {
+        let items: Node[] = []
+        items.push(this.parseElem())
+        let more = true
+        while more {
+            this.skip()
+            if this.peek() == 44u {  // ','
+                this.pos = this.pos + 1u
+                items.push(this.parseElem())
+            } else {
+                more = false
+            }
+        }
+        return Node.List(items)
+    }
+}
+
+// total number of Leaf nodes
+fn leafCount(n: Node) -> uint {
+    if n is Node.Leaf {
+        return 1u
+    }
+    let nl = (n as? Node.List)!
+    let total = 0u
+    let i = 0u
+    while i < nl.items.length {
+        total = total + leafCount(nl.items[i])
+        i = i + 1u
+    }
+    return total
+}
+
+// max nesting depth (a top-level List has depth 1)
+fn depth(n: Node) -> uint {
+    if n is Node.Leaf {
+        return 0u
+    }
+    let nl = (n as? Node.List)!
+    let best = 0u
+    let i = 0u
+    while i < nl.items.length {
+        let d = depth(nl.items[i])
+        if d > best {
+            best = d
+        }
+        i = i + 1u
+    }
+    return best + 1u
+}
+
+// sum of all leaves
+fn leafSum(n: Node) -> int {
+    if n is Node.Leaf {
+        let nl = (n as? Node.Leaf)!
+        return nl.v
+    }
+    let nl = (n as? Node.List)!
+    let total = 0
+    let i = 0u
+    while i < nl.items.length {
+        total = total + leafSum(nl.items[i])
+        i = i + 1u
+    }
+    return total
+}
+
+fn topLen(n: Node) -> uint {
+    if n is Node.List {
+        let nl = (n as? Node.List)!
+        return nl.items.length
+    }
+    return 0u
+}
+
+fn t_list_grammar(mut rn: TestUnit) {
+    // flat list "1, 2, 3, 4" -> 4 leaves, depth 1, sum 10
+    let p1 = new Parser("1, 2, 3, 4")
+    let n1 = p1.parseList()
+    rn.assertEq<uint>(leafCount(n1), 4u)
+    rn.assertEq<uint>(depth(n1), 1u)
+    rn.assertEq<int>(leafSum(n1), 10)
+    rn.assertEq<uint>(topLen(n1), 4u)
+
+    // nested "1, (2, 3), 4" -> 4 leaves, depth 2, top-level 3 elements, sum 10
+    let p2 = new Parser("1, (2, 3), 4")
+    let n2 = p2.parseList()
+    rn.assertEq<uint>(leafCount(n2), 4u)
+    rn.assertEq<uint>(depth(n2), 2u)
+    rn.assertEq<uint>(topLen(n2), 3u)
+    rn.assertEq<int>(leafSum(n2), 10)
+
+    // deep "((1, 2), (3, (4, 5)))" -> 5 leaves, sum 15.
+    // Depth: the top-level parseList wraps its single element (the outer paren group)
+    // in an outer List, so structure is List[ List[ List[1,2], List[3, List[4,5]] ] ]:
+    //   outer(1) -> group(2) -> {(1,2)=3} and {(3,(4,5))=4} -> max inner depth 4.
+    let p3 = new Parser("((1, 2), (3, (4, 5)))")
+    let n3 = p3.parseList()
+    rn.assertEq<uint>(leafCount(n3), 5u)
+    rn.assertEq<uint>(depth(n3), 4u)
+    rn.assertEq<int>(leafSum(n3), 15)
+
+    // single element "99" wrapped as a one-item list -> 1 leaf, depth 1
+    let p4 = new Parser("99")
+    let n4 = p4.parseList()
+    rn.assertEq<uint>(leafCount(n4), 1u)
+    rn.assertEq<uint>(topLen(n4), 1u)
+    rn.assertEq<int>(leafSum(n4), 99)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_recursive_list_grammar", "recursive comma-list grammar", t_list_grammar)
+    let set = new UnitSet("layer2/parse_recursive_list_grammar", "recursive list grammar", [t1])
+    return set.run()
+}

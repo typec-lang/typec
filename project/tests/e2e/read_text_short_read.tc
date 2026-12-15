@@ -1,0 +1,72 @@
+// Runtime guard: readText sized its result from the stat, not from the read. On a short
+// read — the file shrank between the two — the zero-filled tail of the allocation was
+// decoded as text, so the caller got a full-length string with NUL bytes where content
+// never was. readBytes had the same shape.
+//
+// A short read cannot be forced deterministically from one thread: stat and read sit
+// adjacent inside the same call. This witness races them — a child rewrites the file
+// between 12 and 4 bytes of 'B' in a loop while the parent reads — and asserts an
+// invariant instead of a schedule: no successful result may ever contain a NUL byte.
+// Pre-fix, any iteration that lands in the window fails; an unlucky run that never
+// lands passes vacuously, so this witness can miss but cannot cry wolf.
+//@exit 42
+from std.concurrent.primitives import ProcessStatus
+from std.fs.fs import readText, readBytes, writeText, fs
+from std.common import Result
+
+fn shrinker(path: string, rounds: uint) -> uint {
+    let i = 0u
+    while i < rounds {
+        writeText(path, "BBBBBBBBBBBB")
+        writeText(path, "BBBB")
+        i = i + 1u
+    }
+    return i
+}
+
+fn main() -> uint {
+    let path = "tc_short_read_probe.txt"
+    writeText(path, "BBBBBBBBBBBB")
+
+    let child = spawn shrinker(path, 400u)
+
+    let tries = 0u
+    while tries < 800u {
+        match readText(path) {
+            Result.Ok(s) {
+                let bs = s.bytes()
+                let k = 0u
+                while k < s.bytesLength() {
+                    if (bs[k] as uint) == 0u {
+                        fs.remove(path)
+                        return 1u        // decoded past the read: the bug
+                    }
+                    k = k + 1u
+                }
+            }
+            Result.Err(e) {}                    // transient race errors are not the subject
+        }
+        match readBytes(path) {
+            Result.Ok(b) {
+                let k = 0u
+                while k < b.length {
+                    if (b[k] as uint) == 0u {
+                        fs.remove(path)
+                        return 2u        // same defect, byte-array door
+                    }
+                    k = k + 1u
+                }
+            }
+            Result.Err(e) {}
+        }
+        tries = tries + 1u
+    }
+
+    let (done, st) = child.await()
+    fs.remove(path)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    if done != 400u {
+        return 3u
+    }
+    return 42u
+}

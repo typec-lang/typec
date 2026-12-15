@@ -1,0 +1,196 @@
+// lazylib.tc -- lazy initialization over two independent domains, both
+// using `null` as the "not yet computed" sentinel: the first real access
+// does the (fictionally expensive) work and caches the result; every later
+// access reuses the cache instead of recomputing. Each domain counts how
+// many times its underlying computation actually ran, so a caller can
+// PROVE laziness/memoization instead of merely assuming it.
+//
+// Domain A: a config-resolution CHAIN (self-referential class). Each node
+// may set its own int/bool override, or leave it null to inherit from its
+// parent. Resolving walks the chain lazily and caches at every node it
+// actually has to visit -- and, crucially, never touches (never computes)
+// a node the chain doesn't need to visit.
+//
+// Domain B: a lazily-cached statistics accumulator (count/sum/mean/
+// allValid) over a growing list of sensor readings, invalidated whenever
+// new data arrives.
+
+// ---------------------------------------------------------------- Domain A
+
+type ConfigNode = class {
+    let name: string
+    let ownOverride: int?      // explicit int value, or null to inherit
+    let ownEnabled: bool?      // explicit tri-state flag, or null to inherit
+    let parent: ConfigNode?
+    let cachedValue: int?      // lazy-init memo for resolve()
+    let cachedEnabled: bool?   // lazy-init memo for resolveEnabled()
+    let valueComputes: int     // real (non-cached) resolve() work done here
+    let enabledComputes: int   // real (non-cached) resolveEnabled() work done here
+
+    mut fn init(name: string, ownOverride: int?, ownEnabled: bool?, *parent: ConfigNode?) {
+        this.name = name
+        this.ownOverride = ownOverride
+        this.ownEnabled = ownEnabled
+        this.parent = parent
+        this.cachedValue = null
+        this.cachedEnabled = null
+        this.valueComputes = 0
+        this.enabledComputes = 0
+    }
+}
+
+let const ROOT_DEFAULT_VALUE: int = 7
+let const ROOT_DEFAULT_ENABLED: bool = true
+
+fn newRoot(name: string, ownOverride: int?, ownEnabled: bool?) -> ConfigNode {
+    return new ConfigNode(name, ownOverride, ownEnabled, null)
+}
+
+fn newChild(name: string, ownOverride: int?, ownEnabled: bool?, *parent: ConfigNode) -> ConfigNode {
+    return new ConfigNode(name, ownOverride, ownEnabled, parent)
+}
+
+// Lazily resolves this node's effective int value: its own override if
+// set, else its parent's resolved value (recursively lazy), else the
+// hard-coded root default. Memoized in `cachedValue` -- every call after
+// the first for a given node is a pure cache read: no recomputation, no
+// re-walking of parents.
+fn resolve(mut node: ConfigNode) -> int {
+    if node.cachedValue is null {
+        node.valueComputes = node.valueComputes + 1
+        let value = 0
+        if node.ownOverride is null {
+            if node.parent is null {
+                value = ROOT_DEFAULT_VALUE
+            } else {
+                let p = node.parent!
+                value = resolve(p)
+            }
+        } else {
+            value = node.ownOverride!
+        }
+        node.cachedValue = value
+    } else {
+        // cache hit -- reuse without touching the parent chain at all
+    }
+    return node.cachedValue!
+}
+
+// Same lazy-memoized-chain shape, over the bool? tri-state flag. A node
+// with its own explicit flag never walks (and never computes) its
+// ancestors -- laziness means untouched branches stay uncomputed.
+fn resolveEnabled(mut node: ConfigNode) -> bool {
+    if node.cachedEnabled is null {
+        node.enabledComputes = node.enabledComputes + 1
+        let value = true
+        if node.ownEnabled is null {
+            if node.parent is null {
+                value = ROOT_DEFAULT_ENABLED
+            } else {
+                let p = node.parent!
+                value = resolveEnabled(p)
+            }
+        } else {
+            value = node.ownEnabled!
+        }
+        node.cachedEnabled = value
+    } else {
+        // cache hit
+    }
+    return node.cachedEnabled!
+}
+
+// Peeks at the parent's ALREADY-cached value without ever forcing it to
+// compute -- a pure `?.` hop into a nullable field through a nullable
+// receiver. May legitimately return null even when the parent COULD
+// resolve, if nobody has resolved it yet.
+fn peekParentCached(node: ConfigNode) -> int? = node.parent?.cachedValue
+
+// This node's own override if present, else whatever the parent happens
+// to have cached already, else 0 -- `??` composed directly with `?.`.
+fn peekEffective(node: ConfigNode) -> int = node.ownOverride ?? (peekParentCached(node) ?? 0)
+
+// ---------------------------------------------------------------- Domain B
+
+type Reading = struct { value: f64, valid: bool }
+
+type LazyStats = class {
+    let readings: Reading[]
+    let cachedCount: int?
+    let cachedSum: f64?
+    let cachedAllValid: bool?
+    let computeCalls: int      // total real computations across all three caches
+
+    mut fn init() {
+        this.readings = []
+        this.cachedCount = null
+        this.cachedSum = null
+        this.cachedAllValid = null
+        this.computeCalls = 0
+    }
+}
+
+fn newStats() -> LazyStats = new LazyStats()
+
+// Appends a reading and invalidates every cache: whatever was memoized no
+// longer reflects reality, so the next access must recompute from scratch.
+fn addReading(mut s: LazyStats, mut *r: Reading) -> void {
+    s.readings.push(r)
+    s.cachedCount = null
+    s.cachedSum = null
+    s.cachedAllValid = null
+}
+
+fn count(mut s: LazyStats) -> int {
+    if s.cachedCount is null {
+        s.computeCalls = s.computeCalls + 1
+        s.cachedCount = s.readings.length as int
+    } else {
+        // cache hit -- even a cached ZERO must be trusted, not
+        // mistaken for "not yet computed"
+    }
+    return s.cachedCount!
+}
+
+fn sum(mut s: LazyStats) -> f64 {
+    if s.cachedSum is null {
+        s.computeCalls = s.computeCalls + 1
+        let total = 0.0
+        foreach r in s.readings {
+            total = total + r.value
+        }
+        s.cachedSum = total
+    } else {
+        // cache hit
+    }
+    return s.cachedSum!
+}
+
+fn allValid(mut s: LazyStats) -> bool {
+    if s.cachedAllValid is null {
+        s.computeCalls = s.computeCalls + 1
+        let ok = true
+        foreach r in s.readings {
+            if r.valid {
+                // still fine, keep scanning
+            } else {
+                ok = false
+            }
+        }
+        s.cachedAllValid = ok
+    } else {
+        // cache hit
+    }
+    return s.cachedAllValid!
+}
+
+// Mean depends on two OTHER lazy caches (count, sum); when both are
+// already warm this does zero extra compute work of its own. Null on an
+// empty accumulator -- there is no meaningful mean of zero readings.
+fn mean(mut s: LazyStats) -> f64? {
+    let c = count(s)
+    if c == 0 {
+        return null
+    }
+    return sum(s) / (c as f64)
+}

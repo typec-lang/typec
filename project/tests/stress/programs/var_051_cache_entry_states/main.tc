@@ -1,0 +1,98 @@
+//@exit 42
+// Features: variant with payload ctors (CacheEntry: Empty/Valid/Stale/
+// Evicted), match statement (countStates histogram), match expression
+// (put/versionOf/valueOf/describe), is-checks + as! narrowing (markStale,
+// refresh, and directly here on evicted/stale payloads), sibling import.
+// Theme: a fixed-capacity cache slot lifecycle modeled as an explicit
+// state variant (Empty -> Valid -> Stale -> Valid -> Evicted -> Valid).
+// Checks verify version/value bookkeeping and state-histogram closure
+// (every slot is always in exactly one of the four states, counts sum to
+// capacity) rather than a fixed transcript.
+from cache import Cache, CacheEntry
+
+fn main() -> int {
+    let cache = new Cache(5u)
+
+    // 1. fresh cache: every slot Empty, histogram closure holds
+    foreach i: uint in 0u, 5u {
+        if !(cache.get(i) is CacheEntry.Empty) { return 1 }
+        if cache.describe(i) != "empty" { return 1 }
+    }
+    let (e1, v1, s1, ev1) = cache.countStates()
+    if !(e1 == 5u && v1 == 0u && s1 == 0u && ev1 == 0u) { return 1 }
+    if cache.freshCount() != 0u { return 1 }
+
+    // 2. populate every slot: all become Valid at version 1
+    cache.put(0u, 10)
+    cache.put(1u, 20)
+    cache.put(2u, 30)
+    cache.put(3u, 40)
+    cache.put(4u, 50)
+    if cache.versionSum() != 5u { return 2 }
+    if cache.valueSum() != 150 { return 2 }
+    let (e2, v2, s2, ev2) = cache.countStates()
+    if !(e2 == 0u && v2 == 5u && s2 == 0u && ev2 == 0u) { return 2 }
+    if cache.freshCount() != 5u { return 2 }
+
+    // 3. mark slot 2 stale; a second markStale is a no-op (already Stale)
+    if !cache.markStale(2u) { return 3 }
+    if cache.markStale(2u) { return 3 }
+    let entry2 = cache.get(2u)
+    if !(entry2 is CacheEntry.Stale) { return 3 }
+    let stale2 = (entry2 as? CacheEntry.Stale)!
+    if !(stale2.value == 30 && stale2.version == 1u) { return 3 }
+    if cache.freshCount() != 4u { return 3 }
+    let (e3, v3, s3, ev3) = cache.countStates()
+    if !(e3 == 0u && v3 == 4u && s3 == 1u && ev3 == 0u) { return 3 }
+
+    // 4. refresh the stale slot; a second refresh is a no-op (already Valid)
+    if !cache.refresh(2u, 35) { return 4 }
+    if cache.refresh(2u, 999) { return 4 }
+    if cache.versionOf(2u) != 2u { return 4 }
+    if cache.valueOf(2u) != 35 { return 4 }
+    if cache.freshCount() != 5u { return 4 }
+
+    // 5. evict slot 0; is-check + as! narrowing on the payload reason;
+    //    a stale-mark or refresh on an evicted slot is a no-op
+    cache.evict(0u, "manual-invalidate")
+    let entry0 = cache.get(0u)
+    if !(entry0 is CacheEntry.Evicted) { return 5 }
+    let evicted0 = (entry0 as? CacheEntry.Evicted)!
+    if evicted0.reason != "manual-invalidate" { return 5 }
+    if cache.markStale(0u) { return 5 }
+    if cache.refresh(0u, 1) { return 5 }
+    let (e5, v5, s5, ev5) = cache.countStates()
+    if !(e5 == 0u && v5 == 4u && s5 == 0u && ev5 == 1u) { return 5 }
+
+    // 6. re-populating an evicted slot resets its version to 1
+    cache.put(0u, 99)
+    if cache.versionOf(0u) != 1u { return 6 }
+    if cache.valueOf(0u) != 99 { return 6 }
+    if cache.freshCount() != 5u { return 6 }
+
+    // 7. algebraic closure: version/value sums over the whole cache
+    if cache.versionSum() != 6u { return 7 }
+    if cache.valueSum() != 244 { return 7 }
+
+    // 8. match-expression rendering of every slot's exact state
+    if cache.describe(0u) != "valid:99:1" { return 8 }
+    if cache.describe(1u) != "valid:20:1" { return 8 }
+    if cache.describe(2u) != "valid:35:2" { return 8 }
+    if cache.describe(3u) != "valid:40:1" { return 8 }
+    if cache.describe(4u) != "valid:50:1" { return 8 }
+
+    // 9. evict the remaining fresh slots except 0 and 2; histogram
+    //    closure still holds: state counts always sum to capacity
+    cache.evict(1u, "lru")
+    cache.evict(3u, "ttl-expired")
+    cache.evict(4u, "manual")
+    let (e9, v9, s9, ev9) = cache.countStates()
+    if !(e9 == 0u && v9 == 2u && s9 == 0u && ev9 == 3u) { return 9 }
+    if e9 + v9 + s9 + ev9 != 5u { return 9 }
+
+    // 10. evicted slots contribute nothing to value/version sums
+    if cache.versionSum() != 3u { return 10 }
+    if cache.valueSum() != 134 { return 10 }
+
+    return 42
+}

@@ -1,0 +1,105 @@
+// transfer.tc — Hohmann transfer orbital mechanics library.
+// Features: structural structs of floats, struct-returning fns, simulation loops.
+//
+// A Hohmann transfer moves a spacecraft between two coplanar circular orbits
+// (radii r1, r2) using two tangential impulses onto/off of a connecting
+// ellipse whose periapsis and apoapsis touch the two circles. The classic
+// closed-form delta-v comes from the vis-viva equation. This library derives
+// that closed form, then also provides a real two-body velocity-Verlet
+// integrator so the plan can be checked against an actual simulated flight
+// along the transfer ellipse, not just algebra.
+
+from std.math import PI, sqrt
+
+type Vec2 = struct { x: f64, y: f64 }
+type State = struct { pos: Vec2, vel: Vec2 }
+type CircularOrbit = struct { radius: f64, speed: f64, period: f64 }
+type TransferPlan = struct {
+    semiMajorAxis: f64,
+    departureSpeed: f64,
+    arrivalSpeed: f64,
+    dvDeparture: f64,
+    dvArrival: f64,
+    totalDv: f64,
+    transferTime: f64
+}
+
+fn absf(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn vAdd(a: Vec2, b: Vec2) -> Vec2 = {x: a.x + b.x, y: a.y + b.y}
+fn vScale(a: Vec2, s: f64) -> Vec2 = {x: a.x * s, y: a.y * s}
+fn vLen(a: Vec2) -> f64 = sqrt(a.x * a.x + a.y * a.y)
+
+// Circular orbit of a given radius around a body with gravitational
+// parameter mu: speed from v = sqrt(mu/r), period from Kepler's third law.
+fn circularOrbit(mu: f64, radius: f64) -> CircularOrbit {
+    let speed = sqrt(mu / radius)
+    let period = 2.0 * PI * sqrt((radius * radius * radius) / mu)
+    return {radius: radius, speed: speed, period: period}
+}
+
+// Newtonian gravitational acceleration toward the origin.
+fn accel(pos: Vec2, mu: f64) -> Vec2 {
+    let r = vLen(pos)
+    let f = 0.0 - mu / (r * r * r)
+    return vScale(pos, f)
+}
+
+// One velocity-Verlet step (symplectic kick-drift-kick; keeps orbital
+// energy in a bounded band instead of drifting away over the integration).
+fn step(s: State, mu: f64, dt: f64) -> State {
+    let a0 = accel(s.pos, mu)
+    let halfVel = vAdd(s.vel, vScale(a0, dt * 0.5))
+    let newPos = vAdd(s.pos, vScale(halfVel, dt))
+    let a1 = accel(newPos, mu)
+    let newVel = vAdd(halfVel, vScale(a1, dt * 0.5))
+    return {pos: newPos, vel: newVel}
+}
+
+fn specificEnergy(s: State, mu: f64) -> f64 = 0.5 * (s.vel.x * s.vel.x + s.vel.y * s.vel.y) - mu / vLen(s.pos)
+
+// Closed-form Hohmann transfer plan connecting circular orbit r1 to r2
+// (works for either direction — raising r2 > r1 or lowering r2 < r1).
+fn planHohmann(mu: f64, r1: f64, r2: f64) -> TransferPlan {
+    let a = (r1 + r2) * 0.5
+    let vc1 = sqrt(mu / r1)
+    let vc2 = sqrt(mu / r2)
+    let vp = sqrt(mu * (2.0 / r1 - 1.0 / a))
+    let va = sqrt(mu * (2.0 / r2 - 1.0 / a))
+    let dv1 = absf(vp - vc1)
+    let dv2 = absf(vc2 - va)
+    let transferTime = PI * sqrt((a * a * a) / mu)
+    return {
+        semiMajorAxis: a,
+        departureSpeed: vp,
+        arrivalSpeed: va,
+        dvDeparture: dv1,
+        dvArrival: dv2,
+        totalDv: dv1 + dv2,
+        transferTime: transferTime
+    }
+}
+
+// Initial state for flying the transfer ellipse: parked on the +x axis at
+// radius r1, boosted to the transfer-injection speed along +y (tangential).
+fn transferInjectionState(r1: f64, plan: TransferPlan) -> State {
+    return {pos: {x: r1, y: 0.0}, vel: {x: 0.0, y: plan.departureSpeed}}
+}
+
+// Integrate the transfer ellipse for `steps` velocity-Verlet steps of size dt.
+fn simulateTransfer(mu: f64, mut *start: State, dt: f64, steps: uint) -> State {
+    let s = start
+    foreach k: uint in 0u, steps {
+        s = step(s, mu, dt)
+    }
+    return s
+}
+
+// Apply an instantaneous tangential delta-v to a state's velocity vector,
+// scaling its (vx, vy) direction to the requested change in speed. Used to
+// model the circularization burn at arrival.
+fn applyTangentialBurn(*s: State, dvSpeed: f64) -> State {
+    let speed = vLen(s.vel)
+    let factor = (speed + dvSpeed) / speed
+    return {pos: s.pos, vel: vScale(s.vel, factor)}
+}

@@ -1,0 +1,99 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Two producer processes feed a HIGH-priority channel and a LOW-priority channel.
+// A select loop (bounded by the KNOWN total message count — never by close, so the
+// scheduler can't wedge on a closed channel in a select) stages each arrival into a
+// per-priority buffer. After staging, the coordinator DRAINS the high-priority
+// buffer completely before the low-priority buffer, building a processed order. We
+// assert: (a) the per-priority sums (order-independent under select interleaving),
+// and (b) that EVERY high-priority item was processed before EVERY low-priority item
+// (priority semantics enforced at drain time, not by arrival order). Producers do
+// NOT close (loop bound is the counter), per the select+close hang rule. Mix:
+// processes/channels + select + arrays as staging buffers + deterministic priority
+// drain + closed-form per-priority sums.
+
+fn produce(ch: channel<uint>, base: uint, n: uint) -> void {
+    let i: uint = 0u
+    while i < n {
+        ch.send(base + i)
+        i = i + 1u
+    }
+}
+
+fn t_select_priority_drain(mut rn: TestUnit) {
+    let hi = channel<uint>(32)
+    let lo = channel<uint>(32)
+    let hiN: uint = 5u
+    let loN: uint = 5u
+
+    // high values 100..104 (sum 510) ; low values 1..5 (sum 15)
+    spawn produce(hi, 100u, hiN)
+    spawn produce(lo, 1u, loN)
+
+    // stage arrivals via select (bounded by total count, no close)
+    let hiBuf: uint[] = []
+    let loBuf: uint[] = []
+    let received: uint = 0u
+    let total: uint = hiN + loN
+    while received < total {
+        select {
+            v << hi {
+                hiBuf.push(v)
+                received = received + 1u
+            }
+            w << lo {
+                loBuf.push(w)
+                received = received + 1u
+            }
+        }
+    }
+
+    rn.assertEq(hiBuf.length, hiN)
+    rn.assertEq(loBuf.length, loN)
+
+    // priority drain: process ALL high then ALL low, building a processed list
+    let order: uint[] = []
+    let hiSum: uint = 0u
+    let loSum: uint = 0u
+    let i: uint = 0u
+    while i < hiBuf.length {
+        order.push(hiBuf[i])
+        hiSum = hiSum + hiBuf[i]
+        i = i + 1u
+    }
+    let j: uint = 0u
+    while j < loBuf.length {
+        order.push(loBuf[j])
+        loSum = loSum + loBuf[j]
+        j = j + 1u
+    }
+
+    // per-priority sums (order-independent): high 100+101+102+103+104 = 510 ; low 1..5 = 15
+    rn.assertEq(hiSum, 510u)
+    rn.assertEq(loSum, 15u)
+
+    // every high (>= 100) processed before every low (< 100): find the last high index
+    // and the first low index in `order` and assert lastHigh < firstLow.
+    let lastHigh: int = -1
+    let firstLow: int = -1
+    let k: uint = 0u
+    while k < order.length {
+        if order[k] >= 100u {
+            lastHigh = k as int
+        } else {
+            if firstLow == -1 {
+                firstLow = k as int
+            }
+        }
+        k = k + 1u
+    }
+    rn.assertEq(lastHigh, 4)   // indices 0..4 are highs
+    rn.assertEq(firstLow, 5)   // index 5 is the first low
+    rn.assertEq(lastHigh < firstLow, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("select-priority-drain", "select-stage then drain high before low", t_select_priority_drain)
+    let set = new UnitSet("layer2/pipe_select_priority_drain", "pipe select priority drain", [t1])
+    return set.run()
+}

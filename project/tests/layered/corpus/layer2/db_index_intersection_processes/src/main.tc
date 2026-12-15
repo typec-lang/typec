@@ -1,0 +1,152 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// db_index_intersection_processes — two worker processes each scan a disjoint half of
+// a document corpus and build the posting list (sorted doc-ids) for a given term; the
+// coordinator intersects... no — the workers cover DISJOINT doc ranges for the SAME
+// term, so the coordinator UNIONS the two halves into the full posting list, then
+// INTERSECTS two terms' full posting lists to answer an AND query. The intersection
+// size + members are order-independent and hand-derived. Features: processes (2
+// workers), classes (Posting carrying a sorted uint[]; returned flat from await),
+// recursion-free scan, deterministic AND-query result.
+
+// A document is (id, terms-bitmask): bit t set => doc contains term t.
+type Doc = struct {
+    id: uint,
+    mask: uint
+}
+
+fn mkDoc(id: uint, mask: uint) -> Doc {
+    return {id: id, mask: mask}
+}
+
+// Posting list result carried back from a worker (heap class -> flat await).
+type Posting = class {
+    let ids: uint[]
+    mut fn init() {
+        this.ids = []
+    }
+    mut fn add(id: uint) -> void {
+        this.ids.push(id)
+    }
+}
+
+// worker: scan docs[start,end) and collect ids whose mask has bit `term` set.
+fn buildPosting(docs: Doc[], start: uint, end: uint, term: uint) -> Posting {
+    let bit = 1u << term
+    let p = new Posting()
+    let i = start
+    while i < end {
+        let d = docs[i]
+        if (d.mask & bit) != 0u {
+            p.add(d.id)
+        }
+        i = i + 1u
+    }
+    return p
+}
+
+// merge two ascending id lists into one ascending list (ids are globally unique here).
+fn unionSorted(a: uint[], b: uint[]) -> uint[] {
+    let out: uint[] = []
+    let i: uint = 0u
+    let j: uint = 0u
+    while i < a.length && j < b.length {
+        if a[i] < b[j] {
+            out.push(a[i])
+            i = i + 1u
+        } else if b[j] < a[i] {
+            out.push(b[j])
+            j = j + 1u
+        } else {
+            out.push(a[i])
+            i = i + 1u
+            j = j + 1u
+        }
+    }
+    while i < a.length {
+        out.push(a[i])
+        i = i + 1u
+    }
+    while j < b.length {
+        out.push(b[j])
+        j = j + 1u
+    }
+    return out
+}
+
+// intersect two ascending lists.
+fn intersectSorted(a: uint[], b: uint[]) -> uint[] {
+    let out: uint[] = []
+    let i: uint = 0u
+    let j: uint = 0u
+    while i < a.length && j < b.length {
+        if a[i] < b[j] {
+            i = i + 1u
+        } else if b[j] < a[i] {
+            j = j + 1u
+        } else {
+            out.push(a[i])
+            i = i + 1u
+            j = j + 1u
+        }
+    }
+    return out
+}
+
+fn t_index_intersect(mut rn: TestUnit) {
+    // 8 docs (ids 0..7). term bits: 0=apple, 1=banana, 2=cherry.
+    // apple (bit0): docs 0,1,3,5,6   banana (bit1): docs 1,2,3,6,7
+    // AND(apple,banana) -> docs present in BOTH -> {1,3,6}
+    let docs: Doc[] = [
+        mkDoc(0u, 0b001u),   // apple
+        mkDoc(1u, 0b011u),   // apple+banana
+        mkDoc(2u, 0b010u),   // banana
+        mkDoc(3u, 0b111u),   // apple+banana+cherry
+        mkDoc(4u, 0b100u),   // cherry
+        mkDoc(5u, 0b001u),   // apple
+        mkDoc(6u, 0b011u),   // apple+banana
+        mkDoc(7u, 0b010u)    // banana
+    ]
+    let n = docs.length
+    let mid = n / 2u
+
+    // build apple's posting list across 2 processes (disjoint halves), then union.
+    let pa0 = spawn buildPosting(docs, 0u, mid, 0u)
+    let pa1 = spawn buildPosting(docs, mid, n, 0u)
+    let (ap0, sa0) = pa0.await()
+    rn.assertEq(sa0 == ProcessStatus.Ok, true)
+    let (ap1, sa1) = pa1.await()
+    rn.assertEq(sa1 == ProcessStatus.Ok, true)
+    if sa1 != ProcessStatus.Ok { throw "status not Ok" }
+    if sa0 != ProcessStatus.Ok { throw "status not Ok" }
+    let apple = unionSorted(ap0.ids, ap1.ids)
+
+    // build banana's posting list across 2 processes, then union.
+    let pb0 = spawn buildPosting(docs, 0u, mid, 1u)
+    let pb1 = spawn buildPosting(docs, mid, n, 1u)
+    let (bp0, sb0) = pb0.await()
+    rn.assertEq(sb0 == ProcessStatus.Ok, true)
+    let (bp1, sb1) = pb1.await()
+    rn.assertEq(sb1 == ProcessStatus.Ok, true)
+    if sb1 != ProcessStatus.Ok { throw "status not Ok" }
+    if sb0 != ProcessStatus.Ok { throw "status not Ok" }
+    let banana = unionSorted(bp0.ids, bp1.ids)
+
+    // sanity on full posting lists
+    rn.assertEq(apple.length, 5u)    // 0,1,3,5,6
+    rn.assertEq(banana.length, 5u)   // 1,2,3,6,7
+
+    // AND query: intersection
+    let both = intersectSorted(apple, banana)
+    rn.assertEq(both.length, 3u)
+    rn.assertEq(both[0u], 1u)
+    rn.assertEq(both[1u], 3u)
+    rn.assertEq(both[2u], 6u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-index-intersection-processes", "2-process posting lists, intersect", t_index_intersect)
+    let set = new UnitSet("layer2/db_index_intersection_processes", "Index intersection processes", [t1])
+    return set.run()
+}

@@ -1,0 +1,82 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One row's dot product with the shared vector, tagged with its row index
+// so results can be verified regardless of arrival order.
+type RowDot = struct {
+    row: uint,
+    dot: uint
+}
+
+// One row's own maximum element, tagged with its row index.
+type RowMax = struct {
+    row: uint,
+    maxV: uint
+}
+
+// Deterministic pseudo-random matrix entry in [1, 20] -- a fixed hash of
+// the (row, col) pair, never wall-clock or scheduler dependent.
+fn genEntry(row: uint, col: uint) -> uint {
+    let h: uint = ((row * 73856093u) ^ (col * 19349663u) ^ 83492791u) % 2147483648u
+    return (h % 20u) + 1u
+}
+
+// Build an M x N matrix of deterministic values.
+fn genMatrix(rows: uint, cols: uint) -> uint[][] {
+    let m: uint[][] = []
+    foreach r: uint in 0u, rows {
+        let row: uint[] = []
+        foreach c: uint in 0u, cols {
+            row.push(genEntry(r, c))
+        }
+        m.push(row)
+    }
+    return m
+}
+
+// Deterministic vector of length n, values in [1, 5].
+fn genVector(n: uint) -> uint[] {
+    let v: uint[] = []
+    foreach i: uint in 0u, n {
+        v.push((i % 5u) + 1u)
+    }
+    return v
+}
+
+// Serial dot product of a row with the vector -- oracle helper, also
+// reused by each parallel worker.
+fn dotProduct(row: uint[], v: uint[]) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, row.length {
+        acc = acc + row[i] * v[i]
+    }
+    return acc
+}
+
+// Max element of a row -- oracle helper, also reused by each worker.
+fn rowMax(row: uint[]) -> uint {
+    let best: uint = row[0u]
+    foreach i: uint in 0u, row.length {
+        if row[i] > best { best = row[i] }
+    }
+    return best
+}
+
+// One row-worker: computes the row's dot product with v and its own max,
+// reports each over its own dedicated channel, and returns the dot product
+// directly too -- an independent cross-check reachable only via
+// spawn/await, never via either channel.
+fn rowWorker(row: uint[], rowIdx: uint, v: uint[], dotChan: sender<RowDot>, maxChan: sender<RowMax>) -> uint {
+    let dot: uint = dotProduct(row, v)
+    let mx: uint = rowMax(row)
+
+    let st1: ChannelStatus = dotChan.send({row: rowIdx, dot: dot})
+    let st2: ChannelStatus = maxChan.send({row: rowIdx, maxV: mx})
+
+    // Defensive sentinel: a send failure should never happen on these
+    // sufficiently-buffered channels, but if it did, corrupt the returned
+    // value in a detectable way rather than silently reporting success.
+    if st1 != ChannelStatus.Ok || st2 != ChannelStatus.Ok {
+        return dot + 1000000000u
+    }
+    return dot
+}

@@ -1,0 +1,174 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_routing_table — routes (struct: bit-prefix + length + next-hop) +
+// longest-prefix match over a binary trie (class) + variant link states +
+// an update worker process reporting the count of UP links.
+//
+// Routes are stored as binary string prefixes (e.g. "10", "101"). A binary trie
+// indexes them; lookup walks the address bits and remembers the deepest route
+// hit (longest-prefix match). Link states are a variant (Up/Down/Degraded(cost)).
+// A worker process counts UP links (order-independent). Asserts: the next-hop for
+// several addresses (hand-derived LPM) + the UP-link count + a degraded cost.
+
+type Route = struct {
+    prefix: string,
+    nextHop: uint
+}
+
+type LinkState = variant {
+    Up(),
+    Down(),
+    Degraded(cost: uint)
+}
+
+type TrieNode = class {
+    let zero: TrieNode?
+    let one: TrieNode?
+    let hasRoute: bool
+    let nextHop: uint
+    mut fn init() {
+        this.zero = null
+        this.one = null
+        this.hasRoute = false
+        this.nextHop = 0u
+    }
+}
+
+type RoutingTrie = class {
+    let root: TrieNode
+    mut fn init() {
+        this.root = new TrieNode()
+    }
+    mut fn insert(prefix: string, nextHop: uint) -> void {
+        let node = this.root
+        let i: uint = 0u
+        while i < prefix.length() {
+            let bit = prefix.substring(i, i + 1u)
+            if bit == "0" {
+                if node.zero == null {
+                    node.zero = new TrieNode()
+                }
+                node = node.zero!
+            } else {
+                if node.one == null {
+                    node.one = new TrieNode()
+                }
+                node = node.one!
+            }
+            i = i + 1u
+        }
+        node.hasRoute = true
+        node.nextHop = nextHop
+    }
+    // longest-prefix match: walk address bits, remember deepest route. Returns
+    // next-hop, or 0 if no route matched (0 = drop).
+    mut fn lookup(addr: string) -> uint {
+        let node = this.root
+        let best: uint = 0u
+        // the root could itself be a default route (prefix "")
+        if this.root.hasRoute {
+            best = this.root.nextHop
+        }
+        let i: uint = 0u
+        while i < addr.length() {
+            let bit = addr.substring(i, i + 1u)
+            let nxt = if bit == "0" => node.zero else node.one
+            if nxt == null {
+                break
+            }
+            node = nxt!
+            if node.hasRoute {
+                best = node.nextHop
+            }
+            i = i + 1u
+        }
+        return best
+    }
+}
+
+// update worker process: count UP links (Up arm). Pass states as parallel arrays
+// (kind: 0=Up,1=Down,2=Degraded).
+fn countUp(ch: channel<uint>, kinds: uint[]) -> void {
+    let c: uint = 0u
+    let i: uint = 0u
+    while i < kinds.length {
+        if kinds[i] == 0u { c = c + 1u }
+        i = i + 1u
+    }
+    ch.send(c)
+}
+
+fn t_routing(mut rn: TestUnit) {
+    let trie = new RoutingTrie()
+    // routes (struct list):
+    //   "1"   -> hop 1   (default-ish for anything starting with 1)
+    //   "10"  -> hop 2
+    //   "101" -> hop 3
+    //   "0"   -> hop 4
+    let routes: Route[] = []
+    routes.push({prefix: "1", nextHop: 1u})
+    routes.push({prefix: "10", nextHop: 2u})
+    routes.push({prefix: "101", nextHop: 3u})
+    routes.push({prefix: "0", nextHop: 4u})
+    let ri: uint = 0u
+    while ri < routes.length {
+        trie.insert(routes[ri].prefix, routes[ri].nextHop)
+        ri = ri + 1u
+    }
+    rn.assertEq(routes.length, 4u)
+
+    // longest-prefix lookups:
+    //   "1011" -> matches 1,10,101 -> deepest 101 -> hop 3
+    rn.assertEq(trie.lookup("1011"), 3u)
+    //   "1001" -> matches 1,10 -> hop 2
+    rn.assertEq(trie.lookup("1001"), 2u)
+    //   "11"   -> matches 1 -> hop 1
+    rn.assertEq(trie.lookup("11"), 1u)
+    //   "0110" -> matches 0 -> hop 4
+    rn.assertEq(trie.lookup("0110"), 4u)
+    //   "100"  -> matches 1,10 -> hop 2
+    rn.assertEq(trie.lookup("100"), 2u)
+
+    // link states (variant)
+    let links: LinkState[] = []
+    links.push(LinkState.Up())
+    links.push(LinkState.Down())
+    links.push(LinkState.Up())
+    links.push(LinkState.Degraded(50u))
+    links.push(LinkState.Up())
+
+    // a degraded cost read
+    let degraded = links[3u]
+    rn.assertEq(degraded is LinkState.Degraded, true)
+    rn.assertEq((degraded as? LinkState.Degraded)!.cost, 50u)
+
+    // flatten kinds for the worker
+    let kinds: uint[] = []
+    let i: uint = 0u
+    while i < links.length {
+        let ls = links[i]
+        if ls is LinkState.Up {
+            kinds.push(0u)
+        } else if ls is LinkState.Down {
+            kinds.push(1u)
+        } else {
+            kinds.push(2u)
+        }
+        i = i + 1u
+    }
+
+    let ch = channel<uint>(2)
+    spawn countUp(ch, kinds)
+    let (up, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    // 3 UP links
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(up, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-routing-table", "struct routes+trie LPM+variant link states+update process", t_routing)
+    let set = new UnitSet("layer2/mix_routing_table", "routing table kitchen sink", [t1])
+    return set.run()
+}

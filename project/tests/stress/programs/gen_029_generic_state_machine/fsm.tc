@@ -1,0 +1,153 @@
+// fsm.tc — a generic vending-machine finite state machine. States and
+// event kinds are a fixed, non-generic vocabulary; only the currency
+// amount type T varies, union-constrained to `int | uint`. A raw operator
+// cannot apply directly to a union-constrained T, so all arithmetic and
+// comparison on amounts route through overloaded addAmt/subAmt/geAmt.
+
+type VendState = enum { Idle, Collecting, Ready, Dispensing, Error }
+type EventKind = enum { Coin, Select, Cancel, Timeout }
+
+type Event<T: int | uint> = struct { kind: EventKind, amount: T }
+
+local fn addAmt(a: int, b: int) -> int = a + b
+local fn addAmt(a: uint, b: uint) -> uint = a + b
+local fn subAmt(a: int, b: int) -> int = a - b
+local fn subAmt(a: uint, b: uint) -> uint = a - b
+local fn geAmt(a: int, b: int) -> bool = a >= b
+local fn geAmt(a: uint, b: uint) -> bool = a >= b
+
+// Zero of T without ever needing a bare literal of an abstract type.
+local fn resetAmt<T: int | uint>(v: T) -> T = subAmt(v, v)
+
+fn coinEvent<T: int | uint>(*amount: T) -> Event<T> = {kind: EventKind.Coin, amount: amount}
+fn selectEvent<T: int | uint>(zeroHint: T) -> Event<T> = {kind: EventKind.Select, amount: resetAmt(zeroHint)}
+fn cancelEvent<T: int | uint>(zeroHint: T) -> Event<T> = {kind: EventKind.Cancel, amount: resetAmt(zeroHint)}
+fn timeoutEvent<T: int | uint>(zeroHint: T) -> Event<T> = {kind: EventKind.Timeout, amount: resetAmt(zeroHint)}
+
+type VendingMachine<T: int | uint> = class {
+    let state: VendState
+    let balance: T
+    let price: T
+    let dispensedCount: uint
+    let errorCount: uint
+    let revenue: T
+    let changeGiven: T
+    let transitionLog: VendState[]
+
+    mut fn init(*price: T) {
+        this.state = VendState.Idle
+        this.balance = resetAmt(price)
+        this.price = price
+        this.dispensedCount = 0u
+        this.errorCount = 0u
+        this.revenue = resetAmt(price)
+        this.changeGiven = resetAmt(price)
+        this.transitionLog = []
+    }
+
+    fn getState() -> VendState = this.state
+    fn *getBalance() -> T = this.balance
+    fn *getPrice() -> T = this.price
+    fn getDispensedCount() -> uint = this.dispensedCount
+    fn getErrorCount() -> uint = this.errorCount
+    fn *getRevenue() -> T = this.revenue
+    fn *getChangeGiven() -> T = this.changeGiven
+    fn logLength() -> uint = this.transitionLog.length
+    fn logAt(i: uint) -> VendState = this.transitionLog[i]
+
+    // Applies one event, mutating state/balance/stats, and returns the
+    // resulting (post-event) state. A dispense (Select while Ready) is a
+    // two-hop transition (Ready -> Dispensing -> Idle); both hops are
+    // recorded in the transition log.
+    mut fn handle(*ev: Event<T>) -> VendState {
+        match this.state {
+            VendState.Idle {
+                match ev.kind {
+                    EventKind.Coin {
+                        this.balance = ev.amount
+                        this.state = if geAmt(this.balance, this.price) => VendState.Ready else VendState.Collecting
+                    }
+                    EventKind.Select {
+                        this.state = VendState.Error
+                        this.errorCount = this.errorCount + 1u
+                    }
+                    EventKind.Cancel { this.state = VendState.Idle }
+                    EventKind.Timeout { this.state = VendState.Idle }
+                }
+            }
+            VendState.Collecting {
+                match ev.kind {
+                    EventKind.Coin {
+                        this.balance = addAmt(this.balance, ev.amount)
+                        this.state = if geAmt(this.balance, this.price) => VendState.Ready else VendState.Collecting
+                    }
+                    EventKind.Select {
+                        this.state = VendState.Error
+                        this.errorCount = this.errorCount + 1u
+                    }
+                    EventKind.Cancel {
+                        this.balance = resetAmt(this.balance)
+                        this.state = VendState.Idle
+                    }
+                    EventKind.Timeout {
+                        this.balance = resetAmt(this.balance)
+                        this.state = VendState.Idle
+                    }
+                }
+            }
+            VendState.Ready {
+                match ev.kind {
+                    EventKind.Coin {
+                        this.balance = addAmt(this.balance, ev.amount)
+                        this.state = VendState.Ready
+                    }
+                    EventKind.Select {
+                        this.transitionLog.push(VendState.Dispensing)
+                        this.changeGiven = addAmt(this.changeGiven, subAmt(this.balance, this.price))
+                        this.revenue = addAmt(this.revenue, this.price)
+                        this.dispensedCount = this.dispensedCount + 1u
+                        this.balance = resetAmt(this.balance)
+                        this.state = VendState.Idle
+                    }
+                    EventKind.Cancel {
+                        this.balance = resetAmt(this.balance)
+                        this.state = VendState.Idle
+                    }
+                    EventKind.Timeout {
+                        this.balance = resetAmt(this.balance)
+                        this.state = VendState.Idle
+                    }
+                }
+            }
+            VendState.Error {
+                match ev.kind {
+                    EventKind.Cancel {
+                        this.balance = resetAmt(this.balance)
+                        this.state = VendState.Idle
+                    }
+                    _ { this.state = VendState.Error }
+                }
+            }
+            VendState.Dispensing {
+                // Transient — handle() never leaves `state` set to this,
+                // so external callers should never observe it. Defensive.
+                this.state = VendState.Error
+                this.errorCount = this.errorCount + 1u
+            }
+        }
+        this.transitionLog.push(this.state)
+        return this.state
+    }
+}
+
+// Explicit-instantiation-friendly factory (mirrors `new VendingMachine<T>`).
+fn newVendingMachine<T: int | uint>(*price: T) -> VendingMachine<T> = new VendingMachine<T>(price)
+
+// Feeds every event in order; returns the post-event state for each one.
+fn runSequence<T: int | uint>(mut vm: VendingMachine<T>, *events: Event<T>[]) -> VendState[] {
+    let out: VendState[] = []
+    foreach ev in events {
+        out.push(vm.handle(ev))
+    }
+    return out
+}

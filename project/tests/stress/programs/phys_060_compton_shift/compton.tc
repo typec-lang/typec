@@ -1,0 +1,133 @@
+// compton.tc — Compton scattering: photon-electron scattering kinematics.
+//
+// A photon of energy E = hc/lambda strikes a stationary free electron and
+// scatters through angle theta. The scattered photon's energy is found two
+// independent ways here, cross-checked against each other by main.tc:
+//   1. solveScatteredEnergy() — a bisection root-find on the exact
+//      relativistic on-shell constraint for the recoiling electron
+//      (energy-momentum conservation) — a genuine numerical simulation,
+//      not a lookup of the textbook formula.
+//   2. comptonShiftClosedForm() — the textbook closed form,
+//      lambda' - lambda = (h / (m_e c)) * (1 - cos(theta)).
+
+from std.math import cos, sin
+
+let const H_PLANCK: f64 = 6.62607015e-34     // Planck's constant, J*s
+let const C_LIGHT: f64 = 299792458.0         // speed of light, m/s
+let const M_ELECTRON: f64 = 9.1093837015e-31 // electron rest mass, kg
+
+// Electron rest energy, m_e * c^2 (Joules).
+fn restEnergy() -> f64 = M_ELECTRON * C_LIGHT * C_LIGHT
+
+// The Compton wavelength, h / (m_e * c) (meters) — the natural SCALE of
+// the shift. The shift itself depends only on the scattering angle.
+fn comptonWavelengthConst() -> f64 = H_PLANCK / (M_ELECTRON * C_LIGHT)
+
+fn photonEnergy(wavelength: f64) -> f64 = (H_PLANCK * C_LIGHT) / wavelength
+fn photonWavelength(energy: f64) -> f64 = (H_PLANCK * C_LIGHT) / energy
+
+type Photon = struct {
+    wavelength: f64,
+    energy: f64
+}
+
+fn makePhoton(wavelength: f64) -> Photon {
+    return {wavelength: wavelength, energy: photonEnergy(wavelength)}
+}
+
+type ScatterOutcome = struct {
+    energyOut: f64,
+    wavelengthOut: f64,
+    electronKE: f64,
+    residual: f64
+}
+
+// Residual of the relativistic electron on-shell condition
+//   (E_in + mc2 - E_out)^2 = mc2^2 + px^2 + py^2
+// where (px, py) is the electron recoil momentum (times c) reconstructed
+// from photon momentum conservation. Zero exactly at the physical E_out.
+// The (E_in + mc2 - E_out)^2 - mc2^2 part is expanded via the
+// difference-of-squares identity (a-b)(a+b) instead of squaring both
+// terms and subtracting them: mc2 is the electron rest energy and is
+// typically many orders of magnitude larger than the photon energies
+// involved, so squaring first would catastrophically cancel — this form
+// stays numerically stable across the whole soft-to-hard-photon range.
+fn onShellResidual(eIn: f64, mc2: f64, cosT: f64, sinT: f64, eOut: f64) -> f64 {
+    let d = eIn - eOut
+    let sumTerm = eIn + 2.0 * mc2 - eOut
+    let px = eIn - eOut * cosT
+    let py = eOut * sinT
+    return d * sumTerm - px * px - py * py
+}
+
+// Bisection solve for the scattered photon energy. onShellResidual(eIn, .., 0)
+// is always > 0 (it equals 2*eIn*mc2) and onShellResidual(eIn, .., eIn) is
+// always <= 0 (it equals -2*eIn^2*(1-cosT), zero only at theta = 0), so the
+// physical root is bracketed in [0, eIn] for every angle. A fixed iteration
+// count keeps this a deterministic simulation loop.
+fn solveScatteredEnergy(eIn: f64, mc2: f64, cosT: f64, sinT: f64, iterations: uint) -> f64 {
+    let lo = 0.0
+    let hi = eIn
+    foreach i: uint in 0u, iterations {
+        let mid = 0.5 * (lo + hi)
+        let r = onShellResidual(eIn, mc2, cosT, sinT, mid)
+        if r > 0.0 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return 0.5 * (lo + hi)
+}
+
+fn scatterOnce(photonIn: Photon, theta: f64, iterations: uint) -> ScatterOutcome {
+    let mc2 = restEnergy()
+    let cosT = cos(theta)
+    let sinT = sin(theta)
+    let eOut = solveScatteredEnergy(photonIn.energy, mc2, cosT, sinT, iterations)
+    let wlOut = photonWavelength(eOut)
+    let ke = photonIn.energy - eOut
+    let res = onShellResidual(photonIn.energy, mc2, cosT, sinT, eOut)
+    return {energyOut: eOut, wavelengthOut: wlOut, electronKE: ke, residual: res}
+}
+
+// Closed-form textbook shift: depends ONLY on the scattering angle.
+fn comptonShiftClosedForm(theta: f64) -> f64 = comptonWavelengthConst() * (1.0 - cos(theta))
+
+type ChainResult = struct {
+    finalWavelength: f64,
+    finalEnergy: f64,
+    totalShift: f64,
+    totalElectronKE: f64,
+    steps: uint
+}
+
+// Simulate a photon undergoing successive independent Compton scatters
+// (e.g. passing through a thin foil of free electrons), one bisection
+// solve per step, threading the updated photon energy/wavelength through
+// the chain.
+fn simulateChain(photonStart: Photon, thetas: f64[], iterations: uint) -> ChainResult {
+    let wl = photonStart.wavelength
+    let en = photonStart.energy
+    let shiftSum = 0.0
+    let keSum = 0.0
+    foreach i: uint in 0u, thetas.length {
+        let current: Photon = {wavelength: wl, energy: en}
+        let outcome = scatterOnce(current, thetas[i], iterations)
+        shiftSum = shiftSum + (outcome.wavelengthOut - wl)
+        keSum = keSum + outcome.electronKE
+        wl = outcome.wavelengthOut
+        en = outcome.energyOut
+    }
+    return {finalWavelength: wl, finalEnergy: en, totalShift: shiftSum, totalElectronKE: keSum, steps: thetas.length}
+}
+
+// Sum of an f64 array — used to cross-check a chain's total shift against
+// the sum of the individual closed-form per-angle shifts.
+fn sumF(arr: f64[]) -> f64 {
+    let s = 0.0
+    foreach i: uint in 0u, arr.length {
+        s = s + arr[i]
+    }
+    return s
+}

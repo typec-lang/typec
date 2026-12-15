@@ -1,0 +1,139 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: empty-deque nullable-return invariants.
+// Phase 2: a hand-traced sequence of pushFront/pushBack/popFront/popBack on
+// a capacity-2 ArrayDeque, forcing two ring-buffer growths (2->4->8) and a
+// head wraparound, checked against exact expected front-to-back snapshots.
+// Phase 3: a fixed-seed LCG drives 200 randomized pushFront/pushBack/
+// popFront/popBack operations against an independent array "mirror" built
+// only from built-in array primitives (push/insert/remove) — never from the
+// deque under test — cross-checking size and full contents after every
+// single operation (a real structural invariant, not a mirrored constant).
+// Phase 4: capacity/size aggregate invariant on the fuzzed deque.
+from dequeue import Deque, ArrayDeque
+
+local fn arraysEqual(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i: uint in 0u, a.length {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Routes pushBack through the structural interface, forcing dispatch via
+// Deque rather than the concrete ArrayDeque type.
+local fn pushBackVia(mut d: Deque, v: int) -> void {
+    d.pushBack(v)
+}
+
+fn main() -> int {
+    // ---- Phase 1: empty-deque invariants ----
+    let dq = new ArrayDeque(2u)
+    if !dq.isEmpty() { return 1 }
+    if dq.size() != 0u { return 2 }
+    if dq.popFront() != null { return 3 }
+    if dq.popBack() != null { return 4 }
+    if dq.peekFront() != null { return 5 }
+    if dq.peekBack() != null { return 6 }
+
+    // ---- Phase 2: hand-traced wraparound + growth sequence ----
+    pushBackVia(dq, 10)   // through the interface
+    dq.pushBack(20)
+    dq.pushFront(5)       // triggers grow 2->4 (count==cap before insert)
+    dq.pushBack(30)
+    if dq.size() != 4u { return 7 }
+    let expA: int[] = [5, 10, 20, 30]
+    if !arraysEqual(dq.toArray(), expA) { return 8 }
+
+    dq.pushBack(40)       // triggers grow 4->8
+    let expB: int[] = [5, 10, 20, 30, 40]
+    if !arraysEqual(dq.toArray(), expB) { return 9 }
+
+    let f1 = dq.popFront()
+    if f1 == null { return 10 }
+    if f1! != 5 { return 11 }
+    let b1 = dq.popBack()
+    if b1 == null { return 12 }
+    if b1! != 40 { return 13 }
+    let expC: int[] = [10, 20, 30]
+    if !arraysEqual(dq.toArray(), expC) { return 14 }
+
+    dq.pushFront(1)
+    dq.pushFront(2)
+    let expD: int[] = [2, 1, 10, 20, 30]
+    if !arraysEqual(dq.toArray(), expD) { return 15 }
+
+    let pb1 = dq.popBack()
+    if pb1 == null { return 16 }
+    if pb1! != 30 { return 17 }
+    let pb2 = dq.popBack()
+    if pb2 == null { return 18 }
+    if pb2! != 20 { return 19 }
+    let expE: int[] = [2, 1, 10]
+    if !arraysEqual(dq.toArray(), expE) { return 20 }
+
+    // Drain fully through the front: peek must always agree with the pop
+    // that immediately follows it.
+    while !dq.isEmpty() {
+        let pk = dq.peekFront()
+        let pp = dq.popFront()
+        if pk == null || pp == null { return 21 }
+        if pk! != pp! { return 22 }
+    }
+    if dq.size() != 0u { return 23 }
+    if dq.popFront() != null { return 24 }
+
+    // ---- Phase 3: LCG-driven randomized cross-check against an array mirror ----
+    let d2 = new ArrayDeque(1u)
+    let mirror: int[] = []
+    let seed = 1234567u
+    let step = 0u
+    while step < 200u {
+        seed = (seed * 1103515245u + 12345u) % 2147483648u
+        let op = seed % 4u
+        let v = (seed / 4u) % 1000u
+        if op == 0u {
+            d2.pushBack(v as int)
+            mirror.push(v as int)
+        } else if op == 1u {
+            d2.pushFront(v as int)
+            mirror.insert(0u, v as int)
+        } else if op == 2u {
+            let want: int? = if mirror.length == 0u => null else mirror[0]
+            let got = d2.popFront()
+            if want == null {
+                if got != null { return 25 }
+            } else {
+                if got == null { return 26 }
+                if got! != want! { return 27 }
+                mirror.remove(0u)
+            }
+        } else {
+            let want: int? = if mirror.length == 0u => null else mirror[mirror.length - 1u]
+            let got = d2.popBack()
+            if want == null {
+                if got != null { return 28 }
+            } else {
+                if got == null { return 29 }
+                if got! != want! { return 30 }
+                mirror.pop()
+            }
+        }
+        if d2.size() != mirror.length { return 31 }
+        if !arraysEqual(d2.toArray(), mirror) { return 32 }
+        step = step + 1u
+    }
+
+    // ---- Phase 4: capacity/size aggregate invariant on the fuzzed deque ----
+    if mirror.length > 0u {
+        let front = d2.peekFront()
+        let back = d2.peekBack()
+        if front == null || back == null { return 33 }
+        if front! != mirror[0] { return 34 }
+        if back! != mirror[mirror.length - 1u] { return 35 }
+    }
+    if d2.capacity() < d2.size() { return 36 }
+
+    return 42
+}

@@ -1,0 +1,158 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_config_manager — a config tree (variant Value: VInt/VStr/VBool/VObj) +
+// schema validation (closure validators) + an override-merge of a base + an
+// override config + Result on validation failure.
+//
+// A config is an object: a list of (key, Value) entries. Values are a recursive
+// variant. We merge a base config with an override (override wins; nested VObj
+// merges recursively). A schema validates a required int key against a closure
+// predicate, returning a Result. Asserts: a merged deep value, the override
+// precedence, and a validation Err for an out-of-range value.
+
+type Value = variant {
+    VInt(n: int),
+    VStr(s: string),
+    VBool(b: bool),
+    VObj(keys: string[], vals: Value[])
+}
+
+type ValResult = variant {
+    Ok(),
+    Err(reason: string)
+}
+
+// look up a key in a VObj's parallel arrays; returns index or -1
+fn keyIndex(keys: string[], k: string) -> int {
+    let i: uint = 0u
+    while i < keys.length {
+        if keys[i] == k {
+            return i as int
+        }
+        i = i + 1u
+    }
+    return -1
+}
+
+// get a value by key from a VObj; returns VStr("__missing__") if absent
+fn objGet(*obj: Value, k: string) -> Value {
+    if obj is Value.VObj {
+        let o = (obj as? Value.VObj)!
+        let idx = keyIndex(o.keys, k)
+        if idx >= 0 {
+            return o.vals[idx as uint]
+        }
+    }
+    return Value.VStr("__missing__")
+}
+
+// merge two VObj configs: override wins; nested VObj merges recursively.
+fn merge(*base: Value, *over: Value) -> Value {
+    if !(base is Value.VObj) || !(over is Value.VObj) {
+        return over   // scalar override replaces
+    }
+    let bo = (base as? Value.VObj)!
+    let oo = (over as? Value.VObj)!
+    // start with base keys/vals (seed arrays to dodge string[] push-contains bug
+    // is not needed here since we use index lookups, not contains)
+    let outKeys: string[] = []
+    let outVals: Value[] = []
+    // copy base
+    let i: uint = 0u
+    while i < bo.keys.length {
+        outKeys.push(bo.keys[i])
+        outVals.push(bo.vals[i])
+        i = i + 1u
+    }
+    // apply overrides
+    let j: uint = 0u
+    while j < oo.keys.length {
+        let k = oo.keys[j]
+        let ov = oo.vals[j]
+        let idx = keyIndex(outKeys, k)
+        if idx < 0 {
+            outKeys.push(k)
+            outVals.push(ov)
+        } else {
+            let u = idx as uint
+            // recursive merge if both are VObj
+            if outVals[u] is Value.VObj && ov is Value.VObj {
+                outVals[u] = merge(outVals[u], ov)
+            } else {
+                outVals[u] = ov
+            }
+        }
+        j = j + 1u
+    }
+    return Value.VObj(outKeys, outVals)
+}
+
+// schema validation: a required int key must satisfy a closure predicate.
+fn validateInt(cfg: Value, key: string, pred: fn(int) -> bool) -> ValResult {
+    let v = objGet(cfg, key)
+    if !(v is Value.VInt) {
+        return ValResult.Err("missing or non-int: " + key)
+    }
+    let n = (v as? Value.VInt)!.n
+    if !pred(n) {
+        return ValResult.Err("out of range: " + key)
+    }
+    return ValResult.Ok()
+}
+
+// helper builders (typed-return to avoid anon-struct/literal inference issues)
+fn vobj(*keys: string[], *vals: Value[]) -> Value = Value.VObj(keys, vals)
+
+fn t_config(mut rn: TestUnit) {
+    // base config:
+    //   { port: 8080, host: "local", db: { pool: 5, name: "main" } }
+    let dbBase = vobj(["pool", "name"], [Value.VInt(5), Value.VStr("main")])
+    let base = vobj(["port", "host", "db"], [Value.VInt(8080), Value.VStr("local"), dbBase])
+
+    // override config:
+    //   { port: 9090, db: { pool: 20 } }   (host untouched; db.pool overridden, db.name kept)
+    let dbOver = vobj(["pool"], [Value.VInt(20)])
+    let over = vobj(["port", "db"], [Value.VInt(9090), dbOver])
+
+    let merged = merge(base, over)
+
+    // merged.port = 9090 (override wins)
+    let port = objGet(merged, "port")
+    rn.assertEq(port is Value.VInt, true)
+    rn.assertEq((port as? Value.VInt)!.n, 9090)
+
+    // merged.host = "local" (untouched from base)
+    let host = objGet(merged, "host")
+    rn.assertEq(host is Value.VStr, true)
+    rn.assertEq((host as? Value.VStr)!.s, "local")
+
+    // merged.db.pool = 20 (override), merged.db.name = "main" (kept from base)
+    let db = objGet(merged, "db")
+    rn.assertEq(db is Value.VObj, true)
+    let pool = objGet(db, "pool")
+    rn.assertEq((pool as? Value.VInt)!.n, 20)
+    let name = objGet(db, "name")
+    rn.assertEq((name as? Value.VStr)!.s, "main")
+
+    // schema: port must be in [1, 65535]
+    let portOk = fn(n: int) -> bool { return n >= 1 && n <= 65535 }
+    let r1 = validateInt(merged, "port", portOk)
+    rn.assertEq(r1 is ValResult.Ok, true)
+
+    // db.pool must be <= 10 -> 20 fails
+    let poolMax = fn(n: int) -> bool { return n <= 10 }
+    let r2 = validateInt(db, "pool", poolMax)
+    rn.assertEq(r2 is ValResult.Err, true)
+    rn.assertEq((r2 as? ValResult.Err)!.reason, "out of range: pool")
+
+    // a missing key validates Err
+    let r3 = validateInt(merged, "timeout", portOk)
+    rn.assertEq(r3 is ValResult.Err, true)
+    rn.assertEq((r3 as? ValResult.Err)!.reason, "missing or non-int: timeout")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-config-manager", "variant config tree+closure schema+override merge+result", t_config)
+    let set = new UnitSet("layer2/mix_config_manager", "config manager kitchen sink", [t1])
+    return set.run()
+}

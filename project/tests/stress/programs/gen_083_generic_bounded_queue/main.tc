@@ -1,0 +1,167 @@
+//@exit 42
+// Features: generic class (BoundedQueue<T>) backed by a circular buffer,
+// generic functions with EXPLICIT and INFERRED type-argument instantiation,
+// union-constrained generics (T: int | uint) dispatching through overloaded
+// helpers, FIFO ordering invariants (as opposed to a stack's LIFO), full
+// head/tail wraparound of the ring indices, capacity-refusal semantics
+// (enqueue on a full queue is rejected, unlike an overwriting ring), the
+// 0-capacity edge case, and non-destructive merge-with-truncation across
+// two source queues. Monomorphized over int / string / uint / f64 (f64 via
+// plain queue ops only — see the NOTE in mylib.tc for why).
+from mylib import BoundedQueue, newBoundedQueue, fillQueue, boundedQueueFromArray, toArrayQueue, drainQueue, mergeBoundedQueues, sumQueue, maxQueue
+
+fn main() -> int {
+    // --- Section 1: explicit instantiation + overflow rejection ---
+    let q1 = new BoundedQueue<int>(5u)
+    let sevenVals: int[] = [10, 20, 30, 40, 50, 60, 70]
+    let pushed1 = fillQueue<int>(q1, sevenVals)
+    if pushed1 != 5u { return 1 }
+    if q1.size() != 5u { return 2 }
+    if !q1.isFull() { return 3 }
+    if q1.remaining() != 0u { return 4 }
+    if q1.peekFront() != 10 { return 5 }
+    if q1.peekBack() != 50 { return 6 }
+    // capacity already reached: this enqueue must be rejected, size unchanged
+    if q1.enqueue(999) { return 7 }
+    if q1.size() != 5u { return 8 }
+
+    // --- Section 2: FIFO drain order (front-to-back == original push order,
+    // unlike a stack's LIFO reversal) ---
+    let drained1 = drainQueue<int>(q1)
+    if drained1.length != 5u { return 9 }
+    if drained1[0u] != 10 { return 10 }
+    if drained1[1u] != 20 { return 11 }
+    if drained1[2u] != 30 { return 12 }
+    if drained1[3u] != 40 { return 13 }
+    if drained1[4u] != 50 { return 14 }
+    if !q1.isEmpty() { return 15 }
+
+    // --- Section 3: head/tail wraparound of the backing circular buffer ---
+    let q2 = newBoundedQueue<int>(4u)
+    if !q2.enqueue(1) { return 16 }
+    if !q2.enqueue(2) { return 17 }
+    if !q2.enqueue(3) { return 18 }
+    if !q2.enqueue(4) { return 19 }
+    let w1 = q2.dequeue()
+    if w1 != 1 { return 20 }
+    let w2 = q2.dequeue()
+    if w2 != 2 { return 21 }
+    // tail is now back at index 0 of the 4-slot buffer: these two enqueues
+    // wrap around and overwrite the two now-vacant slots
+    if !q2.enqueue(5) { return 22 }
+    if !q2.enqueue(6) { return 23 }
+    let snap2 = toArrayQueue<int>(q2)
+    if snap2.length != 4u { return 24 }
+    if snap2[0u] != 3 { return 25 }
+    if snap2[1u] != 4 { return 26 }
+    if snap2[2u] != 5 { return 27 }
+    if snap2[3u] != 6 { return 28 }
+    if !q2.isFull() { return 29 }
+    let drained2 = drainQueue<int>(q2)
+    if drained2.length != 4u { return 30 }
+    let wi: uint = 0u
+    while wi < 4u {
+        if drained2[wi] != snap2[wi] { return 31 }
+        wi = wi + 1u
+    }
+
+    // --- Section 4: zero-capacity edge case: simultaneously empty AND full ---
+    let q0 = new BoundedQueue<int>(0u)
+    if !q0.isEmpty() { return 32 }
+    if !q0.isFull() { return 33 }
+    if q0.enqueue(1) { return 34 }
+    if q0.remaining() != 0u { return 35 }
+
+    // --- Section 5: inferred instantiation (T = string) ---
+    let planets: string[] = ["mercury", "venus", "earth", "mars"]
+    let q3 = boundedQueueFromArray(3u, planets)
+    if q3.size() != 3u { return 36 }
+    if !q3.isFull() { return 37 }
+    if q3.peekFront() != "mercury" { return 38 }
+    if q3.peekBack() != "earth" { return 39 }
+    let drained3 = drainQueue(q3)
+    if drained3.length != 3u { return 40 }
+    if drained3[0u] != "mercury" { return 41 }
+    if drained3[1u] != "venus" { return 43 }
+    if drained3[2u] != "earth" { return 44 }
+
+    // --- Section 6: non-destructive merge, exact fit then truncation ---
+    let a = boundedQueueFromArray<int>(3u, [1, 2, 3])
+    let b = boundedQueueFromArray<int>(2u, [4, 5])
+    let aSnap = toArrayQueue(a)
+    let bSnap = toArrayQueue(b)
+
+    let merged = mergeBoundedQueues<int>(a, b, 5u)
+    if merged.size() != 5u { return 45 }
+    let mergedSnap = toArrayQueue(merged)
+    let mi: uint = 0u
+    while mi < 3u {
+        if mergedSnap[mi] != aSnap[mi] { return 46 }
+        mi = mi + 1u
+    }
+    let mj: uint = 0u
+    while mj < 2u {
+        if mergedSnap[3u + mj] != bSnap[mj] { return 46 }
+        mj = mj + 1u
+    }
+
+    // Capacity 4 has room for all of `a` plus only the first element of `b`
+    // — a genuine consequence of fillQueue()'s reject-once-full rule, not a
+    // magic constant.
+    let mergedSmall = mergeBoundedQueues(a, b, 4u)
+    if mergedSmall.size() != 4u { return 47 }
+    let mergedSmallSnap = toArrayQueue(mergedSmall)
+    let si: uint = 0u
+    while si < 3u {
+        if mergedSmallSnap[si] != aSnap[si] { return 48 }
+        si = si + 1u
+    }
+    if mergedSmallSnap[3u] != bSnap[0u] { return 49 }
+
+    // --- Section 7: union-constrained aggregation over int ---
+    // sum(1..n) == n*(n+1)/2 and max(1..n) == n, queue built exactly at
+    // capacity so it's simultaneously full.
+    let n: uint = 30u
+    let intVals: int[] = []
+    foreach vi: uint in 1u, n + 1u, 1u {
+        intVals.push(vi as int)
+    }
+    let s5 = boundedQueueFromArray<int>(n, intVals)
+    if s5.size() != n { return 50 }
+    let sumI = sumQueue<int>(s5)
+    let expectedSum = (n as int) * ((n as int) + 1) / 2
+    if sumI != expectedSum { return 51 }
+    let maxI = maxQueue(s5)
+    if maxI != n as int { return 52 }
+
+    // --- Section 8: same union-constrained functions, uint monomorphization
+    // (a distinct type from Section 7's int, proving per-type dispatch). ---
+    let uintVals: uint[] = [5u, 12u, 3u, 27u, 9u, 18u]
+    let s6 = boundedQueueFromArray<uint>(6u, uintVals)
+    if s6.size() != 6u { return 53 }
+    if !s6.isFull() { return 54 }
+    let sumU = sumQueue(s6)
+    let refSumU: uint = 5u + 12u + 3u + 27u + 9u + 18u
+    if sumU != refSumU { return 55 }
+    let maxU = maxQueue<uint>(s6)
+    if maxU != 27u { return 56 }
+
+    // --- Section 9: BoundedQueue<f64> monomorphization via plain ops only
+    // (enqueue/dequeue/peek, no overloaded-arithmetic aggregator — see the
+    // NOTE atop mylib.tc for why sumQueue/maxQueue are int | uint only). ---
+    let fVals: f64[] = [3.5, -2.25, 10.0, 7.75]
+    let s7 = boundedQueueFromArray<f64>(4u, fVals)
+    if s7.size() != 4u { return 57 }
+    if !s7.isFull() { return 58 }
+    if s7.peekFront() != 3.5 { return 59 }
+    if s7.peekBack() != 7.75 { return 60 }
+    let drained7 = drainQueue<f64>(s7)
+    let fi: uint = 0u
+    while fi < fVals.length {
+        if drained7[fi] != fVals[fi] { return 61 }
+        fi = fi + 1u
+    }
+    if !s7.isEmpty() { return 62 }
+
+    return 42
+}

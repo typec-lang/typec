@@ -1,0 +1,119 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Free-list allocator with coalescing of adjacent free blocks. The free list is
+// kept sorted by offset. freeBlock(off,size) inserts in order then merges any run
+// of adjacent blocks (prev.offset+prev.size == next.offset). Assert that freeing
+// the gap between two free blocks coalesces all three into one large block.
+// Mix: struct (Block), class (FreeList), variant (FitResult), recursion-free merge.
+
+type Block = struct {
+    offset: uint,
+    size: uint
+}
+
+fn mkBlock(offset: uint, size: uint) -> Block {
+    let b: Block = {offset: offset, size: size}
+    return b
+}
+
+type FitResult = variant {
+    Got(offset: uint),
+    NoFit()
+}
+
+type FreeList = class {
+    let blocks: Block[]    // sorted by offset, coalesced invariant maintained
+    mut fn init() {
+        this.blocks = []
+    }
+    fn count() -> uint = this.blocks.length
+    fn sizeAt(i: uint) -> uint = this.blocks[i].size
+    fn offsetAt(i: uint) -> uint = this.blocks[i].offset
+    // insert sorted by offset, then coalesce the whole list (small N).
+    mut fn freeBlock(offset: uint, size: uint) -> void {
+        let i: uint = 0u
+        let placed: bool = false
+        while (i < this.blocks.length) && (placed == false) {
+            if offset < this.blocks[i].offset {
+                this.blocks.insert(i, mkBlock(offset, size))
+                placed = true
+            } else {
+                i = i + 1u
+            }
+        }
+        if placed == false {
+            this.blocks.push(mkBlock(offset, size))
+        }
+        this.coalesce()
+    }
+    mut fn coalesce() -> void {
+        let i: uint = 0u
+        while (i + 1u) < this.blocks.length {
+            let cur = this.blocks[i]
+            let nxt = this.blocks[i + 1u]
+            if (cur.offset + cur.size) == nxt.offset {
+                // merge nxt into cur
+                this.blocks[i] = mkBlock(cur.offset, cur.size + nxt.size)
+                this.blocks.remove(i + 1u)
+                // do NOT advance i: the merged block may now touch the next one
+            } else {
+                i = i + 1u
+            }
+        }
+    }
+    // first-fit alloc removes/splits a block
+    mut fn alloc(size: uint) -> FitResult {
+        let i: uint = 0u
+        while i < this.blocks.length {
+            let b = this.blocks[i]
+            if b.size >= size {
+                let off = b.offset
+                if b.size == size {
+                    this.blocks.remove(i)
+                } else {
+                    this.blocks[i] = mkBlock(b.offset + size, b.size - size)
+                }
+                return FitResult.Got(off)
+            }
+            i = i + 1u
+        }
+        return FitResult.NoFit()
+    }
+}
+
+fn t_coalesce(mut rn: TestUnit) {
+    let fl = new FreeList()
+    // free three blocks that together tile [0,30): [0,10), [20,10) then the gap [10,10).
+    fl.freeBlock(0u, 10u)      // list: {0,10}
+    fl.freeBlock(20u, 10u)     // list: {0,10},{20,10} (not adjacent)
+    rn.assertEq(fl.count(), 2u)
+    // free the gap [10,10): now 0..10, 10..20, 20..30 all adjacent -> one {0,30}
+    fl.freeBlock(10u, 10u)
+    rn.assertEq(fl.count(), 1u)
+    rn.assertEq(fl.offsetAt(0u), 0u)
+    rn.assertEq(fl.sizeAt(0u), 30u)
+
+    // alloc 12 out of the 30-block -> offset 0, remaining {12,18}
+    let r1 = fl.alloc(12u)
+    rn.assertEq(r1 is FitResult.Got, true)
+    let g1 = (r1 as? FitResult.Got)!
+    rn.assertEq(g1.offset, 0u)
+    rn.assertEq(fl.count(), 1u)
+    rn.assertEq(fl.offsetAt(0u), 12u)
+    rn.assertEq(fl.sizeAt(0u), 18u)
+
+    // free the just-allocated [0,12) -> coalesces back with {12,18} into {0,30}
+    fl.freeBlock(0u, 12u)
+    rn.assertEq(fl.count(), 1u)
+    rn.assertEq(fl.sizeAt(0u), 30u)
+
+    // alloc bigger than available -> NoFit
+    let r2 = fl.alloc(99u)
+    rn.assertEq(r2 is FitResult.NoFit, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-free-list-coalesce", "coalesce adjacent free blocks", t_coalesce)
+    let set = new UnitSet("layer2/sched_free_list_coalesce", "Free-list coalesce", [t1])
+    return set.run()
+}

@@ -1,0 +1,147 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// Credit-card masking self-check: verifies separator-stripping is a fixed
+// point regardless of input formatting, that the Luhn checksum is a genuine
+// algebraic invariant (bumping the trailing digit by one always breaks it),
+// that masking/grouping preserve exactly the last four digits and the total
+// digit count, that network-prefix detection matches known ranges, that the
+// invalid-shape sentinel fires for the right reasons, and that the CSV batch
+// pipeline over a string array agrees element-wise with calling the
+// single-card pipeline directly.
+from ccmask import stripSeparators, isAllDigits, luhnValid, maskDigits, lastFour, groupFour, detectNetwork, maskCardNumber, parseCardList, maskCardList, findInList
+
+local fn countDashes(s: string) -> uint {
+    let n = s.length()
+    let count: uint = 0u
+    let i: uint = 0u
+    while i < n {
+        if s.charAt(i) == "-" { count = count + 1u }
+        i = i + 1u
+    }
+    return count
+}
+
+// Bump the trailing digit by one (mod 10), leaving every other digit alone.
+local fn bumpLastDigit(digits: string) -> string {
+    let n = digits.length()
+    let last = digits.charAt(n - 1u).toInt()
+    let bumped = (last + 1) % 10
+    return digits.substring(0u, n - 1u) + bumped
+}
+
+fn main() -> int {
+    let visa = "4111111111111111"
+    let mastercard = "5500000000000004"
+    let amex = "340000000000009"
+    let discover = "6011000000000012"
+
+    // 1. stripSeparators reaches the same digit string regardless of how the
+    // input was punctuated, and the result is a fixed point of stripping.
+    let variants: string[] = [visa, "4111-1111-1111-1111", "4111 1111 1111 1111", "41-11 1111-1111 1111"]
+    let i: uint = 0u
+    while i < variants.length {
+        let stripped = stripSeparators(variants[i])
+        if stripped != visa { return 1 }
+        if stripSeparators(stripped) != stripped { return 1 }
+        if !isAllDigits(stripped) { return 1 }
+        i = i + 1u
+    }
+
+    // 2. isAllDigits rejects anything with a non-digit character (dash,
+    // space, letter) and rejects the empty string, but accepts a clean run
+    // of digits.
+    if isAllDigits("4111-1111") { return 2 }
+    if isAllDigits("4111 1111") { return 2 }
+    if isAllDigits("41abcd") { return 2 }
+    if isAllDigits("") { return 2 }
+    if !isAllDigits(visa) { return 2 }
+
+    // 3. Luhn is a real checksum: every known-valid test number passes, and
+    // bumping only its trailing digit by one always turns it invalid (the
+    // last position is never doubled, so the checksum shifts by exactly 1
+    // mod 10 -- it can never land back on a multiple of 10).
+    let valids: string[] = [visa, mastercard, amex, discover]
+    i = 0u
+    while i < valids.length {
+        if !luhnValid(valids[i]) { return 3 }
+        if luhnValid(bumpLastDigit(valids[i])) { return 3 }
+        i = i + 1u
+    }
+
+    // 4. maskCardNumber produces the exact expected grouped-and-masked form
+    // for each network, and structurally: the digit count is preserved and
+    // the unmasked suffix matches lastFour exactly.
+    if maskCardNumber(visa) != "****-****-****-1111" { return 4 }
+    if maskCardNumber(mastercard) != "****-****-****-0004" { return 4 }
+    if maskCardNumber(amex) != "****-****-***0-009" { return 4 }
+    if maskCardNumber(discover) != "****-****-****-0012" { return 4 }
+    i = 0u
+    while i < valids.length {
+        let digits = valids[i]
+        let masked = maskCardNumber(digits)
+        let ungrouped = stripSeparators(masked)
+        // '*' isn't a digit, so stripSeparators over the masked form keeps
+        // only the surviving suffix digits -- that suffix must be lastFour.
+        if ungrouped != lastFour(digits) { return 4 }
+        // total character count (stars + digits, minus dashes) must equal
+        // the original digit count.
+        if masked.length() - countDashes(masked) != digits.length() { return 4 }
+        i = i + 1u
+    }
+
+    // 5. groupFour's dash placement follows exactly floor((n-1)/4) for a
+    // string of length n -- checked directly on maskDigits output (before
+    // grouping is even applied by maskCardNumber) so it's independent of
+    // check 4.
+    i = 0u
+    while i < valids.length {
+        let digits = valids[i]
+        let n = digits.length()
+        let grouped = groupFour(maskDigits(digits, 4u))
+        if countDashes(grouped) != (n - 1u) / 4u { return 5 }
+        i = i + 1u
+    }
+
+    // 6. network detection matches the four canonical prefix ranges, and an
+    // unrecognized prefix falls back to "unknown".
+    if detectNetwork(visa) != "visa" { return 6 }
+    if detectNetwork(mastercard) != "mastercard" { return 6 }
+    if detectNetwork(amex) != "amex" { return 6 }
+    if detectNetwork(discover) != "discover" { return 6 }
+    if detectNetwork("9999000000000000") != "unknown" { return 6 }
+    if detectNetwork("") != "unknown" { return 6 }
+
+    // 7. the invalid sentinel fires for shape reasons (too short, too long,
+    // strips to nothing) and for a genuine Luhn failure, but never for a
+    // structurally sound, correctly-punctuated card.
+    if maskCardNumber("1234") != "invalid" { return 7 }
+    if maskCardNumber("12345678901234567890") != "invalid" { return 7 }
+    if maskCardNumber("abcdefghij") != "invalid" { return 7 }
+    if maskCardNumber(bumpLastDigit(visa)) != "invalid" { return 7 }
+    if maskCardNumber("4111-1111-1111-1111") == "invalid" { return 7 }
+
+    // 8. the CSV batch pipeline agrees element-wise with calling the
+    // single-card pipeline directly, including an invalid entry riding
+    // along with valid ones, and findInList locates every result at its
+    // true index while returning the not-found sentinel for a query that
+    // isn't present.
+    let line = visa + "," + mastercard + "," + "1234" + "," + amex + "," + discover
+    let raws = parseCardList(line)
+    let results = maskCardList(line)
+    if raws.length != 5u { return 8 }
+    if results.length != raws.length { return 8 }
+    i = 0u
+    while i < raws.length {
+        if results[i] != maskCardNumber(raws[i]) { return 8 }
+        i = i + 1u
+    }
+    if results[2] != "invalid" { return 8 }
+    i = 0u
+    while i < results.length {
+        if findInList(results, results[i]) != i { return 8 }
+        i = i + 1u
+    }
+    if findInList(results, "no-such-entry") != results.length { return 8 }
+
+    return 42
+}

@@ -1,0 +1,297 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// db_full_mix_kv_engine — the db-theme capstone: a mini key/value engine layering many
+// features at once:
+//   * generic HashMap<V> (chaining) as the backing store
+//   * an LRU cache (class) sitting in front of the store, counting hits/misses
+//   * a query result VARIANT { Found(value), Missing(), Invalid(reason) }
+//   * closure predicates for a range-scan query over stored keys
+//   * a Result variant { Ok(n), Err(msg) } for a bulk-load operation
+//   * a compaction PROCESS that counts live (non-tombstoned) entries on a snapshot,
+//     awaited as a flat scalar
+// All asserts are deterministic and hand-derived. Workarounds applied: ≤2 distinct
+// anon closures per method; method-call results bound to a local before a variant ctor.
+
+// ---- generic chaining hashmap ----
+type Entry<V> = class {
+    let key: uint
+    let value: V
+    let dead: bool          // tombstone
+    let next: Entry<V>?
+    mut fn init(k: uint, *v: V, *n: Entry<V>?) {
+        this.key = k
+        this.value = v
+        this.dead = false
+        this.next = n
+    }
+}
+
+type HashMap<V> = class {
+    let buckets: Entry<V>?[]
+    let nbuckets: uint
+    let live: uint
+    mut fn init(nb: uint) {
+        this.nbuckets = nb
+        this.live = 0u
+        this.buckets = []
+        this.buckets.resize(nb, null)
+        for let i: uint = 0u; i < nb; i += 1 {
+            this.buckets[i] = null
+        }
+    }
+    mut fn h(k: uint) -> uint {
+        return (k * 2654435761u) % this.nbuckets
+    }
+    fn *find(k: uint) -> Entry<V>? {
+        let cur = this.buckets[this.h(k)]
+        while cur != null {
+            if cur!.key == k && !cur!.dead { return cur }
+            cur = cur!.next
+        }
+        return null
+    }
+    mut fn put(k: uint, mut *v: V) -> void {
+        let e = this.find(k)
+        if e != null {
+            e!.value = v
+            return
+        }
+        let idx = this.h(k)
+        this.buckets[idx] = new Entry<V>(k, v, this.buckets[idx])
+        this.live += 1
+    }
+    fn *get(k: uint) -> V? {
+        let e = this.find(k)
+        if e != null { return e!.value }
+        return null
+    }
+    mut fn del(k: uint) -> bool {
+        let e = this.find(k)
+        if e != null {
+            e!.dead = true
+            this.live -= 1
+            return true
+        }
+        return false
+    }
+    // snapshot of live keys (for the compaction worker + range scans).
+    fn liveKeys() -> uint[] {
+        let out: uint[] = []
+        for let b: uint = 0u; b < this.nbuckets; b += 1 {
+            let cur = this.buckets[b]
+            while cur != null {
+                if !cur!.dead { out.push(cur!.key) }
+                cur = cur!.next
+            }
+        }
+        return out
+    }
+    // total physical slots incl. tombstones (compaction would reclaim the diff).
+    mut fn physicalSlots() -> uint {
+        let n: uint = 0u
+        for let b: uint = 0u; b < this.nbuckets; b += 1 {
+            let cur = this.buckets[b]
+            while cur != null {
+                n = n + 1u
+                cur = cur!.next
+            }
+        }
+        return n
+    }
+}
+
+// ---- LRU cache in front of the store ----
+type LRU = class {
+    let cap: uint
+    let keys: uint[]
+    let vals: int[]
+    let hits: uint
+    let misses: uint
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.keys = []
+        this.vals = []
+        this.hits = 0u
+        this.misses = 0u
+    }
+    mut fn idxOf(k: uint) -> int {
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if this.keys[i] == k { return i as int }
+        }
+        return -1
+    }
+    mut fn touch(k: uint, v: int) -> void {
+        let idx = this.idxOf(k)
+        if idx >= 0 {
+            this.keys.remove(idx as uint)
+            this.vals.remove(idx as uint)
+        } else if this.keys.length >= this.cap {
+            this.keys.remove(0u)
+            this.vals.remove(0u)
+        }
+        this.keys.push(k)
+        this.vals.push(v)
+    }
+    // probe the cache only (no backing read here).
+    mut fn probe(k: uint) -> int {   // -1 on miss
+        let idx = this.idxOf(k)
+        if idx < 0 {
+            this.misses += 1
+            return -1
+        }
+        this.hits += 1
+        let v = this.vals[idx as uint]
+        this.touch(k, v)   // promote to MRU
+        return v
+    }
+}
+
+// ---- query result variant ----
+type QResult = variant {
+    Found(value: int),
+    Missing(),
+    Invalid(reason: string)
+}
+
+// ---- bulk-load Result ----
+type LoadResult = variant {
+    Ok(n: uint),
+    Err(msg: string)
+}
+
+// ---- engine: store + cache + query API ----
+type Engine = class {
+    let store: HashMap<int>
+    let cache: LRU
+    mut fn init(nb: uint, cacheCap: uint) {
+        this.store = new HashMap<int>(nb)
+        this.cache = new LRU(cacheCap)
+    }
+    // cached read: probe cache, on miss read store + populate cache.
+    mut fn read(k: uint) -> QResult {
+        let c = this.cache.probe(k)
+        if c >= 0 {
+            return QResult.Found(c)
+        }
+        let s = this.store.get(k)
+        if s == null {
+            return QResult.Missing()
+        }
+        let v = s!                       // bind before ctor
+        this.cache.touch(k, v)
+        return QResult.Found(v)
+    }
+    mut fn write(k: uint, v: int) -> void {
+        this.store.put(k, v)
+        this.cache.touch(k, v)
+    }
+    mut fn remove(k: uint) -> bool {
+        return this.store.del(k)
+    }
+    // bulk load with validation: any value < 0 aborts with Err; else Ok(count).
+    mut fn bulkLoad(ks: uint[], vs: int[]) -> LoadResult {
+        if ks.length != vs.length {
+            return LoadResult.Err("length mismatch")
+        }
+        for let i: uint = 0u; i < ks.length; i += 1 {
+            if vs[i] < 0 {
+                return LoadResult.Err("negative value")
+            }
+        }
+        for let i: uint = 0u; i < ks.length; i += 1 {
+            this.write(ks[i], vs[i])
+        }
+        let cnt = ks.length              // bind before ctor
+        return LoadResult.Ok(cnt)
+    }
+    // range scan over LIVE keys using an injected predicate closure; sum matched values.
+    fn scanSum(pred: fn(uint) -> bool) -> int {
+        let s: int = 0
+        let keys = this.store.liveKeys()
+        foreach k in keys {
+            if pred(k) {
+                let v = this.store.get(k)
+                if v != null { s = s + v! }
+            }
+        }
+        return s
+    }
+}
+
+// ---- compaction worker: count live entries on a key snapshot (flat scalar await) ----
+fn countLive(keys: uint[]) -> uint {
+    return keys.length
+}
+
+fn t_engine_workload(mut rn: TestUnit) {
+    let eng = new Engine(16u, 2u)   // tiny LRU cap 2 to force eviction
+
+    // bulk load 5 keys -> Ok(5)
+    let lr = eng.bulkLoad([1u, 2u, 3u, 4u, 5u], [10, 20, 30, 40, 50])
+    rn.assertEq(lr is LoadResult.Ok, true)
+    if lr is LoadResult.Ok {
+        let ok = (lr as? LoadResult.Ok)!
+        rn.assertEq(ok.n, 5u)
+    }
+
+    // a bad bulk load -> Err
+    let bad = eng.bulkLoad([6u, 7u], [60, -1])
+    rn.assertEq(bad is LoadResult.Err, true)
+    if bad is LoadResult.Err {
+        let e = (bad as? LoadResult.Err)!
+        rn.assertEq(e.msg, "negative value")
+    }
+
+    // reads: key 1 present -> Found(10). After bulkLoad, cache holds last-2 writes (4,5).
+    let r1 = eng.read(1u)
+    rn.assertEq(r1 is QResult.Found, true)
+    if r1 is QResult.Found {
+        let f = (r1 as? QResult.Found)!
+        rn.assertEq(f.value, 10)
+    }
+
+    // missing key 99 -> Missing
+    let r99 = eng.read(99u)
+    rn.assertEq(r99 is QResult.Missing, true)
+
+    // cache hit accounting: read 1 twice -> 2nd is a hit. Reset by reading a known seq.
+    // current cache after the reads above: probe(1) was a miss then populated;
+    // read it again -> hit.
+    let r1b = eng.read(1u)
+    rn.assertEq(r1b is QResult.Found, true)
+    rn.assertEq(eng.cache.hits >= 1u, true)
+
+    // range scan: sum values of LIVE keys with key in [2,4] -> keys 2,3,4 -> 20+30+40 = 90
+    let lo: uint = 2u
+    let hi: uint = 4u
+    let inRange = fn(k: uint) -> bool { return k >= lo && k <= hi }
+    rn.assertEq(eng.scanSum(inRange), 90)
+
+    // delete key 3 (tombstone) -> live drops; physical slots stay until compaction.
+    rn.assertEq(eng.remove(3u), true)
+    rn.assertEq(eng.store.live, 4u)            // 5 loaded - 1 deleted
+    rn.assertEq(eng.store.physicalSlots(), 5u) // tombstone still occupies a slot
+
+    // re-scan [2,4]: key 3 gone -> 20 + 40 = 60
+    let inRange2 = fn(k: uint) -> bool { return k >= lo && k <= hi }
+    rn.assertEq(eng.scanSum(inRange2), 60)
+
+    // compaction worker: count live keys on a snapshot, awaited flat.
+    let snap = eng.store.liveKeys()
+    rn.assertEq(snap.length, 4u)
+    let pc = spawn countLive(snap)
+    let (liveCount, st) = pc.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(liveCount, 4u)
+
+    // deleting a missing key -> false
+    rn.assertEq(eng.remove(123u), false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-full-mix-kv-engine", "store+LRU+variants+closures+process+Result", t_engine_workload)
+    let set = new UnitSet("layer2/db_full_mix_kv_engine", "Full mix KV engine", [t1])
+    return set.run()
+}

@@ -1,0 +1,123 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through StorageTier-typed
+// variables and a StorageTier[] array), stats objects (independent
+// per-class counters on HotTier/WarmTier/ColdTier), impl bundles (Ledger,
+// shared verbatim by all three tier classes).
+from mylib import StorageTier, HotTier, WarmTier, ColdTier, promoteItem, runWorkload, totalItems, totalBytesUsed, tierIndexOf, HotTierStats, WarmTierStats, ColdTierStats
+
+fn main() -> int {
+    let hotTierStats = new HotTierStats()
+    let warmTierStats = new WarmTierStats()
+    let coldTierStats = new ColdTierStats()
+    // -- setup: 8 same-sized items, all start life in cold storage --
+    let hot: StorageTier = new HotTier(hotTierStats, 50u)
+    let warm: StorageTier = new WarmTier(warmTierStats, 150u)
+    let cold: StorageTier = new ColdTier(coldTierStats, 10000u)
+
+    let sizes: uint[] = [10u, 10u, 10u, 10u, 10u, 10u, 10u, 10u]
+    let itemCount = 8u
+    let originalTotal = 0u
+    foreach s in sizes {
+        originalTotal = originalTotal + s
+    }
+
+    foreach i: uint in 0u, itemCount {
+        let id = i + 1u
+        if !cold.insert(id, sizes[i]) { return 1 }
+    }
+    if coldTierStats.totalInserted != itemCount { return 2 }
+
+    let tiers: StorageTier[] = [hot, warm, cold]
+    if totalItems(tiers) != itemCount { return 3 }
+
+    // -- replay a deterministic access trace: items 1..6 get hit six
+    //    times each (rounds of 6), item 7 gets hit three times, item 8
+    //    gets hit once. Crossing 3 hits promotes cold->warm; crossing 6
+    //    hits promotes warm->hot (subject to hot's tiny 50-byte cap). --
+    let trace: uint[] = [
+        1u, 2u, 3u, 4u, 5u, 6u,
+        1u, 2u, 3u, 4u, 5u, 6u,
+        1u, 2u, 3u, 4u, 5u, 6u,
+        1u, 2u, 3u, 4u, 5u, 6u,
+        1u, 2u, 3u, 4u, 5u, 6u,
+        1u, 2u, 3u, 4u, 5u, 6u,
+        7u, 7u, 7u,
+        8u
+    ]
+    let hits = runWorkload(cold, warm, hot, trace, itemCount)
+
+    let expectedHits: uint[] = [6u, 6u, 6u, 6u, 6u, 6u, 3u, 1u]
+    foreach idx, h in hits {
+        if h != expectedHits[idx] { return 4 }
+    }
+
+    // -- final placement: items 1-5 made it into hot (cap fits exactly 5
+    //    of them); item 6 crossed the hot threshold too but hot was
+    //    already full, so its promotion rolled back and it stayed warm;
+    //    item 7 only ever crossed the warm threshold; item 8 never
+    //    crossed any threshold and is still cold. --
+    if hot.itemCount() != 5u { return 5 }
+    if warm.itemCount() != 2u { return 6 }
+    if cold.itemCount() != 1u { return 7 }
+
+    if hot.usedBytes() != 50u { return 8 }
+    if warm.usedBytes() != 20u { return 9 }
+    if cold.usedBytes() != 10u { return 10 }
+
+    if hot.capacityBytes() != 50u { return 11 }
+
+    // -- interface dispatch: pure fn contains() through each tier var --
+    if !hot.contains(1u) || !hot.contains(5u) || hot.contains(6u) { return 12 }
+    if !warm.contains(6u) || !warm.contains(7u) || warm.contains(1u) { return 13 }
+    if !cold.contains(8u) || cold.contains(7u) { return 14 }
+
+    // -- interface-array dispatch: tierIndexOf walks StorageTier[] --
+    if tierIndexOf(1u, tiers) != 0u { return 15 }
+    if tierIndexOf(6u, tiers) != 1u { return 16 }
+    if tierIndexOf(8u, tiers) != 2u { return 17 }
+    if tierIndexOf(999u, tiers) != tiers.length { return 18 }
+
+    if totalItems(tiers) != itemCount { return 19 }
+    if totalBytesUsed(tiers) != originalTotal { return 20 }
+
+    // -- stats objects: independent per-class counters --
+    if hotTierStats.totalInserted != 5u { return 21 }
+    if hotTierStats.totalRemoved != 0u { return 22 }
+    if warmTierStats.totalInserted != 8u { return 23 }   // 6 promoted-in + 1 rollback reinsert + item 7
+    if warmTierStats.totalRemoved != 6u { return 24 }     // items 1-6 removed on their hot-promotion attempt
+    if coldTierStats.totalInserted != 8u { return 25 }
+    if coldTierStats.totalRemoved != 7u { return 26 }     // items 1-6 and item 7 promoted out
+
+    if hotTierStats.peakUsed != 50u { return 27 }
+    if warmTierStats.peakUsed != 60u { return 28 }        // peaked right after round 3, before hot-promotions drained it
+    if coldTierStats.peakUsed != originalTotal { return 29 }
+
+    // -- algebraic conservation invariant: items currently resident in
+    //    any tier == cumulative inserts minus cumulative removes, summed
+    //    across all three independent ledgers. No magic constant. --
+    let everInserted = hotTierStats.totalInserted + warmTierStats.totalInserted + coldTierStats.totalInserted
+    let everRemoved = hotTierStats.totalRemoved + warmTierStats.totalRemoved + coldTierStats.totalRemoved
+    if everInserted - everRemoved != totalItems(tiers) { return 30 }
+
+    // -- no tier ever exceeds its own declared capacity --
+    if hot.usedBytes() > hot.capacityBytes() { return 31 }
+    if warm.usedBytes() > warm.capacityBytes() { return 32 }
+    if cold.usedBytes() > cold.capacityBytes() { return 33 }
+
+    // -- direct promoteItem exercise: item 8 is still cold and hot is
+    //    completely full, so this promotion must roll back cleanly. --
+    if promoteItem(cold, hot, 8u) { return 34 }
+    if !cold.contains(8u) { return 35 }
+    if hot.contains(8u) { return 36 }
+    if cold.usedBytes() != 10u { return 37 }          // rollback didn't leak or duplicate bytes
+
+    // -- promoting a nonexistent id is a clean no-op --
+    if promoteItem(hot, warm, 999u) { return 38 }
+
+    // -- interface dispatch: pure fn name() through each tier var --
+    if hot.name() != "hot" { return 39 }
+    if warm.name() != "warm" { return 40 }
+    if cold.name() != "cold" { return 41 }
+
+    return 42
+}

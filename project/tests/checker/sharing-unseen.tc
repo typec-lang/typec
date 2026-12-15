@@ -1,0 +1,203 @@
+// Spec 3.7.2, 3.10.1: code that cannot be seen is not assumed to keep an argument out of a process.
+type Sink = interface { fn keep(*xs: int[]) -> void }
+type Quiet = interface {
+    mut fn look(xs: int[]) -> void
+    mut fn step() -> void
+}
+type Runs = interface { mut fn run(*xs: int[]) -> void }
+
+fn read(xs: int[]) -> uint = xs.length
+fn forget(*xs: int[]) { spawn read(xs) }
+fn look(xs: int[]) { let n = xs.length }
+fn lookText(xs: string[]) { let n = xs.length }
+
+type GoodSink = class Sink {
+    mut fn init() {}
+    fn keep(xs: int[]) -> void { look(xs) }
+}
+type BadSink = class Sink {
+    mut fn init() {}
+    fn keep(*xs: int[]) -> void { forget(xs) }
+}
+type Counter = class Quiet {
+    let n: int
+    mut fn init() { this.n = 0 }
+    mut fn look(xs: int[]) -> void {}
+    mut fn step() -> void { this.n = this.n + 1 }
+}
+type Later = class Runs {
+    let f: fn(*xs: int[]) -> void
+    mut fn init(*f: fn(*xs: int[]) -> void) { this.f = f }
+    fn run(*xs: int[]) -> void { this.f(xs) }
+}
+type LaterText = class {
+    let f: fn(xs: string[]) -> void
+    mut fn init(*f: fn(xs: string[]) -> void) { this.f = f }
+    fn run(xs: string[]) -> void { this.f(xs) }
+}
+type Starts = interface { fn *start() -> void }
+type Worker = class Starts {
+    let xs: int[]
+    mut fn init() { this.xs = [1] }
+    fn *start() -> void { spawn read(this.xs) }
+    mut fn touch() -> void { this.xs.push(1) }
+}
+
+fn each(*xs: int[], f: fn(*x: int[]) -> void) { f(xs) }
+fn eachText(xs: string[], f: fn(x: string[]) -> void) { f(xs) }
+fn wrapper(*xs: int[], f: fn(*x: int[]) -> void) { each(xs, f) }
+fn sinkCall(mut *xs: int[], mut s: Sink) { s.keep(xs) }
+
+fn oneImplementationForwards(mut s: Sink) {
+    let xs = [1]
+    s.keep(xs)
+    xs.push(2)                                      // @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+
+fn throughACallee(mut s: Sink) {
+    let xs = [1]
+    sinkCall(xs, s)
+    xs.push(2)                                      // @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+
+fn noImplementationForwards(mut q: Quiet) {
+    let xs = [1]
+    q.look(xs)
+    q.step()
+    q.step()
+    xs.push(2)
+}
+
+fn receiverStaysFree(mut q: Counter) {
+    q.step()
+    q.step()
+}
+
+fn functionValue(f: fn(*xs: int[]) -> void) {
+    let xs = [1]
+    f(xs)
+    xs.push(2)                                      // @NoError // not certain: code that is not known or a value of unknown origin
+}
+
+fn functionValueThenRead(f: fn(*xs: int[]) -> void) -> uint {
+    let xs = [1]
+    f(xs)
+    return xs.length
+}
+
+fn numbersStayFree(f: fn(n: int) -> void) {
+    let xs = [1]
+    f(xs[0u])
+    xs.push(2)
+}
+
+fn noneOfThatClassForwards(f: fn(xs: string[]) -> void) {
+    let xs = ["a"]
+    f(xs)
+    xs.push("b")
+}
+
+fn noneOfThatArityForwards(f: fn(xs: int[], n: int) -> void) {
+    let xs = [1]
+    f(xs, 1)
+    xs.push(2)
+}
+
+fn fromAField(h: Later) -> void {
+    let xs = [1]
+    let f = h.f
+    f(xs)
+    xs.push(2)                                      // @NoError // not certain: code that is not known or a value of unknown origin
+}
+
+fn callbackLooks() {
+    let xs = ["a"]
+    eachText(xs, fn(y: string[]) { lookText(y) })
+    xs.push("b")
+}
+
+fn callbackForwards() {
+    let xs = [1]
+    each(xs, fn(*y: int[]) { spawn read(y) })
+    xs.push(2)                                      // @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+
+fn namedCallbackLooks() {
+    let xs = ["a"]
+    eachText(xs, lookText)
+    xs.push("b")
+}
+
+fn namedCallbackForwards() {
+    let xs = [1]
+    each(xs, forget)
+    xs.push(2)                                      // @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+
+fn wrapperForwards() {
+    let xs = [1]
+    wrapper(xs, fn(*y: int[]) { spawn read(y) })
+    xs.push(2)                                      // @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+
+fn passedOnWrite(mut *xs: int[], f: fn(*x: int[]) -> void) {
+    each(xs, f)
+    xs.push(2)                                      // @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+
+fn insideLambda(mut *xs: int[], f: fn(*x: int[]) -> void) {
+    let h = fn() { f(xs) }
+    h()
+    xs.push(2)                                      // @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+
+fn lambdaLooks() {
+    let xs = [1]
+    let h = fn(ys: int[]) { look(ys) }
+    h(xs)
+    xs.push(2)
+}
+
+fn lambdaForwards() {
+    let xs = [1]
+    let h = fn(*ys: int[]) { spawn read(ys) }
+    h(xs)
+    xs.push(2)                                      // @Error(TCE34009)
+}
+
+fn namedValueLooks() {
+    let xs = [1]
+    let g = look
+    g(xs)
+    xs.push(1)
+}
+
+fn namedValueForwards() {
+    let xs = [1]
+    let g = forget
+    g(xs)
+    xs.push(1)                                      // @Error(TCE34009)
+}
+
+fn keptCallbackLooks() {
+    let xs = ["a"]
+    let h = new LaterText(fn(y: string[]) { lookText(y) })
+    h.run(xs)
+    xs.push("b")
+}
+
+fn keptCallbackForwards() {
+    let xs = [1]
+    let h = new Later(fn(*y: int[]) { spawn read(y) })
+    h.run(xs)
+    xs.push(1)                                      // @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+
+fn receiverForwards() {
+    let w = new Worker()
+    let s: Starts = w
+    s.start()
+    w.touch()                                       // @Error(TCE34009)
+}
+
+fn main() -> int { return 0 }

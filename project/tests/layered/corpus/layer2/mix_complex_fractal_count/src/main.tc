@@ -1,0 +1,128 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_complex_fractal_count — Mandelbrot escape-time counting. A Complex is a STRUCT
+// { re, im } with a PROTOTYPE `+`/`*` overload. The iteration z := z*z + c is driven
+// by a CLOSURE step function; the escape-time count (iterations until |z|^2 > 4, up
+// to a max) is computed RECURSIVELY. A row PROCESS computes escape counts for a row
+// of sample points and reports an order-independent reduction (sum of counts, and the
+// count of points that never escaped). Asserts hand-derived escape counts.
+//
+// Features: struct + prototype operator overloads, closures (iteration step), recursion
+// (escape-time), processes/channel, f64 arithmetic, deterministic escape identities.
+
+let const MAXIT: uint = 50u
+
+type Complex = struct { re: f64, im: f64 }
+
+prototype Complex {
+    fn +(o: Complex) -> Complex = { re: this.re + o.re, im: this.im + o.im }
+    // (a+bi)(c+di) = (ac - bd) + (ad + bc)i
+    fn *(o: Complex) -> Complex = {
+        re: this.re * o.re - this.im * o.im,
+        im: this.re * o.im + this.im * o.re
+    }
+    fn mag2() -> f64 = this.re * this.re + this.im * this.im
+}
+
+// recursive escape-time: returns the iteration index at which |z|^2 first exceeds 4,
+// or MAXIT if it never does within the budget.
+fn escapeRec(z: Complex, c: Complex, iter: uint, step: fn(Complex, Complex) -> Complex) -> uint {
+    if iter >= MAXIT { return MAXIT }
+    if z.mag2() > 4.0 { return iter }
+    let zn = step(z, c)
+    return escapeRec(zn, c, iter + 1u, step)
+}
+
+fn escapeCount(c: Complex) -> uint {
+    // z starts at 0; step closure is z*z + c
+    let step = fn(z: Complex, cc: Complex) -> Complex { return z * z + cc }
+    let z0: Complex = { re: 0.0, im: 0.0 }
+    return escapeRec(z0, c, 0u, step)
+}
+
+// row process: compute escape counts for a row of points, report (sumCounts, inSet)
+// as two flat scalars sent on two channels.
+fn rowWorker(sumCh: channel<uint>, inCh: channel<uint>, res: f64[], ims: f64[]) -> void {
+    let total: uint = 0u
+    let inSet: uint = 0u
+    let i: uint = 0u
+    while i < res.length {
+        let c: Complex = { re: res[i], im: ims[i] }
+        let cnt = escapeCount(c)
+        total = total + cnt
+        if cnt == MAXIT { inSet = inSet + 1u }
+        i = i + 1u
+    }
+    sumCh.send(total)
+    inCh.send(inSet)
+}
+
+fn t_fractal(mut rn: TestUnit) {
+    // Hand-derived escape counts (z0 = 0, escape when |z|^2 > 4):
+    //  c = (0,0):  z stays 0 forever -> never escapes -> MAXIT (50)
+    let c0: Complex = { re: 0.0, im: 0.0 }
+    rn.assertEq(escapeCount(c0), MAXIT)
+
+    //  c = (-1,0): orbit 0 -> -1 -> 0 -> -1 ... bounded -> MAXIT (50)
+    let cm1: Complex = { re: -1.0, im: 0.0 }
+    rn.assertEq(escapeCount(cm1), MAXIT)
+
+    //  c = (2,0): z: 0 -> 2 (|z|^2=4, not >4) -> 6 (|z|^2=36 >4) escapes at iter 2
+    //    iter0: z=0, mag2=0
+    //    iter1: z=2, mag2=4 (not >4)
+    //    iter2: z=2*2+2=6, mag2=36 > 4 -> returns 2
+    let c2: Complex = { re: 2.0, im: 0.0 }
+    rn.assertEq(escapeCount(c2), 2u)
+
+    //  c = (3,0): z: 0 -> 3 (mag2=9>4) escapes at iter 1
+    let c3: Complex = { re: 3.0, im: 0.0 }
+    rn.assertEq(escapeCount(c3), 1u)
+
+    //  c = (0.5, 0): real-axis escape (the set boundary is at c=0.25, so 0.5 escapes).
+    //    orbit mag2: 0, 0.25, 0.5625, 1.129, 2.654, 9.95(>4) -> escapes at iter 5
+    //      z0=0
+    //      z1=0.5            mag2=0.25
+    //      z2=0.75           mag2=0.5625
+    //      z3=1.0625         mag2=1.1289
+    //      z4=1.6289         mag2=2.6534
+    //      z5=3.1535         mag2=9.944 > 4  -> returns 5
+    let chalf: Complex = { re: 0.5, im: 0.0 }
+    rn.assertEq(escapeCount(chalf), 5u)
+
+    //  a genuinely-bounded interior point: c = (-0.5, 0) (inside the cardioid) -> MAXIT
+    //    orbit converges to ~ -0.366, |z|^2 < 1 -> never escapes
+    let cInside: Complex = { re: -0.5, im: 0.0 }
+    rn.assertEq(escapeCount(cInside), MAXIT)
+
+    // verify the operator overloads directly: (1+1i)*(1+1i) = 0 + 2i ; +(1,0) = (1,2)
+    let one_i: Complex = { re: 1.0, im: 1.0 }
+    let sq = one_i * one_i
+    rn.assertF64EqPre(sq.re, 0.0, 0.000001)
+    rn.assertF64EqPre(sq.im, 2.0, 0.000001)
+    let shifted = sq + { re: 1.0, im: 0.0 }
+    rn.assertF64EqPre(shifted.re, 1.0, 0.000001)
+    rn.assertF64EqPre(shifted.im, 2.0, 0.000001)
+
+    // row process over a row of 4 points: [(0,0), (-1,0), (2,0), (3,0)]
+    //   counts: 50, 50, 2, 1 -> sum = 103 ; in-set (count==MAXIT) = 2
+    let res: f64[] = [0.0, -1.0, 2.0, 3.0]
+    let ims: f64[] = [0.0, 0.0, 0.0, 0.0]
+    let sumCh = channel<uint>(1)
+    let inCh = channel<uint>(1)
+    spawn rowWorker(sumCh, inCh, res, ims)
+    let (sumv, ss) = sumCh.recv()
+    let (inv, si) = inCh.recv()
+    rn.assertEq(ss == ChannelStatus.Ok, true)
+    rn.assertEq(si == ChannelStatus.Ok, true)
+    if ss != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sumv, 103u)
+    if si != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(inv, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-complex-fractal-count", "Complex struct+operator overloads+closure iteration+recursive escape-time+row process", t_fractal)
+    let set = new UnitSet("layer2/mix_complex_fractal_count", "complex fractal escape count kitchen sink", [t1])
+    return set.run()
+}

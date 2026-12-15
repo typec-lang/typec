@@ -1,0 +1,209 @@
+//@exit 42
+// Features: arrays, while/break/continue, nested loops, uint indexing
+// Theme: binary lifting (sparse ancestor doubling table) over a
+// parent-pointer tree -- kth-ancestor jumps and LCA queries answered by
+// climbing power-of-two steps precomputed via doubling. Cross-checked
+// against a naive O(depth) pointer-walk reference, a composition-law
+// invariant (climb a steps then b more == climb a+b steps directly), the
+// out-of-range invalidity of over-climbing past the root, and a second,
+// irregular (LCG-generated) tree, plus a degenerate single-node tree.
+from liftlib import buildDepth, maxLevelForN, buildLiftTable, kthAncestor
+from liftlib import lca, naiveLCA, distanceViaLift, naiveDistance
+
+// Runs the full check suite against one parent-pointer tree (par[root]
+// == root, root == 0u under every construction below). Returns 0 on
+// success, else a small distinct code identifying the first failing
+// check.
+fn checkTree(par: uint[]) -> int {
+    let n: uint = par.length
+    let depth: uint[] = buildDepth(par)
+    let levels: uint = maxLevelForN(n)
+    let up: uint[][] = buildLiftTable(par, levels)
+    let root: uint = 0u
+
+    // Check 1: a zero-step climb is the identity on every node.
+    let v: uint = 0u
+    while v < n {
+        let (a0, ok0) = kthAncestor(up, depth, v, 0u)
+        if !ok0 || a0 != v {
+            return 1
+        }
+        v = v + 1u
+    }
+
+    // Check 2: a one-step climb matches the raw parent pointer (root
+    // skipped via continue -- it has depth 0, so a 1-step climb there
+    // is out of range, covered by check 3 instead).
+    v = 0u
+    while v < n {
+        if v == root {
+            v = v + 1u
+            continue
+        }
+        let (a1, ok1) = kthAncestor(up, depth, v, 1u)
+        if !ok1 || a1 != par[v] {
+            return 2
+        }
+        v = v + 1u
+    }
+
+    // Check 3: climbing exactly depth[v] steps always reaches the root;
+    // climbing one step further is out of range (ok == false).
+    v = 0u
+    while v < n {
+        let (atRoot, okAtRoot) = kthAncestor(up, depth, v, depth[v])
+        if !okAtRoot || atRoot != root {
+            return 3
+        }
+        let (_, okOver) = kthAncestor(up, depth, v, depth[v] + 1u)
+        if okOver {
+            return 4
+        }
+        v = v + 1u
+    }
+
+    // Check 4: composition law -- for every node v and every way of
+    // splitting its depth budget into a + b, climbing a steps then b
+    // more must land on the same node as climbing a+b steps directly.
+    // Bails out via break the moment a mismatch is found.
+    let compFail: bool = false
+    v = 0u
+    while v < n {
+        let a: uint = 0u
+        while a <= depth[v] {
+            let b: uint = 0u
+            while a + b <= depth[v] {
+                let (mid, okMid) = kthAncestor(up, depth, v, a)
+                let (viaTwoSteps, okTwo) = kthAncestor(up, depth, mid, b)
+                let (direct, okDirect) = kthAncestor(up, depth, v, a + b)
+                if !okMid || !okTwo || !okDirect || viaTwoSteps != direct {
+                    compFail = true
+                    break
+                }
+                b = b + 1u
+            }
+            if compFail {
+                break
+            }
+            a = a + 1u
+        }
+        if compFail {
+            break
+        }
+        v = v + 1u
+    }
+    if compFail {
+        return 5
+    }
+
+    // Check 5: LCA is reflexive and the root absorbs every node.
+    v = 0u
+    while v < n {
+        if lca(up, depth, v, v) != v {
+            return 6
+        }
+        if lca(up, depth, root, v) != root {
+            return 7
+        }
+        v = v + 1u
+    }
+
+    // Check 6: full pairwise LCA cross-check against the naive
+    // pointer-walking reference, plus the ancestor-containment
+    // invariant on both sides (climbing each node up by its depth
+    // difference from the LCA must land exactly on the LCA).
+    let u: uint = 0u
+    while u < n {
+        let w: uint = 0u
+        while w < n {
+            if u == w {
+                w = w + 1u
+                continue
+            }
+            let fast: uint = lca(up, depth, u, w)
+            let slow: uint = naiveLCA(par, n, u, w)
+            if fast != slow {
+                return 8
+            }
+            let du: uint = depth[u] - depth[fast]
+            let dw: uint = depth[w] - depth[fast]
+            let (backU, okU) = kthAncestor(up, depth, u, du)
+            let (backW, okW) = kthAncestor(up, depth, w, dw)
+            if !okU || !okW || backU != fast || backW != fast {
+                return 9
+            }
+            w = w + 1u
+        }
+        u = u + 1u
+    }
+
+    // Check 7: lift-derived distance matches the fully independent
+    // naive-walk distance, and both are symmetric in their arguments.
+    u = 0u
+    while u < n {
+        let w: uint = 0u
+        while w < n {
+            let dFast: uint = distanceViaLift(up, depth, u, w)
+            let dSlow: uint = naiveDistance(par, u, w)
+            if dFast != dSlow {
+                return 10
+            }
+            let dFastSwap: uint = distanceViaLift(up, depth, w, u)
+            if dFastSwap != dFast {
+                return 11
+            }
+            w = w + 1u
+        }
+        u = u + 1u
+    }
+
+    return 0
+}
+
+fn main() -> int {
+    // Tree 1: complete binary tree, n = 40, node i>0 hangs off (i-1)/2 --
+    // the natural shape to stress a *binary* lifting table.
+    let n1: uint = 40u
+    let par1: uint[] = new uint[](n1, 0u)
+    let i: uint = 0u
+    while i < n1 {
+        if i == 0u {
+            par1[i] = 0u
+        } else {
+            par1[i] = (i - 1u) / 2u
+        }
+        i = i + 1u
+    }
+    let r1: int = checkTree(par1)
+    if r1 != 0 {
+        return r1
+    }
+
+    // Tree 2: irregular tree via a deterministic Lehmer LCG -- node i
+    // (i > 0) attaches to a pseudo-random earlier node, which guarantees
+    // a valid tree (every parent index is strictly less than its child).
+    let n2: uint = 35u
+    let par2: uint[] = new uint[](n2, 0u)
+    par2[0u] = 0u
+    let x: uint = 20260724u
+    let j: uint = 1u
+    while j < n2 {
+        x = (x * 48271u) % 2147483647u
+        par2[j] = x % j
+        j = j + 1u
+    }
+    let r2: int = checkTree(par2)
+    if r2 != 0 {
+        return r2 + 20
+    }
+
+    // Tree 3: degenerate single-node tree -- the doubling table must
+    // still behave when the only valid climb from the root is 0 steps.
+    let par3: uint[] = [0u]
+    let r3: int = checkTree(par3)
+    if r3 != 0 {
+        return r3 + 30
+    }
+
+    return 42
+}

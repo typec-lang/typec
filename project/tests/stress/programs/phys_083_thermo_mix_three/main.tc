@@ -1,0 +1,83 @@
+//@exit 42
+// phys_083_thermo_mix_three — three-body thermal mixing / heat-exchange network.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+//
+// Three bodies of different mass and specific heat are put into a closed
+// 3-node thermal network and allowed to exchange heat pairwise (Newton's
+// law of cooling) every tick. main() cross-checks the dynamic simulation
+// against the analytic capacity-weighted equilibrium through several
+// independent algebraic routes: the direct 3-body formula, two different
+// chained pairwise merges (associativity), a k=0 degenerate no-op, energy
+// conservation, monotonic convergence, and a faster-exchange-converges-
+// sooner ordering check.
+from thermomix import Body, Triple, absf, heatCapacity, thermalEnergy, totalEnergy3, threeWayEquilibrium, twoWayEquilibrium, merge, exchangeStep3, spread3, simulate3
+
+fn main() -> int {
+    let water: Body = {mass: 0.6, c: 4186.0, temp: 85.0}
+    let iron: Body = {mass: 1.2, c: 449.0, temp: 15.0}
+    let alum: Body = {mass: 0.4, c: 897.0, temp: 40.0}
+
+    let sys0: Triple = {a: water, b: iron, c: alum}
+
+    // check 1: the analytic three-way equilibrium lies strictly between the
+    // hottest and coldest starting temperatures
+    let target = threeWayEquilibrium(water, iron, alum)
+    if !(target > iron.temp && target < water.temp) { return 1 }
+
+    // check 2: chaining two pairwise merges (water+iron, then +alum) agrees
+    // with the direct three-body weighted-average formula
+    let mergedLeft = merge(merge(water, iron), alum)
+    if absf(mergedLeft.temp - target) > 1e-6 { return 2 }
+
+    // check 3: merging in the other pairing order agrees too — associativity
+    // of the capacity-weighted mean
+    let mergedRight = merge(water, merge(iron, alum))
+    if absf(mergedRight.temp - target) > 1e-6 { return 3 }
+
+    // check 4: the lumped mass after merging equals the sum of the parts
+    if absf(mergedLeft.mass - (water.mass + iron.mass + alum.mass)) > 1e-9 { return 4 }
+
+    // --- degenerate case: zero conductance, nothing may move ---
+    let frozen = exchangeStep3(sys0, 0.0, 1.0)
+    if absf(frozen.a.temp - water.temp) > 1e-12 { return 5 }
+    if absf(frozen.b.temp - iron.temp) > 1e-12 { return 6 }
+    if absf(frozen.c.temp - alum.temp) > 1e-12 { return 7 }
+
+    // --- run the real coupled simulation ---
+    let e0 = totalEnergy3(sys0)
+    let spreadStart = spread3(sys0)
+
+    let k = 5.0
+    let dt = 0.5
+    let sys = sys0
+    let spreadMid = spreadStart
+    foreach step: uint in 0u, 5000u {
+        sys = exchangeStep3(sys, k, dt)
+        if step == 1499u { spreadMid = spread3(sys) }
+    }
+    let spreadEnd = spread3(sys)
+
+    // check 8: the widest pairwise gap shrinks monotonically over time
+    if !(spreadStart > spreadMid && spreadMid > spreadEnd) { return 8 }
+
+    // checks 9-11: every body converges to the same analytic equilibrium
+    if absf(sys.a.temp - target) > 1e-3 { return 9 }
+    if absf(sys.b.temp - target) > 1e-3 { return 10 }
+    if absf(sys.c.temp - target) > 1e-3 { return 11 }
+
+    // check 12: total thermal energy is conserved by the exchange network
+    let e1 = totalEnergy3(sys)
+    if absf(e1 - e0) > 1e-4 { return 12 }
+
+    // --- sensitivity: a larger exchange coefficient must reach a smaller
+    // spread after the same fixed number of ticks ---
+    let slow = simulate3(sys0, 1.0, 0.5, 800u)
+    let fast = simulate3(sys0, 5.0, 0.5, 800u)
+    if !(spread3(fast) < spread3(slow)) { return 13 }
+
+    // check 14: sanity — a genuinely nontrivial amount of heat was in play
+    // (the starting spread wasn't already near zero)
+    if spreadStart < 10.0 { return 14 }
+
+    return 42
+}

@@ -1,0 +1,172 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Drives GridHash (uniform-grid spatial hash) through insert/query/remove/move,
+// cross-checking every grid answer against an independent brute-force scan over
+// parallel id/x/y/alive arrays (an algebraic invariant, not fixed constants), and
+// separately exercises structural dispatch through the SpatialIndex interface.
+from spatiallib import GridHash, SpatialIndex, Entry
+
+fn bruteCount(qx: f64, qy: f64, radius: f64, xs: f64[], ys: f64[], alive: bool[], n: uint) -> uint {
+    let r2 = radius * radius
+    let cnt = 0u
+    foreach i: uint in 0u, n {
+        if !alive[i] { continue }
+        let dx = xs[i] - qx
+        let dy = ys[i] - qy
+        if dx * dx + dy * dy <= r2 { cnt = cnt + 1u }
+    }
+    return cnt
+}
+
+// True iff `best` (grid.findNearest's answer) is either correctly null, or no
+// alive point is strictly closer than it. Checks optimality, not identity, so
+// it never depends on tie-breaking order.
+fn nearestIsOptimal(best: Entry?, qx: f64, qy: f64, maxRadius: f64, xs: f64[], ys: f64[], alive: bool[], n: uint) -> bool {
+    let maxD2 = maxRadius * maxRadius
+    if best == null {
+        foreach i: uint in 0u, n {
+            if !alive[i] { continue }
+            let dx = xs[i] - qx
+            let dy = ys[i] - qy
+            if dx * dx + dy * dy <= maxD2 { return false }
+        }
+        return true
+    }
+    let b = best!
+    let bdx = b.x - qx
+    let bdy = b.y - qy
+    let bd2 = bdx * bdx + bdy * bdy
+    if bd2 > maxD2 { return false }
+    foreach i: uint in 0u, n {
+        if !alive[i] { continue }
+        let dx = xs[i] - qx
+        let dy = ys[i] - qy
+        let d2 = dx * dx + dy * dy
+        if d2 < bd2 { return false }
+    }
+    return true
+}
+
+// Round-trips one probe point through the structural SpatialIndex interface
+// (not the concrete GridHash), so insert/remove/queryCount/size dispatch
+// structurally. Uses before/after deltas, so it needs no assumption about
+// what else already lives near (px, py).
+fn checkViaIndex(mut idx: SpatialIndex, probeId: uint, px: f64, py: f64) -> int {
+    let before = idx.size()
+    let beforeNear = idx.queryCount(px, py, 0.5)
+    idx.insert(probeId, px, py)
+    if idx.size() != before + 1u { return 1 }
+    if idx.queryCount(px, py, 0.5) != beforeNear + 1u { return 2 }
+    if !idx.remove(probeId, px, py) { return 3 }
+    if idx.size() != before { return 4 }
+    if idx.queryCount(px, py, 0.5) != beforeNear { return 5 }
+    return 0
+}
+
+fn main() -> int {
+    let n = 24u
+    let cellSize = 10.0
+    let tableSize = 17u
+    let grid = new GridHash(cellSize, tableSize)
+
+    let ids: uint[] = []
+    let xs: f64[] = []
+    let ys: f64[] = []
+    let alive: bool[] = []
+
+    foreach i: uint in 0u, n {
+        let xi: uint = (i * 7u) % 80u
+        let yi: uint = (i * 13u) % 80u
+        ids.push(i + 1u)
+        xs.push(xi as f64)
+        ys.push(yi as f64)
+        alive.push(true)
+        grid.insert(i + 1u, xi as f64, yi as f64)
+    }
+
+    if grid.size() != n { return 1 }
+    if grid.totalEntries() != n { return 2 }
+
+    // Circle-query cross-checks: several centers/radii spanning multiple grid
+    // cells (cellSize is 10.0, points span [0, 80) on each axis).
+    let queries = 6u
+
+    let qi = 0u
+    while qi < queries {
+        let qx = ((qi * 11u) % 80u) as f64
+        let qy = ((qi * 19u) % 80u) as f64
+        let radius = 8.0 + (qi as f64) * 4.0
+        let got = grid.queryCount(qx, qy, radius)
+        let want = bruteCount(qx, qy, radius, xs, ys, alive, n)
+        if got != want { return 3 }
+        qi = qi + 1u
+    }
+
+    // Nearest-neighbor: a query far from every point with a tiny radius
+    // must legitimately find nothing (the nullable-return path).
+    let tiny = grid.findNearest(1000.0, 1000.0, 0.5)
+    if tiny != null { return 4 }
+
+    let ni = 0u
+    while ni < queries {
+        let qx = ((ni * 23u) % 80u) as f64
+        let qy = ((ni * 29u) % 80u) as f64
+        let best = grid.findNearest(qx, qy, 40.0)
+        if !nearestIsOptimal(best, qx, qy, 40.0, xs, ys, alive, n) { return 5 }
+        ni = ni + 1u
+    }
+
+    // Remove every 4th point (ids 4, 8, 12, ..., 24 -> 6 points). `alive`
+    // is kept in sync so brute-force checks stay valid afterward.
+    let removed = 0u
+    foreach i: uint in 0u, n {
+        if (i + 1u) % 4u == 0u {
+            if !grid.remove(ids[i], xs[i], ys[i]) { return 6 }
+            alive[i] = false
+            removed = removed + 1u
+        }
+    }
+    if grid.size() != n - removed { return 7 }
+    if grid.totalEntries() != n - removed { return 8 }
+
+    // Removing the same point again must fail cleanly and leave size alone.
+    if grid.remove(4u, xs[3u], ys[3u]) { return 9 }
+    if grid.size() != n - removed { return 10 }
+
+    // Removing a still-live id at a *wrong* location must fail too (the
+    // stored cell must match, so a hash-slot collision can't fake a hit).
+    if grid.remove(ids[0u], xs[0u] + 1000.0, ys[0u] + 1000.0) { return 11 }
+    if grid.size() != n - removed { return 12 }
+
+    // Re-check circle queries post-removal against the updated `alive` set.
+    let qj = 0u
+    while qj < queries {
+        let qx = ((qj * 11u) % 80u) as f64
+        let qy = ((qj * 19u) % 80u) as f64
+        let radius = 8.0 + (qj as f64) * 4.0
+        let got = grid.queryCount(qx, qy, radius)
+        let want = bruteCount(qx, qy, radius, xs, ys, alive, n)
+        if got != want { return 13 }
+        qj = qj + 1u
+    }
+
+    // Move a surviving point far away: the old spot must lose it, the new
+    // spot must gain it, and size/table consistency must hold throughout.
+    let moveIdx = 0u
+    let movedId = ids[moveIdx]
+    let newX = xs[moveIdx] + 500.0
+    let newY = ys[moveIdx] + 500.0
+    if !grid.move(movedId, xs[moveIdx], ys[moveIdx], newX, newY) { return 14 }
+    xs[moveIdx] = newX
+    ys[moveIdx] = newY
+    if grid.size() != n - removed { return 15 }
+    if grid.totalEntries() != n - removed { return 16 }
+    if grid.queryCount(newX, newY, 0.5) != bruteCount(newX, newY, 0.5, xs, ys, alive, n) { return 17 }
+
+    // Interface-dispatch round trip.
+    let rc = checkViaIndex(grid, 9001u, 3.0, 3.0)
+    if rc != 0 { return 18 }
+    if grid.size() != n - removed { return 19 }
+
+    return 42
+}

@@ -1,0 +1,118 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a Bookable-typed local
+// variable and through a Bookable[] field inside Hotel), per-class
+// room counters (StandardRoom/DeluxeRoom/SuiteRoom), a class-level
+// ledger on Hotel (totalBookingsMade/totalBookingsRejected/totalRevenue),
+// and two impl bundles (BookingLedgerOps, PricingOps) shared by three room
+// classes, with class-authored reserve() methods that each call into BOTH
+// bundles at once to check for an overlapping stay before pricing it.
+from mylib import Bookable, StandardRoom, DeluxeRoom, SuiteRoom, Hotel, StandardRoomStats, DeluxeRoomStats, SuiteRoomStats, HotelStats
+
+fn main() -> int {
+    let standardRoomStats = new StandardRoomStats()
+    let deluxeRoomStats = new DeluxeRoomStats()
+    let suiteRoomStats = new SuiteRoomStats()
+    let hotelStats = new HotelStats()
+    let r101 = new StandardRoom(standardRoomStats, 101u)
+    let r102 = new StandardRoom(standardRoomStats, 102u)
+    let d201 = new DeluxeRoom(deluxeRoomStats, 201u)
+    let s301 = new SuiteRoom(suiteRoomStats, 301u)
+
+    // -- stats objects: independent per-class room counters --
+    if StandardRoom.getTotalRooms(standardRoomStats) != 2u { return 1 }
+    if DeluxeRoom.getTotalRooms(deluxeRoomStats) != 1u { return 2 }
+    if SuiteRoom.getTotalRooms(suiteRoomStats) != 1u { return 3 }
+
+    // -- interface dispatch through a single Bookable-typed local --
+    let handle: Bookable = r101
+    if handle.roomNumber() != 101u { return 4 }
+    if handle.nightlyRate() != 100 { return 5 }
+    if handle.isBookedOn(0) { return 6 }
+
+    let hotel = new Hotel(hotelStats)
+    hotel.addRoom(r101)
+    hotel.addRoom(r102)
+    hotel.addRoom(d201)
+    hotel.addRoom(s301)
+
+    // -- reservations: dispatch through the interface inside Hotel, which
+    //    never sees the concrete room classes. Each room's reserve()
+    //    composes overlaps()+addBooking() (BookingLedgerOps) with quote()
+    //    (PricingOps) in one authored body. --
+
+    // r101, guest 1, nights [0,3): $100/night * 3 nights * 110% fee.
+    let cost1 = hotel.bookRoom(101u, 1u, 0, 3)
+    let expectedCost1 = 100 * 3 * 110 / 100
+    if cost1 != expectedCost1 { return 7 }
+    if cost1 != 330 { return 8 }
+
+    // Overlapping attempt on the same room: [2,5) overlaps [0,3) since
+    // checkIn(2) < existing.checkOut(3). Must be rejected, availability
+    // ledger untouched.
+    if hotel.bookRoom(101u, 2u, 2, 5) != -1 { return 9 }
+    if Hotel.getTotalBookingsRejected(hotelStats) != 1u { return 10 }
+
+    // Adjacent, non-overlapping stay on the same room: [3,5) starts exactly
+    // when [0,3) ends — half-open ranges, so this is NOT an overlap.
+    let cost2 = hotel.bookRoom(101u, 2u, 3, 5)
+    let expectedCost2 = 100 * 2 * 110 / 100
+    if cost2 != expectedCost2 { return 11 }
+    if cost2 != 220 { return 12 }
+
+    // d201, guest 3, nights [1,4): $180/night * 3 nights * 115% fee.
+    let cost3 = hotel.bookRoom(201u, 3u, 1, 4)
+    let expectedCost3 = 180 * 3 * 115 / 100
+    if cost3 != expectedCost3 { return 13 }
+    if cost3 != 621 { return 14 }
+
+    // Cancel guest 1's stay on r101, freeing up [0,3) again.
+    if !hotel.cancelRoom(101u, 1u) { return 15 }
+
+    // Re-book the freed slot with a new guest — must succeed since the
+    // overlap check only looks at currently-held bookings.
+    let cost5 = hotel.bookRoom(101u, 5u, 0, 3)
+    if cost5 != expectedCost1 { return 16 }
+
+    // Cancelling a booking that was never made must fail cleanly and touch
+    // nothing.
+    if hotel.cancelRoom(101u, 99u) { return 17 }
+
+    // -- occupancy snapshot BEFORE s301 has any bookings --
+    // day 1: r101 has guest5 [0,3) (covers 1) and guest2 [3,5) (does not);
+    //        d201 has guest3 [1,4) (covers 1); s301 has nothing.
+    if hotel.occupiedRoomsOn(1) != 2u { return 18 }
+    // day 4: r101's guest2 [3,5) covers 4; guest5 [0,3) does not;
+    //        d201's guest3 [1,4) does NOT cover 4 (half-open, checkout day).
+    if hotel.occupiedRoomsOn(4) != 1u { return 19 }
+
+    // s301, guest 6, nights [0,2): $300/night * 2 nights * 120% fee.
+    let cost6 = hotel.bookRoom(301u, 6u, 0, 2)
+    let expectedCost6 = 300 * 2 * 120 / 100
+    if cost6 != expectedCost6 { return 20 }
+    if cost6 != 720 { return 21 }
+
+    // Booking a nonexistent room must fail distinctly (-2) and touch
+    // neither the rejected counter nor availability.
+    if hotel.bookRoom(999u, 7u, 0, 1) != -2 { return 22 }
+    if Hotel.getTotalBookingsRejected(hotelStats) != 1u { return 23 }
+
+    // -- ledger: exact tallies across every booking above.
+    //    Successes: cost1, cost2, cost3, cost5, cost6 = 5 bookings.
+    //    Rejections: the [2,5) overlap attempt = 1. --
+    if Hotel.getTotalBookingsMade(hotelStats) != 5u { return 24 }
+    if Hotel.getTotalBookingsRejected(hotelStats) != 1u { return 25 }
+
+    let expectedRevenue = cost1 + cost2 + cost3 + cost5 + cost6
+    if Hotel.getTotalRevenue(hotelStats) != expectedRevenue { return 26 }
+    if Hotel.getTotalRevenue(hotelStats) != 2221 { return 27 }
+
+    // -- occupancy snapshot AFTER s301's booking, day 0 --
+    // r101: guest5 [0,3) covers 0; d201: guest3 [1,4) does not cover 0;
+    // s301: guest6 [0,2) covers 0.
+    if hotel.occupiedRoomsOn(0) != 2u { return 28 }
+
+    // r102 was added to the hotel but never booked — always free.
+    if hotel.occupiedRoomsOn(0) != 2u || r102.isBookedOn(0) { return 29 }
+
+    return 42
+}

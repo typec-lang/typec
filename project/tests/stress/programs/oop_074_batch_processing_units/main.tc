@@ -1,0 +1,115 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a ProcessingUnit-typed
+// variable AND a ProcessingUnit[] array), per-class instance
+// counters (independent between three unrelated classes), and an impl
+// bundle (Metrics) reused verbatim by three nominally distinct classes —
+// three of the interface's four methods are sourced entirely from the
+// mixin. Checks favor structural invariants (every job is either
+// processed or failed, exactly once; interface-array aggregation matches
+// direct concrete-instance sums; bottleneck really is the max) over
+// hand-simulated magic constants where the pipeline logic is nontrivial.
+from units import ProcessingUnit, CpuUnit, GpuUnit, IoUnit, totalProcessed, totalFailed, runPipeline, bottleneck, approxEq, CpuUnitStats, GpuUnitStats, IoUnitStats
+
+fn main() -> int {
+    let cpuUnitStats = new CpuUnitStats()
+    let gpuUnitStats = new GpuUnitStats()
+    let ioUnitStats = new IoUnitStats()
+    let const EPS: f64 = 0.0000001
+
+    let cpu1 = new CpuUnit(cpuUnitStats, "CPU-A", 100u)
+    let cpu2 = new CpuUnit(cpuUnitStats, "CPU-B", 50u)
+
+    // -- stats objects: independent per-class counters --
+    if cpuUnitStats.unitsCreated != 2u { return 1 }
+
+    let gpu1 = new GpuUnit(gpuUnitStats, "GPU-A", 200u, 30u)
+    if gpuUnitStats.unitsCreated != 1u { return 2 }
+
+    let io1 = new IoUnit(ioUnitStats, "IO-A", 80u, 5u)
+    if ioUnitStats.unitsCreated != 1u { return 3 }
+
+    let cpu3 = new CpuUnit(cpuUnitStats, "CPU-C", 60u)
+    if cpuUnitStats.unitsCreated != 3u { return 4 }
+    if gpuUnitStats.unitsCreated != 1u { return 5 }   // untouched by CpuUnit creation
+    if ioUnitStats.unitsCreated != 1u { return 6 }    // untouched by CpuUnit creation
+
+    // -- CpuUnit: cost charged verbatim, greedily, against a 100-unit budget --
+    let cpuBatch: uint[] = [40u, 30u, 20u, 25u, 10u]
+    // 40 -> ok(60 left), 30 -> ok(30 left), 20 -> ok(10 left),
+    // 25 -> rejected (only 10 left), 10 -> ok(0 left)
+    if cpu1.processBatch(cpuBatch) != 4u { return 7 }
+    if cpu1.processedCount() != 4u { return 8 }
+    if cpu1.failedCount() != 1u { return 9 }
+    if !approxEq(cpu1.utilization(), 100.0, EPS) { return 10 }
+    if !approxEq(cpu1.successRate(), 80.0, EPS) { return 11 }
+
+    // -- GpuUnit: cost halved (min 1), jobs above maxJobCost=30 rejected --
+    let gpuBatch: uint[] = [10u, 50u, 24u, 4u, 100u]
+    // 10 -> eff 5, ok(195 left); 50 -> too complex, rejected
+    // 24 -> eff 12, ok(183 left); 4 -> eff 2, ok(181 left); 100 -> too complex, rejected
+    if gpu1.processBatch(gpuBatch) != 3u { return 12 }
+    if gpu1.processedCount() != 3u { return 13 }
+    if gpu1.failedCount() != 2u { return 14 }
+    if !approxEq(gpu1.utilization(), 9.5, EPS) { return 15 }
+
+    // A job whose halved cost rounds to 0 still consumes 1 unit of capacity
+    // (the min-1 clamp), not 0.
+    let tinyBatch: uint[] = [1u]
+    if gpu1.processBatch(tinyBatch) != 1u { return 16 }
+    if gpu1.processedCount() != 4u { return 17 }
+    if gpu1.remainingCapacity() != 180u { return 18 }
+
+    // -- IoUnit: cost inflated by a fixed 5-unit overhead per job --
+    let ioBatch: uint[] = [10u, 20u, 30u, 15u]
+    // 10 -> 15, ok(65 left); 20 -> 25, ok(40 left); 30 -> 35, ok(5 left);
+    // 15 -> 20, rejected (only 5 left)
+    if io1.processBatch(ioBatch) != 3u { return 19 }
+    if io1.processedCount() != 3u { return 20 }
+    if io1.failedCount() != 1u { return 21 }
+    if io1.remainingCapacity() != 5u { return 22 }
+
+    // -- interface dispatch through a single ProcessingUnit-typed handle --
+    let handle: ProcessingUnit = cpu2
+    if handle.unitName() != "CPU-B" { return 23 }
+    if handle.processedCount() != 0u { return 24 }
+    if !approxEq(handle.utilization(), 0.0, EPS) { return 25 }
+
+    // -- interface dispatch through a ProcessingUnit[] array, mixing all
+    //    three classes, plus a round-robin batch scheduler --
+    let units: ProcessingUnit[] = [cpu2, cpu3, gpu1, io1]
+    let beforeProcessed = totalProcessed(units)
+    let beforeFailed = totalFailed(units)
+
+    let jobs2: uint[] = [5u, 60u, 12u, 8u, 45u, 3u, 22u, 9u, 100u, 7u]
+    let okCount = runPipeline(units, jobs2)
+
+    let afterProcessed = totalProcessed(units)
+    let afterFailed = totalFailed(units)
+
+    // Structural invariant: every dispatched job is accounted for exactly
+    // once, as either a success or a failure, across the whole fleet.
+    if (afterProcessed - beforeProcessed) + (afterFailed - beforeFailed) != jobs2.length { return 26 }
+    // Structural invariant: the scheduler's own return value matches the
+    // fleet-wide processed-count delta it caused.
+    if okCount != afterProcessed - beforeProcessed { return 27 }
+
+    // -- bottleneck: the returned unit's utilization must dominate every
+    //    other unit's, whichever concrete class it happens to be --
+    let top = bottleneck(units)
+    if top == null { return 28 }
+    let topUtil = top!.utilization()
+    foreach u in units {
+        if u.utilization() > topUtil + EPS { return 29 }
+    }
+
+    let emptyUnits: ProcessingUnit[] = []
+    if bottleneck(emptyUnits) != null { return 30 }
+
+    // -- structural invariant: interface-array aggregation must agree with
+    //    summing the same accessor called directly on each concrete instance --
+    let allUnits: ProcessingUnit[] = [cpu1, cpu2, cpu3, gpu1, io1]
+    let directSum = cpu1.processedCount() + cpu2.processedCount() + cpu3.processedCount() + gpu1.processedCount() + io1.processedCount()
+    if totalProcessed(allUnits) != directSum { return 31 }
+
+    return 42
+}

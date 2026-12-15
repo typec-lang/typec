@@ -1,0 +1,166 @@
+//@exit 42
+// ffi_004_file_write_read_lines — write N deterministic log lines to a file
+// one at a time via std.fs.File.write, then read them back two independent
+// ways (readText+split vs readBytes+manual byte-scan) and check both agree
+// with the generator and with each other. Append one more line and reverify
+// growth. Cleans up unconditionally.
+//
+// Features: std.fs.fs (exists/mkdir/isDir/isFile/remove/stat), std.fs
+// (open/File.write/File.close/readText/readBytes/appendText), std.os
+// (os.cwd), std.time (Duration/fromMillis/millis, via loglines), sibling
+// library import, Result/Status pattern matching.
+
+from loglines import LogLine, genBatch, encodeLine, decodeLines, linesEqualArr,
+    scanLines, sumElapsed, countLevel, lineEqual
+from std.fs.fs import fs, open, WRONLY, CREATE, TRUNCATE, readText, readBytes, appendText
+from std.os import os
+from std.common import Result, Status
+
+fn main() -> int {
+    let dir = "./ffi004_logs"
+    let path = dir + "/lines.log"
+    let failCode = 0
+
+    // 1. Clean slate: neither the directory nor the file may pre-exist.
+    if fs.exists(dir) || fs.exists(path) {
+        failCode = 1
+    }
+
+    // 2. Create the working directory.
+    if failCode == 0 {
+        match fs.mkdir(dir) {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 2 }
+        }
+        if failCode == 0 && (!fs.exists(dir) || !fs.isDir(dir)) {
+            failCode = 2
+        }
+    }
+
+    let const n: uint = 12u
+    let lines = genBatch(n)
+
+    // 3. Write every line individually through the raw File class (one
+    // open, N writes, one close) — stresses File.write's tracked cursor.
+    if failCode == 0 {
+        match open(path, WRONLY | CREATE | TRUNCATE) {
+            Result.Ok(f) {
+                let wroteAll = true
+                foreach l in lines {
+                    let data = (encodeLine(l) + "\n").bytes()
+                    match f.write(data, data.length) {
+                        Result.Err(_) { wroteAll = false }
+                        Result.Ok(_) { }
+                    }
+                }
+                f.close()
+                if !wroteAll {
+                    failCode = 3
+                }
+            }
+            Result.Err(_) { failCode = 3 }
+        }
+    }
+
+    // 4. Disk size matches the exact bytes written.
+    if failCode == 0 {
+        let expectedText = ""
+        foreach l in lines {
+            expectedText = expectedText + encodeLine(l) + "\n"
+        }
+        let sizeOk = match fs.stat(path) {
+            Result.Ok(info) => info.size == expectedText.bytesLength(),
+            Result.Err(_) => false
+        }
+        if !fs.exists(path) || !fs.isFile(path) || !sizeOk {
+            failCode = 4
+        }
+    }
+
+    // 5. Read back via readText()+split("\n"); decoded content must match
+    // the generator exactly, and per-level counts / elapsed sum must hold.
+    let viaText: LogLine[] = []
+    if failCode == 0 {
+        match readText(path) {
+            Result.Ok(text) {
+                viaText = decodeLines(text.split("\n"))
+            }
+            Result.Err(_) { failCode = 5 }
+        }
+        if failCode == 0 && (!linesEqualArr(viaText, lines) || sumElapsed(viaText) != sumElapsed(lines) || countLevel(viaText, "ERROR") != countLevel(lines, "ERROR")) {
+            failCode = 5
+        }
+    }
+
+    // 6. Independent cross-check: readBytes()+manual '\n' scan must decode
+    // to the exact same records as the split()-based path.
+    if failCode == 0 {
+        match readBytes(path) {
+            Result.Ok(raw) {
+                let viaBytes = decodeLines(scanLines(raw))
+                if !linesEqualArr(viaBytes, viaText) {
+                    failCode = 6
+                }
+            }
+            Result.Err(_) { failCode = 6 }
+        }
+    }
+
+    // 7. Append one more line; length grows by exactly one and the
+    // elapsed-time sum grows by exactly that line's contribution.
+    if failCode == 0 {
+        let bigger = genBatch(n + 1u)
+        let extra = bigger[n]
+        match appendText(path, encodeLine(extra) + "\n") {
+            Status.Done() { }
+            Status.Failed(_) { failCode = 7 }
+        }
+        if failCode == 0 {
+            let grownLines = match readText(path) {
+                Result.Ok(text) => decodeLines(text.split("\n")),
+                Result.Err(_) => []
+            }
+            let grew = grownLines.length == lines.length + 1u
+            let tailOk = grew && lineEqual(grownLines[grownLines.length - 1u], extra)
+            let sumOk = grew && sumElapsed(grownLines) == sumElapsed(lines) + extra.elapsedMs
+            if !grew || !tailOk || !sumOk {
+                failCode = 7
+            }
+        }
+    }
+
+    // 8. std.os sanity: cwd is non-empty and stable across two calls.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 8
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    if fs.exists(path) {
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(dir) {
+        match fs.remove(dir) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 9
+    }
+    if failCode == 0 && (fs.exists(path) || fs.exists(dir)) {
+        failCode = 10
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

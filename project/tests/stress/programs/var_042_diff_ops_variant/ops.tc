@@ -1,0 +1,150 @@
+// ops.tc — a tiny text-patch engine: a closed set of edit operations over
+// strings, applied positionally to turn one document into another.
+//
+// `Op` is a diff/patch primitive family (the same shape real patch formats
+// use): Insert/Delete/Replace mutate the document, Retain marks a span that
+// passes through unchanged (useful for cost accounting without touching the
+// text). `apply`/`applyAll` fold a patch into a document (expression-form
+// match). `OpStats.record` tallies a patch by constructor kind (statement-
+// form match). `countInserts`/`insertTexts`/`replaceCharsViaCast` pick apart
+// just one constructor at a time via is-check + as! narrowing, each cross-
+// checked in main.tc against the equivalent quantity computed the other way.
+
+type Op = variant {
+    Insert(pos: uint, text: string),
+    Delete(pos: uint, len: uint),
+    Replace(pos: uint, len: uint, text: string),
+    Retain(len: uint)
+}
+
+// Applies a single op to `doc`, returning the resulting document
+// (expression-form match, exhaustive over all four constructors).
+fn apply(doc: string, op: Op) -> string {
+    return match op {
+        Op.Insert(pos, text) => doc.substring(0u, pos) + text + doc.substring(pos, doc.length()),
+        Op.Delete(pos, len) => doc.substring(0u, pos) + doc.substring(pos + len, doc.length()),
+        Op.Replace(pos, len, text) => doc.substring(0u, pos) + text + doc.substring(pos + len, doc.length()),
+        Op.Retain(_) => doc
+    }
+}
+
+// Folds an entire patch (ordered list of ops) into `doc`, one op at a time.
+fn applyAll(doc: string, ops: Op[]) -> string {
+    let cur = doc
+    foreach op in ops {
+        cur = apply(cur, op)
+    }
+    return cur
+}
+
+// Net document-length change a single op contributes (expression-form
+// match) — an independent way to compute the same quantity `OpStats` tallies
+// field-by-field; main.tc cross-checks the two agree.
+fn opDelta(op: Op) -> int {
+    return match op {
+        Op.Insert(_, text) => text.length() as int,
+        Op.Delete(_, len) => -(len as int),
+        Op.Replace(_, len, text) => (text.length() as int) - (len as int),
+        Op.Retain(_) => 0
+    }
+}
+
+// True for ops that touch the document contents at all (is-checks joined
+// with logical OR); false only for Retain.
+fn isEditing(op: Op) -> bool = op is Op.Insert || op is Op.Delete || op is Op.Replace
+
+// Counts Insert ops in a patch using an is-check alone (no payload needed).
+fn countInserts(ops: Op[]) -> uint {
+    let count = 0u
+    foreach op in ops {
+        if op is Op.Insert {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// Concatenates the inserted text of every Insert op, in patch order
+// (is-check + as! narrowing bound to a let before field access).
+fn insertTexts(ops: Op[]) -> string {
+    let result = ""
+    foreach op in ops {
+        if op is Op.Insert {
+            let ins = (op as? Op.Insert)!
+            result = result + ins.text
+        }
+    }
+    return result
+}
+
+// Sums the replacement text length of every Replace op, read back out via
+// as! narrowing — cross-checked in main.tc against
+// OpStats.replaceTextChars, which tallies the very same quantity through
+// the match-statement path in `record`.
+fn replaceCharsViaCast(ops: Op[]) -> uint {
+    let total = 0u
+    foreach op in ops {
+        if op is Op.Replace {
+            let rep = (op as? Op.Replace)!
+            total = total + rep.text.length()
+        }
+    }
+    return total
+}
+
+// How many of the four is-checks match a given op. Variant constructors are
+// mutually exclusive, so this must always come out to exactly 1.
+fn matchingTagCount(op: Op) -> uint {
+    let count = 0u
+    if op is Op.Insert { count = count + 1u }
+    if op is Op.Delete { count = count + 1u }
+    if op is Op.Replace { count = count + 1u }
+    if op is Op.Retain { count = count + 1u }
+    return count
+}
+
+// Tallies a patch by constructor kind (statement-form match: every arm
+// mutates counters and produces no value).
+type OpStats = class {
+    let inserts: uint
+    let deletes: uint
+    let replaces: uint
+    let retains: uint
+    let insertChars: uint
+    let deleteChars: uint
+    let replaceTextChars: uint
+
+    mut fn init() {
+        this.inserts = 0u
+        this.deletes = 0u
+        this.replaces = 0u
+        this.retains = 0u
+        this.insertChars = 0u
+        this.deleteChars = 0u
+        this.replaceTextChars = 0u
+    }
+
+    mut fn record(op: Op) -> void {
+        match op {
+            Op.Insert(_, text) {
+                this.inserts = this.inserts + 1u
+                this.insertChars = this.insertChars + text.length()
+            }
+            Op.Delete(_, len) {
+                this.deletes = this.deletes + 1u
+                this.deleteChars = this.deleteChars + len
+            }
+            Op.Replace(_, len, text) {
+                this.replaces = this.replaces + 1u
+                this.deleteChars = this.deleteChars + len
+                this.insertChars = this.insertChars + text.length()
+                this.replaceTextChars = this.replaceTextChars + text.length()
+            }
+            Op.Retain(_) {
+                this.retains = this.retains + 1u
+            }
+        }
+    }
+
+    fn taggedTotal() -> uint = this.inserts + this.deletes + this.replaces + this.retains
+}

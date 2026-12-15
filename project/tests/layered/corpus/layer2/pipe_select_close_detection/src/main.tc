@@ -1,0 +1,69 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Two producers feed two channels and CLOSE them when done. A select loop reduces
+// exactly the known total number of data messages (so termination is by a counter,
+// not by racing the close). After the loop drains all data, an explicit recv on each
+// channel must report Closed (the buffered items are gone, the close is detected).
+// All asserts are order-independent: total count, total sum, and the two post-drain
+// Closed detections. Mix: processes/channels + select + close detection + reduction.
+//
+// REGRESSION TEST for the select-over-closed-channel hang (was BUG-11). The select
+// fast path used to count ANY closed channel as "closed & skip", losing the values
+// a producer left buffered when it close()d mid-buffer; the counter-bounded loop then
+// never reached `expected` and spun forever on its `_` default. Fixed in
+// tv_select_wait (tv_channel.c): a closed RECV case with buffered data (or a blocked
+// sender) is still ready and drains, mirroring the bare CHAN_RECV `closed && t==h`
+// contract; only closed-AND-empty recv cases count toward all-closed.
+
+fn producer(ch: channel<uint>, base: uint, n: uint) -> void {
+    let i: uint = 0u
+    while i < n {
+        ch.send(base + i)
+        i = i + 1u
+    }
+    ch.close()
+}
+
+fn t_select_close_detection(mut rn: TestUnit) {
+    let c0 = channel<uint>(16)
+    let c1 = channel<uint>(16)
+    let per: uint = 6u
+
+    spawn producer(c0, 1u, per)     // 1..6   sum 21
+    spawn producer(c1, 100u, per)   // 100..105 sum 615
+
+    let total: uint = 0u
+    let received: uint = 0u
+    let expected: uint = per * 2u
+    while received < expected {
+        select {
+            v0 << c0 {
+                total = total + v0
+                received = received + 1u
+            }
+            v1 << c1 {
+                total = total + v1
+                received = received + 1u
+            }
+            _ {
+                // nothing ready yet
+            }
+        }
+    }
+    rn.assertEq(received, 12u)
+    // 21 + 615 = 636
+    rn.assertEq(total, 636u)
+
+    // both channels are now empty AND closed -> explicit recv detects Closed
+    let (_a, sa) = c0.recv()
+    let (_b, sb) = c1.recv()
+    rn.assertEq(sa == ChannelStatus.Closed, true)
+    rn.assertEq(sb == ChannelStatus.Closed, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("select-close-detection", "select reduce then detect both closed", t_select_close_detection)
+    let set = new UnitSet("layer2/pipe_select_close_detection", "pipe select close detection", [t1])
+    return set.run()
+}

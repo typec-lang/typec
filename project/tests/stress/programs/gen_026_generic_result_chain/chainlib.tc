@@ -1,0 +1,117 @@
+// chainlib.tc — a generic Result-chain library. Chain<T, E> is a generic
+// class wrapping a Result<T, E> plus a step counter; chainOk/chainErr/
+// chainAndThen/chainMapErr/chainUnwrapOr/chainIsOk/chainIsErr are free
+// generic combinators over it (the classic Result-monad shape, but built
+// on an actual object rather than raw variant matching at every call
+// site). clampVal/describeVal are union-constrained (T: int | uint)
+// numeric helpers, dispatched through the overloaded `ltVal`, used as
+// pipeline steps. Domain: validating raw temperature-delta sensor
+// readings and normalizing the survivors into clamped magnitude codes.
+
+type Result<T, E> = variant {
+    Ok(value: T),
+    Err(error: E)
+}
+
+type Chain<T, E> = class {
+    let result: Result<T, E>
+    let steps: uint
+
+    mut fn init(*r: Result<T, E>) {
+        this.result = r
+        this.steps = 0u
+    }
+
+    fn *get() -> Result<T, E> = this.result
+
+    // Fluent, Self-returning: bumps the step counter and hands the same
+    // object back so callers can chain `.touch()` calls directly.
+    mut fn *touch() -> Self {
+        this.steps = this.steps + 1u
+        return this
+    }
+}
+
+fn chainOk<T, E>(v: T) -> Chain<T, E> = new Chain<T, E>(Result.Ok(v))
+fn chainErr<T, E>(e: E) -> Chain<T, E> = new Chain<T, E>(Result.Err(e))
+
+fn chainIsOk<T, E>(c: Chain<T, E>) -> bool = c.get() is Result.Ok
+fn chainIsErr<T, E>(c: Chain<T, E>) -> bool = c.get() is Result.Err
+
+fn chainUnwrapOr<T, E>(*c: Chain<T, E>, *fallback: T) -> T {
+    return match c.get() {
+        Result.Ok(v) => v,
+        Result.Err(_) => fallback
+    }
+}
+
+// Type-changing bind: T -> U, error type E fixed. Threads the running
+// step count into the freshly built object so the number of pipeline
+// stages a value passed through stays observable after the fact.
+fn chainAndThen<T, U, E>(mut c: Chain<T, E>, mut f: fn(T) -> Chain<U, E>) -> Chain<U, E> {
+    let next: Chain<U, E> = match c.get() {
+        Result.Ok(v) => f(v),
+        Result.Err(e) => chainErr<U, E>(e)
+    }
+    next.steps = c.steps + 1u
+    return next
+}
+
+fn chainMapErr<T, E, F>(c: Chain<T, E>, f: fn(E) -> F) -> Chain<T, F> {
+    let r = match c.get() {
+        Result.Ok(v) => Result.Ok(v),
+        Result.Err(e) => Result.Err(f(e))
+    }
+    let out: Chain<T, F> = new Chain<T, F>(r)
+    out.steps = c.steps + 1u
+    return out
+}
+
+// ---- union-constrained numeric helpers (T: int | uint) ---------------------
+
+fn ltVal(a: int, b: int) -> bool = a < b
+fn ltVal(a: uint, b: uint) -> bool = a < b
+
+fn clampVal<T: int | uint>(v: T, lo: T, hi: T) -> T {
+    if ltVal(v, lo) { return lo }
+    if ltVal(hi, v) { return hi }
+    return v
+}
+
+fn describeVal<T: int | uint>(v: T, lo: T, hi: T) -> string {
+    if ltVal(v, lo) { return "clamped-low" }
+    if ltVal(hi, v) { return "clamped-high" }
+    return "in-range"
+}
+
+// ---- domain: temperature-delta validation pipeline --------------------------
+
+let local const DELTA_LO: int = -50
+let local const DELTA_HI: int = 50
+let local const CODE_LO: uint = 0u
+let local const CODE_HI: uint = 20u
+
+fn magnitudeOf(v: int) -> uint = if v < 0 => (-v) as uint else v as uint
+
+// Stage 1: reject readings outside the sane sensor range.
+fn sanitizeDelta(raw: int) -> Chain<int, string> {
+    if describeVal(raw, DELTA_LO, DELTA_HI) != "in-range" {
+        return chainErr<int, string>("out-of-range: " + raw)
+    }
+    return chainOk<int, string>(raw)
+}
+
+// Stage 2: reject a dead-zero reading (no signal); otherwise convert to a
+// clamped magnitude code — a genuine type change, int -> uint.
+fn toMagnitude(v: int) -> Chain<uint, string> {
+    if v == 0 {
+        return chainErr<uint, string>("zero delta: no signal")
+    }
+    return chainOk<uint, string>(clampVal(magnitudeOf(v), CODE_LO, CODE_HI))
+}
+
+// Full pipeline: sanitize, then convert, then tag any surviving error.
+fn processDelta(raw: int) -> Chain<uint, string> {
+    let staged = chainAndThen(sanitizeDelta(raw), toMagnitude)
+    return chainMapErr(staged, fn(e: string) -> string = "[pipeline] " + e)
+}

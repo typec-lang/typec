@@ -1,0 +1,127 @@
+//@exit 42
+// Features: a generic class Repo<K: int | string, V> exercised with two
+// independent monomorphizations — Repo<int, Task> via EXPLICIT
+// instantiation (`new Repo<int, Task>()`) and Repo<string, uint> via
+// INFERRED instantiation from the let-binding's declared type
+// (`let tagIndex: Repo<string, uint> = new Repo()`, no constructor args to
+// infer from) — plus union-constrained generic functions sameKeySet /
+// countPresent, each called both explicitly (`sameKeySet<int>(...)`,
+// `countPresent<string>(...)`) and with inferred type arguments
+// (`sameKeySet(...)`, `countPresent(...)`). Domain: a small task board
+// (create/read/update/upsert/delete) with a derived tag-frequency index
+// built on top of it. Every check is a structural/algebraic invariant —
+// net repo size after inserts/deletes, key-set equality against an
+// independently maintained reference list, tag counts summing back to the
+// board's own size — never a hardcoded magic result.
+from repo import Repo, sameKeySet, countPresent
+
+type Status = "todo" | "doing" | "done"
+
+type Task = struct {
+    title: string,
+    tag: string,
+    status: Status
+}
+
+fn main() -> int {
+    let board = new Repo<int, Task>()
+
+    let seedIds: int[] = [101, 102, 103, 104, 105]
+    let seedTags: string[] = ["infra", "ui", "infra", "docs", "ui"]
+    let seedTitles: string[] = ["setup ci", "login page", "fix flakiness", "write readme", "dark mode"]
+
+    let i: uint = 0u
+    while i < seedIds.length {
+        let ok = board.create(seedIds[i], {title: seedTitles[i], tag: seedTags[i], status: "todo"})
+        if !ok { return 1 }
+        i = i + 1u
+    }
+    // duplicate create must be rejected and must not change the repo
+    if board.create(101, {title: "dup", tag: "x", status: "todo"}) { return 2 }
+    if board.size() != seedIds.length { return 3 }
+
+    // structural invariant: the board's key snapshot is exactly seedIds —
+    // union-constrained generic function, EXPLICIT instantiation
+    if !sameKeySet<int>(board.snapshot(), seedIds) { return 4 }
+
+    // move a couple of tasks through the workflow
+    if !board.update(101, {title: "setup ci", tag: "infra", status: "doing"}) { return 5 }
+    if !board.update(102, {title: "login page", tag: "ui", status: "done"}) { return 6 }
+    // updating a missing key must fail and change nothing
+    if board.update(999, {title: "ghost", tag: "x", status: "done"}) { return 7 }
+    if board.size() != seedIds.length { return 8 }
+
+    let got101 = board.read(101)
+    if got101 == null || got101!.status != "doing" { return 9 }
+
+    // delete completed work; deleting the same key twice only succeeds once
+    if !board.delete(102) { return 10 }
+    if board.delete(102) { return 11 }
+    if board.read(102) != null { return 12 }
+
+    let expectedRemaining: int[] = [101, 103, 104, 105]
+    // same helper, this time INFERRED instantiation
+    if !sameKeySet(board.snapshot(), expectedRemaining) { return 13 }
+    if board.size() != 4u { return 14 }
+
+    // upsert: a fresh key inserts (grows the repo); an existing key
+    // replaces in place (no growth)
+    if !board.upsert(106, {title: "add tests", tag: "infra", status: "todo"}) { return 15 }
+    if board.upsert(106, {title: "add tests", tag: "infra", status: "doing"}) { return 16 }
+    if board.size() != 5u { return 17 }
+    let got106 = board.read(106)
+    if got106 == null || got106!.status != "doing" { return 18 }
+
+    // ---- derived tag-frequency index: Repo<string, uint>, INFERRED
+    // instantiation from the let-binding's declared type ----
+    let tagIndex: Repo<string, uint> = new Repo()
+
+    let remaining = board.snapshot()
+    let j: uint = 0u
+    while j < remaining.length {
+        let t = board.read(remaining[j])
+        if t == null { return 19 }
+        let tag = t!.tag
+        let cur = tagIndex.read(tag)
+        if cur == null {
+            tagIndex.upsert(tag, 1u)
+        } else {
+            tagIndex.upsert(tag, cur! + 1u)
+        }
+        j = j + 1u
+    }
+
+    // structural invariant: tag counts sum back to the number of tasks
+    // that were actually tagged (== board.size())
+    let tagKeys = tagIndex.snapshot()
+    let total: uint = 0u
+    let k: uint = 0u
+    while k < tagKeys.length {
+        let c = tagIndex.read(tagKeys[k])
+        if c == null { return 20 }
+        total = total + c!
+        k = k + 1u
+    }
+    if total != board.size() { return 21 }
+
+    // remaining tasks are 101/infra, 103/infra, 104/docs, 105/ui, 106/infra
+    let expectedTags: string[] = ["infra", "docs", "ui"]
+    if !sameKeySet(tagIndex.snapshot(), expectedTags) { return 22 }
+
+    let infraCount = tagIndex.read("infra")
+    if infraCount == null || infraCount! != 3u { return 23 }
+    let docsCount = tagIndex.read("docs")
+    if docsCount == null || docsCount! != 1u { return 24 }
+    let uiCount = tagIndex.read("ui")
+    if uiCount == null || uiCount! != 1u { return 25 }
+
+    // countPresent: EXPLICIT instantiation over string keys — "bugs" was
+    // never a real tag, so exactly 3 of these 4 probes are present
+    let probedTags: string[] = ["infra", "ui", "docs", "bugs"]
+    if countPresent<string>(probedTags, tagIndex.snapshot()) != 3u { return 26 }
+    // countPresent: INFERRED instantiation over int keys — of the 5
+    // original seed ids, exactly 4 survive the earlier delete(102)
+    if countPresent(seedIds, board.snapshot()) != 4u { return 27 }
+
+    return 42
+}

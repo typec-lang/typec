@@ -1,0 +1,141 @@
+// slits.tc — Young's double-slit interference.
+//
+// Two coherent point sources (the slits) sit at (-d/2, 0) and (+d/2, 0);
+// a screen runs parallel to the slit plane at perpendicular distance L
+// (screenDist). A point on the screen at horizontal offset x receives two
+// waves that traveled path lengths r1 (from the left slit) and r2 (from the
+// right slit). Their path difference delta = r2 - r1 sets the phase
+// difference k*delta (k = 2*pi/wavelength) between the two arrivals.
+//
+// Closed form: summing two equal-amplitude sinusoids of the same frequency
+// but different phase via the sum-to-product identity
+//   sin(a) + sin(b) = 2*sin((a+b)/2)*cos((a-b)/2)
+// gives a resultant of amplitude 2*A*cos(k*delta/2); its time-averaged mean
+// square (using <sin^2> = 1/2 and cos^2(t) = (1+cos(2t))/2) is
+//   I(x) = A^2 * (1 + cos(k * delta(x)))
+// which ranges over [0, 2*A^2]: 2*A^2 at delta = m*wavelength (bright
+// fringes, constructive), 0 at delta = (m+1/2)*wavelength (dark fringes,
+// destructive).
+
+from std.math import PI, sin, cos, sqrt
+
+// A symmetric two-slit setup.
+type SlitConfig = struct {
+    d: f64,           // slit separation
+    wavelength: f64,  // wavelength of the coherent source
+    screenDist: f64,  // L: perpendicular distance from slits to screen
+    amp: f64          // amplitude of each individual slit's wave
+}
+
+// One evaluated point on the screen.
+type ScreenSample = struct {
+    x: f64,
+    pathDiff: f64,
+    intensity: f64
+}
+
+// Aggregate statistics gathered while scanning a range of screen positions.
+type ScanStats = struct {
+    maxI: f64,
+    minI: f64,
+    sumI: f64,
+    count: uint
+}
+
+fn makeConfig(d: f64, wavelength: f64, screenDist: f64, amp: f64) -> SlitConfig = {d, wavelength, screenDist, amp}
+
+// Distance from the left slit (-d/2, 0) to screen point (x, screenDist).
+fn pathLength1(cfg: SlitConfig, x: f64) -> f64 {
+    let dx = x - cfg.d / 2.0
+    return sqrt(cfg.screenDist * cfg.screenDist + dx * dx)
+}
+
+// Distance from the right slit (+d/2, 0) to screen point (x, screenDist).
+fn pathLength2(cfg: SlitConfig, x: f64) -> f64 {
+    let dx = x + cfg.d / 2.0
+    return sqrt(cfg.screenDist * cfg.screenDist + dx * dx)
+}
+
+// delta(x) = r2(x) - r1(x). Odd in x by construction: swapping the sign of
+// x swaps which slit is nearer, so delta(-x) = -delta(x) exactly.
+fn pathDifference(cfg: SlitConfig, x: f64) -> f64 = pathLength2(cfg, x) - pathLength1(cfg, x)
+
+fn waveNumber(cfg: SlitConfig) -> f64 = 2.0 * PI / cfg.wavelength
+
+// Closed-form time-averaged intensity I(x) = A^2 * (1 + cos(k * delta(x))).
+fn closedFormIntensity(cfg: SlitConfig, x: f64) -> f64 {
+    let delta = pathDifference(cfg, x)
+    let k = waveNumber(cfg)
+    return cfg.amp * cfg.amp * (1.0 + cos(k * delta))
+}
+
+// Time-domain simulation: sample y(t) = y1(t) + y2(t) — the raw superposed
+// displacement reaching the screen point — across one full carrier period
+// and return the mean square, i.e. the time-averaged intensity, computed
+// with no shortcut trig identity at all.
+fn simulateIntensity(cfg: SlitConfig, x: f64, steps: uint) -> f64 {
+    let r1 = pathLength1(cfg, x)
+    let r2 = pathLength2(cfg, x)
+    let k = waveNumber(cfg)
+    let w = k                       // wave speed c = 1
+    let period = 2.0 * PI / w
+    let dt = period / (steps as f64)
+    let sumSq = 0.0
+    foreach i: uint in 0u, steps {
+        let t = (i as f64) * dt
+        let y1 = cfg.amp * sin(k * r1 - w * t)
+        let y2 = cfg.amp * sin(k * r2 - w * t)
+        let y = y1 + y2
+        sumSq = sumSq + y * y
+    }
+    return sumSq / (steps as f64)
+}
+
+fn sampleScreen(cfg: SlitConfig, x: f64) -> ScreenSample {
+    let delta = pathDifference(cfg, x)
+    let intensity = closedFormIntensity(cfg, x)
+    return {x: x, pathDiff: delta, intensity: intensity}
+}
+
+// Scan [xStart, xEnd) in `steps` even divisions and report the intensity
+// extremes and running sum — a brute-force check that closed-form
+// intensity never leaves its algebraic bound [0, 2*A^2].
+fn scanFringes(cfg: SlitConfig, xStart: f64, xEnd: f64, steps: uint) -> ScanStats {
+    let span = xEnd - xStart
+    let dx = span / (steps as f64)
+    let firstI = closedFormIntensity(cfg, xStart)
+    let maxI = firstI
+    let minI = firstI
+    let sumI = 0.0
+    foreach i: uint in 0u, steps {
+        let x = xStart + (i as f64) * dx
+        let ii = closedFormIntensity(cfg, x)
+        if ii > maxI {
+            maxI = ii
+        }
+        if ii < minI {
+            minI = ii
+        }
+        sumI = sumI + ii
+    }
+    return {maxI: maxI, minI: minI, sumI: sumI, count: steps}
+}
+
+// Bisection root-find for the screen offset x >= 0 at which the path
+// difference equals `target`. pathDifference(cfg, .) is monotonically
+// increasing on [0, infinity) from 0 up toward the asymptote d, so this
+// converges regardless of the small-angle approximation being valid.
+fn findXForPathDiff(cfg: SlitConfig, target: f64, xLo: f64, xHi: f64, iterations: uint) -> f64 {
+    let lo = xLo
+    let hi = xHi
+    foreach i: uint in 0u, iterations {
+        let mid = (lo + hi) / 2.0
+        let dv = pathDifference(cfg, mid)
+        if dv < target {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return (lo + hi) / 2.0
+}

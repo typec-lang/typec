@@ -1,0 +1,82 @@
+//@exit 42
+// Features: classes (Task, Gate), interfaces (ChecklistItem — every item
+// is driven purely through ChecklistItem-typed variables/arrays, covering
+// getName()/isDone()/complete()/weight() dispatch), stats objects (Task and
+// Gate each keep independent per-class creation + completion counters),
+// impl bundles (TrackedOps reused inside Task; WeightedOps reused verbatim
+// by both Task and Gate). Checks recompute expected totals with algebraic
+// invariants (conservation of weight, cascade of gate unlocks, idempotent
+// re-completion) rather than hand-picked magic numbers.
+from mylib import ChecklistItem, Task, Gate, runChecklist, totalWeight, completedWeight, TaskStats, GateStats
+
+fn main() -> int {
+    let taskStats = new TaskStats()
+    let gateStats = new GateStats()
+    let refuel = new Task(taskStats, "Refuel", 30u)
+    let clean = new Task(taskStats, "Clean", 20u)
+    let catering = new Task(taskStats, "Catering", 15u)
+    let safety = new Task(taskStats, "SafetyCheck", 25u)
+
+    let tasks: ChecklistItem[] = [refuel, clean, catering, safety]
+
+    // Creation counter tracks every Task instance made so far.
+    if Task.taskCount(taskStats) != tasks.length { return 1 }
+
+    let boardingDeps: ChecklistItem[] = [refuel, clean, catering, safety]
+    let boarding = new Gate(gateStats, "Boarding", boardingDeps, 5u)
+
+    let departureDeps: ChecklistItem[] = [boarding]
+    let departure = new Gate(gateStats, "Departure", departureDeps, 5u)
+
+    if Gate.gateCount(gateStats) != 2u { return 2 }
+
+    // Order matters: tasks first, then boarding (depends on all tasks),
+    // then departure (depends on boarding) — one pass suffices.
+    let items: ChecklistItem[] = [refuel, clean, catering, safety, boarding, departure]
+
+    // Algebraic invariant: total owed weight is exactly the sum of every
+    // item's own weight, computed two independent ways.
+    let fullWeight = totalWeight(items)
+    let expectedFullWeight = refuel.weight() + clean.weight() + catering.weight() +
+        safety.weight() + boarding.weight() + departure.weight()
+    if fullWeight != expectedFullWeight { return 3 }
+    if completedWeight(items) != 0u { return 4 }
+
+    // A gate refuses to unlock while any dependency is outstanding.
+    boarding.complete()
+    if boarding.isDone() { return 5 }
+
+    // Single pass through the interface array completes every task, then
+    // cascades through boarding into departure.
+    runChecklist(items)
+
+    if Task.doneCount(taskStats) != tasks.length { return 6 }
+    foreach t in tasks {
+        if !t.isDone() { return 7 }
+    }
+
+    if !boarding.isDone() || !departure.isDone() { return 8 }
+    if Gate.doneCount(gateStats) != 2u { return 9 }
+
+    // Once everything is done, completed weight equals total weight.
+    if completedWeight(items) != fullWeight { return 10 }
+
+    // Idempotency: re-completing an already-done task records another
+    // attempt (TrackedOps impl bundle) but does not double-count the
+    // completion tally.
+    refuel.complete()
+    if refuel.attemptCount() != 2u { return 11 }
+    if Task.doneCount(taskStats) != tasks.length { return 12 }
+
+    // A gate whose dependency never completes stays locked, isolated from
+    // the main run above, and never contributes to a completed tally.
+    let strayTask = new Task(taskStats, "Stray", 10u)
+    let strayDeps: ChecklistItem[] = [strayTask]
+    let lateGate = new Gate(gateStats, "LateGate", strayDeps, 5u)
+    lateGate.complete()
+    if lateGate.isDone() { return 13 }
+    let isolated: ChecklistItem[] = [lateGate]
+    if completedWeight(isolated) != 0u { return 14 }
+
+    return 42
+}

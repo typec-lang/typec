@@ -1,0 +1,142 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_kv_store_replicated — a primary/replica key-value store. Client ops are a
+// variant (Put/Delete/Get). The primary applies writes and emits a replication
+// log; the replica replays the log to converge. Read-your-writes is asserted on
+// the primary; eventual consistency is asserted on the replica after replay. A
+// replication process echoes the number of ops replicated (order-independent).
+//
+// Features: variant (ops + read result), classes (stores), generics (KVStore<T>),
+// processes/channel, closures, BNT (Get miss).
+
+type Op = variant {
+    Put(key: uint, value: int),
+    Delete(key: uint),
+    Get(key: uint)
+}
+
+type ReadResult<T> = variant {
+    Hit(value: T),
+    Miss()
+}
+
+// generic key-value store (uint keys -> T values via parallel arrays)
+type KVStore<T> = class {
+    let keys: uint[]
+    let vals: T[]
+    mut fn init() {
+        this.keys = []
+        this.vals = []
+    }
+    mut fn indexOf(k: uint) -> int {
+        let i: uint = 0u
+        while i < this.keys.length {
+            if this.keys[i] == k { return i as int }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn put(k: uint, *v: T) -> void {
+        let idx = this.indexOf(k)
+        if idx < 0 {
+            this.keys.push(k)
+            this.vals.push(v)
+        } else {
+            this.vals[idx as uint] = v
+        }
+    }
+    mut fn del(k: uint) -> bool {
+        let idx = this.indexOf(k)
+        if idx < 0 { return false }
+        let u = idx as uint
+        this.keys.remove(u)
+        this.vals.remove(u)
+        return true
+    }
+    fn *get(k: uint) -> ReadResult<T> {
+        let idx = this.indexOf(k)
+        if idx < 0 { return ReadResult.Miss() }
+        return ReadResult.Hit(this.vals[idx as uint])
+    }
+    fn count() -> uint = this.keys.length
+}
+
+// replication process: echo ops replicated (flat scalar)
+fn echoReplicated(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_kv(mut rn: TestUnit) {
+    let primary = new KVStore<int>()
+    let replica = new KVStore<int>()
+
+    // client op stream (also the replication log)
+    let ops: Op[] = []
+    ops.push(Op.Put(1u, 100))
+    ops.push(Op.Put(2u, 200))
+    ops.push(Op.Put(1u, 150))   // overwrite key 1
+    ops.push(Op.Delete(2u))     // remove key 2
+    ops.push(Op.Put(3u, 300))
+
+    let writes = 0u
+
+    // apply writes to the primary (read-your-writes)
+    let i: uint = 0u
+    while i < ops.length {
+        let o = ops[i]
+        if o is Op.Put {
+            let p = (o as? Op.Put)!
+            primary.put(p.key, p.value)
+            writes = writes + 1u
+        } else if o is Op.Delete {
+            let d = (o as? Op.Delete)!
+            primary.del(d.key)
+            writes = writes + 1u
+        }
+        i = i + 1u
+    }
+
+    // read-your-writes on the primary
+    let r1 = primary.get(1u)
+    rn.assertEq(r1 is ReadResult.Hit, true)
+    rn.assertEq((r1 as? ReadResult.Hit)!.value, 150)   // last write wins
+    let r2 = primary.get(2u)
+    rn.assertEq(r2 is ReadResult.Miss, true)           // deleted
+    let r3 = primary.get(3u)
+    rn.assertEq((r3 as? ReadResult.Hit)!.value, 300)
+    rn.assertEq(primary.count(), 2u)                   // keys 1 and 3
+
+    // replica replays the SAME log -> eventual consistency / convergence
+    let j: uint = 0u
+    while j < ops.length {
+        let o = ops[j]
+        if o is Op.Put {
+            let p = (o as? Op.Put)!
+            replica.put(p.key, p.value)
+        } else if o is Op.Delete {
+            let d = (o as? Op.Delete)!
+            replica.del(d.key)
+        }
+        j = j + 1u
+    }
+    // replica converged to the same state as primary
+    rn.assertEq((replica.get(1u) as? ReadResult.Hit)!.value, 150)
+    rn.assertEq(replica.get(2u) is ReadResult.Miss, true)
+    rn.assertEq((replica.get(3u) as? ReadResult.Hit)!.value, 300)
+    rn.assertEq(replica.count(), primary.count())
+
+    // replication process echoes the number of write ops replicated
+    let ch = channel<uint>(1)
+    spawn echoReplicated(ch, writes)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 5u)   // 4 puts + 1 delete
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-kv-store-replicated", "generic KV+op variant+replication process+read-your-writes", t_kv)
+    let set = new UnitSet("layer2/mix_kv_store_replicated", "replicated kv store kitchen sink", [t1])
+    return set.run()
+}

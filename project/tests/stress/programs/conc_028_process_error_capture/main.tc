@@ -1,0 +1,134 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select-based fan-in
+// of per-record reports, and process-level error capture two different
+// ways -- (1) a worker that self-detects a corrupt record mid-stream and
+// throws, captured via await() status + getError() code/message, and (2) a
+// stuck worker forcibly terminated by process.kill(), captured the same
+// way even though no throw is involved at all.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from errlib import RecordReport, WorkerSummary, worker, stuckWorker
+
+fn main() -> int {
+    let const numWorkers: uint = 3u
+    let const recordsPerWorker: uint = 5u
+    let const totalDomain: uint = numWorkers * recordsPerWorker
+    // The middle worker's shard hides the corrupt record, at the very last
+    // index it would process -- so every worker still streams exactly
+    // recordsPerWorker reports before anything crashes.
+    let const poisonWorkerId: uint = 1u
+    let const poisonIdx: uint = poisonWorkerId * recordsPerWorker + (recordsPerWorker - 1u)
+
+    let ch0: channel<RecordReport> = channel<RecordReport>(recordsPerWorker)
+    let ch1: channel<RecordReport> = channel<RecordReport>(recordsPerWorker)
+    let ch2: channel<RecordReport> = channel<RecordReport>(recordsPerWorker)
+
+    let p0 = spawn worker(0u, 0u, recordsPerWorker, poisonIdx, ch0.getSender())
+    let p1 = spawn worker(1u, recordsPerWorker, recordsPerWorker, poisonIdx, ch1.getSender())
+    let p2 = spawn worker(2u, recordsPerWorker * 2u, recordsPerWorker, poisonIdx, ch2.getSender())
+
+    // Fan-in via select: every worker streams exactly recordsPerWorker
+    // reports (the poison worker's very last report is the invalid one,
+    // right before it throws), so this loop always drains exactly
+    // totalDomain messages no matter which channel select happens to
+    // service first -- addition and counting are commutative.
+    let received: uint = 0u
+    let idxSum: uint = 0u
+    let invalidCount: uint = 0u
+    let invalidIdx: uint = 0u
+    let invalidWorker: uint = 0u
+    let countByWorker: uint[] = [0u, 0u, 0u]
+    while received < totalDomain {
+        select {
+            r0 << ch0 {
+                idxSum = idxSum + r0.recordIdx
+                countByWorker[0u] = countByWorker[0u] + 1u
+                if !r0.valid {
+                    invalidCount = invalidCount + 1u
+                    invalidIdx = r0.recordIdx
+                    invalidWorker = r0.workerId
+                }
+                received = received + 1u
+            }
+            r1 << ch1 {
+                idxSum = idxSum + r1.recordIdx
+                countByWorker[1u] = countByWorker[1u] + 1u
+                if !r1.valid {
+                    invalidCount = invalidCount + 1u
+                    invalidIdx = r1.recordIdx
+                    invalidWorker = r1.workerId
+                }
+                received = received + 1u
+            }
+            r2 << ch2 {
+                idxSum = idxSum + r2.recordIdx
+                countByWorker[2u] = countByWorker[2u] + 1u
+                if !r2.valid {
+                    invalidCount = invalidCount + 1u
+                    invalidIdx = r2.recordIdx
+                    invalidWorker = r2.workerId
+                }
+                received = received + 1u
+            }
+        }
+    }
+
+    // Triangular-number ground truth for the index sum -- never a magic
+    // constant, always the closed form for 0 + 1 + ... + (totalDomain - 1).
+    let const expectedIdxSum: uint = (totalDomain - 1u) * totalDomain / 2u
+    if idxSum != expectedIdxSum { return 1 }
+    if invalidCount != 1u { return 2 }
+    if invalidIdx != poisonIdx || invalidWorker != poisonWorkerId { return 3 }
+    foreach w: uint in 0u, numWorkers {
+        if countByWorker[w] != recordsPerWorker { return 4 }
+    }
+
+    // Await every worker -- exactly the poison worker must have crashed.
+    let (s0, st0) = p0.await()
+    let (s1, st1) = p1.await()
+    let (s2, st2) = p2.await()
+    let statuses: ProcessStatus[] = [st0, st1, st2]
+    foreach w: uint in 0u, numWorkers {
+        let expected: ProcessStatus = if w == poisonWorkerId => ProcessStatus.Crashed else ProcessStatus.Ok
+        if statuses[w] != expected { return 5 }
+    }
+
+    // Cross-check the two survivors' own returned summaries against the
+    // channel-observed counts -- a route to the same numbers that never
+    // touches the channels at all.
+    if st2 != ProcessStatus.Ok { throw "status not Ok" }
+    if st0 != ProcessStatus.Ok { throw "status not Ok" }
+    if s0.workerId != 0u || s2.workerId != 2u { return 6 }
+    if s0.processed != recordsPerWorker || s2.processed != recordsPerWorker { return 7 }
+    if s0.validCount != recordsPerWorker || s2.validCount != recordsPerWorker { return 8 }
+
+    // getError(): the crashed worker's captured error code must be nonzero
+    // and its message must name the exact record index it choked on; the
+    // two survivors must both report a clean (zero) error code.
+    let (e0, m0) = p0.getError()
+    let (e1, m1) = p1.getError()
+    let (e2, m2) = p2.getError()
+    if e0 != 0u || e2 != 0u { return 9 }
+    if e1 == 0u { return 10 }
+    if !m1!.contains("corrupt") || !m1!.contains("idx " + poisonIdx) { return 11 }
+
+    // ---- A second, throw-free error-capture path: an operator forcibly
+    // kills a stuck worker. Same observation surface (await status +
+    // getError), entirely different failure mechanism. ----
+    let gate: channel<uint> = channel<uint>()
+    let stuckP: process<uint> = spawn stuckWorker(gate.getReceiver())
+    let const killCode: uint = 77u
+    stuckP.kill(killCode)
+    let (_, stuckStatus) = stuckP.await()
+    if stuckStatus != ProcessStatus.Crashed { return 12 }
+    let (killErr, _) = stuckP.getError()
+    if killErr == 0u { return 13 }
+
+    // The gate channel was never touched by anyone but its own creator:
+    // closing it now and re-checking recv() status is an independent sanity
+    // check that killing its receiver end left the channel itself intact.
+    gate.close()
+    let (_, gateStatus) = gate.recv()
+    if gateStatus != ChannelStatus.Closed { return 14 }
+
+    return 42
+}

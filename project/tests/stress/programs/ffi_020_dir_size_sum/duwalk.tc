@@ -1,0 +1,150 @@
+// duwalk.tc — deterministic "du -s"-style recursive directory summary for
+// the ffi_020_dir_size_sum stress program.
+//
+// A pure, seedless formula (fileSizeFor) decides every file's byte size, so
+// the whole tree — and its expected total size / file count / max file size
+// — can be re-derived algebraically without touching disk, then cross
+// checked against a real recursive walk built from std.fs.fs (listDir /
+// isDir / stat). Also exercises std.fs.writeText / fs.remove / fs.mkdir.
+
+from std.common import Result, Status
+from std.fs.fs import fs, writeText
+
+// Directory summary: file count, total bytes, and the single largest file.
+type DirStats = struct {
+    fileCount: uint,
+    totalSize: uint,
+    maxSize: uint
+}
+
+fn emptyStats() -> DirStats {
+    return {fileCount: 0u, totalSize: 0u, maxSize: 0u}
+}
+
+// Combine two summaries (order-independent — used to fold subtrees together).
+fn combineStats(a: DirStats, b: DirStats) -> DirStats {
+    let m = if a.maxSize > b.maxSize => a.maxSize else b.maxSize
+    return {fileCount: a.fileCount + b.fileCount, totalSize: a.totalSize + b.totalSize, maxSize: m}
+}
+
+fn statsEqual(a: DirStats, b: DirStats) -> bool {
+    return a.fileCount == b.fileCount && a.totalSize == b.totalSize && a.maxSize == b.maxSize
+}
+
+// Deterministic, seedless per-index file size (10..32 bytes). Pure function
+// of the index only — no clock, no randomness — so every caller that knows
+// an index range can recompute the exact expected total independently of
+// whatever actually landed on disk.
+fn fileSizeFor(idx: uint) -> uint {
+    return 10u + (idx * 7u) % 23u
+}
+
+// Sum of fileSizeFor over the half-open index range [startIdx, startIdx+count).
+fn expectedSizeSum(startIdx: uint, count: uint) -> uint {
+    let total: uint = 0u
+    foreach k: uint in 0u, count {
+        total = total + fileSizeFor(startIdx + k)
+    }
+    return total
+}
+
+// Max of fileSizeFor over the half-open index range [startIdx, startIdx+count).
+// count must be > 0.
+fn expectedMaxSize(startIdx: uint, count: uint) -> uint {
+    let best: uint = fileSizeFor(startIdx)
+    foreach k: uint in 1u, count {
+        let s = fileSizeFor(startIdx + k)
+        if s > best { best = s }
+    }
+    return best
+}
+
+// Write one file "<dir>/<prefix><idx>.txt" whose content is exactly
+// fileSizeFor(idx) repetitions of "x". Returns the size written.
+fn writeIndexedFile(dir: string, prefix: string, idx: uint) -> Result<uint, int> {
+    let size = fileSizeFor(idx)
+    let path = dir + "/" + prefix + idx + ".txt"
+    match writeText(path, "x".repeat(size)) {
+        Status.Done() { return Result.Ok(size) }
+        Status.Failed(code) { return Result.Err(code) }
+    }
+}
+
+// Seed `count` indexed files (global indices [startIdx, startIdx+count)) into
+// `dir`. Returns the total bytes actually written on success.
+fn seedFiles(dir: string, prefix: string, startIdx: uint, count: uint) -> Result<uint, int> {
+    let total: uint = 0u
+    foreach k: uint in 0u, count {
+        match writeIndexedFile(dir, prefix, startIdx + k) {
+            Result.Ok(size) { total = total + size }
+            Result.Err(code) { return Result.Err(code) }
+        }
+    }
+    return Result.Ok(total)
+}
+
+// Remove the `count` indexed files seeded by seedFiles with the same
+// (prefix, startIdx, count) — leaves `dir` itself untouched.
+fn removeFiles(dir: string, prefix: string, startIdx: uint, count: uint) -> Status<int> {
+    foreach k: uint in 0u, count {
+        let path = dir + "/" + prefix + (startIdx + k) + ".txt"
+        match fs.remove(path) {
+            Status.Done() { }
+            Status.Failed(code) { return Status.Failed(code) }
+        }
+    }
+    return Status.Done()
+}
+
+// Summarize only the regular files directly inside `dir` (no recursion into
+// subdirectories).
+fn dirStatsShallow(path: string) -> Result<DirStats, int> {
+    let names: string[] = []
+    match fs.listDir(path) {
+        Result.Ok(entries) { names = entries }
+        Result.Err(code) { return Result.Err(code) }
+    }
+    let acc: DirStats = emptyStats()
+    foreach name in names {
+        let full = path + "/" + name
+        if !fs.isDir(full) {
+            match fs.stat(full) {
+                Result.Ok(info) {
+                    let newMax = if info.size > acc.maxSize => info.size else acc.maxSize
+                    acc = {fileCount: acc.fileCount + 1u, totalSize: acc.totalSize + info.size, maxSize: newMax}
+                }
+                Result.Err(code) { return Result.Err(code) }
+            }
+        }
+    }
+    return Result.Ok(acc)
+}
+
+// Summarize `dir` AND everything beneath it, recursively (the "du -s" of
+// `dir`). Built from dirStatsShallow(dir) folded with the recursive summary
+// of every subdirectory found directly inside `dir`.
+fn dirStats(path: string) -> Result<DirStats, int> {
+    let names: string[] = []
+    match fs.listDir(path) {
+        Result.Ok(entries) { names = entries }
+        Result.Err(code) { return Result.Err(code) }
+    }
+
+    let ownFiles: DirStats = emptyStats()
+    match dirStatsShallow(path) {
+        Result.Ok(s) { ownFiles = s }
+        Result.Err(code) { return Result.Err(code) }
+    }
+
+    let acc: DirStats = ownFiles
+    foreach name in names {
+        let full = path + "/" + name
+        if fs.isDir(full) {
+            match dirStats(full) {
+                Result.Ok(sub) { acc = combineStats(acc, sub) }
+                Result.Err(code) { return Result.Err(code) }
+            }
+        }
+    }
+    return Result.Ok(acc)
+}

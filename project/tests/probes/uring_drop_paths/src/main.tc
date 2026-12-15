@@ -1,0 +1,64 @@
+from std.io import println
+from std.common import Result
+from std.net.net import listenPort, connectHost, TcpListener, TcpConn
+from std.time import time, fromMillis
+
+// Drives the io_uring drain's drop paths on purpose. Each round spawns a process
+// that parks in accept, kills it while the accept is still in the ring, then
+// connects a client so the kernel completes that accept with a fresh descriptor
+// for an owner that is gone. The completion must be dropped, and a correct drain
+// closes the descriptor and still counts the completion against the pending
+// total. A wrong drain leaks one descriptor a round and leaves the pending count
+// stuck above zero, which turns every park into a timed wait.
+//
+//   build/bin/typec -c tests/probes/uring_drop_paths -o /tmp/udp.tvbc
+//   TV_WORKERS=1 build/bin/typev /tmp/udp.tvbc
+//
+// Watch from outside: /proc/<pid>/fd must not grow across the rounds, and the
+// context-switch rate while the root is parked on the receive must stay near
+// zero. The program never exits on its own; kill it after the idle window.
+fn acceptor(l: TcpListener) -> uint {
+    let r = l.accept()
+    match r {
+        Result.Ok(c) { c.close() }
+        Result.Err(e) { return 2u }
+    }
+    return 1u
+}
+
+fn run(*l: TcpListener) -> uint {
+    let port = l.localAddr().port
+    println("listening on " + port)
+    time.sleep(fromMillis(500u))
+    let rounds = 100u
+    let i = 0u
+    while i < rounds {
+        let p = spawn acceptor(l)
+        time.sleep(fromMillis(5u))
+        p.kill(1u)
+        let c = connectHost("127.0.0.1", port)
+        match c {
+            Result.Ok(conn) { conn.close() }
+            Result.Err(e) { println("connect failed " + e) }
+        }
+        i = i + 1u
+    }
+    println("rounds done")
+    // Park the root on a receive nobody answers: no timer is pending, so a
+    // worker whose pending count is back at zero sleeps untimed, and one whose
+    // count is stuck above zero keeps waking on the 5 ms timed park. The
+    // observer kills the run once it has watched the idle window.
+    let ch: channel<uint> = channel<uint>()
+    let (v, st) = ch.recv()
+    l.close()
+    return 0u
+}
+
+fn main() -> uint {
+    let lr = listenPort(0u, 16u)
+    match lr {
+        Result.Ok(l) { return run(l) }
+        Result.Err(e) { println("listen failed " + e) }
+    }
+    return 9u
+}

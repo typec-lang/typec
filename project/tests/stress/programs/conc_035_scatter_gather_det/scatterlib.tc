@@ -1,0 +1,74 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One unit of scattered work: a task id (its position in the original
+// workload) plus the raw input value.
+type WorkItem = struct {
+    id: uint,
+    value: uint
+}
+
+// A worker's computed result for one task, tagged with the task id so the
+// gather side can slot it into place regardless of arrival order.
+type ResultItem = struct {
+    id: uint,
+    value: uint
+}
+
+// Deterministic input value for task i -- a fixed hash of the index, never
+// wall-clock or scheduler dependent.
+fn genValue(i: uint) -> uint {
+    let h: uint = (i * 2654435761u + 17u) % 1000000007u
+    return h % 900u + 1u
+}
+
+// Build the full workload of n tasks.
+fn buildWorkload(n: uint) -> WorkItem[] {
+    let items: WorkItem[] = []
+    foreach i: uint in 0u, n {
+        items.push({id: i, value: genValue(i)})
+    }
+    return items
+}
+
+// Pure per-task transform: depends only on the task's own id and value,
+// never on which worker processes it or in what order. This is what makes
+// scatter/gather deterministic under any scheduling interleaving.
+fn transform(id: uint, value: uint) -> uint {
+    let a: uint = value * 31u + id * 7u
+    let b: uint = a ^ (a >> 5u)
+    return b % 104729u
+}
+
+// Deterministic round-robin scatter assignment: task i always goes to
+// worker (i % w), independent of runtime scheduling.
+fn assignedTo(id: uint, w: uint) -> uint = id % w
+
+// Partition the workload for one worker under round-robin assignment.
+fn partitionFor(*items: WorkItem[], w: uint, workerId: uint) -> WorkItem[] {
+    let out: WorkItem[] = []
+    foreach item in items {
+        if assignedTo(item.id, w) == workerId {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+// One scatter/gather worker: applies transform() to each assigned item and
+// reports the tagged result over its dedicated channel. Returns the number
+// of items processed -- with a large sentinel added per send failure --
+// so the coordinator can cross-check via spawn/await, independently of
+// whatever arrived over the channel itself.
+fn worker(items: WorkItem[], outChan: sender<ResultItem>) -> uint {
+    let processed: uint = 0u
+    foreach item in items {
+        let v: uint = transform(item.id, item.value)
+        let st: ChannelStatus = outChan.send({id: item.id, value: v})
+        if st == ChannelStatus.Ok {
+            processed = processed + 1u
+        } else {
+            processed = processed + 1000000000u
+        }
+    }
+    return processed
+}

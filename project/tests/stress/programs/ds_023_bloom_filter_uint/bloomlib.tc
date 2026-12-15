@@ -1,0 +1,129 @@
+// bloomlib.tc — a fixed-size Bloom filter over uint keys, backed by a
+// packed bit array (a byte[] preallocated with `new byte[](n)`) and driven
+// by two independent 64-bit avalanche mixes combined via the classic
+// Kirsch-Mitzenmacher double-hashing scheme: hash_i(x) = h1(x) + i*h2(x).
+//
+// Features: classes with init, interfaces, nullable returns, new T[](n)
+// preallocation.
+
+type Filter = interface {
+    mut fn add(x: uint) -> void
+    fn mightContain(x: uint) -> bool
+    fn count() -> uint
+}
+
+type BloomFilter = class Filter {
+    let bits: byte[]
+    let m: uint     // total bit count
+    let k: uint     // hash rounds per key
+    let n: uint     // number of add() calls performed (not deduplicated)
+
+    mut fn init(m: uint, k: uint) {
+        this.m = m
+        this.k = k
+        this.n = 0u
+        let numBytes = (m + 7u) / 8u
+        this.bits = new byte[](numBytes, 0)
+    }
+
+    // splitmix64-style avalanche mix.
+    mut fn hash1(x: uint) -> uint {
+        let h = x + 0x9E3779B97F4A7C15u
+        h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9u
+        h = (h ^ (h >> 27u)) * 0x94D049BB133111EBu
+        h = h ^ (h >> 31u)
+        return h % this.m
+    }
+
+    // Independent second mix — different constants/rotation, so the two
+    // hash rounds are not simple multiples of one another.
+    mut fn hash2(x: uint) -> uint {
+        let h = (x ^ 0xFF51AFD7ED558CCDu) * 0xC4CEB9FE1A85EC53u
+        h = h ^ (h >> 33u)
+        h = h * 0x9E3779B97F4A7C15u
+        h = h ^ (h >> 29u)
+        return h % this.m
+    }
+
+    mut fn hashIndex(x: uint, round: uint) -> uint {
+        let a = this.hash1(x)
+        let b = this.hash2(x)
+        return (a + round * b) % this.m
+    }
+
+    mut fn getBit(idx: uint) -> bool {
+        let byteIdx = idx / 8u
+        let bitPos = idx % 8u
+        let cur: uint = this.bits[byteIdx] as uint
+        let mask = 1u << bitPos
+        return (cur & mask) != 0u
+    }
+
+    mut fn setBit(idx: uint) -> void {
+        let byteIdx = idx / 8u
+        let bitPos = idx % 8u
+        let cur: uint = this.bits[byteIdx] as uint
+        let mask = 1u << bitPos
+        this.bits[byteIdx] = (cur | mask) as byte
+    }
+
+    mut fn add(x: uint) -> void {
+        foreach i: uint in 0u, this.k {
+            this.setBit(this.hashIndex(x, i))
+        }
+        this.n = this.n + 1u
+    }
+
+    fn mightContain(x: uint) -> bool {
+        foreach i: uint in 0u, this.k {
+            if !this.getBit(this.hashIndex(x, i)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Returns the first hash round whose bit is unset — a witness proving
+    // `x` was never inserted. `null` means every round's bit is set, i.e.
+    // the filter reports "might contain".
+    mut fn findWitnessBit(x: uint) -> uint? {
+        foreach i: uint in 0u, this.k {
+            let idx = this.hashIndex(x, i)
+            if !this.getBit(idx) {
+                return idx
+            }
+        }
+        return null
+    }
+
+    // Scans xs and returns the first element the filter can PROVE absent
+    // (a non-null witness), or null if every element passes mightContain.
+    // Because Bloom filters never produce false negatives, any non-null
+    // result here is guaranteed to be a value that was never added.
+    mut fn firstAbsent(xs: uint[]) -> uint? {
+        foreach x in xs {
+            if this.findWitnessBit(x) != null {
+                return x
+            }
+        }
+        return null
+    }
+
+    fn count() -> uint = this.n
+
+    fn capacityBits() -> uint = this.m
+
+    fn numHashes() -> uint = this.k
+
+    // Independent full-scan popcount over the packed bit array — ground
+    // truth that never trusts incremental bookkeeping.
+    mut fn bitsSetCount() -> uint {
+        let total = 0u
+        foreach i: uint in 0u, this.m {
+            if this.getBit(i) {
+                total = total + 1u
+            }
+        }
+        return total
+    }
+}

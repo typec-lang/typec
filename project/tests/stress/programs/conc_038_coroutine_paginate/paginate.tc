@@ -1,0 +1,125 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic record-value formula (no randomness, no wall clock): a
+// simple affine-mod hash mapped into [-48, 48].
+fn recordValue(i: uint) -> int {
+    let h: uint = (i * 31u + 17u) % 97u
+    return (h as int) - 48
+}
+
+// Ceiling division -- used to independently re-derive how many pages a
+// record stream should split into.
+fn ceilDiv(n: uint, d: uint) -> uint {
+    return (n + d - 1u) / d
+}
+
+// Independent, non-coroutine ground truth: checksum of records
+// [start, start + count).
+fn rangeChecksum(start: uint, count: uint) -> int {
+    let acc: int = 0
+    foreach k: uint in 0u, count {
+        acc = acc + recordValue(start + k)
+    }
+    return acc
+}
+
+// One page of the record stream: [startIdx, startIdx + count), plus the
+// checksum (sum) of its own items. `pageIndex == TOTAL_PAGES` marks the
+// terminating sentinel page (count 0, checksum 0) produced by the final
+// `return`.
+type Page = struct {
+    pageIndex: uint,
+    startIdx: uint,
+    count: uint,
+    checksum: int
+}
+
+// Domain constants: a record stream of TOTAL_DOMAIN items, paged in fixed
+// windows of PAGE_SIZE. TOTAL_DOMAIN is deliberately not a multiple of
+// PAGE_SIZE, so the last page is partial. TOTAL_PAGES and PAGES_PER_WORKER
+// are re-derived and checked against these two by main() rather than just
+// trusted as magic numbers.
+let const TOTAL_DOMAIN: uint = 87u
+let const PAGE_SIZE: uint = 6u
+let const NUM_WORKERS: uint = 3u
+let const TOTAL_PAGES: uint = 15u          // ceilDiv(87u, 6u)
+let const PAGES_PER_WORKER: uint = 5u      // TOTAL_PAGES / NUM_WORKERS, exact
+
+// Stackful paginator: walks the whole TOTAL_DOMAIN record stream in
+// PAGE_SIZE windows, yielding one Page per resume. The final page can be
+// partial. Once every record has been paged, a terminating `return` hands
+// back a sentinel with `pageIndex == TOTAL_PAGES` and completes the
+// coroutine -- the body never falls off the end.
+cfn pageGen() -> Page {
+    let idx: uint = 0u
+    let pageIdx: uint = 0u
+    while idx < TOTAL_DOMAIN {
+        let remaining: uint = TOTAL_DOMAIN - idx
+        let count: uint = if remaining < PAGE_SIZE => remaining else PAGE_SIZE
+        let checksum: int = 0
+        foreach k: uint in 0u, count {
+            checksum = checksum + recordValue(idx + k)
+        }
+        yield {pageIndex: pageIdx, startIdx: idx, count: count, checksum: checksum}
+        idx = idx + count
+        pageIdx = pageIdx + 1u
+    }
+    return {pageIndex: pageIdx, startIdx: idx, count: 0u, checksum: 0}
+}
+
+// Resume a live coroutine `n` times, discarding the values -- fast-forwards
+// past pages owned by earlier shards before real consumption begins.
+fn advancePages(co: coro() -> Page, n: uint) -> void {
+    foreach i: uint in 0u, n {
+        co()
+    }
+}
+
+// One streamed page, tagged with which worker produced it -- the channel
+// payload for the concurrent fan-out below.
+type PageMsg = struct {
+    worker: uint,
+    pageIndex: uint,
+    startIdx: uint,
+    count: uint,
+    checksum: int
+}
+
+// What a page worker hands back through await().
+type ShardResult = struct {
+    pagesSent: uint,
+    itemsSent: uint,
+    checksumTotal: int,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// One page worker: waits for its start gate, then owns a PRIVATE pageGen
+// coroutine (coroutines run in-process, so each spawned worker gets its own
+// generator -- no sharing, no race). Fast-forwards past `skipPages` pages
+// owned by earlier workers via advancePages(), then resumes exactly
+// `takePages` more times, streaming each page out as a PageMsg.
+fn pageWorker(id: uint, skipPages: uint, takePages: uint, out: sender<PageMsg>, ctrl: receiver<bool>) -> ShardResult {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let gen = coro pageGen
+    advancePages(gen, skipPages)
+
+    let pagesSent: uint = 0u
+    let itemsSent: uint = 0u
+    let checksumTotal: int = 0
+    let sendFailures: uint = 0u
+    foreach c: uint in 0u, takePages {
+        let pg: Page = gen()
+        pagesSent = pagesSent + 1u
+        itemsSent = itemsSent + pg.count
+        checksumTotal = checksumTotal + pg.checksum
+        let st: ChannelStatus = out.send({worker: id, pageIndex: pg.pageIndex, startIdx: pg.startIdx, count: pg.count, checksum: pg.checksum})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {pagesSent: pagesSent, itemsSent: itemsSent, checksumTotal: checksumTotal, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

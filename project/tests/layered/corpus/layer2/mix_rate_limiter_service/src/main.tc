@@ -1,0 +1,123 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_rate_limiter_service — a token-bucket rate limiter (class) processing a
+// deterministic request stream. Each request yields a verdict (variant
+// Admit/Reject). A closure policy decides the per-request token cost. A worker
+// process pre-computes the total cost of all admitted requests; main reduces an
+// order-independent admitted-count.
+//
+// Features: class, variant, closures, enum, processes/channel, recursion, generic.
+
+type Verdict = variant {
+    Admit(cost: uint),
+    Reject(deficit: uint)
+}
+
+type ReqKind = enum {
+    Cheap,
+    Normal,
+    Heavy
+}
+
+// token bucket: capacity tokens; each admit consumes `cost` tokens; refill adds
+// `refill` tokens per step capped at capacity.
+type TokenBucket = class {
+    let tokens: uint
+    let capacity: uint
+    let refill: uint
+    mut fn init(capacity: uint, refill: uint) {
+        this.capacity = capacity
+        this.tokens = capacity
+        this.refill = refill
+    }
+    mut fn step() -> void {
+        this.tokens = this.tokens + this.refill
+        if this.tokens > this.capacity { this.tokens = this.capacity }
+    }
+    mut fn tryAdmit(cost: uint) -> Verdict {
+        if cost <= this.tokens {
+            this.tokens = this.tokens - cost
+            return Verdict.Admit(cost)
+        }
+        return Verdict.Reject(cost - this.tokens)
+    }
+}
+
+// counter cell
+type Counter = class {
+    let n: uint
+    mut fn init(n: uint) { this.n = n }
+    fn get() -> uint = this.n
+    mut fn inc(by: uint) -> void { this.n = this.n + by }
+}
+
+// worker process: sum a fixed slice of admitted costs (flat scalar)
+fn sumCosts(ch: channel<uint>, a: uint, b: uint, c: uint) -> void {
+    ch.send(a + b + c)
+}
+
+fn t_rate(mut rn: TestUnit) {
+    // policy closure: cost by request kind
+    let costOf = fn(k: ReqKind) -> uint {
+        if k == ReqKind.Cheap { return 1u }
+        if k == ReqKind.Normal { return 2u }
+        return 4u
+    }
+
+    // bucket: capacity 6, refill 2 per step
+    let bucket = new TokenBucket(6u, 2u)
+
+    // request stream (one per "tick"; we step the bucket before each request)
+    let stream: ReqKind[] = []
+    stream.push(ReqKind.Heavy)    // cost 4
+    stream.push(ReqKind.Normal)   // cost 2
+    stream.push(ReqKind.Heavy)    // cost 4
+    stream.push(ReqKind.Cheap)    // cost 1
+    stream.push(ReqKind.Heavy)    // cost 4
+
+    // Hand trace (start tokens=6):
+    //  req0 Heavy(4): step -> tokens=min(6+2,6)=6 ; admit 4 -> tokens=2
+    //  req1 Normal(2): step -> tokens=4 ; admit 2 -> tokens=2
+    //  req2 Heavy(4): step -> tokens=4 ; reject (4>4? no, 4<=4) admit 4 -> tokens=0
+    //  req3 Cheap(1): step -> tokens=2 ; admit 1 -> tokens=1
+    //  req4 Heavy(4): step -> tokens=3 ; reject (4>3) deficit 1
+    // admitted: req0,1,2,3 -> 4 admits ; rejected: 1 ; admitted cost sum = 4+2+4+1 = 11
+
+    let admitted = new Counter(0u)
+    let rejected = 0u
+    let admittedCost = 0u
+
+    let i: uint = 0u
+    while i < stream.length {
+        bucket.step()
+        let v = bucket.tryAdmit(costOf(stream[i]))
+        if v is Verdict.Admit {
+            let a = (v as? Verdict.Admit)!
+            admitted.inc(1u)
+            admittedCost = admittedCost + a.cost
+        } else {
+            rejected = rejected + 1u
+        }
+        i = i + 1u
+    }
+
+    rn.assertEq(admitted.get(), 4u)
+    rn.assertEq(rejected, 1u)
+    rn.assertEq(admittedCost, 11u)
+    rn.assertEq(bucket.tokens, 3u)   // final tokens after last (rejected) request
+
+    // worker process pre-sums the 4 admitted costs (4,2,4,1) split into 3+1.
+    let ch = channel<uint>(2)
+    spawn sumCosts(ch, 4u, 2u, 4u)
+    let (partial, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(partial + 1u, admittedCost)   // 10 + 1 = 11
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-rate-limiter", "token bucket+variant verdicts+closure policy+process", t_rate)
+    let set = new UnitSet("layer2/mix_rate_limiter_service", "rate limiter kitchen sink", [t1])
+    return set.run()
+}

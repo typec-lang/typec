@@ -1,0 +1,101 @@
+//@exit 42
+// phys_037_torque_balance — a wheel+axle with two pulleys of different radii,
+// each with a hanging mass (the rotational analogue of a two-string Atwood
+// machine). Checks torque balance (m1*r1 == m2*r2 => alpha == 0), the
+// wheel-alone Newton's-law cross-check, mirror symmetry, closed-form
+// integrator recurrences, and the (discretized) work-energy theorem.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from wheel import RimMass, WheelSystem, Dynamics, State, wheelInertia, computeDynamics, simulate, expectedOmega, expectedTheta, kineticEnergy, fabs
+
+fn main() -> int {
+    let const eps = 0.000001
+    let const dt = 0.001
+    let const nSteps: uint = 2000u
+
+    // Wheel's own rotational inertia, built from four rim rivets — not a
+    // magic constant, derived from an actual mass distribution.
+    let rim: RimMass[] = [{m: 1.0, r: 0.5}, {m: 1.0, r: 0.5}, {m: 1.0, r: 0.5}, {m: 1.0, r: 0.5}]
+    let iWheel = wheelInertia(rim)
+
+    // Check 1: wheelInertia() must match the closed-form N*m*r^2 formula
+    // for a uniform rim (4 identical point masses at the same radius).
+    if fabs(iWheel - 4.0 * 1.0 * 0.5 * 0.5) > eps { return 1 }
+
+    // sysA: m1's side has the larger moment (m1*r1=12 > m2*r2=6).
+    let sysA: WheelSystem = {m1: 4.0, r1: 3.0, m2: 3.0, r2: 2.0, iWheel: iWheel, g: 9.8}
+    let dynA = computeDynamics(sysA)
+
+    // Check 2: Newton's second law for the shaft ALONE, using the tensions
+    // derived from the coupled system, must reproduce iWheel*alpha exactly
+    // (an algebraic identity of computeDynamics, not an approximation).
+    let shaftTorque = dynA.t1 * sysA.r1 - dynA.t2 * sysA.r2
+    if fabs(shaftTorque - iWheel * dynA.alpha) > eps { return 2 }
+
+    // Check 3: strings can only pull, never push — both tensions positive.
+    if dynA.t1 <= 0.0 { return 3 }
+    if dynA.t2 <= 0.0 { return 3 }
+
+    // Check 4: the heavier-moment side (m1*r1 > m2*r2) wins — alpha > 0.
+    if sysA.m1 * sysA.r1 <= sysA.m2 * sysA.r2 { return 4 }
+    if dynA.alpha <= 0.0 { return 4 }
+
+    // sysB: chosen so m1*r1 == m2*r2 exactly — torque balance.
+    let sysB: WheelSystem = {m1: 6.0, r1: 2.0, m2: 4.0, r2: 3.0, iWheel: iWheel, g: 9.8}
+    let dynB = computeDynamics(sysB)
+
+    // Check 5: a balanced lever has zero net torque and zero angular
+    // acceleration, regardless of iWheel or g.
+    if fabs(dynB.torqueNet) > eps { return 5 }
+    if fabs(dynB.alpha) > eps { return 5 }
+
+    // Check 6: a balanced wheel started from rest stays at rest — rest is a
+    // fixed point of step() whenever alpha == 0.
+    let rest: State = {theta: 0.0, omega: 0.0}
+    let finalB = simulate(dynB, rest, dt, nSteps)
+    if fabs(finalB.omega) > eps { return 6 }
+    if fabs(finalB.theta) > eps { return 6 }
+
+    // sysC: sysA with the two (mass, radius) pairs swapped — same physical
+    // setup, opposite winding sense.
+    let sysC: WheelSystem = {m1: 3.0, r1: 2.0, m2: 4.0, r2: 3.0, iWheel: iWheel, g: 9.8}
+    let dynC = computeDynamics(sysC)
+
+    // Check 7: swapping sides flips the sign of alpha but not iTotal (the
+    // set of m*r^2 contributions is unchanged, just relabeled).
+    if fabs(dynC.iTotal - dynA.iTotal) > eps { return 7 }
+    if fabs(dynA.alpha + dynC.alpha) > eps { return 7 }
+
+    // Check 8: widening m1's lever arm (r1: 3.0 -> 4.0) strictly increases
+    // both its torque contribution and the resulting alpha.
+    let sysA2: WheelSystem = {...sysA, r1: 4.0}
+    let dynA2 = computeDynamics(sysA2)
+    if dynA2.torqueNet <= dynA.torqueNet { return 8 }
+    if dynA2.alpha <= dynA.alpha { return 8 }
+
+    // Simulate sysA from rest and compare against the closed form of the
+    // integrator's own recurrence (exact, since alpha is constant).
+    let finalA = simulate(dynA, rest, dt, nSteps)
+
+    // Check 9: angular velocity after n steps.
+    if fabs(finalA.omega - expectedOmega(dynA, dt, nSteps)) > eps { return 9 }
+
+    // Check 10: angle after n steps.
+    if fabs(finalA.theta - expectedTheta(dynA, dt, nSteps)) > eps { return 10 }
+
+    // Check 11: splitting the run into two consecutive halves must land on
+    // the same final state as running it straight through — simulate() is
+    // a pure fold over step().
+    let half = simulate(dynA, rest, dt, nSteps / 2u)
+    let composed = simulate(dynA, half, dt, nSteps - nSteps / 2u)
+    if fabs(composed.theta - finalA.theta) > eps { return 11 }
+    if fabs(composed.omega - finalA.omega) > eps { return 11 }
+
+    // Check 12: (discretized) work-energy theorem — KE gained must match
+    // torqueNet*theta to within the integrator's O(dt) truncation error
+    // (a generous 1% relative tolerance, not an exact identity).
+    let ke = kineticEnergy(dynA, finalA)
+    let work = dynA.torqueNet * finalA.theta
+    if fabs(ke - work) > 0.01 * ke { return 12 }
+
+    return 42
+}

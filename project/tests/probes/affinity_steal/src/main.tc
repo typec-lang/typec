@@ -1,0 +1,58 @@
+from std.concurrent.primitives import ProcessStatus
+from std.io import println
+
+// Aims at the one window where the root process can be stolen off the main
+// worker's deque and run on a pool worker — which on macOS would drive AppKit
+// from the wrong thread.
+//
+// The root carries main_thread_affinity. The flag is now checked on the steal
+// path as well as at submission, so a thief that wins this window hands the root
+// back instead of running it. This probe is what that guard is measured against.
+//
+// Geometry usually protects it. When main preempts it pushes the root at the
+// bottom of its own deque and immediately takes the oldest item from the top,
+// which is the end thieves also take from — so the root sits furthest from them.
+//
+// The exception: if main's deque holds exactly ONE other item when the root
+// preempts, main pushes the root, steals that one item, and the root is left
+// alone on the deque — simultaneously the oldest and the newest. A worker
+// holding an export credit that arrives right then takes the root.
+//
+// So: keep exactly a couple of long-running children queued, make main itself
+// compute-bound so it preempts constantly and keeps minting credits, and leave
+// the remaining workers idle and hungry so they hammer the steal path.
+fn slow(rounds: uint) -> uint {
+    let acc: uint = 0
+    foreach i: uint in 0, rounds, 1 {
+        acc = acc + i
+    }
+    return acc
+}
+
+fn main() -> uint {
+    // submit_local_spawn sends main's first `num_workers` spawns straight to the
+    // global queue; only the ones after that land on main's own deque. So spawn
+    // past that threshold, but not so far that the deque stays deep — the root is
+    // only reachable once it becomes the oldest item.
+    let n: uint = 20
+    let procs: process<uint>[] = []
+    foreach i: uint in 0, n, 1 {
+        procs.push(spawn slow(3000000u))
+    }
+
+    // Main is compute-bound, so it preempts repeatedly. Each preempt with a
+    // non-empty deque mints a credit and pushes the root onto that deque.
+    let acc: uint = 0
+    foreach i: uint in 0, 6000000u, 1 {
+        acc = acc + i
+    }
+
+    let total: uint = acc
+    foreach i: uint in 0, n, 1 {
+        let (v, s) = procs[i].await()
+        if s != ProcessStatus.Ok { throw "status not Ok" }
+        total = total + v
+    }
+    println("done " + total)
+    return 0
+}

@@ -1,0 +1,107 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Three generic Stage<TIn,TOut> transforms chained across channels, changing the
+// element type at each hop: uint -> uint (triple), uint -> string (toString), and
+// string -> uint (length). Each stage runs in its own process and forwards onto the
+// next channel. The final sink sums the lengths. A single source feeds the chain so
+// per-item values are deterministic; the SUM is order-independent anyway.
+// Mix: processes/channels + generics (Stage<TIn,TOut>) + closures + type-changing chain.
+
+type Stage<TIn, TOut> = class {
+    let fn_: fn(TIn) -> TOut
+    mut fn init(*f: fn(TIn) -> TOut) {
+        this.fn_ = f
+    }
+    fn apply(x: TIn) -> TOut {
+        return this.fn_(x)
+    }
+}
+
+fn gen(out: channel<uint>, n: uint) -> void {
+    let i: uint = 1u
+    while i <= n {
+        out.send(i)
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn stageUU(inp: channel<uint>, out: channel<uint>, st: Stage<uint, uint>) -> void {
+    let done: bool = false
+    while !done {
+        let (v, s) = inp.recv()
+        if s == ChannelStatus.Closed {
+            done = true
+        } else {
+            if s != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(st.apply(v))
+        }
+    }
+    out.close()
+}
+
+fn stageUS(inp: channel<uint>, out: channel<string>, st: Stage<uint, string>) -> void {
+    let done: bool = false
+    while !done {
+        let (v, s) = inp.recv()
+        if s == ChannelStatus.Closed {
+            done = true
+        } else {
+            if s != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(st.apply(v))
+        }
+    }
+    out.close()
+}
+
+fn stageSU(inp: channel<string>, out: channel<uint>, st: Stage<string, uint>) -> void {
+    let done: bool = false
+    while !done {
+        let (v, s) = inp.recv()
+        if s == ChannelStatus.Closed {
+            done = true
+        } else {
+            if s != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(st.apply(v))
+        }
+    }
+    out.close()
+}
+
+fn t_generic_pipeline_chain3(mut rn: TestUnit) {
+    let a = channel<uint>(8)
+    let b = channel<uint>(8)
+    let c = channel<string>(8)
+    let d = channel<uint>(8)
+
+    let triple = new Stage<uint, uint>(fn(x: uint) -> uint { return x * 3u })
+    let toStr = new Stage<uint, string>(fn(x: uint) -> string { return "" + x })
+    let strLen = new Stage<string, uint>(fn(x: string) -> uint { return x.length() })
+
+    spawn gen(a, 5u)
+    spawn stageUU(a, b, triple)
+    spawn stageUS(b, c, toStr)
+    spawn stageSU(c, d, strLen)
+
+    let total: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, s) = d.recv()
+        if s == ChannelStatus.Closed {
+            done = true
+        } else {
+            if s != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + v
+        }
+    }
+    // inputs 1..5 -> *3 -> 3,6,9,12,15 -> strings "3","6","9","12","15"
+    // lengths 1,1,1,2,2 = 7
+    rn.assertEq(total, 7u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("generic-pipeline-chain3", "int->int->string->length chain", t_generic_pipeline_chain3)
+    let set = new UnitSet("layer2/pipe_generic_pipeline_chain3", "pipe generic pipeline chain3", [t1])
+    return set.run()
+}

@@ -1,0 +1,129 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives a 6-slot TimeWheel through five timers of varying delay (one of
+// them larger than the wheel itself, forcing a "rounds" wraparound) and
+// checks two independent kinds of invariant rather than hardcoded firing
+// ticks:
+//   1. peekNextFire() (nullable) must correctly predict what tick() is
+//      about to fire — null iff nothing fires, else exactly the first id
+//      tick() returns. Checked on every one of 11 ticks.
+//   2. bucketSize() summed across every slot must always equal
+//      pendingCount() — the wheel's own storage must agree with its
+//      counter after every mutation.
+// Only after the whole run does it check the accumulated results against
+// the algebraic facts of the schedule (total count, id-sum, relative fire
+// order by delay) — never against a fixed tick number.
+from wheel import Scheduler, TimeWheel
+
+local fn findIndex(arr: uint[], v: uint) -> uint {
+    let i = 0u
+    while i < arr.length {
+        if arr[i] == v { return i }
+        i = i + 1u
+    }
+    return arr.length
+}
+
+local fn sumOf(arr: uint[]) -> uint {
+    let total = 0u
+    foreach v in arr {
+        total = total + v
+    }
+    return total
+}
+
+// Routes tick() through the structural interface so at least one call in
+// the run is dispatched via Scheduler rather than the concrete TimeWheel.
+local fn tickVia(mut s: Scheduler) -> uint[] {
+    return s.tick()
+}
+
+fn main() -> int {
+    let const size = 6u
+    let wheel = new TimeWheel(size)
+
+    // Five timers: one 1-tick-out, a same-slot pair at 3 ticks, one exactly
+    // one wheel width out (6), and one that overshoots the wheel width and
+    // must survive one extra revolution (8 > 6).
+    wheel.schedule(1u, 110u)
+    wheel.schedule(3u, 101u)
+    wheel.schedule(3u, 102u)
+    wheel.schedule(6u, 103u)
+    wheel.schedule(8u, 105u)
+    let const totalScheduled = 5u
+
+    if wheel.pendingCount() != totalScheduled { return 1 }
+
+    // Storage/counter agreement invariant, before any tick has run.
+    let preSum = 0u
+    let k0 = 0u
+    while k0 < size {
+        preSum = preSum + wheel.bucketSize(k0)
+        k0 = k0 + 1u
+    }
+    if preSum != wheel.pendingCount() { return 2 }
+
+    let allFired: uint[] = []
+    let i = 0u
+    while i < 10u {
+        let predicted = wheel.peekNextFire()
+        let fired = if i == 0u => tickVia(wheel) else wheel.tick()
+        if predicted == null {
+            if fired.length != 0u { return 3 }
+        } else {
+            if fired.length == 0u { return 4 }
+            if fired[0u] != predicted! { return 5 }
+        }
+        foreach f in fired {
+            allFired.push(f)
+        }
+
+        let sum = 0u
+        let k = 0u
+        while k < size {
+            sum = sum + wheel.bucketSize(k)
+            k = k + 1u
+        }
+        if sum != wheel.pendingCount() { return 6 }
+
+        i = i + 1u
+    }
+
+    // By tick 10 every timer scheduled with delay <= 8 on a size-6 wheel
+    // must have fired (worst case: delay 8 needs 8 ticks).
+    if wheel.pendingCount() != 0u { return 7 }
+    if allFired.length != totalScheduled { return 8 }
+    if sumOf(allFired) != 101u + 102u + 103u + 105u + 110u { return 9 }
+
+    // The 1-tick timer must fire strictly before anything else.
+    if allFired[0u] != 110u { return 10 }
+
+    // The two same-slot (delay 3) timers must fire in insertion order,
+    // both strictly before the delay-6 timer that shares no slot with them.
+    let idx101 = findIndex(allFired, 101u)
+    let idx102 = findIndex(allFired, 102u)
+    let idx103 = findIndex(allFired, 103u)
+    if idx101 >= allFired.length || idx102 >= allFired.length { return 11 }
+    if idx101 >= idx102 { return 12 }
+    if idx103 <= idx102 { return 13 }
+
+    // The delay-8 (wraparound) timer, having survived an extra revolution,
+    // must be the very last to fire.
+    if allFired[allFired.length - 1u] != 105u { return 14 }
+
+    // Re-arm the wheel after it has drained: delay 0 folds up to "next
+    // tick" and must behave identically to an explicit delay of 1.
+    wheel.schedule(0u, 200u)
+    if wheel.pendingCount() != 1u { return 15 }
+
+    let predictedLast = wheel.peekNextFire()
+    let firedLast = wheel.tick()
+    if predictedLast == null { return 16 }
+    if predictedLast! != 200u { return 17 }
+    if firedLast.length != 1u || firedLast[0u] != 200u { return 18 }
+    if wheel.pendingCount() != 0u { return 19 }
+    if wheel.peekNextFire() != null { return 20 }
+
+    return 42
+}

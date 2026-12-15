@@ -1,0 +1,187 @@
+// migration.tc — a schema migration plan is a sequence of MigrationStep
+// values applied in order against a live SchemaState. Each step kind
+// carries its own payload (table/column names, rename pairs, index
+// flags); applying a step either mutates the state and succeeds, or is
+// rejected because a structural precondition (table/column existence)
+// doesn't hold. NOTE: SchemaState's lookups are hand-rolled linear scans
+// rather than array.contains()/indexOf(), which this program has no need
+// for — the membership questions here are all first-occurrence ordering.
+
+type MigrationStep = variant {
+    CreateTable(name: string),
+    DropTable(name: string),
+    AddColumn(table: string, column: string),
+    DropColumn(table: string, column: string),
+    RenameTable(oldName: string, newName: string),
+    CreateIndex(table: string, column: string, unique: bool)
+}
+
+type SchemaState = class {
+    let tables: string[]
+    let columns: string[]
+
+    mut fn init() {
+        this.tables = []
+        this.columns = []
+    }
+
+    mut fn hasTable(name: string) -> bool {
+        let i: uint = 0u
+        while i < this.tables.length {
+            if this.tables[i] == name { return true }
+            i = i + 1u
+        }
+        return false
+    }
+
+    mut fn tableIndex(name: string) -> uint {
+        let i: uint = 0u
+        while i < this.tables.length {
+            if this.tables[i] == name { return i }
+            i = i + 1u
+        }
+        return this.tables.length
+    }
+
+    mut fn hasColumn(table: string, column: string) -> bool {
+        let key = table + "." + column
+        let i: uint = 0u
+        while i < this.columns.length {
+            if this.columns[i] == key { return true }
+            i = i + 1u
+        }
+        return false
+    }
+
+    mut fn columnIndex(table: string, column: string) -> uint {
+        let key = table + "." + column
+        let i: uint = 0u
+        while i < this.columns.length {
+            if this.columns[i] == key { return i }
+            i = i + 1u
+        }
+        return this.columns.length
+    }
+
+    fn tableCount() -> uint = this.tables.length
+    fn columnCount() -> uint = this.columns.length
+}
+
+// match expression: the "cost" of a step is a pure function of its kind,
+// independent of whether applying it will actually succeed.
+fn stepWeight(step: MigrationStep) -> int {
+    return match step {
+        MigrationStep.CreateTable(name) => 3,
+        MigrationStep.DropTable(name) => 5,
+        MigrationStep.AddColumn(table, column) => 1,
+        MigrationStep.DropColumn(table, column) => 2,
+        MigrationStep.RenameTable(oldName, newName) => 4,
+        MigrationStep.CreateIndex(table, column, unique) => 1
+    }
+}
+
+// is-checks: a step is destructive iff it can discard data outright.
+fn isDestructive(step: MigrationStep) -> bool {
+    return step is MigrationStep.DropTable || step is MigrationStep.DropColumn
+}
+
+// is-check + as! narrowing: how many CreateIndex steps ask for a unique
+// index. The cast is bound to a local before field access
+// (reading a field off an inline `expr as! Ctor` corrupts the read).
+fn countUniqueIndexes(steps: MigrationStep[]) -> uint {
+    let count: uint = 0u
+    let i: uint = 0u
+    while i < steps.length {
+        let step = steps[i]
+        if step is MigrationStep.CreateIndex {
+            let idx = (step as? MigrationStep.CreateIndex)!
+            if idx.unique {
+                count = count + 1u
+            }
+        }
+        i = i + 1u
+    }
+    return count
+}
+
+fn totalWeight(steps: MigrationStep[]) -> int {
+    let sum = 0
+    let i: uint = 0u
+    while i < steps.length {
+        sum = sum + stepWeight(steps[i])
+        i = i + 1u
+    }
+    return sum
+}
+
+fn destructiveCount(steps: MigrationStep[]) -> uint {
+    let count: uint = 0u
+    let i: uint = 0u
+    while i < steps.length {
+        if isDestructive(steps[i]) {
+            count = count + 1u
+        }
+        i = i + 1u
+    }
+    return count
+}
+
+// match statement: applies one step, mutating the shared schema state in
+// place. Returns whether the step's precondition held.
+fn applyStep(mut state: SchemaState, step: MigrationStep) -> bool {
+    let ok = false
+    match step {
+        MigrationStep.CreateTable(name) {
+            if state.hasTable(name) {
+                ok = false
+            } else {
+                state.tables.push(name)
+                ok = true
+            }
+        }
+        MigrationStep.DropTable(name) {
+            if state.hasTable(name) {
+                let idx = state.tableIndex(name)
+                state.tables.remove(idx)
+                ok = true
+            } else {
+                ok = false
+            }
+        }
+        MigrationStep.AddColumn(table, column) {
+            if state.hasTable(table) && !state.hasColumn(table, column) {
+                state.columns.push(table + "." + column)
+                ok = true
+            } else {
+                ok = false
+            }
+        }
+        MigrationStep.DropColumn(table, column) {
+            if state.hasColumn(table, column) {
+                let idx = state.columnIndex(table, column)
+                state.columns.remove(idx)
+                ok = true
+            } else {
+                ok = false
+            }
+        }
+        MigrationStep.RenameTable(oldName, newName) {
+            if state.hasTable(oldName) && !state.hasTable(newName) {
+                let idx = state.tableIndex(oldName)
+                state.tables.remove(idx)
+                state.tables.push(newName)
+                ok = true
+            } else {
+                ok = false
+            }
+        }
+        MigrationStep.CreateIndex(table, column, unique) {
+            if state.hasColumn(table, column) {
+                ok = true
+            } else {
+                ok = false
+            }
+        }
+    }
+    return ok
+}

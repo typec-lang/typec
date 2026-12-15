@@ -1,0 +1,82 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One periodic health report a worker streams back while it folds its
+// shard: which chunk (seq), and that chunk's checksum.
+type Report = struct {
+    workerId: uint,
+    seq: uint,
+    checksum: uint
+}
+
+// What a worker hands back through await() -- only meaningful when the
+// worker actually reaches its `return` (ProcessStatus.Ok). The designated
+// faulty worker never returns at all; it throws instead.
+type WorkerOutcome = struct {
+    workerId: uint,
+    total: uint,
+    chunksSent: uint,
+    sendFailures: uint
+}
+
+// Deterministic per-index mixing function (Knuth multiplicative hashing +
+// xor-shift fold). No randomness, no time-of-day -- same input always
+// produces the same output.
+fn mixValue(x: uint) -> uint {
+    let a: uint = x * 2654435761u
+    let b: uint = a ^ (a >> 15u)
+    return b & 0xFFFFFu
+}
+
+// Fold a half-open index range [start, start + count) into one checksum by
+// summing mixValue() over every index. Addition over uint is commutative and
+// associative, so the fold's result never depends on how the range is
+// chopped into chunks and streamed back piecewise.
+fn foldRange(start: uint, count: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in 0u, count {
+        acc = acc + mixValue(start + i)
+    }
+    return acc
+}
+
+// One watchdog-monitored worker. Streams `numChunks` health reports over
+// `out` (each send's status explicitly checked) while folding its assigned
+// shard [start, start + shardSize). Once every chunk has been streamed, the
+// designated faulty worker (id == faultyId) runs an independent post-work
+// self-check that is deliberately rigged to disagree with the total it just
+// streamed, and throws -- crashing the process only *after* its data has
+// already reached the supervisor. Every other worker's self-check agrees and
+// it returns normally.
+fn worker(id: uint, start: uint, shardSize: uint, numChunks: uint, faultyId: uint, out: sender<Report>) -> WorkerOutcome {
+    let base: uint = shardSize / numChunks
+    let extra: uint = shardSize % numChunks
+    let cursor: uint = start
+    let total: uint = 0u
+    let sendFailures: uint = 0u
+
+    foreach c: uint in 0u, numChunks {
+        let thisCount: uint = if c < extra => base + 1u else base
+        let partial: uint = foldRange(cursor, thisCount)
+        total = total + partial
+
+        let st: ChannelStatus = out.send({workerId: id, seq: c, checksum: partial})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+
+        cursor = cursor + thisCount
+    }
+
+    if id == faultyId {
+        // Independent recomputation of the very same shard, offset by
+        // exactly one so it can never agree with `total` -- models a worker
+        // whose streamed data was fine but whose own post-hoc consistency
+        // check fails, so it must crash instead of reporting success.
+        let recheck: uint = foldRange(start, shardSize) + 1u
+        if recheck != total {
+            throw "watchdog: worker " + id + " failed post-work self-check"
+        }
+    }
+
+    return {workerId: id, total: total, chunksSent: numChunks, sendFailures: sendFailures}
+}

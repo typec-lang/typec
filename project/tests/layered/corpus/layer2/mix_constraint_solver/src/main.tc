@@ -1,0 +1,144 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_constraint_solver — a backtracking CSP solver for graph coloring. Variables
+// are graph nodes; constraints are "not-equal" edges (variant). A closure
+// propagator checks consistency. The solver recurses with backtracking and
+// returns a Result variant Solved(assignment)/Unsat. A worker process echoes the
+// number of distinct colors used. Asserts a valid 3-coloring exists for a small
+// graph and that K=2 colors is UNSAT for a triangle.
+//
+// Features: variant (constraints + result), recursion (backtracking), closures
+// (consistency), classes (CSP), processes/channel, BNT.
+
+type Constraint = variant {
+    NotEqual(a: uint, b: uint)
+}
+
+type SolveResult = variant {
+    Solved(colorsUsed: uint),
+    Unsat()
+}
+
+type CSP = class {
+    let nVars: uint
+    let edges: Constraint[]
+    let assignment: int[]   // -1 = unassigned
+    mut fn init(nVars: uint) {
+        this.nVars = nVars
+        this.edges = []
+        this.assignment = []
+        let i: uint = 0u
+        while i < nVars {
+            this.assignment.push(-1)
+            i = i + 1u
+        }
+    }
+    mut fn addEdge(a: uint, b: uint) -> void {
+        this.edges.push(Constraint.NotEqual(a, b))
+    }
+    // consistency: variable v can take color c if no NotEqual neighbor already has c
+    fn consistent(v: uint, c: int, ok: fn(int, int) -> bool) -> bool {
+        let i: uint = 0u
+        while i < this.edges.length {
+            let e = (this.edges[i] as? Constraint.NotEqual)!
+            if e.a == v {
+                if this.assignment[e.b] != -1 && !ok(c, this.assignment[e.b]) { return false }
+            } else if e.b == v {
+                if this.assignment[e.a] != -1 && !ok(c, this.assignment[e.a]) { return false }
+            }
+            i = i + 1u
+        }
+        return true
+    }
+    // recursive backtracking; returns true if a complete coloring with <=k colors found
+    mut fn solve(v: uint, k: uint, ok: fn(int, int) -> bool) -> bool {
+        if v >= this.nVars { return true }
+        let c = 0
+        while c < (k as int) {
+            if this.consistent(v, c, ok) {
+                this.assignment[v] = c
+                if this.solve(v + 1u, k, ok) { return true }
+                this.assignment[v] = -1
+            }
+            c = c + 1
+        }
+        return false
+    }
+    mut fn distinctColors() -> uint {
+        let seen: int[] = []
+        let i: uint = 0u
+        while i < this.assignment.length {
+            let col = this.assignment[i]
+            let found = false
+            let j: uint = 0u
+            while j < seen.length {
+                if seen[j] == col { found = true }
+                j = j + 1u
+            }
+            if !found && col != -1 { seen.push(col) }
+            i = i + 1u
+        }
+        return seen.length
+    }
+}
+
+// worker echoes color count (flat scalar)
+fn echoColors(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_csp(mut rn: TestUnit) {
+    // closure propagator: colors are "ok" together iff different
+    let differ = fn(a: int, b: int) -> bool { return a != b }
+
+    // graph: a 4-cycle 0-1-2-3-0 plus diagonal 0-2 (needs 3 colors)
+    let csp = new CSP(4u)
+    csp.addEdge(0u, 1u)
+    csp.addEdge(1u, 2u)
+    csp.addEdge(2u, 3u)
+    csp.addEdge(3u, 0u)
+    csp.addEdge(0u, 2u)
+
+    // try 3-coloring
+    let ok3 = csp.solve(0u, 3u, differ)
+    rn.assertEq(ok3, true)
+    let res: SolveResult = if ok3 => SolveResult.Solved(csp.distinctColors()) else SolveResult.Unsat()
+    rn.assertEq(res is SolveResult.Solved, true)
+
+    // validate assignment respects all edges
+    let valid = true
+    let i: uint = 0u
+    while i < csp.edges.length {
+        let e = (csp.edges[i] as? Constraint.NotEqual)!
+        if csp.assignment[e.a] == csp.assignment[e.b] { valid = false }
+        i = i + 1u
+    }
+    rn.assertEq(valid, true)
+    // this graph needs exactly 3 colors (contains a triangle 0-1-2 via edges 01,12,02)
+    rn.assertEq(csp.distinctColors(), 3u)
+
+    // a triangle with only 2 colors is UNSAT
+    let tri = new CSP(3u)
+    tri.addEdge(0u, 1u)
+    tri.addEdge(1u, 2u)
+    tri.addEdge(0u, 2u)
+    let ok2 = tri.solve(0u, 2u, differ)
+    rn.assertEq(ok2, false)
+    let res2: SolveResult = if ok2 => SolveResult.Solved(tri.distinctColors()) else SolveResult.Unsat()
+    rn.assertEq(res2 is SolveResult.Unsat, true)
+
+    // worker echoes color count of the solved CSP
+    let ch = channel<uint>(1)
+    spawn echoColors(ch, csp.distinctColors())
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-constraint-solver", "CSP variant+backtracking recursion+closure propagator+Result", t_csp)
+    let set = new UnitSet("layer2/mix_constraint_solver", "constraint solver kitchen sink", [t1])
+    return set.run()
+}

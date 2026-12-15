@@ -1,0 +1,103 @@
+// std.signal — OS signals as channel messages.
+//
+// Modeled the Type-C way: a signal becomes a MESSAGE on a channel, so handling
+// a SIGINT/SIGTERM is a normal `recv`/`select` rather than an async-signal-
+// unsafe callback running in interpreted bytecode. `notify()` registers
+// interest and returns the receiver end of a `channel<Signal>`; a dedicated
+// poller process drains the runtime's signal queue (via `signal_poll`, which
+// suspends until a signal is pending) and forwards each one as a `Signal`.
+//
+// FFI-BLOCKED: requires a host C library registered as "stdsignal". The
+// Type-C side is complete and compiles today; the C implementation is
+// owner-provided. Until it exists, these functions type-check and lower to
+// bytecode but cannot run.
+//
+// Usage:
+//     from std.signal import Signal, notify, ignore, reset
+//     let rx = notify([Signal.Interrupt, Signal.Terminate])
+//     let (sig, status) = rx.recv()   // blocks until Ctrl-C / SIGTERM
+
+from std.common import Status
+from std._ffi.stdsignal import signal
+
+// The portable signal subset the runtime guarantees across platforms. Users
+// only ever see this enum; the stable integer ids live behind the FFI floor.
+type Signal = enum {
+    Interrupt,   // SIG_INT  = 2   (Ctrl-C)
+    Terminate,   // SIG_TERM = 15  (graceful terminate)
+    Hangup,      // SIG_HUP  = 1   (hangup; no-op on Windows)
+    User1,       // SIG_USR1 = 10
+    User2        // SIG_USR2 = 12
+}
+
+// --- Signal <-> portable id mapping --------------------------------------
+// Mirrors the SIG_* stable ids documented in _ffi/stdsignal.tc.
+
+local fn signalToId(sig: Signal) -> int = match sig {
+    Signal.Interrupt => 2,
+    Signal.Terminate => 15,
+    Signal.Hangup    => 1,
+    Signal.User1     => 10,
+    Signal.User2     => 12
+}
+
+// Reverse mapping. Defaults to Interrupt for unrecognized ids; the runtime
+// only ever enqueues ids we registered interest in, so this is unreachable in
+// practice, but match-expression exhaustiveness needs a total mapping.
+local fn idToSignal(id: int) -> Signal = match id {
+    2  => Signal.Interrupt,
+    15 => Signal.Terminate,
+    1  => Signal.Hangup,
+    10 => Signal.User1,
+    12 => Signal.User2,
+    _  => Signal.Interrupt
+}
+
+// --- Poller process ------------------------------------------------------
+// Owns the send end of the signal channel. Loops forever: block in
+// `signal_poll()` until a trapped signal is pending, map the returned id to a
+// `Signal`, and forward it. A negative return from `signal_poll()` is an FFI
+// error (e.g. the host lib is absent); we stop the loop rather than spin.
+
+local fn signalPoller(tx: sender<Signal>) -> void {
+    while true {
+        let id = signal.signal_poll()
+        if id < 0 {
+            tx.close()
+            return
+        }
+        tx.send(idToSignal(id))
+    }
+}
+
+// --- Public API ----------------------------------------------------
+
+// Register interest in `signals`; delivered signals arrive as messages on the
+// returned receiver. Installs the host trap for each requested signal, then
+// spawns the poller that forwards them onto a `channel<Signal>`.
+fn notify(signals: Signal[]) -> receiver<Signal> {
+    foreach sig in signals {
+        signal.signal_notify(signalToId(sig))
+    }
+
+    let ch: channel<Signal> = channel<Signal>()
+    spawn signalPoller(ch.getSender())
+    return ch.getReceiver()
+}
+
+// Ignore a signal entirely (SIG_IGN).
+//
+// The designed result is "succeeds with no value, or fails with int"; that is
+// exactly `Status<int>` (Done on success, Failed(rc) on error).
+fn ignore(sig: Signal) -> Status<int> {
+    let rc = signal.signal_ignore(signalToId(sig))
+    return if rc == 0 => Status.Done() else Status.Failed(rc)
+}
+
+// Restore a signal to its default OS disposition (stop trapping).
+//
+// Result type is `Status<int>` (see `ignore` above).
+fn reset(sig: Signal) -> Status<int> {
+    let rc = signal.signal_reset(signalToId(sig))
+    return if rc == 0 => Status.Done() else Status.Failed(rc)
+}

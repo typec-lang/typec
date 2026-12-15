@@ -1,0 +1,115 @@
+// filecopy.tc — deterministic byte-exact file copy + verification helpers
+// for ffi_010_file_copy_verify (std.fs based).
+//
+// copyFile() does a real read-all/write-all byte copy through std.fs.
+// verifyCopy() re-reads both files and compares them byte-for-byte — the
+// ground truth a backup/copy tool actually needs, not a size or hash proxy.
+// checksum() and genContent() back the deterministic self-checks in main.tc.
+// tamperFirstByte() builds a fixture guaranteed to diverge from its input,
+// so main.tc can prove verifyCopy() actually detects mismatches and does
+// not just rubber-stamp everything.
+
+from std.common import Result, Status, isErr, isFailed
+from std.fs.fs import readBytes, writeBytes
+
+// --- Local Result/Status-unwrap helpers (keep copyFile/verifyCopy linear) ---
+
+local fn errOf<T>(r: Result<T, int>) -> int {
+    return match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e
+    }
+}
+
+local fn okOf<T>(*r: Result<T, int>, *fallback: T) -> T {
+    return match r {
+        Result.Ok(v) => v,
+        Result.Err(_) => fallback
+    }
+}
+
+local fn statusErrOf(s: Status<int>) -> int {
+    return match s {
+        Status.Done() => 0,
+        Status.Failed(e) => e
+    }
+}
+
+// --- Deterministic content generator: fixed-seed 64-bit LCG (Knuth's MMIX
+// constants). Same (seed, lines) always produces the same string — no
+// wall-clock, no unseeded randomness. ---
+
+fn genContent(seed: uint, lines: uint) -> string {
+    let const A: uint = 6364136223846793005u
+    let const C: uint = 1442695040888963407u
+    let state = seed
+    let out = ""
+    foreach i: uint in 0u, lines {
+        state = state * A + C
+        let value = state % 100000u
+        out = out + "row " + i + ": " + value + "\n"
+    }
+    return out
+}
+
+// Order-sensitive polynomial rolling hash (base 31) over raw bytes. A pure
+// function of the bytes — used both as a structural cross-check and to
+// confirm tamperFirstByte() actually changed something.
+fn checksum(data: byte[]) -> uint {
+    let const BASE: uint = 31u
+    let h: uint = 0u
+    foreach b in data {
+        h = h * BASE + (b as uint)
+    }
+    return h
+}
+
+// A copy of `data` with byte 0 deterministically flipped to a value
+// guaranteed to differ from the original, whatever it was.
+fn tamperFirstByte(data: byte[]) -> byte[] {
+    let out = data.slice(0u, data.length)
+    if out.length > 0u {
+        let orig = out[0u]
+        out[0u] = if orig == (0 as byte) => (1 as byte) else (0 as byte)
+    }
+    return out
+}
+
+// Byte-exact copy via std.fs. Returns the number of bytes copied.
+fn copyFile(srcPath: string, dstPath: string) -> Result<uint, int> {
+    let readRes = readBytes(srcPath)
+    if isErr(readRes) {
+        return Result.Err(errOf(readRes))
+    }
+    let data = okOf(readRes, new byte[](0u, 0))
+    let writeStatus = writeBytes(dstPath, data)
+    if isFailed(writeStatus) {
+        return Result.Err(statusErrOf(writeStatus))
+    }
+    return Result.Ok(data.length)
+}
+
+// Byte-exact comparison of two files (not just size/hash) — the ground
+// truth that copyFile() actually produced an identical copy.
+fn verifyCopy(srcPath: string, dstPath: string) -> Result<bool, int> {
+    let srcRes = readBytes(srcPath)
+    if isErr(srcRes) {
+        return Result.Err(errOf(srcRes))
+    }
+    let dstRes = readBytes(dstPath)
+    if isErr(dstRes) {
+        return Result.Err(errOf(dstRes))
+    }
+    let srcBytes = okOf(srcRes, new byte[](0u, 0))
+    let dstBytes = okOf(dstRes, new byte[](0u, 0))
+    if srcBytes.length != dstBytes.length {
+        return Result.Ok(false)
+    }
+    let n = srcBytes.length
+    for let i: uint = 0u; i < n; i = i + 1u {
+        if srcBytes[i] != dstBytes[i] {
+            return Result.Ok(false)
+        }
+    }
+    return Result.Ok(true)
+}

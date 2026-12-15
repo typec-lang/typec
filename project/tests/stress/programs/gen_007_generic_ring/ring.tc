@@ -1,0 +1,159 @@
+// ring.tc — Ring<T>: a fixed-capacity circular buffer with
+// overwrite-oldest semantics (unlike a refusing queue, pushing into a full
+// ring silently evicts the oldest live element and keeps going). Built on
+// top of it: construction helpers demonstrating both explicit and inferred
+// generic instantiation, a non-destructive snapshot, a rotation utility
+// (structural — never touches T's values), and union-constrained numeric
+// reduction (sum/max) dispatched through overloaded per-type helpers, since
+// a raw operator cannot apply to a union-constrained type parameter
+// directly.
+
+type Ring<T> = class {
+    let buf: T[]
+    let head: uint
+    let tail: uint
+    let count: uint
+    let cap: uint
+
+    mut fn init(capacity: uint) {
+        this.cap = capacity
+        this.buf = []
+        this.head = 0u
+        this.tail = 0u
+        this.count = 0u
+    }
+
+    fn isEmpty() -> bool = this.count == 0u
+    fn isFull() -> bool = this.count == this.cap
+    fn size() -> uint = this.count
+    fn capacity() -> uint = this.cap
+
+    // Logical index i (0 = oldest live element) mapped to its backing slot.
+    fn *at(i: uint) -> T = this.buf[(this.head + i) % this.cap]
+
+    // Push to the tail. When full, overwrites the oldest live element
+    // (true ring behavior) instead of refusing — returns true iff an
+    // element was evicted.
+    mut fn push(*v: T) -> bool {
+        let overwrote = this.isFull()
+        if overwrote {
+            this.head = (this.head + 1u) % this.cap
+        } else {
+            this.count = this.count + 1u
+        }
+        if this.tail < this.buf.length { this.buf[this.tail] = v } else { this.buf.push(v) }
+        this.tail = (this.tail + 1u) % this.cap
+        return overwrote
+    }
+
+    mut fn *pop() -> T? {
+        if this.isEmpty() {
+            return null
+        }
+        let v = this.buf[this.head]
+        this.head = (this.head + 1u) % this.cap
+        this.count = this.count - 1u
+        return v
+    }
+
+    fn *peek() -> T? {
+        if this.isEmpty() {
+            return null
+        }
+        return this.buf[this.head]
+    }
+}
+
+// Explicit-instantiation-friendly factory (no value arg to infer T from).
+fn newRing<T>(capacity: uint) -> Ring<T> = new Ring<T>(capacity)
+
+// Pushes every element of arr, oldest-first; returns how many pushes
+// evicted an existing element.
+fn fillRing<T>(mut r: Ring<T>, *arr: T[]) -> uint {
+    let overwrites: uint = 0u
+    foreach v in arr {
+        if r.push(v) {
+            overwrites = overwrites + 1u
+        }
+    }
+    return overwrites
+}
+
+// Non-destructive oldest-to-newest snapshot.
+fn ringToArray<T>(*r: Ring<T>) -> T[] {
+    let n = r.size()
+    let out: T[] = []
+    let i: uint = 0u
+    while i < n {
+        out.push(r.at(i))
+        i = i + 1u
+    }
+    return out
+}
+
+// Builds a ring directly from an array — T is inferred from `arr` here,
+// never given explicitly by the caller.
+fn ringFromArray<T>(*arr: T[], capacity: uint) -> Ring<T> {
+    let r = newRing<T>(capacity)
+    fillRing(r, arr)
+    return r
+}
+
+// Rotates the live window left by k: pops the oldest element and re-pushes
+// it at the tail, k times. Purely structural — never inspects T's value —
+// so it needs no constraint at all.
+fn rotateLeft<T>(mut r: Ring<T>, k: uint) -> void {
+    let i: uint = 0u
+    while i < k {
+        if r.isEmpty() {
+            return
+        }
+        let v = r.pop()
+        r.push(v!)
+        i = i + 1u
+    }
+}
+
+// Merges two same-T rings (oldest-to-newest of `a` then of `b`) into a
+// freshly allocated ring of the given capacity. Read-only on its inputs.
+fn mergeRings<T>(*a: Ring<T>, *b: Ring<T>, capacity: uint) -> Ring<T> {
+    let out = newRing<T>(capacity)
+    fillRing(out, ringToArray(a))
+    fillRing(out, ringToArray(b))
+    return out
+}
+
+// Overloaded per-type dispatch targets for the union-constrained generics
+// below.
+local fn addVal(a: int, b: int) -> int = a + b
+local fn addVal(a: uint, b: uint) -> uint = a + b
+
+local fn greaterVal(a: int, b: int) -> bool = a > b
+local fn greaterVal(a: uint, b: uint) -> bool = a > b
+
+// Union-constrained reduction: instantiates for Ring<int> or Ring<uint>,
+// each monomorphization dispatching to the matching overload above.
+// Assumes a non-empty ring.
+fn ringSum<T: int | uint>(*r: Ring<T>) -> T {
+    let arr = ringToArray(r)
+    let acc: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        acc = addVal(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+fn ringMax<T: int | uint>(*r: Ring<T>) -> T {
+    let arr = ringToArray(r)
+    let best: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        if greaterVal(arr[i], best) {
+            best = arr[i]
+        }
+        i = i + 1u
+    }
+    return best
+}

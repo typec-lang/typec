@@ -1,0 +1,129 @@
+from std.concurrent.primitives import ProcessStatus
+from std.testing.test import TestUnit, UnitSet
+
+type AstNode = class {
+    let kind: string
+    let name: string
+    let children: AstNode[]
+
+    mut fn init(kind: string, name: string) {
+        this.kind = kind
+        this.name = name
+        this.children = []
+    }
+}
+
+type ParseResult = class {
+    let filename: string
+    let nodes: AstNode[]
+    let importCount: uint
+
+    mut fn init(filename: string) {
+        this.filename = filename
+        this.nodes = []
+        this.importCount = 0u
+    }
+}
+
+type SymEntry = struct {
+    name: string,
+    resolved: bool
+}
+
+type BindResult = class {
+    let filename: string
+    let symbols: SymEntry[]
+    let nodeCount: uint
+
+    mut fn init(filename: string) {
+        this.filename = filename
+        this.symbols = []
+        this.nodeCount = 0u
+    }
+}
+
+fn parseWorker(filename: string, declCount: uint) -> ParseResult {
+    let result = new ParseResult(filename)
+    foreach i: uint in 0, declCount {
+        let node = new AstNode("decl", filename + "_d" + i)
+        foreach j: uint in 0, 3 {
+            let child = new AstNode("expr", filename + "_d" + i + "_e" + j)
+            node.children = [...node.children, child]
+        }
+        result.nodes = [...result.nodes, node]
+    }
+    result.importCount = 5u
+    return result
+}
+
+fn bindWorker(pr: ParseResult) -> BindResult {
+    let br = new BindResult("bound_" + pr.filename)
+    br.nodeCount = pr.nodes.length
+    foreach idx, node in pr.nodes {
+        let childCount = node.children.length
+        br.symbols = [...br.symbols, {name: "n" + idx + "_" + childCount, resolved: true}]
+        foreach cidx, child in node.children {
+            br.symbols = [...br.symbols, {name: "c" + idx + "_" + cidx, resolved: true}]
+        }
+    }
+    return br
+}
+
+fn t_high(mut rn: TestUnit) {
+    let n: uint = 15u
+    let declCount: uint = 20u
+
+    let parseHandles: process<ParseResult>[] = []
+    foreach i: uint in 0, n {
+        parseHandles = [...parseHandles, spawn parseWorker("f" + i, declCount)]
+    }
+    let parsed: ParseResult[] = []
+    foreach h in parseHandles {
+        let (r, _s) = h.await()
+        if _s != ProcessStatus.Ok { throw "status not Ok" }
+        parsed = [...parsed, r]
+    }
+
+    let bindHandles: process<BindResult>[] = []
+    foreach pr in parsed {
+        bindHandles = [...bindHandles, spawn bindWorker(pr)]
+    }
+    let bound: BindResult[] = []
+    foreach h in bindHandles {
+        let (r, _s) = h.await()
+        if _s != ProcessStatus.Ok { throw "status not Ok" }
+        bound = [...bound, r]
+    }
+
+    let totalSymbols: uint = 0u
+    let totalNodes: uint = 0u
+    let mismatches: uint = 0u
+    foreach idx, br in bound {
+        totalSymbols = totalSymbols + br.symbols.length
+        totalNodes = totalNodes + br.nodeCount
+        foreach sidx, sym in br.symbols {
+            if sym.name.length() == 0u {
+                mismatches = mismatches + 1u
+            }
+            if !sym.resolved {
+                mismatches = mismatches + 1u
+            }
+        }
+    }
+
+    let parsedCheck: uint = 0u
+    foreach idx, pr in parsed {
+        parsedCheck = parsedCheck + pr.nodes.length
+    }
+
+    rn.assertEq(totalSymbols, 1200u)
+    rn.assertEq(totalNodes, 300u)
+    rn.assertEq(mismatches, 0u)
+    rn.assertEq(parsedCheck, 300u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("adopt-two-layer-high", "two-layer spawn pipeline adoption high volume", t_high)
+    let set = new UnitSet("gc_process_stress/adopt_two_layer_high", "adopt two-layer high", [t1])
+    return set.run()
+}

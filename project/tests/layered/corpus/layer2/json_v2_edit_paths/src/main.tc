@@ -1,0 +1,159 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, stringify, setPath, getPath, ParseResult, JsonValue, PathSegment
+
+// Coverage for setPath and getPath. Asserts equivalence via
+// stringify (compact). Each helper returns 0 on pass, 1 on fail
+// so the test short-circuits at the first failure with diagnostic.
+
+fn baseTree() -> JsonValue {
+    match parse("{\"name\":\"alice\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":1}}") {
+        ParseResult.Ok(j) { return j.toValue() },
+        _ { return JsonValue.Null() }
+    }
+}
+
+fn check(label: string, got: JsonValue, expected: string) -> uint {
+    let s = stringify(got, false)
+    if s != expected {
+        println("FAIL " + label + ":")
+        println("  got=" + s)
+        println("  exp=" + expected)
+        return 1
+    }
+    println(label + " ok")
+    return 0
+}
+
+fn checkSome(label: string, got: JsonValue?, expected: string) -> uint {
+    if got == null {
+        println("FAIL " + label + ": got null, expected " + expected)
+        return 1
+    }
+    return check(label, got!, expected)
+}
+
+fn checkNull(label: string, got: JsonValue?) -> uint {
+    if got != null {
+        println("FAIL " + label + ": expected null, got " + stringify(got!, false))
+        return 1
+    }
+    println(label + " ok")
+    return 0
+}
+
+fn run() -> uint {
+    // ---------- setPath happy paths ----------
+
+    // Empty path returns newVal directly.
+    let emptyPath: PathSegment[] = []
+    if check("setPath empty",
+             setPath(baseTree(), emptyPath, JsonValue.Bool(true)),
+             "true") != 0 { return 1 }
+
+    // Replace a top-level key.
+    let p1: PathSegment[] = [PathSegment.Key("name")]
+    if check("setPath replace key",
+             setPath(baseTree(), p1, JsonValue.Str("bob")),
+             "{\"name\":\"bob\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":1}}") != 0 { return 1 }
+
+    // Append a new top-level key (preserves insertion order at end).
+    let p2: PathSegment[] = [PathSegment.Key("age")]
+    if check("setPath append key",
+             setPath(baseTree(), p2, JsonValue.Int(42)),
+             "{\"name\":\"alice\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":1},\"age\":42}") != 0 { return 1 }
+
+    // Replace an array element by index.
+    let p3: PathSegment[] = [PathSegment.Key("tags"), PathSegment.Index(0)]
+    if check("setPath array replace",
+             setPath(baseTree(), p3, JsonValue.Str("z")),
+             "{\"name\":\"alice\",\"tags\":[\"z\",\"y\"],\"deep\":{\"k\":1}}") != 0 { return 1 }
+
+    // Replace a value deep inside a nested object.
+    let p4: PathSegment[] = [PathSegment.Key("deep"), PathSegment.Key("k")]
+    if check("setPath nested replace",
+             setPath(baseTree(), p4, JsonValue.Int(99)),
+             "{\"name\":\"alice\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":99}}") != 0 { return 1 }
+
+    // Append a new leaf inside an existing nested object.
+    let p5: PathSegment[] = [PathSegment.Key("deep"), PathSegment.Key("new")]
+    if check("setPath nested append",
+             setPath(baseTree(), p5, JsonValue.Bool(false)),
+             "{\"name\":\"alice\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":1,\"new\":false}}") != 0 { return 1 }
+
+    // ---------- setPath silent contracts ----------
+
+    // OOB on final Index segment → silent return-unchanged.
+    let p6: PathSegment[] = [PathSegment.Key("tags"), PathSegment.Index(99)]
+    if check("setPath array OOB silent",
+             setPath(baseTree(), p6, JsonValue.Str("z")),
+             "{\"name\":\"alice\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":1}}") != 0 { return 1 }
+
+    // Missing intermediate (non-final segment whose key isn't there) → silent.
+    let p7: PathSegment[] = [PathSegment.Key("nonexistent"), PathSegment.Key("x")]
+    if check("setPath missing intermediate",
+             setPath(baseTree(), p7, JsonValue.Int(0)),
+             "{\"name\":\"alice\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":1}}") != 0 { return 1 }
+
+    // Wrong-kind: Key segment on a non-object value.
+    let p8: PathSegment[] = [PathSegment.Key("a")]
+    if check("setPath wrong-kind Key",
+             setPath(JsonValue.Int(5), p8, JsonValue.Null()),
+             "5") != 0 { return 1 }
+
+    // Wrong-kind: Index segment on an object value.
+    let p9: PathSegment[] = [PathSegment.Index(0)]
+    if check("setPath wrong-kind Index",
+             setPath(baseTree(), p9, JsonValue.Null()),
+             "{\"name\":\"alice\",\"tags\":[\"x\",\"y\"],\"deep\":{\"k\":1}}") != 0 { return 1 }
+
+    // ---------- getPath happy paths ----------
+
+    if checkSome("getPath empty",
+                 getPath(JsonValue.Int(7), emptyPath),
+                 "7") != 0 { return 1 }
+
+    if checkSome("getPath top key",
+                 getPath(baseTree(), p1),
+                 "\"alice\"") != 0 { return 1 }
+
+    let p10: PathSegment[] = [PathSegment.Key("tags"), PathSegment.Index(1)]
+    if checkSome("getPath array elem",
+                 getPath(baseTree(), p10),
+                 "\"y\"") != 0 { return 1 }
+
+    if checkSome("getPath nested",
+                 getPath(baseTree(), p4),
+                 "1") != 0 { return 1 }
+
+    // ---------- getPath null contracts (mirror of setPath silent) ----------
+
+    let p11: PathSegment[] = [PathSegment.Key("nope")]
+    if checkNull("getPath missing key",
+                 getPath(baseTree(), p11)) != 0 { return 1 }
+
+    if checkNull("getPath OOB",
+                 getPath(baseTree(), p6)) != 0 { return 1 }
+
+    // Wrong-kind: Key on Int.
+    if checkNull("getPath wrong-kind Key",
+                 getPath(JsonValue.Int(5), p8)) != 0 { return 1 }
+
+    // Wrong-kind: Index on Object.
+    if checkNull("getPath wrong-kind Index",
+                 getPath(baseTree(), p9)) != 0 { return 1 }
+
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("edit-paths", "json-v2 edit-paths", t_run)
+    let set = new UnitSet("layer2/json_v2_edit_paths", "json-v2 edit-paths", [t1])
+    return set.run()
+}

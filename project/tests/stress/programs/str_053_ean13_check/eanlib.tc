@@ -1,0 +1,119 @@
+// eanlib.tc — EAN-13 / UPC-A barcode check-digit arithmetic (ISO/IEC 15420).
+//
+// An EAN-13 code is 13 decimal digits: 12 data digits followed by one check
+// digit computed as a weighted mod-10 checksum, weights alternating 1,3
+// starting at the LEFTMOST data digit (index 0 gets weight 1, index 1 gets
+// weight 3, ...). UPC-A uses the same scheme over 11 data digits but with the
+// weights flipped (index 0 gets weight 3): prefixing a UPC-A number with a
+// leading "0" and re-deriving the check digit under the EAN-13 weight scheme
+// reproduces the exact same check digit, because the flip cancels the shift.
+//
+// Exercises string builtins charAt/substring/split/indexOf/toInt/cat over
+// string arrays: digits are sliced out with substring/charAt, validated via
+// indexOf against a digit alphabet, converted with toInt, reassembled with
+// cat, and the human-readable grouped form is split back apart with split.
+
+let const DIGITS: string = "0123456789"
+let const ZEROS12: string = "000000000000"
+
+// The native indexOf "not found" sentinel is max-uint (no negative uint).
+local fn isNotFound(idx: uint) -> bool = idx == (0u - 1u)
+
+// True iff `c` is exactly one character and that character is '0'..'9'.
+local fn isDigitChar(c: string) -> bool = c.length() == 1u && !isNotFound(DIGITS.indexOf(c))
+
+// True iff every character of `s` is a decimal digit (empty string: true).
+fn isAllDigits(s: string) -> bool {
+    foreach i: uint in 0u, s.length() {
+        if !isDigitChar(s.charAt(i)) { return false }
+    }
+    return true
+}
+
+// The single decimal digit at position i, as an int (0..9).
+fn digitAt(code: string, i: uint) -> int = code.substring(i, i + 1u).toInt()
+
+// EAN-13 weight for 0-indexed data position i: 1 on even positions, 3 on odd.
+local fn weightEAN(i: uint) -> int = if i % 2u == 0u => 1 else 3
+
+// UPC-A weight for 0-indexed data position i: 3 on even positions, 1 on odd
+// -- the mirror image of weightEAN, which is exactly what makes the leading
+// "0" embedding trick work out arithmetically.
+local fn weightUPC(i: uint) -> int = if i % 2u == 0u => 3 else 1
+
+// Weighted mod-10 check digit over `count` leading digits of `data`, using
+// `weightOf` for the per-position weight. Shared core for both standards.
+local fn weightedCheckDigit(data: string, count: uint, weightOf: fn(uint) -> int) -> int {
+    let sum: int = 0
+    foreach i: uint in 0u, count {
+        sum = sum + digitAt(data, i) * weightOf(i)
+    }
+    return (10 - (sum % 10)) % 10
+}
+
+// EAN-13 check digit for a 12-digit data string.
+fn computeCheckDigit(twelveDigits: string) -> int = weightedCheckDigit(twelveDigits, 12u, weightEAN)
+
+// Native UPC-A check digit for an 11-digit data string (its OWN weight
+// scheme, computed independently of computeCheckDigit -- used as a
+// cross-check that the leading-zero embedding is arithmetically sound).
+fn computeUPCACheckDigit(elevenDigits: string) -> int = weightedCheckDigit(elevenDigits, 11u, weightUPC)
+
+// A full 13-digit code is valid iff it is 13 digits and its 13th digit
+// equals the check digit derived from the first 12.
+fn isValidEAN13(code: string) -> bool {
+    if code.length() != 13u { return false }
+    if !isAllDigits(code) { return false }
+    return digitAt(code, 12u) == computeCheckDigit(code.substring(0u, 12u))
+}
+
+// Appends the correct check digit to 12 data digits, producing a full code.
+fn appendCheckDigit(twelveDigits: string) -> string {
+    let check = computeCheckDigit(twelveDigits)
+    return twelveDigits.cat(DIGITS.substring(check as uint, check as uint + 1u))
+}
+
+// Embeds a 12-digit UPC-A code (11 data + 1 check) into EAN-13 space by
+// prefixing a leading "0" -- the standard, check-digit-preserving embedding.
+fn upcaToEan13(upcA: string) -> string {
+    if upcA.length() != 12u || !isAllDigits(upcA) { return "" }
+    return "0".cat(upcA)
+}
+
+// Zero-pads a non-negative int (< 10^12) out to a 12-character digit string.
+fn padTo12(n: int) -> string {
+    let s = "" + n
+    return ZEROS12.substring(0u, 12u - s.length()).cat(s)
+}
+
+// Returns `code` with the digit at `pos` replaced by `newDigit` (0..9).
+fn mutateDigit(code: string, pos: uint, newDigit: int) -> string {
+    let before = code.substring(0u, pos)
+    let after = code.substring(pos + 1u, code.length())
+    return before.cat(DIGITS.substring(newDigit as uint, newDigit as uint + 1u)).cat(after)
+}
+
+// Human-readable grouping "p-mmmmmm-ppppp-c" (prefix / manufacturer /
+// product / check), matching common retail barcode renderings.
+fn formatGrouped(code: string) -> string {
+    let p1 = code.substring(0u, 1u)
+    let p2 = code.substring(1u, 7u)
+    let p3 = code.substring(7u, 12u)
+    let p4 = code.substring(12u, 13u)
+    return p1.cat("-").cat(p2).cat("-").cat(p3).cat("-").cat(p4)
+}
+
+// Inverse of formatGrouped: strips the dashes back out via split + cat.
+fn parseGrouped(formatted: string) -> string {
+    let parts = formatted.split("-")
+    return parts[0u].cat(parts[1u]).cat(parts[2u]).cat(parts[3u])
+}
+
+// Validates a whole batch of codes at once (string-array in, bool-array out).
+fn batchValidate(codes: string[]) -> bool[] {
+    let results: bool[] = []
+    foreach c in codes {
+        results.push(isValidEAN13(c))
+    }
+    return results
+}

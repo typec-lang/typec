@@ -1,0 +1,138 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_metrics_aggregator — metrics as a variant {Counter, Gauge, Histogram} +
+// worker processes each reporting a partial metric over a channel + a reduce
+// step that aggregates them (sum counters, max gauges, sum histogram buckets).
+// All reductions are order-independent. Asserts the hand-derived aggregates.
+//
+// Features: variant, classes, generics, closures, processes/channels, interface,
+// match-via-is, recursion (bucket histogram fold).
+
+type Metric = variant {
+    Counter(name: uint, delta: uint),
+    Gauge(name: uint, value: uint),
+    Histogram(name: uint, bucket: uint, count: uint)
+}
+
+// generic typed aggregate cell
+type Cell<T> = class {
+    let value: T
+    mut fn init(*value: T) { this.value = value }
+    fn *get() -> T = this.value
+    mut fn set(*v: T) -> void { this.value = v }
+}
+
+// interface for a reducer that folds a metric into running state
+type Aggregator = interface {
+    mut fn fold(m: Metric) -> void
+    mut fn result() -> uint
+}
+
+// counter aggregator: sums all Counter deltas
+type CounterAgg = class Aggregator {
+    let total: uint
+    mut fn init() { this.total = 0u }
+    mut fn fold(m: Metric) -> void {
+        if m is Metric.Counter {
+            let c = (m as? Metric.Counter)!
+            this.total = this.total + c.delta
+        }
+    }
+    fn result() -> uint = this.total
+}
+
+// gauge aggregator: keeps the max gauge value seen
+type GaugeAgg = class Aggregator {
+    let maxv: uint
+    mut fn init() { this.maxv = 0u }
+    mut fn fold(m: Metric) -> void {
+        if m is Metric.Gauge {
+            let g = (m as? Metric.Gauge)!
+            if g.value > this.maxv { this.maxv = g.value }
+        }
+    }
+    fn result() -> uint = this.maxv
+}
+
+// histogram aggregator: sums bucket counts (closure-weighted)
+type HistAgg = class Aggregator {
+    let sum: uint
+    let weigh: fn(uint) -> uint
+    mut fn init(*weigh: fn(uint) -> uint) {
+        this.sum = 0u
+        this.weigh = weigh
+    }
+    mut fn fold(m: Metric) -> void {
+        if m is Metric.Histogram {
+            let h = (m as? Metric.Histogram)!
+            this.sum = this.sum + this.weigh(h.bucket) * h.count
+        }
+    }
+    fn result() -> uint = this.sum
+}
+
+// worker process: emits one metric's numeric payload onto a channel.
+// We send a single flat scalar per worker (order-independent sum reduce).
+fn reportPayload(ch: channel<uint>, payload: uint) -> void {
+    ch.send(payload)
+}
+
+fn t_metrics(mut rn: TestUnit) {
+    // build a stream of metrics
+    let stream: Metric[] = []
+    stream.push(Metric.Counter(0u, 5u))
+    stream.push(Metric.Counter(0u, 7u))
+    stream.push(Metric.Gauge(1u, 42u))
+    stream.push(Metric.Gauge(1u, 17u))
+    stream.push(Metric.Histogram(2u, 1u, 3u))   // weight 1 * 3 = 3
+    stream.push(Metric.Histogram(2u, 2u, 4u))   // weight 2 * 4 = 8
+    stream.push(Metric.Counter(0u, 10u))
+
+    let cAgg: Aggregator = new CounterAgg()
+    let gAgg: Aggregator = new GaugeAgg()
+    // bucket weight = bucket index
+    let weigh = fn(b: uint) -> uint { return b }
+    let hAgg: Aggregator = new HistAgg(weigh)
+
+    let i: uint = 0u
+    while i < stream.length {
+        let m = stream[i]
+        cAgg.fold(m)
+        gAgg.fold(m)
+        hAgg.fold(m)
+        i = i + 1u
+    }
+
+    // counters: 5+7+10 = 22 ; gauge max: 42 ; histogram: 1*3 + 2*4 = 11
+    rn.assertEq(cAgg.result(), 22u)
+    rn.assertEq(gAgg.result(), 42u)
+    rn.assertEq(hAgg.result(), 11u)
+
+    // store results in generic cells, sum via process
+    let totalCell = new Cell<uint>(0u)
+    totalCell.set(cAgg.result() + gAgg.result() + hAgg.result())   // 22+42+11 = 75
+    rn.assertEq(totalCell.get(), 75u)
+
+    // workers each report a metric counter delta; reduce by sum over channel
+    let ch = channel<uint>(4)
+    spawn reportPayload(ch, 5u)
+    spawn reportPayload(ch, 7u)
+    spawn reportPayload(ch, 10u)
+    let sum = 0u
+    let got = 0u
+    while got < 3u {
+        let (v, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        sum = sum + v
+        got = got + 1u
+    }
+    rn.assertEq(sum, 22u)   // same as counter agg, computed in parallel
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-metrics-aggregator", "variant metrics+iface aggregators+generic cell+processes", t_metrics)
+    let set = new UnitSet("layer2/mix_metrics_aggregator", "metrics aggregator kitchen sink", [t1])
+    return set.run()
+}

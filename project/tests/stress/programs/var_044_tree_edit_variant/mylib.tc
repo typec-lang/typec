@@ -1,0 +1,245 @@
+// mylib.tc — a binary search tree (Tree<int>) mutated exclusively through
+// a stream of algebraic Edit operations (Insert/Delete/Replace), both
+// modeled as recursive/payload variants. Tree<T> recurses through a named
+// reference to itself (Leaf/Node), so recursion is a finite back-edge, not
+// an expansion. Every BST operation is written as a match STATEMENT that
+// assigns into a single `result` local and returns once at the end (avoids
+// any ambiguity about match-statement return-path completeness). Read-only
+// queries (size/sum/height/contains/apply) are match EXPRESSIONS instead.
+//
+// A second, completely independent implementation of "apply this same
+// edit stream" is provided over a plain int[] (refSet*) with no Tree
+// involved at all, so main.tc can cross-check the two against each other
+// instead of relying on hand-computed magic numbers.
+
+type Tree<T> = variant {
+    Leaf(),
+    Node(value: T, left: Tree<T>, right: Tree<T>)
+}
+
+type Edit = variant {
+    Insert(value: int),
+    Delete(value: int),
+    Replace(oldValue: int, newValue: int)
+}
+
+// ---- BST core (match statement form) ----
+
+fn insertBST(*tree: Tree<int>, value: int) -> Tree<int> {
+    let result: Tree<int> = tree
+    match tree {
+        Tree.Leaf() {
+            result = Tree.Node(value, Tree.Leaf(), Tree.Leaf())
+        }
+        Tree.Node(v, l, r) {
+            if value < v {
+                result = Tree.Node(v, insertBST(l, value), r)
+            } else if value > v {
+                result = Tree.Node(v, l, insertBST(r, value))
+            } else {
+                result = tree
+            }
+        }
+    }
+    return result
+}
+
+// Smallest value reachable by always descending left from a non-empty node.
+// (Only ever called on a non-Leaf subtree; the Leaf arm is a dead filler
+// required for exhaustiveness.)
+fn findMin(tree: Tree<int>) -> int {
+    let result: int = 0
+    match tree {
+        Tree.Leaf() {
+            result = 0
+        }
+        Tree.Node(v, l, r) {
+            if l is Tree.Leaf {
+                result = v
+            } else {
+                result = findMin(l)
+            }
+        }
+    }
+    return result
+}
+
+fn deleteBST(*tree: Tree<int>, value: int) -> Tree<int> {
+    let result: Tree<int> = tree
+    match tree {
+        Tree.Leaf() {
+            result = tree
+        }
+        Tree.Node(v, l, r) {
+            if value < v {
+                result = Tree.Node(v, deleteBST(l, value), r)
+            } else if value > v {
+                result = Tree.Node(v, l, deleteBST(r, value))
+            } else if l is Tree.Leaf {
+                result = r
+            } else if r is Tree.Leaf {
+                result = l
+            } else {
+                let m = findMin(r)
+                result = Tree.Node(m, l, deleteBST(r, m))
+            }
+        }
+    }
+    return result
+}
+
+// ---- Read-only queries (match expression form) ----
+
+fn containsBST(tree: Tree<int>, value: int) -> bool = match tree {
+    Tree.Leaf() => false,
+    Tree.Node(v, l, r) => if value == v => true else if value < v => containsBST(l, value) else containsBST(r, value)
+}
+
+fn sizeOf(tree: Tree<int>) -> uint = match tree {
+    Tree.Leaf() => 0u,
+    Tree.Node(v, l, r) => 1u + sizeOf(l) + sizeOf(r)
+}
+
+fn sumOf(tree: Tree<int>) -> int = match tree {
+    Tree.Leaf() => 0,
+    Tree.Node(v, l, r) => v + sumOf(l) + sumOf(r)
+}
+
+fn heightOf(tree: Tree<int>) -> uint = match tree {
+    Tree.Leaf() => 0u,
+    Tree.Node(v, l, r) => do {
+        let hl = heightOf(l)
+        let hr = heightOf(r)
+        return 1u + (if hl > hr => hl else hr)
+    }
+}
+
+// Bounded BST-ordering invariant: every value in the tree lies strictly
+// between the (lo, hi) bounds inherited from its ancestors.
+fn isValidBST(tree: Tree<int>, lo: int, hi: int) -> bool = match tree {
+    Tree.Leaf() => true,
+    Tree.Node(v, l, r) => v > lo && v < hi && isValidBST(l, lo, v) && isValidBST(r, v, hi)
+}
+
+local fn fillInorder(tree: Tree<int>, mut out: int[], idx: uint) -> uint {
+    let nextIdx: uint = idx
+    match tree {
+        Tree.Leaf() {
+            nextIdx = idx
+        }
+        Tree.Node(v, l, r) {
+            let afterLeft = fillInorder(l, out, idx)
+            out[afterLeft] = v
+            nextIdx = fillInorder(r, out, afterLeft + 1u)
+        }
+    }
+    return nextIdx
+}
+
+// Inorder traversal into a freshly-allocated array of exactly `n` slots
+// (caller supplies the expected node count, e.g. sizeOf(tree)).
+fn inorderArray(tree: Tree<int>, n: uint) -> int[] {
+    let out: int[] = new int[](n, 0)
+    fillInorder(tree, out, 0u)
+    return out
+}
+
+fn isSortedAsc(arr: int[]) -> bool {
+    let i: uint = 1u
+    while i < arr.length {
+        if arr[i - 1u] >= arr[i] {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// ---- Edit dispatch ----
+
+fn applyEdit(*tree: Tree<int>, edit: Edit) -> Tree<int> = match edit {
+    Edit.Insert(v) => insertBST(tree, v),
+    Edit.Delete(v) => deleteBST(tree, v),
+    Edit.Replace(oldV, newV) => insertBST(deleteBST(tree, oldV), newV)
+}
+
+// Extracts "the value this edit is primarily about" via is-checks + as!
+// narrowing (each cast bound to a `let` before field access).
+fn editTargetValue(edit: Edit) -> int {
+    if edit is Edit.Insert {
+        let e = (edit as? Edit.Insert)!
+        return e.value
+    }
+    if edit is Edit.Delete {
+        let e = (edit as? Edit.Delete)!
+        return e.value
+    }
+    let e = (edit as? Edit.Replace)!
+    return e.oldValue
+}
+
+// Same value as editTargetValue, computed via a match expression instead —
+// an independent implementation used to cross-check the is!/as! path.
+fn editPrimaryValue(edit: Edit) -> int = match edit {
+    Edit.Insert(v) => v,
+    Edit.Delete(v) => v,
+    Edit.Replace(oldV, newV) => oldV
+}
+
+// Every int value an edit ever mentions (1 for Insert/Delete, 2 for Replace).
+fn editTouchedValues(edit: Edit) -> int[] = match edit {
+    Edit.Insert(v) => [v],
+    Edit.Delete(v) => [v],
+    Edit.Replace(oldV, newV) => [oldV, newV]
+}
+
+// ---- Independent reference-set model (no Tree involved at all) ----
+
+fn refSetContains(set: int[], value: int) -> bool {
+    foreach v in set {
+        if v == value {
+            return true
+        }
+    }
+    return false
+}
+
+fn refSetInsert(mut set: int[], value: int) -> void {
+    if !refSetContains(set, value) {
+        set.push(value)
+    }
+}
+
+fn refSetRemove(mut set: int[], value: int) -> void {
+    let i: uint = 0u
+    while i < set.length {
+        if set[i] == value {
+            set.remove(i)
+            return
+        }
+        i = i + 1u
+    }
+}
+
+fn applyEditToRefSet(mut set: int[], edit: Edit) -> void {
+    match edit {
+        Edit.Insert(v) {
+            refSetInsert(set, v)
+        }
+        Edit.Delete(v) {
+            refSetRemove(set, v)
+        }
+        Edit.Replace(oldV, newV) {
+            refSetRemove(set, oldV)
+            refSetInsert(set, newV)
+        }
+    }
+}
+
+fn refSetSum(set: int[]) -> int {
+    let total = 0
+    foreach v in set {
+        total = total + v
+    }
+    return total
+}

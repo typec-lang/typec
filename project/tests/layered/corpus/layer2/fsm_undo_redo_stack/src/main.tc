@@ -1,0 +1,115 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Undo/redo FSM. The document is a single int value. Commands (variant):
+//   Do(delta) : push current value to the undo stack, apply value += delta, and
+//               clear the redo stack (a new edit invalidates redo history).
+//   Undo()    : if the undo stack is non-empty, push current to redo, pop undo -> current.
+//   Redo()    : if the redo stack is non-empty, push current to undo, pop redo -> current.
+// A generic Stack<T> backs both histories. We drive a command sequence and assert the
+// resulting value, plus the undo/redo stack depths.
+// Mix: generics (Stack<T>), variant (commands w/ payload), class (Editor), match-via-is.
+
+type Stack<T> = class {
+    let items: T[]
+    mut fn init() { this.items = [] }
+    mut fn push(*v: T) -> void { this.items.push(v) }
+    fn isEmpty() -> bool = this.items.length == 0u
+    fn size() -> uint = this.items.length
+    mut fn *pop() -> T {
+        let last = this.items.length - 1u
+        let v = this.items[last]
+        this.items.pop()
+        return v
+    }
+    mut fn clear() -> void { this.items = [] }
+}
+
+type Cmd = variant {
+    Do(delta: int),
+    Undo(),
+    Redo()
+}
+
+type Editor = class {
+    let value: int
+    let undoStack: Stack<int>
+    let redoStack: Stack<int>
+
+    mut fn init() -> void {
+        this.value = 0
+        this.undoStack = new Stack<int>()
+        this.redoStack = new Stack<int>()
+    }
+
+    mut fn step(c: Cmd) -> void {
+        if c is Cmd.Do {
+            let d = (c as? Cmd.Do)!
+            this.undoStack.push(this.value)
+            this.value = this.value + d.delta
+            this.redoStack.clear()
+        } else if c is Cmd.Undo {
+            if !this.undoStack.isEmpty() {
+                this.redoStack.push(this.value)
+                this.value = this.undoStack.pop()
+            }
+        } else {
+            // Redo
+            if !this.redoStack.isEmpty() {
+                this.undoStack.push(this.value)
+                this.value = this.redoStack.pop()
+            }
+        }
+    }
+
+    mut fn drive(cmds: Cmd[]) -> void {
+        foreach c in cmds {
+            this.step(c)
+        }
+    }
+}
+
+fn t_undo_redo(mut rn: TestUnit) {
+    let ed = new Editor()
+    // Do +5 (5), Do +3 (8), Do +10 (18)
+    ed.drive([Cmd.Do(5), Cmd.Do(3), Cmd.Do(10)])
+    rn.assertEq(ed.value, 18)
+    rn.assertEq(ed.undoStack.size(), 3u)
+
+    // Undo twice -> back to 5
+    ed.step(Cmd.Undo())   // 8
+    ed.step(Cmd.Undo())   // 5
+    rn.assertEq(ed.value, 5)
+    rn.assertEq(ed.redoStack.size(), 2u)
+
+    // Redo once -> 8
+    ed.step(Cmd.Redo())
+    rn.assertEq(ed.value, 8)
+
+    // A new Do invalidates the remaining redo (the +10 edit).
+    ed.step(Cmd.Do(100))  // 108, redo cleared
+    rn.assertEq(ed.value, 108)
+    rn.assertEq(ed.redoStack.size(), 0u)
+
+    // Redo now is a no-op.
+    ed.step(Cmd.Redo())
+    rn.assertEq(ed.value, 108)
+}
+
+fn t_undo_empty(mut rn: TestUnit) {
+    let ed = new Editor()
+    // Undo with empty history is a no-op.
+    ed.step(Cmd.Undo())
+    rn.assertEq(ed.value, 0)
+    ed.step(Cmd.Do(7))
+    ed.step(Cmd.Undo())
+    rn.assertEq(ed.value, 0)
+    ed.step(Cmd.Redo())
+    rn.assertEq(ed.value, 7)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-undo-redo", "undo/redo stacks", t_undo_redo)
+    let t2 = new TestUnit("fsm-undo-empty", "undo/redo edge cases", t_undo_empty)
+    let set = new UnitSet("layer2/fsm_undo_redo_stack", "undo/redo FSM", [t1, t2])
+    return set.run()
+}

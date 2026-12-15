@@ -1,0 +1,111 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+// structural invariants over magic constants. Domain: math -- power
+// iteration for the dominant eigenpair of a symmetric 2x2 matrix, checked
+// against the closed-form trace/determinant eigenvalue formula, the
+// eigenvector residual (A v == lambda v), Frobenius-norm/eigenvalue
+// identity, orthogonality of the two eigenvectors, and the shape of the
+// convergence curve itself -- never against a hardcoded expected number.
+from poweriter import Vector2, Matrix2, matVec, vecNorm, vecDot, vecNormalize,
+    rayleigh, matTrace, matDet, eigenSym, powerIterate, rayleighTrace,
+    frobNormF32, fabs64
+
+fn main() -> int {
+    let const EPS: f64 = 1e-6
+    let const ITERS: uint = 40u
+
+    // Symmetric (b == c), so real eigenvalues are guaranteed and the
+    // closed-form trace/determinant formula applies.
+    let const A: Matrix2 = {a: 4.0, b: 1.0, c: 1.0, d: 3.0}
+
+    let (l1, l2) = eigenSym(A)
+
+    // 1. trace(A) == l1 + l2 -- an algebraic identity of the char. poly,
+    //    independent of how eigenSym computed the roots.
+    if fabs64(matTrace(A) - (l1 + l2)) > EPS { return 1 }
+
+    // 2. det(A) == l1 * l2 -- the other char.-poly identity.
+    if fabs64(matDet(A) - (l1 * l2)) > EPS { return 2 }
+
+    // 3. l1 must genuinely dominate l2 for power iteration to have a
+    //    well-defined target.
+    if !(l1 > l2) { return 3 }
+
+    // 4. Sum of squares of the entries of a symmetric matrix equals the
+    //    sum of squares of its eigenvalues (Frobenius norm is invariant
+    //    under the orthogonal change of basis that diagonalizes A).
+    //    Checked through the f32 Frobenius-norm helper.
+    let frobF32 = frobNormF32(A)
+    let frobSq: f64 = (frobF32 as f64) * (frobF32 as f64)
+    let eigenSq = l1 * l1 + l2 * l2
+    if fabs64(frobSq - eigenSq) > 0.01 { return 4 }
+
+    // 5. Power iteration produces a unit vector by construction; verify it
+    //    numerically rather than assuming vecNormalize is bug-free.
+    let v0: Vector2 = {x: 1.0, y: 0.0}
+    let vEnd = powerIterate(A, v0, ITERS)
+    if fabs64(vecNorm(vEnd) - 1.0) > EPS { return 5 }
+
+    // 6. Eigenvector residual: A * vEnd must equal l1 * vEnd component-wise.
+    let Av = matVec(A, vEnd)
+    let residX = fabs64(Av.x - l1 * vEnd.x)
+    let residY = fabs64(Av.y - l1 * vEnd.y)
+    if residX > EPS || residY > EPS { return 6 }
+
+    // 7. Rayleigh quotient at the converged vector matches the dominant
+    //    eigenvalue from the closed-form solver.
+    let rq = rayleigh(A, vEnd)
+    if fabs64(rq - l1) > EPS { return 7 }
+
+    // 8. Convergence target is independent of the starting vector, as long
+    //    as it isn't orthogonal to the dominant eigenvector.
+    let v0b: Vector2 = {x: 0.25, y: 1.0}
+    let vEndB = powerIterate(A, v0b, ITERS)
+    let rqB = rayleigh(A, vEndB)
+    if fabs64(rqB - l1) > EPS { return 8 }
+
+    // 9. Convergence-curve shape: after a short settle window the Rayleigh
+    //    error must be non-increasing (power iteration on a symmetric
+    //    matrix contracts geometrically once past the transient).
+    let errs = rayleighTrace(A, v0, ITERS, l1)
+    let const WINDOW: uint = 5u
+    let violations: int = 0
+    foreach k: uint in WINDOW, ITERS {
+        if errs[k + 1u] > errs[k] + 1e-9 {
+            violations = violations + 1
+        }
+    }
+    if violations != 0 { return 9 }
+
+    // 10. int/uint mixing: tally (in an int accumulator, over a uint-typed
+    //     array length) how many trace entries already sit below a loose
+    //     convergence threshold; geometric contraction guarantees at least
+    //     half of them do, regardless of the exact contraction ratio.
+    let convergedCount: int = 0
+    foreach k: uint in 0u, ITERS + 1u {
+        if errs[k] < 1e-3 {
+            convergedCount = convergedCount + 1
+        }
+    }
+    let halfLen: uint = (ITERS + 1u) / 2u
+    if convergedCount < halfLen as int { return 10 }
+
+    // 11. The subdominant eigenvector, built directly from the (b, l2 - a)
+    //     null-space formula for (A - l2*I), must also satisfy the
+    //     eigenvector residual -- an independent check on eigenSym's
+    //     second root.
+    let v2raw: Vector2 = {x: A.b, y: l2 - A.a}
+    let v2 = vecNormalize(v2raw)
+    let Av2 = matVec(A, v2)
+    let resid2X = fabs64(Av2.x - l2 * v2.x)
+    let resid2Y = fabs64(Av2.y - l2 * v2.y)
+    if resid2X > EPS || resid2Y > EPS { return 11 }
+
+    // 12. Eigenvectors of a symmetric matrix for distinct eigenvalues are
+    //     orthogonal -- cross-check the power-iteration result against the
+    //     analytically constructed subdominant eigenvector.
+    let orth = vecDot(vEnd, v2)
+    if fabs64(orth) > 1e-6 { return 12 }
+
+    return 42
+}

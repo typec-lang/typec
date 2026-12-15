@@ -1,0 +1,185 @@
+// Spec 3.7: "During the invocation, no write may target any object reachable from its actual
+// argument at call entry. This includes writes through other parameters, local aliases, callbacks
+// and helper calls." A function value that gives its own `mut` parameter to a helper beside an
+// object it captures has the helper's need: each call of the function value answers for it, also
+// when the function value is given back, kept in an object, or passed on as a callback.
+type St = struct { n: int }
+fn writer(mut a: St, b: St) -> void { a.n = b.n }
+fn eachMut(mut f: fn(x: St) -> void, x: St) -> void { f(x) }
+fn passedOn(mut g: fn(mut x: St) -> void, mut q: St) { g(q) }
+
+fn captureWritten() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let own = fn(mut x: St) { writer(p, x) }   /// @Error(TCE30002) // closure capture write
+    own(p)                                          // @Warn(TCW30802)
+    own(r)                                          /// @NoError
+}
+fn captureProtected() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let l = fn(mut x: St) { writer(x, p) }
+    l(p)                                            // @Warn(TCW30802)
+    l(r)                                            /// @NoError
+}
+fn twoParameters() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let l = fn(mut x: St, mut y: St) { writer(x, y) }
+    l(p, p)                                         // @Warn(TCW30802)
+    l(p, r)                                         /// @NoError
+}
+fn parameterOfTheFunctionWritten(mut a: St, mut b: St) {
+    let l = fn(mut x: St) { writer(a, x) }   /// @Error(TCE30002) // closure capture write
+    l(a)                                            // @Warn(TCW30802)
+    l(b)                                            /// @NoError
+}
+fn parameterOfTheFunctionProtected(mut a: St, mut b: St) {
+    let l = fn(mut x: St) { writer(x, a) }
+    l(a)                                            // @Warn(TCW30802)
+    l(b)                                            /// @NoError
+}
+fn sameParameterTwice(mut a: St) { parameterOfTheFunctionWritten(a, a) }    // @Warn(TCW30802)
+fn writtenByACallback() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let w = fn(x: St) { p.n = 1 }   /// @Error(TCE30002) // closure capture write
+    let l = fn(mut x: St) { eachMut(w, x) }   /// @Error(TCE30002) // closure capture write
+    l(p)                                            // @Warn(TCW30802)
+    l(r)                                            /// @NoError
+}
+fn insideAnotherLambda() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let outer = fn(mut x: St) {
+        let inner = fn(mut y: St) { writer(x, y) }   /// @Error(TCE30002) // closure capture write
+        inner(p)
+    }
+    outer(p)                                        // @Warn(TCW30802)
+    outer(r)                                        /// @NoError
+}
+fn heldInAStruct() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let h = { f: fn(mut x: St) { writer(p, x) } }   /// @Error(TCE30002) // closure capture write
+    h.f(p)                                          // @Warn(TCW30802)
+    h.f(r)                                          /// @NoError
+}
+
+fn makeWriting(mut *p: St) -> fn(mut x: St) -> void = fn(mut x: St) { writer(p, x) }   /// @Error(TCE30002) // closure capture write
+fn makeProtecting(mut *p: St) -> fn(mut x: St) -> void = fn(mut x: St) { writer(x, p) }
+fn givenBackWriting() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let g = makeWriting(p)
+    g(p)                                            // @Warn(TCW30802)
+    g(r)                                            /// @NoError
+}
+fn givenBackProtecting() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let g = makeProtecting(p)
+    g(p)                                            // @Warn(TCW30802)
+    g(r)                                            /// @NoError
+}
+
+fn asACallbackWriting() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let own = fn(mut x: St) { writer(p, x) }   /// @Error(TCE30002) // closure capture write
+    passedOn(own, p)                                // @Warn(TCW30802)
+    passedOn(own, r)                                /// @NoError
+}
+fn asACallbackProtecting() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let l = fn(mut x: St) { writer(x, p) }
+    passedOn(l, p)                                  // @Warn(TCW30802)
+    passedOn(l, r)                                  /// @NoError
+}
+
+type Holder = class {
+    let f: fn(mut x: St) -> void
+    mut fn init(mut *f: fn(mut x: St) -> void) { this.f = f }
+    mut fn run(mut q: St) { this.f(q) }
+}
+fn keptInAnObjectWriting() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let h = new Holder(fn(mut x: St) { writer(p, x) })   /// @Error(TCE30002) // closure capture write
+    h.run(p)                                        // @Warn(TCW30802)
+    h.run(r)                                        /// @NoError
+}
+fn keptInAnObjectProtecting() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let h = new Holder(fn(mut x: St) { writer(x, p) })
+    h.run(p)                                        // @Warn(TCW30802)
+    h.run(r)                                        /// @NoError
+}
+
+// The need is the helper's own: a helper that writes only the argument's own object leaves an
+// object the argument holds alone, one that writes further in does not.
+type Box = struct { inner: St, k: int }
+fn setK(mut a: Box, b: St) -> void { a.k = b.n }
+fn deepWrite(mut a: Box, b: St) -> void { a.inner.n = b.n + 1 }
+fn ownObjectOnly() {
+    let p: St = {n: 0}
+    let b: Box = {inner: p, k: 0}
+    let shell = fn(mut x: Box) { setK(x, p) }
+    shell(b)                                        /// @NoError
+    let deep = fn(mut x: Box) { deepWrite(x, p) }
+    deep(b)                                         // @Warn(TCW30802)
+}
+type Own = class {
+    let s: St
+    mut fn init() { this.s = {n: 0} }
+    mut fn same() { let l = fn(mut x: St) { writer(x, this.s) }  l(this.s) }    // @Warn(TCW30802) // established by analysed code the old analysis did not follow
+    mut fn other(mut o: St) { let l = fn(mut x: St) { writer(x, this.s) }  l(o) }    /// @NoError
+}
+fn ownData() {
+    let h = new Own()
+    let t: St = {n: 0}
+    h.other(t)                                      /// @NoError
+    h.other(h.s)                                    // @Warn(TCW30802)
+}
+fn twoWrappers(mut f: fn(mut x: St) -> void, mut x: St) { passedOn(f, x) }
+fn throughTwoWrappers() {
+    let p: St = {n: 0}
+    let r: St = {n: 0}
+    let l = fn(mut x: St) { writer(x, p) }
+    twoWrappers(l, p)                               // @Warn(TCW30802)
+    twoWrappers(l, r)                               /// @NoError
+}
+
+// A function value that writes its capture and its `mut` parameter with no helper between them
+// has no such need: nothing protects either object.
+fn noProtection() {
+    let p: St = {n: 0}
+    let both = fn(mut x: St) { p.n = 1  x.n = 2 }   /// @Error(TCE30002) // closure capture write
+    both(p)                                         /// @NoError
+    let h = new Holder(both)
+    h.run(p)                                        /// @NoError
+    passedOn(both, p)                               /// @NoError
+}
+// A callback that is a parameter of a lambda: each call of that lambda answers for the `mut`
+// argument the callback is called with. One of unknown origin is no proof (3.7 "Unknown callback
+// effects cannot be assumed harmless").
+type Registry = interface { mut fn current() -> fn(mut x: St) -> void }
+fn callbackOfALambda(mut p: St, mut r: St) -> void {
+    let own = fn(mut x: St) -> void { writer(x, p) }
+    let run = fn(mut cb: fn(mut x: St) -> void, mut y: St) -> void { cb(y) }
+    run(own, p)                                     // @Warn(TCW30802)
+    run(own, r)                                     /// @NoError
+    let runP = fn(mut cb: fn(mut x: St) -> void) -> void { cb(p) }   /// @Error(TCE30002) // closure capture write
+    let runR = fn(mut cb: fn(mut x: St) -> void) -> void { cb(r) }   /// @Error(TCE30002) // closure capture write
+    runP(own)                                       // @Warn(TCW30802)
+    runR(own)                                       /// @NoError
+}
+fn callbackOfUnknownOrigin(mut reg: Registry, mut p: St) -> void {
+    let f = reg.current()
+    f(p)                                            // @NoWarn(TCW30802)
+    let s: St = {n: 0}
+    f(s)                                            /// @NoError
+}
+fn main() -> int = 0

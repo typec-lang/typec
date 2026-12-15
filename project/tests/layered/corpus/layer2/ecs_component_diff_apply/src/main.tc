@@ -1,0 +1,106 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Compute a per-entity component diff between a base state and a target state,
+// then apply the diff to the base and assert the reconstructed state equals the
+// target field-by-field. Diff entries are a variant (changed HP / changed Pos /
+// no change). Mix: variants (DiffOp), classes (State), structs (CompRow),
+// recursion (apply via index recursion), match.
+
+type CompRow = struct {
+    hp: int,
+    x: int
+}
+
+type DiffOp = variant {
+    SetHp(v: int),
+    SetX(v: int),
+    SetBoth(hp: int, x: int),
+    NoChange()
+}
+
+type State = class {
+    let rows: CompRow[]
+    mut fn init() { this.rows = [] }
+    mut fn add(hp: int, x: int) -> void { this.rows.push({hp: hp, x: x}) }
+    fn *clone() -> State {
+        let s = new State()
+        for let i: uint = 0; i < this.rows.length; i += 1 {
+            s.rows.push(this.rows[i])
+        }
+        return s
+    }
+    mut fn applyAt(i: uint, op: DiffOp) -> void {
+        let cur = this.rows[i]
+        if op is DiffOp.SetHp {
+            let o = (op as? DiffOp.SetHp)!
+            this.rows[i] = {hp: o.v, x: cur.x}
+        } else if op is DiffOp.SetX {
+            let o = (op as? DiffOp.SetX)!
+            this.rows[i] = {hp: cur.hp, x: o.v}
+        } else if op is DiffOp.SetBoth {
+            let o = (op as? DiffOp.SetBoth)!
+            this.rows[i] = {hp: o.hp, x: o.x}
+        }
+        // NoChange: leave as-is
+    }
+}
+
+// build a diff op for one row from base->target
+fn diffRow(b: CompRow, t: CompRow) -> DiffOp {
+    let hpDiff = b.hp != t.hp
+    let xDiff = b.x != t.x
+    if hpDiff && xDiff {
+        return DiffOp.SetBoth(t.hp, t.x)
+    } else if hpDiff {
+        return DiffOp.SetHp(t.hp)
+    } else if xDiff {
+        return DiffOp.SetX(t.x)
+    }
+    return DiffOp.NoChange()
+}
+
+fn t_diff_apply(mut rn: TestUnit) {
+    let base = new State()
+    base.add(100, 0)
+    base.add(50, 5)
+    base.add(30, 9)
+
+    let target = new State()
+    target.add(80, 0)      // hp changed
+    target.add(50, 12)     // x changed
+    target.add(0, 1)       // both changed
+
+    // compute diff and count non-noop ops
+    let ops: DiffOp[] = []
+    let changed = 0
+    for let i: uint = 0; i < base.rows.length; i += 1 {
+        let op = diffRow(base.rows[i], target.rows[i])
+        ops.push(op)
+        if !(op is DiffOp.NoChange) {
+            changed += 1
+        }
+    }
+    rn.assertEq(changed, 3)
+
+    // apply diff to a clone of base
+    let recon = base.clone()
+    for let i: uint = 0; i < ops.length; i += 1 {
+        recon.applyAt(i, ops[i])
+    }
+
+    // reconstructed must equal target field-by-field
+    for let i: uint = 0; i < target.rows.length; i += 1 {
+        rn.assertEq(recon.rows[i].hp, target.rows[i].hp)
+        rn.assertEq(recon.rows[i].x, target.rows[i].x)
+    }
+
+    // original base unchanged by clone+apply
+    rn.assertEq(base.rows[0u].hp, 100)
+    rn.assertEq(base.rows[2u].x, 9)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_component_diff_apply", "diff then apply == target", t_diff_apply)
+    let set = new UnitSet("layer2/ecs_component_diff_apply", "ECS component diff apply", [t1])
+    return set.run()
+}

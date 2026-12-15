@@ -1,0 +1,172 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` nullish coalescing
+// (single- and 2-level chains), `!` denull, `?.` optional-chain access
+// through a nullable struct array slot, and explicit null checks with
+// BOTH branches doing real work -- over a daily transaction ledger where
+// some days are outright holes (no entry at all) and present days carry
+// metadata (tax rate, forecast, review status) that can independently be
+// unknown.
+from ledger import LedgerDay, expectedAmount, defaultTaxRate, effectiveTaxRate, netAmount, varianceFor, reviewStatus, describeReview, isPresent
+
+fn main() -> int {
+    let const HORIZON: uint = 6u
+    let const REVIEW_HORIZON: uint = 8u
+    let const TOTAL_DAYS: uint = 12u
+
+    // Holes at indices 2, 5, 9 -- genuinely no entry that day, not a
+    // zero-amount entry.
+    let days: LedgerDay?[] = [
+        {amount: 100, category: "food", taxRate: null},
+        {amount: 200, category: "goods", taxRate: 0.2},
+        null,
+        {amount: 150, category: "other", taxRate: null},
+        {amount: 300, category: "service", taxRate: null},
+        null,
+        {amount: 250, category: "food", taxRate: 0.02},
+        {amount: 180, category: "goods", taxRate: null},
+        {amount: 400, category: "service", taxRate: null},
+        null,
+        {amount: 120, category: "other", taxRate: null},
+        {amount: 90, category: "food", taxRate: null}
+    ]
+
+    if days.length != TOTAL_DAYS { return 1 }
+
+    // ---- hole accounting: explicit null check, both branches do real work -
+    let holesSeen: uint = 0u
+    let presentSeen: uint = 0u
+    foreach slot in days {
+        if slot == null {
+            holesSeen = holesSeen + 1u
+        } else {
+            presentSeen = presentSeen + 1u
+        }
+    }
+    if holesSeen + presentSeen != TOTAL_DAYS { return 2 }
+    if holesSeen != 3u { return 3 }
+
+    // isPresent() must agree with the inline null check above.
+    let presentViaHelper: uint = 0u
+    foreach slot in days {
+        if isPresent(slot) {
+            presentViaHelper = presentViaHelper + 1u
+        }
+    }
+    if presentViaHelper != presentSeen { return 4 }
+
+    // ---- ?. chain through a nullable array slot, then ?? default ----------
+    let firstAmount = days[0u]?.amount ?? -1
+    if firstAmount != 100 { return 5 }
+    let holeAmount = days[2u]?.amount ?? -1
+    if holeAmount != -1 { return 6 }
+
+    // ---- net amounts: sum-with-hole-as-zero must equal sum-over-present ---
+    let totalNetViaFn = 0
+    foreach slot in days {
+        totalNetViaFn = totalNetViaFn + (netAmount(slot) ?? 0)
+    }
+
+    let totalNetDirect = 0
+    let presentSeen2: uint = 0u
+    foreach slot in days {
+        if slot == null {
+            holesSeen = holesSeen  // hole: contributes nothing to the total
+        } else {
+            let e = slot!
+            let tax = effectiveTaxRate(e)
+            let extra = ((e.amount as f64) * tax) as int
+            totalNetDirect = totalNetDirect + e.amount + extra
+            presentSeen2 = presentSeen2 + 1u
+        }
+    }
+    if presentSeen2 != presentSeen { return 7 }
+    if totalNetViaFn != totalNetDirect { return 8 }
+    if totalNetViaFn != 1946 { return 9 }
+
+    // ---- forecast variance: defined only where BOTH present and inside the
+    // forecast horizon -- cross-checked structurally, not by magic count ---
+    let definedVarianceCount: uint = 0u
+    let sumAbsVariance: int = 0
+    foreach idx, slot in days {
+        let v = varianceFor(slot, idx, HORIZON)
+        if v == null {
+            // undefined: either a hole, or past the forecast horizon
+        } else {
+            definedVarianceCount = definedVarianceCount + 1u
+            let av = if v! < 0 => (0 - v!) else v!
+            sumAbsVariance = sumAbsVariance + av
+        }
+    }
+
+    let presentWithinHorizon: uint = 0u
+    foreach idx, slot in days {
+        if idx < HORIZON && isPresent(slot) {
+            presentWithinHorizon = presentWithinHorizon + 1u
+        }
+    }
+    if definedVarianceCount != presentWithinHorizon { return 10 }
+    if sumAbsVariance != 250 { return 11 }
+
+    // ---- review status: tri-state, cross-checked by definition ------------
+    let reconciledCount: uint = 0u
+    let flaggedCount: uint = 0u
+    let pendingCount: uint = 0u
+    foreach idx, slot in days {
+        let present = isPresent(slot)
+        let status = reviewStatus(idx, present, REVIEW_HORIZON)
+        if status == null {
+            pendingCount = pendingCount + 1u
+        } else {
+            if status! {
+                reconciledCount = reconciledCount + 1u
+            } else {
+                flaggedCount = flaggedCount + 1u
+            }
+        }
+    }
+    if reconciledCount + flaggedCount + pendingCount != TOTAL_DAYS { return 12 }
+
+    // By definition: pending == holes + (present days at/after the review
+    // horizon); reconciled+flagged == present days strictly inside it.
+    let presentAtOrAfterReview: uint = 0u
+    foreach idx, slot in days {
+        if idx >= REVIEW_HORIZON && isPresent(slot) {
+            presentAtOrAfterReview = presentAtOrAfterReview + 1u
+        }
+    }
+    if pendingCount != holesSeen + presentAtOrAfterReview { return 13 }
+    if reconciledCount + flaggedCount != presentSeen - presentAtOrAfterReview { return 14 }
+
+    if describeReview(reviewStatus(0u, true, REVIEW_HORIZON)) != "reconciled" { return 15 }
+    if describeReview(reviewStatus(1u, true, REVIEW_HORIZON)) != "flagged" { return 16 }
+    if describeReview(reviewStatus(8u, true, REVIEW_HORIZON)) != "pending" { return 17 }
+    if describeReview(reviewStatus(2u, false, REVIEW_HORIZON)) != "pending" { return 18 }
+
+    // ---- standalone nullable-primitive checks, both branches every time ---
+    let maybeBonus: int? = null
+    if (maybeBonus ?? 0) != 0 { return 19 }
+
+    let knownBonus: int? = 25
+    if knownBonus == null {
+        return 20
+    } else {
+        if knownBonus! != 25 { return 21 }
+    }
+
+    let maybeRate: f64? = defaultTaxRate("unlisted-category")
+    if maybeRate != null { return 22 }
+
+    let knownRate: f64? = defaultTaxRate("service")
+    if knownRate == null {
+        return 23
+    } else {
+        if knownRate! != 0.12 { return 24 }
+    }
+
+    let flagA: bool? = reviewStatus(0u, true, REVIEW_HORIZON)
+    let flagB: bool? = null
+    if (flagA ?? false) != true { return 25 }
+    if (flagB ?? false) != false { return 26 }
+
+    return 42
+}

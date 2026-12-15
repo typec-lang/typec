@@ -1,0 +1,129 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives BulletPool, a fixed-capacity slab object pool (Bullet slots
+// preallocated once via new Bullet[](n), free-list via new uint[](n)),
+// checking structural invariants rather than magic outputs: fresh-pool
+// bookkeeping, ascending ids on first fill, null on an exhausted acquire(),
+// LIFO (not lowest-index) free-list order, that recycling reuses the SAME
+// object (a handle captured before release/reacquire sees the new spawn),
+// no double-counting on a repeated release(), a nullable get(), and a
+// closed-form liveness/position rule after tick()-driven expiry.
+
+from bulletpool import BulletPool, spawnWave, runTicks
+
+fn main() -> int {
+    let capacity = 4u
+    let pool = new BulletPool(capacity)
+
+    // 1-2: fresh pool holds nothing live
+    if pool.activeCount() != 0u { return 1 }
+    if pool.freeTop != capacity { return 2 }
+
+    // 3-5: filling from empty hands out ascending ids
+    let ids = spawnWave(pool, capacity)
+    foreach idx, id in ids {
+        if id != idx { return 3 }
+    }
+    if pool.activeCount() != capacity { return 4 }
+    if pool.spawnCount != capacity { return 5 }
+
+    // 6: exhausted pool -> acquire() returns null
+    let overflow = pool.acquire(0, 0, 0, 0, 1u)
+    if overflow != null { return 6 }
+
+    // 7-8: capture handles BEFORE releasing, to check identity later
+    let handle0 = pool.get(0u)
+    if handle0 is null { return 7 }
+    let b0 = handle0!
+
+    let handle2 = pool.get(2u)
+    if handle2 is null { return 8 }
+    let b2 = handle2!
+
+    // 9-10: release slot 0, then slot 2 (in that order)
+    if !pool.release(0u) { return 9 }
+    if !pool.release(2u) { return 10 }
+
+    // 11-12: release mutates the SAME object the earlier handles point at
+    if b0.isAlive() { return 11 }
+    if b2.isAlive() { return 12 }
+
+    // 13-14: bookkeeping reflects exactly two releases
+    if pool.activeCount() != capacity - 2u { return 13 }
+    if pool.recycleCount != 2u { return 14 }
+
+    // 15-18: LIFO reuse — slot 2 was released LAST, so it must come back
+    // FIRST (a lowest-index policy would return slot 0 instead). Spawning
+    // through the new handle must be visible through the OLD handle b2,
+    // proving the pool recycled the same object rather than allocating.
+    let reuse1 = pool.acquire(999, 999, 7, 7, 9u)
+    if reuse1 is null { return 15 }
+    let r1 = reuse1!
+    if r1.id != 2u { return 16 }
+    if b2.x != 999 { return 17 }
+    if !b2.isAlive() { return 18 }
+
+    // 19-20: the only slot left free is 0 — must come back next
+    let reuse2 = pool.acquire(111, 222, 1, 1, 5u)
+    if reuse2 is null { return 19 }
+    let r2 = reuse2!
+    if r2.id != 0u { return 20 }
+
+    // 21-22: pool is full again -> acquire() returns null once more
+    if pool.activeCount() != capacity { return 21 }
+    let overflow2 = pool.acquire(0, 0, 0, 0, 1u)
+    if overflow2 != null { return 22 }
+
+    // 23: releasing an out-of-range index fails, no state change
+    if pool.release(99u) { return 23 }
+
+    // 24-26: double-release of the same index only counts once
+    if !pool.release(3u) { return 24 }
+    if pool.release(3u) { return 25 }
+    if pool.recycleCount != 3u { return 26 }
+
+    // 27: get() is a nullable-return accessor, null out of range
+    if pool.get(100u) != null { return 27 }
+
+    // ---- independent second pool: tick()-driven expiry ----
+    let capacity2 = 5u
+    let pool2 = new BulletPool(capacity2)
+    let ids2 = spawnWave(pool2, capacity2)
+    foreach idx, id in ids2 {
+        if id != idx { return 28 }
+    }
+    if pool2.spawnCount != capacity2 { return 29 }
+
+    // Bullet k has ttl = k + 2. After `steps` ticks, closed-form: alive
+    // iff (k + 2) > steps. With steps = 3, k = 0,1 have died; k = 2,3,4
+    // are still alive.
+    let steps = 3u
+    let totalExpired = runTicks(pool2, steps)
+    if totalExpired != 2u { return 30 }
+    if pool2.recycleCount != 2u { return 31 }
+    if pool2.activeCount() != 3u { return 32 }
+
+    let deadKs: uint[] = [0u, 1u]
+    foreach k in deadKs {
+        let dOpt = pool2.get(k)
+        if dOpt is null { return 33 }
+        if dOpt!.isAlive() { return 34 }
+    }
+
+    // Alive bullets moved (vx, vy) = (k+1, -k) for exactly `steps` ticks
+    // from their spawn point (k*10, 0).
+    let aliveKs: uint[] = [2u, 3u, 4u]
+    foreach k in aliveKs {
+        let aOpt = pool2.get(k)
+        if aOpt is null { return 35 }
+        let a = aOpt!
+        if !a.isAlive() { return 36 }
+        let expectedX = (k as int) * 10 + ((k as int) + 1) * (steps as int)
+        let expectedY = -((k as int) * (steps as int))
+        if a.x != expectedX { return 37 }
+        if a.y != expectedY { return 38 }
+    }
+
+    return 42
+}

@@ -1,0 +1,166 @@
+//@exit 42
+// Features: hand-rolled generic Option<T> variant with generic map/flatMap/
+// filter combinators, exercised with BOTH explicit (mapOption<int,int>(...))
+// and inferred (mapOption(c, fn...)) generic-function instantiation; a
+// union-constrained generic class (OptionBox<T: int | f64>) built via
+// direct `new OptionBox<int>()`, an explicit-instantiation factory
+// (emptyBox<T>()), and inferred factories (boxFromOption/foldOptions); and
+// a second union-constrained generic function (optionEquals<T: int|f64>)
+// used to check that Option<T>'s map/flatMap actually obey the functor and
+// monad laws, and that OptionBox.combine actually forms a commutative
+// monoid, rather than asserting fixed magic values. Domain: a sparse
+// sensor log — packet counts as Option<int>, temperature readings as
+// Option<f64> — parsed, mapped, filtered, and folded.
+from optlib import Option, some, none, isSome, isNone, forceGet, getOrElse,
+    mapOption, flatMapOption, filterOption, optionEquals, OptionBox,
+    emptyBox, boxFromOption, foldOptions, countSome, parseCount, parseTemp,
+    doubleCount, loadFactor, safeDivCount, inSafeBand
+
+local fn identityInt(x: int) -> int = x
+local fn identityF64(x: f64) -> f64 = x
+local fn someInt(v: int) -> Option<int> = some(v)
+
+fn main() -> int {
+    // ---- raw sparse log: packet counts, some malformed/out-of-range ----
+    let countTokens: string[] = ["120", "NA", "980", "-5", "1200", "0", "500", "abc", "77", "1000"]
+    let counts: Option<int>[] = []
+    foreach t in countTokens {
+        counts.push(parseCount(t))
+    }
+
+    // countSome agrees with a hand-rolled loop over isSome.
+    let manualSomeCount: uint = 0u
+    foreach c in counts {
+        if isSome(c) { manualSomeCount = manualSomeCount + 1u }
+    }
+    if countSome(counts) != manualSomeCount { return 1 }
+    // "NA","-5","1200","abc" are dropped (non-numeric / out of [0,1000]);
+    // the remaining 6 of 10 survive.
+    if manualSomeCount != 6u { return 2 }
+
+    // ---- functor law 1: mapping with identity is a no-op ----------------
+    foreach c in counts {
+        let mapped = mapOption<int, int>(c, identityInt)   // explicit instantiation
+        if !optionEquals(mapped, c) { return 3 }
+    }
+
+    // ---- functor law 2: mapping twice == mapping the fused function -----
+    let capacity = 2000
+    foreach c in counts {
+        let twoStep = mapOption(mapOption(c, doubleCount), fn(x: int) -> f64 = loadFactor(x, capacity))
+        let fused = mapOption(c, fn(x: int) -> f64 = loadFactor(doubleCount(x), capacity))   // T,U inferred
+        if !optionEquals(twoStep, fused) { return 4 }
+    }
+
+    // ---- monad law (left identity): flatMap(some(x), f) == f(x) ---------
+    let divisor = 4
+    foreach c in counts {
+        if isSome(c) {
+            let x = forceGet(c)
+            let lhs = flatMapOption(some(x), fn(v: int) -> Option<int> = safeDivCount(v, divisor))
+            let rhs = safeDivCount(x, divisor)
+            if !optionEquals(lhs, rhs) { return 5 }
+        }
+    }
+
+    // ---- monad law (right identity): flatMap(o, some) == o --------------
+    foreach c in counts {
+        let rewrapped = flatMapOption(c, someInt)
+        if !optionEquals(rewrapped, c) { return 6 }
+    }
+
+    // ---- monad law (associativity) ---------------------------------------
+    foreach c in counts {
+        let lhs = flatMapOption(flatMapOption(c, fn(v: int) -> Option<int> = safeDivCount(v, 3)), fn(v: int) -> Option<int> = safeDivCount(v, 2))
+        let rhs = flatMapOption(c, fn(v: int) -> Option<int> = flatMapOption(safeDivCount(v, 3), fn(w: int) -> Option<int> = safeDivCount(w, 2)))
+        if !optionEquals(lhs, rhs) { return 7 }
+    }
+
+    // ---- getOrElse agrees with a match-based manual extraction -----------
+    let total: int = 0
+    foreach c in counts {
+        total = total + getOrElse(c, 0)
+    }
+    let manualTotal: int = 0
+    foreach c in counts {
+        if isSome(c) { manualTotal = manualTotal + forceGet(c) }
+    }
+    if total != manualTotal { return 8 }
+
+    // ---- OptionBox<int>: explicit instantiation + fold --------------------
+    let box = emptyBox<int>()          // explicit type argument, no value to infer from
+    foreach c in counts {
+        box = box.combine(boxFromOption(c))   // boxFromOption: T inferred from c
+    }
+    if !box.has() { return 9 }
+    if forceGet(box.get()) != manualTotal { return 10 }
+
+    // foldOptions must agree with the manual fold above.
+    let folded = foldOptions(counts)
+    if !optionEquals(folded.get(), box.get()) { return 11 }
+
+    // ---- combine forms a commutative monoid over Option<int> --------------
+    // identity: combine(x, empty) == x
+    if !optionEquals(box.combine(emptyBox<int>()).get(), box.get()) { return 12 }
+    // commutativity (counts[0u]=Some(120), counts[2u]=Some(980))
+    let a = boxFromOption(counts[0u])
+    let b = boxFromOption(counts[2u])
+    if !optionEquals(a.combine(b).get(), b.combine(a).get()) { return 13 }
+    // associativity, including a None term (counts[4u] is None: 1200 out of range)
+    let cc = boxFromOption(counts[4u])
+    let left = a.combine(b).combine(cc)
+    let right = a.combine(b.combine(cc))
+    if !optionEquals(left.get(), right.get()) { return 14 }
+
+    // ---- temperature series: Option<f64>, inferred everywhere -------------
+    let tempTokens: string[] = ["21.5", "NA", "-3.2", "180.0", "99.9", "0.0", "abc", "45.25"]
+    let temps: Option<f64>[] = []
+    foreach t in tempTokens {
+        temps.push(parseTemp(t))
+    }
+    // "NA","180.0" (out of [-50,150]),"abc" are dropped; 5 of 8 survive.
+    if countSome(temps) != 5u { return 15 }
+
+    // functor law 1 again, this time at T=f64 (explicit instantiation).
+    foreach t in temps {
+        let mapped = mapOption<f64, f64>(t, identityF64)
+        if !optionEquals(mapped, t) { return 16 }
+    }
+
+    // filterOption: keep only readings in the safe band; cross-check with
+    // a manual loop that also uses isSome/forceGet directly.
+    let safeTemps: Option<f64>[] = []
+    foreach t in temps {
+        safeTemps.push(filterOption(t, inSafeBand))
+    }
+    let manualSafeCount: uint = 0u
+    foreach t in temps {
+        if isSome(t) && inSafeBand(forceGet(t)) { manualSafeCount = manualSafeCount + 1u }
+    }
+    if countSome(safeTemps) != manualSafeCount { return 17 }
+
+    // OptionBox<f64>: inferred instantiation via foldOptions (T inferred
+    // from Option<f64>[]).
+    let tempBox = foldOptions(temps)
+    let manualTempSum: f64 = 0.0
+    foreach t in temps {
+        if isSome(t) { manualTempSum = manualTempSum + forceGet(t) }
+    }
+    if !tempBox.has() { return 18 }
+    let diff = forceGet(tempBox.get()) - manualTempSum
+    if diff < -0.0001 || diff > 0.0001 { return 19 }
+
+    // combine commutativity at T=f64 too (IEEE754 addition of two values
+    // is exactly commutative, so this must hold bit-for-bit, not just
+    // approximately). temps[0u]=Some(21.5), temps[2u]=Some(-3.2).
+    let fa = boxFromOption(temps[0u])
+    let fb = boxFromOption(temps[2u])
+    if !optionEquals(fa.combine(fb).get(), fb.combine(fa).get()) { return 20 }
+
+    // ---- empty-input edge case: folding an all-None array is None -------
+    let allNone: Option<int>[] = [none<int>(), none<int>(), none<int>()]
+    let emptyFold = foldOptions(allNone)
+    if emptyFold.has() { return 21 }
+
+    return 42
+}

@@ -1,0 +1,74 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One inspection report a worker streams back for every record it looks at:
+// which worker, which record index, and whether that record's checksum
+// matched what was expected.
+type RecordReport = struct {
+    workerId: uint,
+    recordIdx: uint,
+    valid: bool
+}
+
+// What a worker hands back through await() -- only reachable if it finishes
+// its whole shard without hitting a corrupt record.
+type WorkerSummary = struct {
+    workerId: uint,
+    processed: uint,
+    validCount: uint
+}
+
+// Deterministic per-index "expected" checksum: Knuth multiplicative hash
+// folded with a shift-xor. No randomness, no time-of-day.
+fn expectedChecksum(idx: uint) -> uint {
+    let a: uint = (idx + 1u) * 2654435761u
+    return a ^ (a >> 13u)
+}
+
+// The "actual" checksum a record carries on the wire. Every index matches
+// its expected value except `poisonIdx`, whose actual checksum is off by
+// exactly one -- a single corrupted record planted at a fixed, known
+// position, not a random fault.
+fn actualChecksum(idx: uint, poisonIdx: uint) -> uint {
+    let base: uint = expectedChecksum(idx)
+    return if idx == poisonIdx => base + 1u else base
+}
+
+fn validate(idx: uint, poisonIdx: uint) -> bool = actualChecksum(idx, poisonIdx) == expectedChecksum(idx)
+
+// One validation worker. Streams a RecordReport for every record in
+// [start, start + count), in order, over `out` -- checking the send's
+// status every time. The moment it processes a record that fails
+// validation, that failure has *already* been reported over the channel;
+// only then does it throw, crashing the process with a descriptive,
+// deterministic message naming both the worker and the failing index.
+// Workers whose shard contains no corrupt record run the loop to
+// completion and return a summary normally.
+fn worker(workerId: uint, start: uint, count: uint, poisonIdx: uint, out: sender<RecordReport>) -> WorkerSummary {
+    let processed: uint = 0u
+    let validCount: uint = 0u
+    foreach i: uint in 0u, count {
+        let idx: uint = start + i
+        let ok: bool = validate(idx, poisonIdx)
+        let st: ChannelStatus = out.send({workerId: workerId, recordIdx: idx, valid: ok})
+        if st != ChannelStatus.Ok {
+            throw "worker " + workerId + " lost its report channel at idx " + idx
+        }
+        processed = processed + 1u
+        if ok {
+            validCount = validCount + 1u
+        } else {
+            throw "worker " + workerId + " found a corrupt record at idx " + idx
+        }
+    }
+    return {workerId: workerId, processed: processed, validCount: validCount}
+}
+
+// A worker that waits for an operator go-ahead which, in this scenario,
+// never arrives -- models a stuck/runaway job that has to be terminated by
+// hand rather than one that fails on its own. The only way out is an
+// external process.kill(); the return value is never meaningfully reached.
+fn stuckWorker(gate: receiver<uint>) -> uint {
+    let (signal, okst14) = gate.recv()
+    if okst14 != ChannelStatus.Ok { throw "status not Ok" }
+    return signal
+}

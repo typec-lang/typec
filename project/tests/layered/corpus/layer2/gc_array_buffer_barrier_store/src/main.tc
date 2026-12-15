@@ -1,0 +1,82 @@
+from std.testing.test import TestUnit, UnitSet
+
+// An array's element buffer is a GC block that nothing points AT -- arr.data
+// addresses its interior -- so it survives only because every site that marks
+// an array also marks the buffer. This exercises the site that is easiest to
+// miss: a store into an already-marked array.
+//
+// A store into a live container drives the write barrier, which parks the
+// container in the sequential store buffer. Draining the SSB sets the
+// container's mark bit DIRECTLY, and the ordinary mark path early-returns on
+// an already-marked object -- so an array reached that way is marked without
+// ever passing through the ordinary path. When the buffer marking lived only
+// on the ordinary path, the sweep freed the buffers of exactly these arrays,
+// and the next traversal read freed memory.
+//
+// The shape that matters: long-lived pointer arrays, overwritten repeatedly,
+// with enough allocation between stores to keep collections running.
+
+type Cell = class {
+    let v: uint
+
+    mut fn init(v: uint) {
+        this.v = v
+    }
+}
+
+fn t_barrier(mut rn: TestUnit) {
+    let const N: uint = 400u
+    let const M: uint = 64u
+    let const ROUNDS: uint = 300u
+
+    // Long-lived pointer arrays. Built with push, so each buffer is external
+    // rather than embedded in the array's own cell.
+    let rows: Cell[][] = []
+    foreach i: uint in 0u, N, 1u {
+        let row: Cell[] = []
+        foreach j: uint in 0u, M, 1u {
+            row.push(new Cell(i * M + j))
+        }
+        rows.push(row)
+    }
+
+    // Overwrite elements of arrays that are already live and already marked.
+    // Every one of these stores is a barrier store.
+    let acc: uint = 0u
+    foreach r: uint in 0u, ROUNDS, 1u {
+        foreach i: uint in 0u, N, 1u {
+            let row = rows[i]
+            let slot: uint = (r + i) % M
+            row[slot] = new Cell(r + i)
+            acc = acc + row[slot].v
+        }
+    }
+
+    // Read every surviving element back. If a buffer was reclaimed while its
+    // array was live, this reads freed memory rather than these values.
+    let sum: uint = 0u
+    foreach i: uint in 0u, N, 1u {
+        let row = rows[i]
+        foreach j: uint in 0u, M, 1u {
+            sum = sum + row[j].v
+        }
+    }
+
+    rn.assertEq(acc, 41880000u)
+    rn.assertEq(sum, 11955200u)
+}
+
+// The expected values are taken from the collector as it stood BEFORE array
+// buffers moved into the block allocator (41607fc12), so this asserts agreement
+// with known-good behaviour rather than with itself.
+// COVERAGE, verified by re-breaking the code: with the SSB's owned-data call
+// removed, this test dies under the sanitizer build with a use-after-poison in
+// the gray-stack traversal. It does NOT fail on a release build -- the freed
+// buffer is usually still mapped and reads plausible garbage -- so this test
+// earns its keep only in the lanes that run the corpus under a sanitizer.
+//
+fn main() -> uint {
+    let t1 = new TestUnit("barrier-store", "array buffers survive barrier stores", t_barrier)
+    let set = new UnitSet("layer2/gc_array_buffer_barrier_store", "array buffer marking", [t1])
+    return set.run()
+}

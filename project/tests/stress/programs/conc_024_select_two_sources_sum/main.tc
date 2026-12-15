@@ -1,0 +1,113 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status (control-gate
+// handshake + post-close drain probe), select-based fan-in of TWO
+// independent source streams into one running sum, per-channel FIFO order
+// invariant, deterministic value generators (no randomness/wall-clock).
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from srclib import Reading, SourceResult, foldA, foldB, sourceWorker, valueA, valueB
+
+fn main() -> int {
+    let const numA: uint = 11u
+    let const numB: uint = 8u
+    let const totalMessages: uint = numA + numB
+
+    // Independent, purely sequential ground truth for each source -- no
+    // concurrency involved -- to check the select-merged total against.
+    let const expectedA: uint = foldA(numA)
+    let const expectedB: uint = foldB(numB)
+    let const expectedSum: uint = expectedA + expectedB
+
+    let chA: channel<Reading> = channel<Reading>(3u)
+    let chB: channel<Reading> = channel<Reading>(3u)
+    let ctrlA: channel<bool> = channel<bool>(1u)
+    let ctrlB: channel<bool> = channel<bool>(1u)
+
+    let pA = spawn sourceWorker(numA, valueA, chA.getSender(), ctrlA.getReceiver())
+    let pB = spawn sourceWorker(numB, valueB, chB.getSender(), ctrlB.getReceiver())
+
+    // Explicit send-with-status: release both workers' start gates.
+    let gA: ChannelStatus = ctrlA.send(true)
+    let gB: ChannelStatus = ctrlB.send(true)
+    if gA != ChannelStatus.Ok || gB != ChannelStatus.Ok {
+        return 1
+    }
+
+    // Two-source fan-in via select: whichever source channel is ready fires
+    // next. Each channel is single-producer, so within one channel the
+    // readings must arrive in strictly increasing seq order even though the
+    // *interleaving* between chA and chB (decided by select) is not fixed.
+    let received: uint = 0u
+    let mergedSum: uint = 0u
+    let countA: uint = 0u
+    let countB: uint = 0u
+    let nextSeqA: uint = 0u
+    let nextSeqB: uint = 0u
+    while received < totalMessages {
+        select {
+            a << chA {
+                if a.seq != nextSeqA {
+                    return 2
+                }
+                mergedSum = mergedSum + a.value
+                nextSeqA = nextSeqA + 1u
+                countA = countA + 1u
+                received = received + 1u
+            }
+            b << chB {
+                if b.seq != nextSeqB {
+                    return 3
+                }
+                mergedSum = mergedSum + b.value
+                nextSeqB = nextSeqB + 1u
+                countB = countB + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if countA != numA || countB != numB {
+        return 4
+    }
+
+    if mergedSum != expectedSum {
+        return 5
+    }
+
+    let (rA, stA) = pA.await()
+    let (rB, stB) = pB.await()
+    if stA != ProcessStatus.Ok || stB != ProcessStatus.Ok {
+        return 6
+    }
+
+    if rA.sent != numA || rB.sent != numB {
+        return 7
+    }
+    if rA.sendFailures != 0u || rB.sendFailures != 0u {
+        return 8
+    }
+    if !rA.gotGo || !rB.gotGo {
+        return 9
+    }
+
+    // Cross-check: the select-merged total, each source's own running total
+    // (returned through await()), and the sequential per-source folds must
+    // all agree on both the per-source and the combined figure.
+    if rA.total != expectedA || rB.total != expectedB {
+        return 10
+    }
+
+    let awaitedSum: uint = rA.total + rB.total
+    if awaitedSum != expectedSum {
+        return 11
+    }
+
+    // Explicit recv-with-status: after close, a drained closed channel must
+    // report Closed rather than Ok/Empty.
+    chA.close()
+    let (drainVal, drainStatus) = chA.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 12
+    }
+
+    return 42
+}

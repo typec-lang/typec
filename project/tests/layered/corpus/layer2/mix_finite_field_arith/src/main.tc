@@ -1,0 +1,115 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_finite_field_arith — arithmetic in the finite field GF(7). A field element is
+// a STRUCT { v: uint } with a PROTOTYPE defining `+`, `-`, `*` operator overloads
+// (mod 7). The multiplicative inverse is computed by Fermat's little theorem
+// (a^(p-2) mod p) via a RECURSIVE fast-power. A generic helper folds an array of
+// elements with an injected closure. A process verifies the inverse identity
+// a * a^-1 == 1 across all nonzero elements (order-independent: counts how many
+// satisfy it; must equal p-1).
+//
+// Features: struct + prototype operator overloads, recursion (modpow), generics
+// (fold<T>), closures, processes/channel, deterministic field identities.
+
+let const P: uint = 7u
+
+type GF = struct { v: uint }
+
+prototype GF {
+    fn +(o: GF) -> GF = { v: (this.v + o.v) % P }
+    fn -(o: GF) -> GF = { v: (this.v + P - (o.v % P)) % P }
+    fn *(o: GF) -> GF = { v: (this.v * o.v) % P }
+}
+
+// recursive modular exponentiation: base^exp mod P
+fn modpow(base: uint, exp: uint, mod: uint) -> uint {
+    if exp == 0u { return 1u % mod }
+    let half = modpow(base, exp / 2u, mod)
+    let sq = (half * half) % mod
+    if exp % 2u == 1u {
+        return (sq * (base % mod)) % mod
+    }
+    return sq
+}
+
+// inverse of a nonzero element via Fermat: a^(p-2) mod p
+fn inverse(a: GF) -> GF {
+    return { v: modpow(a.v % P, P - 2u, P) }
+}
+
+// generic fold with an injected combiner closure
+fn fold<T>(arr: T[], mut *seed: T, combine: fn(T, T) -> T) -> T {
+    let acc = seed
+    let i: uint = 0u
+    while i < arr.length {
+        acc = combine(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// process: count how many nonzero elements satisfy a * a^-1 == 1 (flat scalar)
+fn verifyInverses(ch: channel<uint>) -> void {
+    let good: uint = 0u
+    let a: uint = 1u
+    while a < P {
+        let el: GF = { v: a }
+        let inv = inverse(el)
+        let prod = el * inv
+        if prod.v == 1u { good = good + 1u }
+        a = a + 1u
+    }
+    ch.send(good)
+}
+
+fn t_field(mut rn: TestUnit) {
+    let a: GF = { v: 3u }
+    let b: GF = { v: 5u }
+
+    // 3 + 5 = 8 = 1 (mod 7)
+    let sum = a + b
+    rn.assertEq(sum.v, 1u)
+
+    // 3 - 5 = -2 = 5 (mod 7)
+    let diff = a - b
+    rn.assertEq(diff.v, 5u)
+
+    // 3 * 5 = 15 = 1 (mod 7)
+    let prod = a * b
+    rn.assertEq(prod.v, 1u)
+
+    // inverse of 3 in GF(7): 3*5 = 15 = 1, so inv(3) = 5
+    let i3 = inverse(a)
+    rn.assertEq(i3.v, 5u)
+
+    // inverse identity: 3 * inv(3) == 1
+    let id = a * i3
+    rn.assertEq(id.v, 1u)
+
+    // generic fold: sum of 1..6 in GF(7) via the `+` operator closure.
+    // 1+2+3+4+5+6 = 21 = 0 (mod 7)
+    let elems: GF[] = [{v: 1u}, {v: 2u}, {v: 3u}, {v: 4u}, {v: 5u}, {v: 6u}]
+    let addClosure = fn(x: GF, y: GF) -> GF { return x + y }
+    let total = fold<GF>(elems, {v: 0u}, addClosure)
+    rn.assertEq(total.v, 0u)
+
+    // product fold of 1..6 = 6! = 720 = 720 mod 7 = 720 - 102*7 = 720-714 = 6
+    let mulClosure = fn(x: GF, y: GF) -> GF { return x * y }
+    let prodAll = fold<GF>(elems, {v: 1u}, mulClosure)
+    rn.assertEq(prodAll.v, 6u)
+
+    // process verifies inverse identity for all 6 nonzero elements
+    let ch = channel<uint>(1)
+    spawn verifyInverses(ch)
+    let (good, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(good, P - 1u)   // all 6 nonzero elements have a valid inverse
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-finite-field-arith", "GF(7) struct+operator overloads+modpow recursion+generic fold+process", t_field)
+    let set = new UnitSet("layer2/mix_finite_field_arith", "finite field arithmetic kitchen sink", [t1])
+    return set.run()
+}

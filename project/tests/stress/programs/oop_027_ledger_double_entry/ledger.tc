@@ -1,0 +1,201 @@
+// ledger.tc — double-entry bookkeeping core for oop_027_ledger_double_entry.
+//
+// Four account kinds implement the structural `Account` interface. Their
+// debit/credit mechanics come from one of two impl bundles bound only to
+// the host's own `bal` field:
+//   DebitNormal  — debit increases balance, credit decreases  (Asset, Expense)
+//   CreditNormal — credit increases balance, debit decreases  (Liability, Revenue)
+// A `Journal` posts a whole transaction (an array of debit/credit `Entry`
+// lines) atomically: if the legs don't balance, no account is touched.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type Account = interface {
+    fn name() -> string
+    fn balance() -> f64
+    fn normalSide() -> string
+    mut fn debit(amount: f64) -> void
+    mut fn credit(amount: f64) -> void
+}
+
+type DebitNormal = impl (bal: f64) {
+    mut fn debit(amount: f64) -> void { this.bal = this.bal + amount }
+    mut fn credit(amount: f64) -> void { this.bal = this.bal - amount }
+    fn balance() -> f64 = this.bal
+}
+
+type CreditNormal = impl (bal: f64) {
+    mut fn debit(amount: f64) -> void { this.bal = this.bal - amount }
+    mut fn credit(amount: f64) -> void { this.bal = this.bal + amount }
+    fn balance() -> f64 = this.bal
+}
+
+// The running numbers kept for AssetAccount as a whole: main creates one and hands it to every AssetAccount.
+type AssetAccountStats = class {
+    let count: uint = 0u
+}
+
+type AssetAccount = class Account {
+    let bal: f64
+    let acctName: string
+    impl DebitNormal(bal)
+
+    mut fn init(mut assetAccountStats: AssetAccountStats, acctName: string) {
+        this.acctName = acctName
+        this.bal = 0.0
+        assetAccountStats.count = assetAccountStats.count + 1u
+    }
+
+    fn name() -> string = this.acctName
+    fn normalSide() -> string = "debit"
+}
+
+// The running numbers kept for ExpenseAccount as a whole: main creates one and hands it to every ExpenseAccount.
+type ExpenseAccountStats = class {
+    let count: uint = 0u
+}
+
+type ExpenseAccount = class Account {
+    let bal: f64
+    let acctName: string
+    impl DebitNormal(bal)
+
+    mut fn init(mut expenseAccountStats: ExpenseAccountStats, acctName: string) {
+        this.acctName = acctName
+        this.bal = 0.0
+        expenseAccountStats.count = expenseAccountStats.count + 1u
+    }
+
+    fn name() -> string = this.acctName
+    fn normalSide() -> string = "debit"
+}
+
+// The running numbers kept for LiabilityAccount as a whole: main creates one and hands it to every LiabilityAccount.
+type LiabilityAccountStats = class {
+    let count: uint = 0u
+}
+
+type LiabilityAccount = class Account {
+    let bal: f64
+    let acctName: string
+    impl CreditNormal(bal)
+
+    mut fn init(mut liabilityAccountStats: LiabilityAccountStats, acctName: string) {
+        this.acctName = acctName
+        this.bal = 0.0
+        liabilityAccountStats.count = liabilityAccountStats.count + 1u
+    }
+
+    fn name() -> string = this.acctName
+    fn normalSide() -> string = "credit"
+}
+
+// The running numbers kept for RevenueAccount as a whole: main creates one and hands it to every RevenueAccount.
+type RevenueAccountStats = class {
+    let count: uint = 0u
+}
+
+type RevenueAccount = class Account {
+    let bal: f64
+    let acctName: string
+    impl CreditNormal(bal)
+
+    mut fn init(mut revenueAccountStats: RevenueAccountStats, acctName: string) {
+        this.acctName = acctName
+        this.bal = 0.0
+        revenueAccountStats.count = revenueAccountStats.count + 1u
+    }
+
+    fn name() -> string = this.acctName
+    fn normalSide() -> string = "credit"
+}
+
+type Entry = struct {
+    account: Account,
+    amount: f64,
+    isDebit: bool
+}
+
+fn debitEntry(*a: Account, amount: f64) -> Entry = {account: a, amount: amount, isDebit: true}
+fn creditEntry(*a: Account, amount: f64) -> Entry = {account: a, amount: amount, isDebit: false}
+
+// The running numbers kept for Journal as a whole: main creates one and hands it to every Journal.
+type JournalStats = class {
+    let instances: uint = 0u
+}
+
+type Journal = class {
+    let postedCount: uint
+    let rejectedCount: uint
+
+    mut fn init(mut journalStats: JournalStats) {
+        this.postedCount = 0u
+        this.rejectedCount = 0u
+        journalStats.instances = journalStats.instances + 1u
+    }
+
+    // Posts a transaction iff its debit legs sum exactly to its credit
+    // legs (the double-entry invariant); on failure no account is touched.
+    mut fn post(mut entries: Entry[]) -> bool {
+        let debitSum = 0.0
+        let creditSum = 0.0
+        foreach e in entries {
+            if e.isDebit {
+                debitSum = debitSum + e.amount
+            } else {
+                creditSum = creditSum + e.amount
+            }
+        }
+        if !approxEq(debitSum, creditSum, 0.0000001) {
+            this.rejectedCount = this.rejectedCount + 1u
+            return false
+        }
+        foreach e in entries {
+            if e.isDebit {
+                e.account.debit(e.amount)
+            } else {
+                e.account.credit(e.amount)
+            }
+        }
+        this.postedCount = this.postedCount + 1u
+        return true
+    }
+}
+
+// Trial balance: sum of debit-normal balances vs credit-normal balances
+// across a mixed Account[] (pure interface dispatch via normalSide()).
+// Fed only by balanced postings, the two sides must always agree.
+fn trialBalance(accounts: Account[]) -> (f64, f64) {
+    let debitSide = 0.0
+    let creditSide = 0.0
+    foreach a in accounts {
+        if a.normalSide() == "debit" {
+            debitSide = debitSide + a.balance()
+        } else {
+            creditSide = creditSide + a.balance()
+        }
+    }
+    return (debitSide, creditSide)
+}
+
+fn isBalanced(accounts: Account[]) -> bool {
+    let (d, c) = trialBalance(accounts)
+    return approxEq(d, c, 0.0000001)
+}
+
+fn largestAccount(*accounts: Account[]) -> Account {
+    let best = accounts[0u]
+    let bestBal = best.balance()
+    foreach idx, a in accounts {
+        if idx == 0u {
+            continue
+        }
+        let b = a.balance()
+        if b > bestBal {
+            bestBal = b
+            best = a
+        }
+    }
+    return best
+}

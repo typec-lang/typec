@@ -1,0 +1,164 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over a numerically-stable hypotenuse
+//           (Euclid's-formula exactness, zero identity, symmetry,
+//           homogeneity, triangle inequality, overflow avoidance vs the
+//           naive x*x+y*y form, f32 lane, libm cross-check) — no magic
+//           constants beyond floating-point tolerances.
+from hypotlib import absF64, absF32, hypotStable, hypotStableF32, Vec2, scaleVec, addVec,
+    Triple, euclidTriple, buildTriples, sampleMagnitudes
+from std._ffi.stdmath import MathAPI
+
+fn nearlyEqual(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) <= eps
+fn nearlyEqualF32(a: f32, b: f32, eps: f32) -> bool = absF32(a - b) <= eps
+
+fn main() -> int {
+    // 1: the 3-4-5 triangle falls straight out of Euclid's formula (m=2,n=1) —
+    // not a hand-picked magic triple.
+    let t345 = euclidTriple(2u, 1u)
+    if t345.a != 3u || t345.b != 4u || t345.c != 5u {
+        return 1
+    }
+    if !nearlyEqual(hypotStable(t345.a as f64, t345.b as f64), t345.c as f64, 1e-9) {
+        return 2
+    }
+
+    // 2-3: a whole family of Euclid triples must satisfy a*a+b*b==c*c exactly
+    // (integer identity) AND hypotStable(a,b) must match the exact integer
+    // hypotenuse c.
+    let triples = buildTriples(8u)
+    if triples.length == 0u {
+        return 3
+    }
+    foreach tr in triples {
+        let lhs: uint = tr.a * tr.a + tr.b * tr.b
+        let rhs: uint = tr.c * tr.c
+        if lhs != rhs {
+            return 4
+        }
+        if !nearlyEqual(hypotStable(tr.a as f64, tr.b as f64), tr.c as f64, 1e-6) {
+            return 5
+        }
+    }
+
+    // Deterministic sample magnitudes (int/uint-mixed index arithmetic under
+    // the hood, no randomness) used for the algebraic invariants below.
+    let samples = sampleMagnitudes(6u)
+    let n: uint = samples.length
+
+    // 6-7: zero identity -- hypot(x,0) == hypot(0,x) == |x|.
+    foreach s in samples {
+        if !nearlyEqual(hypotStable(s, 0.0), absF64(s), 1e-12) {
+            return 6
+        }
+        if !nearlyEqual(hypotStable(0.0, s), absF64(s), 1e-12) {
+            return 7
+        }
+    }
+
+    // 8: symmetry -- hypot(x,y) == hypot(y,x) for every sampled pair.
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let x = samples[i]
+            let y = samples[j]
+            if !nearlyEqual(hypotStable(x, y), hypotStable(y, x), 1e-12) {
+                return 8
+            }
+        }
+    }
+
+    // 9: homogeneity -- hypot(k*x,k*y) == k*hypot(x,y) for positive integer k.
+    foreach i: uint in 0u, n {
+        let x = samples[i]
+        let y = samples[(i + 1u) % n]
+        let base = hypotStable(x, y)
+        foreach kIdx: uint in 1u, 5u {
+            let k: f64 = kIdx as f64
+            let scaled = hypotStable(k * x, k * y)
+            let expected = k * base
+            if !nearlyEqual(scaled, expected, expected * 1e-9 + 1e-9) {
+                return 9
+            }
+        }
+    }
+
+    // 10: triangle inequality -- hypot(a+c,b+d) <= hypot(a,b) + hypot(c,d).
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let a = samples[i]
+            let b = samples[j]
+            let c = samples[(i + 1u) % n]
+            let d = samples[(j + 1u) % n]
+            let combined = hypotStable(a + c, b + d)
+            let separate = hypotStable(a, b) + hypotStable(c, d)
+            if combined > separate + 1e-9 {
+                return 10
+            }
+        }
+    }
+
+    // 11-12: overflow avoidance -- naive x*x+y*y genuinely overflows to
+    // infinity at this scale (1e200^2 = 1e400 > f64 max), but the stable
+    // scaled algorithm stays finite and matches big*sqrt(2) exactly.
+    let big = 1.0e200
+    let naiveSq = big * big + big * big
+    if !MathAPI.isinfd(naiveSq) {
+        return 11
+    }
+    let hBig = hypotStable(big, big)
+    if MathAPI.isinfd(hBig) || MathAPI.isnand(hBig) {
+        return 12
+    }
+    let expectedBig = big * MathAPI.sqrtd(2.0)
+    if !nearlyEqual(hBig, expectedBig, expectedBig * 1e-12) {
+        return 13
+    }
+
+    // 14: cross-check against libm's own hypot() oracle across the sample set.
+    foreach i: uint in 0u, n {
+        let x = samples[i]
+        let y = samples[(i + 2u) % n]
+        let ours = hypotStable(x, y)
+        let libm = MathAPI.hypotd(x, y)
+        if !nearlyEqual(ours, libm, libm * 1e-9 + 1e-9) {
+            return 14
+        }
+    }
+
+    // 15-16: f32 lane -- overflow avoidance at f32 scale (1e30f^2 overflows
+    // f32's ~3.4e38 max) and a 3-4-5 sanity check.
+    let bigF = 1.0e30f
+    let naiveSqF = bigF * bigF + bigF * bigF
+    if !MathAPI.isinff(naiveSqF) {
+        return 15
+    }
+    let hBigF = hypotStableF32(bigF, bigF)
+    if MathAPI.isinff(hBigF) || MathAPI.isnanf(hBigF) {
+        return 16
+    }
+    let expectedBigF = bigF * MathAPI.sqrtf(2.0f)
+    if !nearlyEqualF32(hBigF, expectedBigF, expectedBigF * 1e-5f) {
+        return 17
+    }
+    if !nearlyEqualF32(hypotStableF32(3.0f, 4.0f), 5.0f, 1e-4f) {
+        return 18
+    }
+
+    // 19-20: Vec2 struct + prototype method, and vector-algebra invariants
+    // (|k*v| == k*|v|, triangle inequality) exercised through the struct API.
+    let v1: Vec2 = {x: 6.0, y: 8.0}
+    if !nearlyEqual(v1.mag(), 10.0, 1e-9) {
+        return 19
+    }
+    let v2 = scaleVec(v1, 2.5)
+    if !nearlyEqual(v2.mag(), 25.0, 1e-9) {
+        return 20
+    }
+    let v3: Vec2 = {x: 5.0, y: 12.0}
+    let vsum = addVec(v1, v3)
+    if v1.mag() + v3.mag() + 1e-9 < vsum.mag() {
+        return 21
+    }
+
+    return 42
+}

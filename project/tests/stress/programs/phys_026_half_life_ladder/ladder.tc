@@ -1,0 +1,111 @@
+// ladder.tc — half-life ladder library.
+// Four independently-decaying radioactive species ("rungs"), each with its
+// own half-life and NO coupling between them (unlike a decay chain).
+// Simulated by exact multiplicative per-step decay, cross-checked against
+// the closed-form exponential solution. In log-population space each rung
+// is a line of slope -lambda_i; the running maximum of such lines (the
+// "upper envelope") visits them in non-decreasing slope order as time
+// increases — so the currently-dominant rung can never regress once it
+// moves past a slower one, and dominance climbs toward the longest-lived.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+from std.math import exp
+
+let const LN2: f64 = 0.6931471805599453
+
+type Species = struct {
+    n0: f64,
+    halfLife: f64
+}
+
+type LadderState = struct {
+    t: f64,
+    nA: f64,
+    nB: f64,
+    nC: f64,
+    nD: f64
+}
+
+type SimSummary = struct {
+    lastState: LadderState,
+    initialLeader: uint,
+    finalLeader: uint,
+    leaderNonDecreasing: bool,
+    totalNonIncreasing: bool,
+    fracDNonDecreasing: bool,
+    finalFracD: f64
+}
+
+fn absF(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn makeSpecies(n0: f64, halfLife: f64) -> Species = {n0, halfLife}
+
+fn lambdaOf(sp: Species) -> f64 = LN2 / sp.halfLife
+
+// Closed-form population remaining at absolute time t.
+fn populationAt(sp: Species, t: f64) -> f64 = sp.n0 * exp(0.0 - lambdaOf(sp) * t)
+
+// One multiplicative decay sub-step. Exact for any dt (decay is a linear,
+// time-invariant flow), so composing two dt-steps must equal one 2*dt step.
+fn stepPop(n: f64, lambda: f64, dt: f64) -> f64 = n * exp(0.0 - lambda * dt)
+
+fn initLadder(a: Species, b: Species, c: Species, d: Species) -> LadderState =
+    {t: 0.0, nA: a.n0, nB: b.n0, nC: c.n0, nD: d.n0}
+
+fn totalOf(s: LadderState) -> f64 = s.nA + s.nB + s.nC + s.nD
+
+// Index of the currently-dominant rung: 0=A, 1=B, 2=C, 3=D.
+fn leaderOf(s: LadderState) -> uint {
+    let best = s.nA
+    let idx: uint = 0u
+    if s.nB > best {
+        best = s.nB
+        idx = 1u
+    }
+    if s.nC > best {
+        best = s.nC
+        idx = 2u
+    }
+    if s.nD > best {
+        best = s.nD
+        idx = 3u
+    }
+    return idx
+}
+
+fn stepLadder(s: LadderState, a: Species, b: Species, c: Species, d: Species, dt: f64) -> LadderState {
+    let nA = stepPop(s.nA, lambdaOf(a), dt)
+    let nB = stepPop(s.nB, lambdaOf(b), dt)
+    let nC = stepPop(s.nC, lambdaOf(c), dt)
+    let nD = stepPop(s.nD, lambdaOf(d), dt)
+    return {t: s.t + dt, nA: nA, nB: nB, nC: nC, nD: nD}
+}
+
+// Step the whole ladder `steps` times, checking three physically required
+// invariants at EVERY step along the way (not just at the end):
+//  - the leader index never regresses (rungs burn away in slope order)
+//  - the total population never increases (pure decay, no source term)
+//  - the longest-lived rung's share of the total never decreases
+fn simulateLadder(a: Species, b: Species, c: Species, d: Species, dt: f64, steps: uint) -> SimSummary {
+    let s = initLadder(a, b, c, d)
+    let prevLeader = leaderOf(s)
+    let initialLeader = prevLeader
+    let prevTotal = totalOf(s)
+    let prevFracD = s.nD / prevTotal
+    let leaderOk = true
+    let totalOk = true
+    let fracOk = true
+    foreach i: uint in 0u, steps {
+        s = stepLadder(s, a, b, c, d, dt)
+        let leader = leaderOf(s)
+        if leader < prevLeader { leaderOk = false }
+        prevLeader = leader
+        let total = totalOf(s)
+        if total > prevTotal + 1e-6 { totalOk = false }
+        prevTotal = total
+        let fracD = s.nD / total
+        if fracD < prevFracD - 1e-9 { fracOk = false }
+        prevFracD = fracD
+    }
+    return {lastState: s, initialLeader: initialLeader, finalLeader: prevLeader, leaderNonDecreasing: leaderOk, totalNonIncreasing: totalOk, fracDNonDecreasing: fracOk, finalFracD: prevFracD}
+}

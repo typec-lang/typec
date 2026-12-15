@@ -1,0 +1,234 @@
+// creatures.tc — a tiny combat-entity system for oop_003_impl_bundle_mixins.
+//
+// Three impl bundles (Health, Armor, Mana) are the reusable "mixins": each
+// binds to whatever fields a host class supplies. Three nominally distinct
+// classes compose DIFFERENT pairs of them —
+//   Warrior = Health + Armor
+//   Mage    = Health + Mana
+//   Turret  = Health + Armor   (same pair as Warrior, independent class)
+// — and each class's own `takeDamage` method calls methods from TWO
+// different bundles in one authored body (mitigate() from Armor / spendMana()
+// from Mana, then applyDamage() from Health), which is the actual mixin
+// composition stress point. All three classes implement the same structural
+// `Entity` interface, including a `pure fn isAlive()` whose implementation
+// comes entirely from the Health bundle (not from the class itself) — so the
+// purity check has to see through the mixin. Interface-typed arrays/params
+// exercise dispatch across the mix.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type Entity = interface {
+    fn name() -> string
+    fn isAlive() -> bool
+    mut fn takeDamage(amount: int) -> void
+    mut fn describe() -> string
+}
+
+// Hit-point tracking, reused by every class below. `isAlive` and
+// `healthPercent` are pure reads; `heal`/`applyDamage` mutate and clamp.
+type Health = impl (hp: int, maxHp: int) {
+    mut fn heal(amount: int) -> void {
+        this.hp = this.hp + amount
+        if this.hp > this.maxHp {
+            this.hp = this.maxHp
+        }
+    }
+
+    mut fn applyDamage(amount: int) -> void {
+        this.hp = this.hp - amount
+        if this.hp < 0 {
+            this.hp = 0
+        }
+    }
+
+    fn isAlive() -> bool = this.hp > 0
+
+    mut fn healthPercent() -> f64 = (this.hp as f64) / (this.maxHp as f64) * 100.0
+}
+
+// Flat damage reduction, reused verbatim by Warrior and Turret (two
+// unrelated nominal classes sharing the exact same mitigation formula).
+type Armor = impl (armorValue: int) {
+    mut fn mitigate(amount: int) -> int {
+        let reduced = amount - this.armorValue
+        return if reduced > 0 => reduced else 0
+    }
+}
+
+// Mana pool, used by Mage to fund a damage-halving shield.
+type Mana = impl (mp: int, maxMp: int) {
+    mut fn spendMana(amount: int) -> bool {
+        if amount > this.mp {
+            return false
+        }
+        this.mp = this.mp - amount
+        return true
+    }
+
+    mut fn regenMana(amount: int) -> void {
+        this.mp = this.mp + amount
+        if this.mp > this.maxMp {
+            this.mp = this.maxMp
+        }
+    }
+}
+
+// The running numbers kept for Warrior as a whole: main creates one and hands it to every Warrior.
+type WarriorStats = class {
+    let count: uint = 0u
+}
+
+// Health + Armor.
+type Warrior = class Entity {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let armorValue: int
+
+    impl Health(hp, maxHp)
+    impl Armor(armorValue)
+
+    mut fn init(mut warriorStats: WarriorStats, entName: string, hp: int, armorValue: int) {
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.armorValue = armorValue
+        warriorStats.count = warriorStats.count + 1u
+    }
+
+    fn name() -> string = this.entName
+
+    // Composes TWO different mixins in one authored method: mitigate()
+    // comes from Armor, applyDamage() comes from Health.
+    mut fn takeDamage(amount: int) -> void {
+        let mitigated = this.mitigate(amount)
+        this.applyDamage(mitigated)
+    }
+
+    fn describe() -> string = this.entName + " [warrior] hp=" + this.hp + "/" + this.maxHp + " armor=" + this.armorValue
+
+    // Class-only accessor, outside the Entity contract.
+    fn currentHp() -> int = this.hp
+}
+
+// The running numbers kept for Mage as a whole: main creates one and hands it to every Mage.
+type MageStats = class {
+    let count: uint = 0u
+}
+
+// Health + Mana (no armor at all).
+type Mage = class Entity {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let mp: int
+    let maxMp: int
+
+    impl Health(hp, maxHp)
+    impl Mana(mp, maxMp)
+
+    mut fn init(mut mageStats: MageStats, entName: string, hp: int, mp: int) {
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.mp = mp
+        this.maxMp = mp
+        mageStats.count = mageStats.count + 1u
+    }
+
+    fn name() -> string = this.entName
+
+    // A mage spends 5 mana per point of incoming damage to shield: if the
+    // pool covers it, only half the damage (integer division) gets through;
+    // otherwise the full hit lands. Composes Mana.spendMana() with
+    // Health.applyDamage().
+    mut fn takeDamage(amount: int) -> void {
+        let shieldCost = amount * 5
+        if this.spendMana(shieldCost) {
+            this.applyDamage(amount / 2)
+        } else {
+            this.applyDamage(amount)
+        }
+    }
+
+    fn describe() -> string = this.entName + " [mage] hp=" + this.hp + "/" + this.maxHp + " mp=" + this.mp + "/" + this.maxMp
+
+    fn currentHp() -> int = this.hp
+    fn currentMp() -> int = this.mp
+}
+
+// The running numbers kept for Turret as a whole: main creates one and hands it to every Turret.
+type TurretStats = class {
+    let count: uint = 0u
+}
+
+// Health + Armor again — same mixin PAIR as Warrior, but a fully distinct
+// nominal class (no relation to Warrior whatsoever).
+type Turret = class Entity {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let armorValue: int
+
+    impl Health(hp, maxHp)
+    impl Armor(armorValue)
+
+    mut fn init(mut turretStats: TurretStats, entName: string, hp: int, armorValue: int) {
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.armorValue = armorValue
+        turretStats.count = turretStats.count + 1u
+    }
+
+    fn name() -> string = this.entName
+
+    mut fn takeDamage(amount: int) -> void {
+        let mitigated = this.mitigate(amount)
+        this.applyDamage(mitigated)
+    }
+
+    fn describe() -> string = this.entName + " [turret] hp=" + this.hp + "/" + this.maxHp + " armor=" + this.armorValue
+
+    fn currentHp() -> int = this.hp
+}
+
+// -- library helpers operating purely through the Entity interface --
+
+fn aliveCount(entities: Entity[]) -> uint {
+    let n = 0u
+    foreach e in entities {
+        if e.isAlive() {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn totalDamageAll(mut entities: Entity[], amount: int) -> void {
+    foreach e in entities {
+        e.takeDamage(amount)
+    }
+}
+
+fn describeAll(mut entities: Entity[]) -> string {
+    let s = ""
+    foreach idx, e in entities {
+        if idx > 0u {
+            s = s + " | "
+        }
+        s = s + e.describe()
+    }
+    return s
+}
+
+fn findByName(*entities: Entity[], targetName: string) -> Entity? {
+    foreach e in entities {
+        if e.name() == targetName {
+            return e
+        }
+    }
+    return null
+}

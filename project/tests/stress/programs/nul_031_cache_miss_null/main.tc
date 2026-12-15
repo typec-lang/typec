@@ -1,0 +1,136 @@
+//@exit 42
+// Theme: cache_miss_null — a direct-mapped Cache (nullable int?/f64? slot
+// fields, nullable bool? tristate "verified" flag) plus a multi-tier
+// resolveChain() that walks Cache?[] tiers through ?. optional chaining.
+// Features: nullable BASIC types int?/f64?/bool?, ?? defaulting, ! denull,
+// ?. optional-chain calls through a nullable object reference, and explicit
+// null checks with BOTH branches doing real work (empty slot vs. collided
+// key vs. occupied-but-unloaded reservation are all distinct miss causes).
+from cachelib import Cache, resolveChain, tristateAnd
+
+fn main() -> int {
+    // ---- warm a backing-store tier (L2) with 8 distinct, non-colliding
+    // keys, then force one real collision/eviction -----------------------
+    let l2 = new Cache(8u)
+    foreach k: uint in 1u, 9u {
+        l2.put(k as int, (k * k) as f64)
+    }
+    if l2.evictCount != 0u { return 1 }
+
+    // key 9 maps to the same slot as key 1 (9 % 8 == 1 % 8) — this evicts
+    // key 1, planting a genuine future cache miss for it.
+    if l2.put(9, 81.0) != true { return 2 }
+    if l2.evictCount != 1u { return 3 }
+
+    // ---- L1 starts empty: every slot is untouched (key == null) --------
+    let l1 = new Cache(4u)
+    if l1.get(5) != null { return 4 }
+    if l1.missCount != 1u { return 5 }
+
+    // ---- resolveChain: L1 misses, L2 hits, L1 gets warmed (write-alloc) -
+    if resolveChain([l1, l2], 5, -1.0) != 25.0 { return 6 }
+    if l1.requestCount() != 2u { return 7 }
+
+    let v = l1.get(5)
+    if v == null {
+        return 8
+    } else {
+        if v! != 25.0 { return 9 }
+    }
+
+    // ---- key 1 was evicted out of L2: this is a real collision-miss ----
+    if l2.get(1) != null { return 10 }
+    let p = l2.get(9)
+    if p == null {
+        return 11
+    } else {
+        if p! != 81.0 { return 12 }
+    }
+    if l2.requestCount() != 3u { return 13 }
+    if l2.hitRatePercent() != 66u { return 14 }
+    if l1.requestCount() != 3u { return 15 }
+    if l1.hitRatePercent() != 33u { return 16 }
+
+    // ---- occupied-but-unloaded reservation: key matches, value doesn't -
+    l1.reserve(100)
+    let q = l1.get(100)
+    if q == null {
+        // expected: a reserved-but-unfilled slot is still a genuine miss
+    } else {
+        return 17
+    }
+    if l1.requestCount() != 4u { return 18 }
+    if l1.hitRatePercent() != 25u { return 19 }
+
+    // ---- bool? tristate freshness: null (never checked) reads as false -
+    if l1.isFresh(5) != false { return 20 }
+    if l1.verify(5, true) != true { return 21 }
+    if l1.isFresh(5) != true { return 22 }
+    // verifying a key that isn't the slot's current occupant is a no-op
+    if l1.verify(999, true) != false { return 23 }
+    if l1.isFresh(999) != false { return 24 }
+
+    // ---- a disabled tier (null) short-circuits via ?. without touching
+    // its stats; the surviving tier still resolves the lookup ------------
+    let tiers2: Cache?[] = [null, l2]
+    if resolveChain(tiers2, 3, -1.0) != 9.0 { return 25 }
+    if l2.requestCount() != 4u { return 26 }
+    if l2.hitRatePercent() != 75u { return 27 }
+
+    // ---- every tier disabled: falls all the way to the caller default --
+    let emptyTiers: Cache?[] = [null, null]
+    if resolveChain(emptyTiers, 42, -7.0) != -7.0 { return 28 }
+
+    // ---- ?? recovers a plain miss inline --------------------------------
+    let fallback = l1.get(777) ?? -99.0
+    if fallback != -99.0 { return 29 }
+
+    // ---- eviction on L1 turns a former hit into a fresh miss ------------
+    if l1.put(105, 999.0) != true { return 30 }
+    if l1.evictCount != 1u { return 31 }
+    let m = l1.get(5)
+    if m == null {
+        // expected: key 5's slot was overwritten by key 105
+    } else {
+        return 32
+    }
+    let w = l1.get(105)
+    if w == null {
+        return 33
+    } else {
+        if w! != 999.0 { return 34 }
+    }
+
+    // ---- tristateAnd over a fresh, unrelated cache: null propagates from
+    // an unverified or entirely-absent key -------------------------------
+    let l3 = new Cache(4u)
+    l3.put(10, 1.0)
+    l3.put(11, 2.0)
+    l3.verify(10, true)
+    l3.verify(11, true)
+
+    let bothTrue = tristateAnd(l3.verifiedFlag(10), l3.verifiedFlag(11))
+    if bothTrue == null {
+        return 35
+    } else {
+        if bothTrue! != true { return 36 }
+    }
+
+    l3.verify(11, false)
+    let mixed = tristateAnd(l3.verifiedFlag(10), l3.verifiedFlag(11))
+    if mixed == null {
+        return 37
+    } else {
+        if mixed! != false { return 38 }
+    }
+
+    // key 999 was never stored in l3 at all: verifiedFlag is null there
+    let unknown = tristateAnd(l3.verifiedFlag(10), l3.verifiedFlag(999))
+    if unknown == null {
+        // expected: an absent key's flag is unknown, so AND is unknown too
+    } else {
+        return 39
+    }
+
+    return 42
+}

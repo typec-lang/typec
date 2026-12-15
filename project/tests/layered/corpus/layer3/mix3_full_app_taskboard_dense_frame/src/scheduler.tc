@@ -1,0 +1,91 @@
+from std.concurrent.primitives import ProcessStatus
+from model import Task, taskValue
+from store import Store
+
+// scheduler.tc — a min-heap of tasks ordered by priority + a per-task worker
+// process computing the task's result value. Tasks pop in priority order
+// (distinct priorities -> deterministic), and each is awaited in pop order, so
+// the recorded completion order is deterministic regardless of scheduling.
+
+type TaskHeap = class {
+    let items: Task[]
+
+    mut fn init() { this.items = [] }
+    fn size() -> uint = this.items.length
+
+    mut fn swap(a: uint, b: uint) -> void {
+        let t = this.items[a]
+        this.items[a] = this.items[b]
+        this.items[b] = t
+    }
+
+    mut fn push(mut *t: Task) -> void {
+        this.items.push(t)
+        let i = this.items.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            if this.items[parent].prio <= this.items[i].prio { break }
+            this.swap(parent, i)
+            i = parent
+        }
+    }
+
+    mut fn *pop() -> Task {
+        let top = this.items[0u]
+        let last = this.items.length - 1u
+        this.items[0u] = this.items[last]
+        this.items.pop()
+        let n = this.items.length
+        let i = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let smallest = i
+            if l < n {
+                if this.items[l].prio < this.items[smallest].prio { smallest = l }
+            }
+            if r < n {
+                if this.items[r].prio < this.items[smallest].prio { smallest = r }
+            }
+            if smallest == i { break }
+            this.swap(smallest, i)
+            i = smallest
+        }
+        return top
+    }
+}
+
+// worker process: compute a task's result value (flat scalar).
+fn taskWorker(id: uint, prio: uint, cost: uint, kind: uint) -> uint {
+    let t: Task = {id: id, prio: prio, cost: cost, kind: kind}
+    return taskValue(t)
+}
+
+type Scheduler = class {
+    let heap: TaskHeap
+    let order: uint[]          // task ids in completion order
+    let store: Store<uint>     // id -> computed result value
+    let total: uint
+
+    mut fn init(mut *h: TaskHeap, mut *s: Store<uint>) {
+        this.heap = h
+        this.store = s
+        this.order = []
+        this.total = 0u
+    }
+
+    mut fn run() -> void {
+        while this.heap.size() > 0u {
+            let t = this.heap.pop()
+            let p = spawn taskWorker(t.id, t.prio, t.cost, t.kind)
+            let (res, st) = p.await()
+            this.order.push(t.id)
+            if st != ProcessStatus.Ok { throw "status not Ok" }
+            this.store.put(t.id, res)
+            this.total = this.total + res
+        }
+    }
+
+    fn orderAt(i: uint) -> uint = this.order[i]
+    fn orderLen() -> uint = this.order.length
+}

@@ -1,0 +1,71 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Request/response: the main process sends struct-typed Request messages to a
+// worker over a request channel; the worker computes a flat numeric reply
+// (op-dependent) and sends it back on a reply channel. Single producer, so each
+// request gets a reply; the final reduction is a sum (order-independent). Mix:
+// processes/channels + structs (Request) + variants (none) + closures (none) +
+// classes (none) + match-free dispatch via an op field.
+
+// op: 0 = a+b, 1 = a*b, 2 = a-b (a>=b guaranteed by the workload)
+type Request = {
+    op: uint,
+    a: uint,
+    b: uint,
+}
+
+fn computeReply(r: Request) -> uint {
+    if r.op == 0u {
+        return r.a + r.b
+    } else if r.op == 1u {
+        return r.a * r.b
+    }
+    return r.a - r.b
+}
+
+fn worker(req: channel<Request>, reply: channel<uint>) -> void {
+    let done: bool = false
+    while !done {
+        let (r, st) = req.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            reply.send(computeReply(r))
+        }
+    }
+    reply.close()
+}
+
+fn t_request_with_struct_arg(mut rn: TestUnit) {
+    let req = channel<Request>(8)
+    let reply = channel<uint>(8)
+    spawn worker(req, reply)
+
+    // requests: (0, 3,4)=7 ; (1, 5,6)=30 ; (2, 10,4)=6 ; (1, 7,7)=49 => sum 92
+    req.send({op: 0u, a: 3u, b: 4u})
+    req.send({op: 1u, a: 5u, b: 6u})
+    req.send({op: 2u, a: 10u, b: 4u})
+    req.send({op: 1u, a: 7u, b: 7u})
+    req.close()
+
+    let total: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = reply.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            total = total + v
+        }
+    }
+    rn.assertEq(total, 92u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("request-with-struct-arg", "send struct request, await numeric reply", t_request_with_struct_arg)
+    let set = new UnitSet("layer2/pipe_request_with_struct_arg", "pipe request with struct arg", [t1])
+    return set.run()
+}

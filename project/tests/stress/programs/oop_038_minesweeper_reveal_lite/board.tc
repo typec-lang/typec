@@ -1,0 +1,287 @@
+// board.tc — a tiny minesweeper "reveal" engine for
+// oop_038_minesweeper_reveal_lite.
+//
+// `Tile` is the structural contract both cell kinds implement; `MineCell`
+// and `NumberCell` are nominally distinct classes that each compose the
+// SAME two impl bundles (`Flaggable`, `Revealable`) for their mutable
+// flag/reveal state — the bundles supply the `isFlagged`/`isRevealed`
+// methods that satisfy the interface's `pure fn` requirements, so purity
+// checking has to see straight through the mixin (same pattern proven in
+// oop_003). Each cell class also tracks a per-class instance
+// counter. `Board` drives an iterative (stack-based) flood-fill reveal —
+// the classic minesweeper cascade — entirely through the `Tile` interface,
+// so every cell access from `Board` is interface dispatch.
+
+fn computeAdjacentCounts(mines: bool[], width: uint, height: uint) -> int[] {
+    let n: uint = width * height
+    let counts: int[] = new int[](n, 0)
+    let w: int = width as int
+    let h: int = height as int
+
+    foreach y: uint in 0u, height {
+        foreach x: uint in 0u, width {
+            let idx = y * width + x
+            if mines[idx] {
+                counts[idx] = -1
+                continue
+            }
+            let cx: int = x as int
+            let cy: int = y as int
+            let total = 0
+            foreach dyi in 0, 3 {
+                foreach dxi in 0, 3 {
+                    let dy = dyi - 1
+                    let dx = dxi - 1
+                    if dx == 0 && dy == 0 {
+                        continue
+                    }
+                    let nx = cx + dx
+                    let ny = cy + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                        continue
+                    }
+                    let nidx = (ny as uint) * width + (nx as uint)
+                    if mines[nidx] {
+                        total = total + 1
+                    }
+                }
+            }
+            counts[idx] = total
+        }
+    }
+    return counts
+}
+
+type Tile = interface {
+    fn isMine() -> bool
+    fn isRevealed() -> bool
+    fn isFlagged() -> bool
+    fn adjacentCount() -> int
+    fn symbol() -> string
+    mut fn reveal() -> void
+    mut fn setFlag(v: bool) -> void
+}
+
+// Reusable "can be flagged" state, bound to whatever bool field the host
+// class supplies under the name `flagged`.
+type Flaggable = impl (flagged: bool) {
+    mut fn setFlag(v: bool) -> void { this.flagged = v }
+    fn isFlagged() -> bool = this.flagged
+}
+
+// Reusable "can be revealed" state, bound to the host's `revealed` field.
+type Revealable = impl (revealed: bool) {
+    mut fn doReveal() -> void { this.revealed = true }
+    fn isRevealed() -> bool = this.revealed
+}
+
+// The running numbers kept for MineCell as a whole: main creates one and hands it to every MineCell.
+type MineCellStats = class {
+    let totalCount: uint = 0u
+}
+
+type MineCell = class Tile {
+    let revealed: bool
+    let flagged: bool
+
+    impl Flaggable(flagged)
+    impl Revealable(revealed)
+
+    mut fn init(mut mineCellStats: MineCellStats) {
+        this.revealed = false
+        this.flagged = false
+        mineCellStats.totalCount = mineCellStats.totalCount + 1u
+    }
+
+    fn isMine() -> bool = true
+    fn adjacentCount() -> int = -1
+
+    mut fn reveal() -> void {
+        this.doReveal()
+    }
+
+    fn symbol() -> string {
+        if this.flagged {
+            return "F"
+        }
+        if !this.revealed {
+            return "."
+        }
+        return "*"
+    }
+}
+
+// The running numbers kept for NumberCell as a whole: main creates one and hands it to every NumberCell.
+type NumberCellStats = class {
+    let totalCount: uint = 0u
+}
+
+type NumberCell = class Tile {
+    let revealed: bool
+    let flagged: bool
+    let count: int
+
+    impl Flaggable(flagged)
+    impl Revealable(revealed)
+
+    mut fn init(mut numberCellStats: NumberCellStats, count: int) {
+        this.revealed = false
+        this.flagged = false
+        this.count = count
+        numberCellStats.totalCount = numberCellStats.totalCount + 1u
+    }
+
+    fn isMine() -> bool = false
+    fn adjacentCount() -> int = this.count
+
+    mut fn reveal() -> void {
+        this.doReveal()
+    }
+
+    fn symbol() -> string {
+        if this.flagged {
+            return "F"
+        }
+        if !this.revealed {
+            return "."
+        }
+        return "" + this.count
+    }
+}
+
+// The running numbers kept for Board as a whole: main creates one and hands it to every Board.
+type BoardStats = class {
+    let instancesCreated: uint = 0u
+}
+
+type Board = class {
+    let width: uint
+    let height: uint
+    let tiles: Tile[]
+    let mineTotal: uint
+    let exploded: bool
+
+    mut fn init(mut mineCellStats: MineCellStats, mut numberCellStats: NumberCellStats, mut boardStats: BoardStats, width: uint, height: uint, mines: bool[]) {
+        this.width = width
+        this.height = height
+        this.exploded = false
+        this.tiles = []
+        let counts = computeAdjacentCounts(mines, width, height)
+        let n = width * height
+        let mc = 0u
+        foreach i: uint in 0u, n {
+            if mines[i] {
+                this.tiles.push(new MineCell(mineCellStats))
+                mc = mc + 1u
+            } else {
+                this.tiles.push(new NumberCell(numberCellStats, counts[i]))
+            }
+        }
+        this.mineTotal = mc
+        boardStats.instancesCreated = boardStats.instancesCreated + 1u
+    }
+
+    mut fn indexOf(x: uint, y: uint) -> uint = y * this.width + x
+
+    fn *tileAt(x: uint, y: uint) -> Tile = this.tiles[this.indexOf(x, y)]
+
+    fn neighborsOf(idx: uint) -> uint[] {
+        let cx: int = (idx % this.width) as int
+        let cy: int = (idx / this.width) as int
+        let w: int = this.width as int
+        let h: int = this.height as int
+        let result: uint[] = []
+        foreach dyi in 0, 3 {
+            foreach dxi in 0, 3 {
+                let dy = dyi - 1
+                let dx = dxi - 1
+                if dx == 0 && dy == 0 {
+                    continue
+                }
+                let nx = cx + dx
+                let ny = cy + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                    continue
+                }
+                result.push((ny as uint) * this.width + (nx as uint))
+            }
+        }
+        return result
+    }
+
+    // Reveals (x, y). Returns true iff the reveal detonated a mine.
+    // A no-op (returns false) when the target is flagged or already
+    // revealed. Revealing a zero-adjacency cell cascades outward through
+    // an explicit stack (iterative flood fill).
+    mut fn reveal(x: uint, y: uint) -> bool {
+        let startIdx = this.indexOf(x, y)
+        let start = this.tiles[startIdx]
+        if start.isFlagged() || start.isRevealed() {
+            return false
+        }
+        if start.isMine() {
+            start.reveal()
+            this.exploded = true
+            return true
+        }
+
+        let stack: uint[] = [startIdx]
+        while stack.length > 0u {
+            let idx = stack.pop()
+            let tile = this.tiles[idx]
+            if tile.isRevealed() || tile.isFlagged() {
+                continue
+            }
+            tile.reveal()
+            if tile.adjacentCount() == 0 {
+                let neigh = this.neighborsOf(idx)
+                foreach nidx in neigh {
+                    let ntile = this.tiles[nidx]
+                    if !ntile.isRevealed() && !ntile.isFlagged() && !ntile.isMine() {
+                        stack.push(nidx)
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    mut fn setFlagAt(x: uint, y: uint, v: bool) -> void {
+        this.tiles[this.indexOf(x, y)].setFlag(v)
+    }
+
+    mut fn flagCount() -> uint {
+        let n = 0u
+        foreach t in this.tiles {
+            if t.isFlagged() {
+                n = n + 1u
+            }
+        }
+        return n
+    }
+
+    mut fn revealedSafeCount() -> uint {
+        let n = 0u
+        foreach t in this.tiles {
+            if !t.isMine() && t.isRevealed() {
+                n = n + 1u
+            }
+        }
+        return n
+    }
+
+    fn totalSafeCells() -> uint = this.width * this.height - this.mineTotal
+
+    mut fn isWon() -> bool = !this.exploded && this.revealedSafeCount() == this.totalSafeCells()
+
+    mut fn render() -> string {
+        let s = ""
+        foreach y: uint in 0u, this.height {
+            foreach x: uint in 0u, this.width {
+                s = s + this.tileAt(x, y).symbol()
+            }
+            s = s + "\n"
+        }
+        return s
+    }
+}

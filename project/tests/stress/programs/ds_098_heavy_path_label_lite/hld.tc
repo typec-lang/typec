@@ -1,0 +1,180 @@
+// hld.tc — Heavy-Light Decomposition (chain head + preorder label) over a
+// tree given as a parent array with the invariant parent[i] < i for every
+// i != root. That invariant lets sizes/depths/chains be computed with plain
+// linear sweeps (no recursion, no explicit call stack for the sweeps) — only
+// the final preorder-label pass needs an explicit stack, which is built by
+// hand out of preallocated arrays.
+//
+// The heavy child of a node is the child with the largest subtree; giving it
+// the very next label (and the same chain head as its parent) is what makes
+// HLD useful: any root-to-node path crosses at most O(log n) chain
+// boundaries, and distance()/LCA can be computed by jumping chain heads
+// instead of walking one edge at a time.
+
+type NodeRef = class {
+    let id: uint
+    mut fn init(id: uint) { this.id = id }
+}
+
+type PathLabeler = interface {
+    fn label(u: uint) -> uint
+    fn chainHead(u: uint) -> uint
+    fn depthOf(u: uint) -> uint
+    fn parentOf(u: uint) -> NodeRef?
+}
+
+type HLDTree = class PathLabeler {
+    let n: uint
+    let root: uint
+    let parentArr: uint[]
+    let depthArr: uint[]
+    let sizeArr: uint[]
+    let heavyArr: int[]
+    let headArr: uint[]
+    let labelArr: uint[]
+    let headChild: int[]
+    let nextSibling: int[]
+
+    mut fn init(n: uint, root: uint, parentsInput: uint[]) {
+        this.n = n
+        this.root = root
+        this.parentArr = new uint[](n, 0u)
+        this.depthArr = new uint[](n, 0u)
+        this.sizeArr = new uint[](n, 0u)
+        this.heavyArr = new int[](n, 0)
+        this.headArr = new uint[](n, 0u)
+        this.labelArr = new uint[](n, 0u)
+        this.headChild = new int[](n, 0)
+        this.nextSibling = new int[](n, 0)
+
+        foreach i: uint in 0u, n {
+            this.parentArr[i] = parentsInput[i]
+            this.headChild[i] = -1
+            this.nextSibling[i] = -1
+            this.sizeArr[i] = 1u
+            this.heavyArr[i] = -1
+        }
+
+        this.depthArr[root] = 0u
+
+        // Build per-node singly-linked child lists. Processing indices
+        // high-to-low (relying on parent[i] < i) means each node's list ends
+        // up head-first in increasing child-index order.
+        let i2 = n
+        while i2 > 0u {
+            i2 = i2 - 1u
+            if i2 != root {
+                let p = this.parentArr[i2]
+                this.nextSibling[i2] = this.headChild[p]
+                this.headChild[p] = i2 as int
+            }
+        }
+
+        // Depths: parent[i] < i, so a single increasing pass suffices.
+        foreach idx: uint in 0u, n {
+            if idx != root {
+                this.depthArr[idx] = this.depthArr[this.parentArr[idx]] + 1u
+            }
+        }
+
+        // Subtree sizes: children must be folded into their parent before
+        // the parent is used itself, so this pass runs high-to-low.
+        let j = n
+        while j > 0u {
+            j = j - 1u
+            if j != root {
+                let p2 = this.parentArr[j]
+                this.sizeArr[p2] = this.sizeArr[p2] + this.sizeArr[j]
+            }
+        }
+
+        // Heavy child = first child (by index) attaining the max subtree size.
+        foreach node: uint in 0u, n {
+            let c = this.headChild[node]
+            let bestSize = 0u
+            let bestChild = -1
+            while c >= 0 {
+                let cu = c as uint
+                if this.sizeArr[cu] > bestSize {
+                    bestSize = this.sizeArr[cu]
+                    bestChild = c
+                }
+                c = this.nextSibling[cu]
+            }
+            this.heavyArr[node] = bestChild
+        }
+
+        this.decompose()
+    }
+
+    // Iterative preorder DFS: push light children first, heavy child last,
+    // so the heavy child is always the next one popped — its entire subtree
+    // gets contiguous labels right after its parent's.
+    mut fn decompose() -> void {
+        let stackNode: uint[] = new uint[](this.n, 0u)
+        let stackHead: uint[] = new uint[](this.n, 0u)
+        let top: uint = 0u
+
+        stackNode[0u] = this.root
+        stackHead[0u] = this.root
+        top = 1u
+
+        let nextLabel: uint = 0u
+
+        while top > 0u {
+            top = top - 1u
+            let u = stackNode[top]
+            let h = stackHead[top]
+            this.labelArr[u] = nextLabel
+            nextLabel = nextLabel + 1u
+            this.headArr[u] = h
+
+            let heavy = this.heavyArr[u]
+            let c = this.headChild[u]
+            while c >= 0 {
+                let cu = c as uint
+                if c != heavy {
+                    stackNode[top] = cu
+                    stackHead[top] = cu
+                    top = top + 1u
+                }
+                c = this.nextSibling[cu]
+            }
+            if heavy >= 0 {
+                let hu = heavy as uint
+                stackNode[top] = hu
+                stackHead[top] = h
+                top = top + 1u
+            }
+        }
+    }
+
+    fn label(u: uint) -> uint = this.labelArr[u]
+    fn chainHead(u: uint) -> uint = this.headArr[u]
+    fn depthOf(u: uint) -> uint = this.depthArr[u]
+    fn sizeOf(u: uint) -> uint = this.sizeArr[u]
+    fn heavyChildOf(u: uint) -> int = this.heavyArr[u]
+
+    fn parentOf(u: uint) -> NodeRef? {
+        if u == this.root { return null }
+        return new NodeRef(this.parentArr[u])
+    }
+
+    // Standard HLD distance: repeatedly jump the deeper chain's head up to
+    // its parent until both sides sit on the same chain; the shallower of
+    // the two remaining nodes is the LCA.
+    mut fn distance(u: uint, v: uint) -> uint {
+        let a = u
+        let b = v
+        while this.headArr[a] != this.headArr[b] {
+            if this.depthArr[this.headArr[a]] < this.depthArr[this.headArr[b]] {
+                let tmp = a
+                a = b
+                b = tmp
+            }
+            a = this.parentArr[this.headArr[a]]
+        }
+        let lca = if this.depthArr[a] < this.depthArr[b] => a else b
+        return this.depthArr[u] + this.depthArr[v] - 2u * this.depthArr[lca]
+    }
+}

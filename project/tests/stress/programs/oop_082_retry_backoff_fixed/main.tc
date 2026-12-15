@@ -1,0 +1,69 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a RetryableTask-typed
+// parameter and array), stats objects (retrierStats.totalCalls, class-level,
+// accumulating across every task/class it drives), and a reused impl
+// bundle (AttemptCounter) mixed into two unrelated classes.
+from mylib import RetryableTask, RetryResult, FlakyTask, DoomedTask, StableTask, Retrier, resultAttempts, resultBackoff, resultSucceeded, joinLabels, RetrierStats
+
+fn main() -> int {
+    let retrierStats = new RetrierStats()
+    let backoffMs: uint = 10u
+    let threshold: uint = 3u
+    let maxAttempts: uint = 5u
+    let doomedMax: uint = 4u
+
+    let flaky = new FlakyTask(threshold, "flaky")
+    let flakyResult = Retrier.run(retrierStats, flaky, maxAttempts, backoffMs)
+
+    let doomed = new DoomedTask("doomed")
+    let doomedResult = Retrier.run(retrierStats, doomed, doomedMax, backoffMs)
+
+    let stable = new StableTask("stable")
+    let stableResult = Retrier.run(retrierStats, stable, maxAttempts, backoffMs)
+
+    // -- check 1: flaky succeeds exactly at its threshold, and the
+    // accumulated backoff is exactly (attempts - 1) fixed-size waits --
+    let flakyAttempts = resultAttempts(flakyResult)
+    let flakyBackoff = resultBackoff(flakyResult)
+    if !resultSucceeded(flakyResult) { return 1 }
+    if flakyAttempts != threshold { return 2 }
+    if flakyBackoff != (flakyAttempts - 1u) * backoffMs { return 3 }
+
+    // -- check 2: doomed exhausts its whole budget and never succeeds --
+    let doomedAttempts = resultAttempts(doomedResult)
+    if resultSucceeded(doomedResult) { return 4 }
+    if doomedAttempts != doomedMax { return 5 }
+
+    // -- check 3: stable succeeds on the very first attempt, no backoff --
+    let stableAttempts = resultAttempts(stableResult)
+    let stableBackoff = resultBackoff(stableResult)
+    if !resultSucceeded(stableResult) { return 6 }
+    if stableAttempts != 1u { return 7 }
+    if stableBackoff != 0u { return 8 }
+
+    // -- check 4: the impl-bundle's own tally agrees with what Retrier,
+    // driving the task purely through the interface, itself counted --
+    if flaky.getAttempts() != flakyAttempts { return 9 }
+    if doomed.getAttempts() != doomedAttempts { return 10 }
+
+    // -- check 5: stats object accumulates across every class/instance,
+    // never resets or gets shadowed per-instance --
+    let expectedTotal = flakyAttempts + doomedAttempts + stableAttempts
+    if Retrier.callCount(retrierStats) != expectedTotal { return 11 }
+
+    // -- check 6: interface dispatch across a mixed-class array agrees
+    // with each concrete class's own label, in order --
+    let tasks: RetryableTask[] = [flaky, doomed, stable]
+    let labels = joinLabels(tasks)
+    if labels != "flaky,doomed,stable," { return 12 }
+
+    // -- check 7: re-running the SAME stable task through the interface
+    // again bumps the counter by exactly one more attempt,
+    // proving the counter is truly global (not frozen after first use) --
+    let priorTotal = Retrier.callCount(retrierStats)
+    let again = Retrier.run(retrierStats, stable, maxAttempts, backoffMs)
+    if Retrier.callCount(retrierStats) != priorTotal + 1u { return 13 }
+    if resultAttempts(again) != 1u { return 14 }
+
+    return 42
+}

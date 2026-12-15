@@ -1,0 +1,176 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_diff_patch_engine — a line-diff/patch engine over uint sequences.
+//   - A recursive LCS-driven diff produces a list of patch ops (a variant:
+//     Keep/Insert/Delete) transforming source -> target.
+//   - Applying the patch list (via a closure dispatcher) reconstructs the target.
+//   - Applying a patch to the WRONG base detects a conflict and returns a Result
+//     variant (Ok/Err).
+//   - A checksum process sums the patched output (order-independent reduction).
+//
+// Features: recursion (LCS + diff), variant ops, variant Result, closures (apply
+// dispatcher), classes (the engine), processes/channel, match-via-is.
+
+type Op = variant {
+    Keep(value: uint),
+    Insert(value: uint),
+    Delete(value: uint)
+}
+
+type PatchResult = variant {
+    Ok(out: uint[]),
+    Err(reason: uint)   // reason code: 1 = base mismatch
+}
+
+// recursive LCS length table builder (memo-free, small inputs)
+fn lcsLen(a: uint[], b: uint[], i: uint, j: uint) -> uint {
+    if i >= a.length || j >= b.length { return 0u }
+    if a[i] == b[j] {
+        return 1u + lcsLen(a, b, i + 1u, j + 1u)
+    }
+    let skipA = lcsLen(a, b, i + 1u, j)
+    let skipB = lcsLen(a, b, i, j + 1u)
+    return if skipA > skipB => skipA else skipB
+}
+
+// recursive diff: emit Keep/Delete/Insert ops driven by LCS choices
+fn diffRec(a: uint[], b: uint[], i: uint, j: uint, mut ops: Op[]) -> void {
+    if i >= a.length && j >= b.length { return }
+    if i >= a.length {
+        ops.push(Op.Insert(b[j]))
+        diffRec(a, b, i, j + 1u, ops)
+        return
+    }
+    if j >= b.length {
+        ops.push(Op.Delete(a[i]))
+        diffRec(a, b, i + 1u, j, ops)
+        return
+    }
+    if a[i] == b[j] {
+        ops.push(Op.Keep(a[i]))
+        diffRec(a, b, i + 1u, j + 1u, ops)
+        return
+    }
+    // choose the branch preserving the longer common subsequence
+    let delScore = lcsLen(a, b, i + 1u, j)
+    let insScore = lcsLen(a, b, i, j + 1u)
+    if delScore >= insScore {
+        ops.push(Op.Delete(a[i]))
+        diffRec(a, b, i + 1u, j, ops)
+    } else {
+        ops.push(Op.Insert(b[j]))
+        diffRec(a, b, i, j + 1u, ops)
+    }
+}
+
+// engine class wrapping diff + apply
+type PatchEngine = class {
+    mut fn init() {}
+    fn diff(a: uint[], b: uint[]) -> Op[] {
+        let ops: Op[] = []
+        diffRec(a, b, 0u, 0u, ops)
+        return ops
+    }
+    // apply ops to base; the closure consumes Keep/Delete (which must match base[k])
+    // and emits Insert/Keep into the output. Returns Ok(out) or Err on base mismatch.
+    fn apply(base: uint[], ops: Op[]) -> PatchResult {
+        let out: uint[] = []
+        let k: uint = 0u
+        let i: uint = 0u
+        while i < ops.length {
+            let o = ops[i]
+            if o is Op.Keep {
+                let kv = (o as? Op.Keep)!.value
+                if k >= base.length { return PatchResult.Err(1u) }
+                if base[k] != kv { return PatchResult.Err(1u) }
+                out.push(kv)
+                k = k + 1u
+            } else if o is Op.Delete {
+                let dv = (o as? Op.Delete)!.value
+                if k >= base.length { return PatchResult.Err(1u) }
+                if base[k] != dv { return PatchResult.Err(1u) }
+                k = k + 1u   // consumed, not emitted
+            } else {
+                let iv = (o as? Op.Insert)!.value
+                out.push(iv)
+            }
+            i = i + 1u
+        }
+        if k != base.length { return PatchResult.Err(1u) }
+        return PatchResult.Ok(out)
+    }
+}
+
+// checksum process: sum the patched output (flat scalar reduction)
+fn checksum(ch: channel<uint>, out: uint[]) -> void {
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < out.length {
+        s = s + out[i]
+        i = i + 1u
+    }
+    ch.send(s)
+}
+
+fn arraysEq(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length { return false }
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+fn t_patch(mut rn: TestUnit) {
+    let eng = new PatchEngine()
+
+    // source -> target. source = [1,2,3,4], target = [1,3,4,5]
+    //   LCS = [1,3,4]; expected ops: Keep1, Delete2, Keep3, Keep4, Insert5.
+    let src: uint[] = [1u, 2u, 3u, 4u]
+    let tgt: uint[] = [1u, 3u, 4u, 5u]
+
+    let ops = eng.diff(src, tgt)
+
+    // count op kinds (deterministic LCS path)
+    let keeps = 0u
+    let dels = 0u
+    let inserts = 0u
+    let i: uint = 0u
+    while i < ops.length {
+        if ops[i] is Op.Keep { keeps = keeps + 1u }
+        else if ops[i] is Op.Delete { dels = dels + 1u }
+        else { inserts = inserts + 1u }
+        i = i + 1u
+    }
+    rn.assertEq(keeps, 3u)     // 1, 3, 4
+    rn.assertEq(dels, 1u)      // 2
+    rn.assertEq(inserts, 1u)   // 5
+
+    // apply to the correct base -> target
+    let res = eng.apply(src, ops)
+    rn.assertEq(res is PatchResult.Ok, true)
+    let okRes = (res as? PatchResult.Ok)!
+    rn.assertEq(arraysEq(okRes.out, tgt), true)
+
+    // apply the SAME ops to a wrong base -> conflict Err
+    let wrongBase: uint[] = [9u, 9u, 9u, 9u]
+    let bad = eng.apply(wrongBase, ops)
+    rn.assertEq(bad is PatchResult.Err, true)
+    rn.assertEq((bad as? PatchResult.Err)!.reason, 1u)
+
+    // checksum process over the patched output: 1+3+4+5 = 13
+    let ch = channel<uint>(1)
+    spawn checksum(ch, okRes.out)
+    let (sum, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sum, 13u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-diff-patch-engine", "recursive diff+variant ops+Result conflict+checksum process", t_patch)
+    let set = new UnitSet("layer2/mix_diff_patch_engine", "diff/patch engine kitchen sink", [t1])
+    return set.run()
+}

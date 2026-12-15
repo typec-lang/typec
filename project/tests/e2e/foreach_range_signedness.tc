@@ -1,0 +1,52 @@
+// Runtime guard: a range foreach compares with the SIGNEDNESS OF ITS LOOP VARIABLE.
+//
+// The checker types the loop var from the bounds (or the annotation) — `uint` bounds give a `uint`
+// var — but codegen used to hardwire the induction/compare type to i64 (tc_codegen.c range branch),
+// so every range loop compared SIGNED. A uint range crossing 2^63 (its limit reads as negative to a
+// signed compare) ran 0 iterations instead of 7. The C-style `for` was never affected: its compare is
+// an ordinary expression and takes the operand type (LT_U for uint).
+//
+// This is the same bug the reference fixed by splitting FORI/FORL into FORII/FORIU/FORLI/FORLU;
+// typec does not emit those opcodes, so
+// its fix is simply to type the compare from the checker's answer. The four probes below are the
+// reference's signedness cases (expected 7 / 5 / -5 / 4), plus the inferred-bounds
+// form (no annotation) which is the shape most programs use.
+//
+//
+//@exit 42
+
+fn main() -> int {
+    // (1) uint range crossing 2^63, ANNOTATED loop var — the reference's forl_u64_cross
+    let c1: uint = 0u
+    foreach i: uint in 9223372036854775806u, 9223372036854775813u, 1u { c1 = c1 + 1u }
+    if c1 != 7u { return 1 }
+
+    // (2) uint range entirely ABOVE 2^63 with step 2 — forl_u64_high
+    let c2: uint = 0u
+    foreach i: uint in 9223372036854775818u, 9223372036854775828u, 2u { c2 = c2 + 1u }
+    if c2 != 5u { return 2 }
+
+    // (3) int range over NEGATIVE values — forl_i64_neg; an UNSIGNED compare would break THIS one
+    let s3: int = 0
+    foreach i: int in -5, 5, 1u { s3 = s3 + i }
+    if s3 != -5 { return 3 }
+
+    // (4) step that overshoots the limit — forl_step_overshoot; strict `<`, no step-direction test
+    let c4: uint = 0u
+    foreach i: uint in 0u, 10u, 3u { c4 = c4 + 1u }
+    if c4 != 4u { return 4 }
+
+    // (5) the INFERRED form: no annotation, uint bounds → uint var → unsigned compare
+    let lo: uint = 9223372036854775806u
+    let hi: uint = 9223372036854775813u
+    let c5: int = 0
+    foreach i in lo, hi { c5 = c5 + 1 }
+    if c5 != 7 { return 5 }
+
+    // (6) inferred int form over negatives stays signed
+    let c6: int = 0
+    foreach i in -3, 2 { c6 = c6 + 1 }
+    if c6 != 5 { return 6 }
+
+    return 42
+}

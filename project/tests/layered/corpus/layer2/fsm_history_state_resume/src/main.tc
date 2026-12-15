@@ -1,0 +1,103 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A hierarchical FSM with a HISTORY state. Top-level: Browsing(0) / Settings(1).
+// Settings has substates Audio(0) / Video(1) / Network(2). When you leave Settings
+// (to Browsing) and re-enter, it RESUMES the remembered substate instead of resetting.
+// Mix: enums (Top, Sub), class (App holding remembered substate), variants (Event),
+//      match/is, while-loop driving.
+
+type Top = enum {
+    Browsing,
+    Settings
+}
+
+type Sub = enum {
+    Audio,
+    Video,
+    Network
+}
+
+type Event = variant {
+    EnterSettings(),
+    LeaveSettings(),
+    GoSub(s: uint)   // navigate within Settings: 0=Audio,1=Video,2=Network
+}
+
+type App = class {
+    let top: Top
+    let sub: Sub          // current substate (only meaningful when in Settings)
+    let history: Sub      // remembered substate for resume
+    let resumes: uint     // count of resume-on-reentry events
+
+    mut fn init() {
+        this.top = Top.Browsing
+        this.sub = Sub.Audio
+        this.history = Sub.Audio
+        this.resumes = 0u
+    }
+
+    mut fn apply(e: Event) -> void {
+        if e is Event.EnterSettings {
+            if this.top == Top.Browsing {
+                this.top = Top.Settings
+                // resume the remembered substate
+                this.sub = this.history
+                this.resumes = this.resumes + 1u
+            }
+            return
+        }
+        if e is Event.LeaveSettings {
+            if this.top == Top.Settings {
+                // remember where we were
+                this.history = this.sub
+                this.top = Top.Browsing
+            }
+            return
+        }
+        // GoSub
+        let g = (e as? Event.GoSub)!
+        if this.top == Top.Settings {
+            if g.s == 0u { this.sub = Sub.Audio }
+            else if g.s == 1u { this.sub = Sub.Video }
+            else { this.sub = Sub.Network }
+        }
+    }
+
+    fn topState() -> Top = this.top
+    fn subState() -> Sub = this.sub
+}
+
+fn t_history(mut rn: TestUnit) {
+    let app = new App()
+    // enter settings (resume Audio), go to Network, leave (remember Network)
+    app.apply(Event.EnterSettings())
+    rn.assertEq(app.subState() == Sub.Audio, true)
+    app.apply(Event.GoSub(2u))    // Network
+    rn.assertEq(app.subState() == Sub.Network, true)
+    app.apply(Event.LeaveSettings())
+    rn.assertEq(app.topState() == Top.Browsing, true)
+
+    // re-enter: should RESUME Network, not reset to Audio
+    app.apply(Event.EnterSettings())
+    rn.assertEq(app.topState() == Top.Settings, true)
+    rn.assertEq(app.subState() == Sub.Network, true)
+    rn.assertEq(app.resumes, 2u)
+
+    // navigate to Video, leave, re-enter -> resume Video
+    app.apply(Event.GoSub(1u))    // Video
+    app.apply(Event.LeaveSettings())
+    app.apply(Event.EnterSettings())
+    rn.assertEq(app.subState() == Sub.Video, true)
+    rn.assertEq(app.resumes, 3u)
+
+    // GoSub while in Browsing is ignored (must be in Settings)
+    app.apply(Event.LeaveSettings())
+    app.apply(Event.GoSub(0u))    // ignored
+    rn.assertEq(app.topState() == Top.Browsing, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-history-state-resume", "history-state resume", t_history)
+    let set = new UnitSet("layer2/fsm_history_state_resume", "history-state FSM", [t1])
+    return set.run()
+}

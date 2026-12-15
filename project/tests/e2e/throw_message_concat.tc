@@ -1,0 +1,68 @@
+// Runtime guard: a thrown message survives to getError(), intact, under GC stress too.
+//
+// Three bugs stacked here, all only visible at runtime through a crashed process' message:
+//   * `throw "w " + id` parsed as `(throw "w ") + id` — the parser took a UNARY operand where
+//     the grammar says `'throw' Expr`, so only the first literal was thrown;
+//   * the checker had no TC_E_THROW case and never typed the operand, so codegen picked the
+//     POINTER variant of STR_CAT and numbers rendered as hex, `idx 0x9`;
+//   * under TV_GC_STRESS=1 the message came back corrupt, then empty. typev's PROC_START sets
+//     `gc_saved_pc` to ITS OWN word, but `spawn` lowers to PROC_SPAWN + SET_ARGs + PROC_START
+//     and we recorded the safepoint only at the FIRST word — so the collector looked the map up
+//     at PROC_START's pc, found nothing, and skipped the whole frame.
+//
+//
+// The GC-stress case was blocked for a while on what looked like a typev limit: PROC_GET_ERR
+// allocates but is one of only two opcodes that never set `core->gc_saved_pc`, so a collection
+// there maps the frame at the LAST setter's pc — PROC_START, from the spawn. That map marks the
+// register the process handle occupied then, and `let p = spawn …` used to COPY the handle into
+// a fresh register, so it was no longer a root and the message it owns was collected. Coalescing
+// merged the two at default opt, which is the only reason that level ever passed. The handle is
+// now bound directly to the spawn's register, so it never moves.
+//@exit 42
+
+fn boom(id: uint, idx: uint) -> uint {
+    if idx > 0u { throw "worker " + id + " found a corrupt record at idx " + idx }
+    return 0u
+}
+
+fn boomSigned(n: int) -> uint {
+    if n < 0 { throw "negative: " + n + " (signed)" }
+    return 0u
+}
+
+fn boomLiteral() -> uint {
+    throw "a plain literal message"
+}
+
+fn main() -> int {
+    let p: process<uint> = spawn boom(3u, 9u)
+    let (r, st) = p.await()
+    let (code, m) = p.getError()
+    if code == 0u { return 1 }
+    // the exact length pins down the GC bug: a collected message reads SHORT, not empty
+    if m!.length() != 40u { return 2 }
+    if !m!.contains("worker 3") { return 3 }
+    if !m!.contains("idx 9") { return 4 }
+    if m!.contains("0x") { return 5 }            // the hex tell of the PTR STR_CAT variant
+
+    // signed values take a different STR_CAT variant than unsigned
+    let p2: process<uint> = spawn boomSigned(0 - 7)
+    let (r2, st2) = p2.await()
+    let (code2, m2) = p2.getError()
+    if !m2!.contains("negative: -7") { return 6 }
+
+    // a bare literal always worked in normal mode — it must keep working under GC stress
+    let p3: process<uint> = spawn boomLiteral()
+    let (r3, st3) = p3.await()
+    let (code3, m3) = p3.getError()
+    if m3!.length() != 23u { return 7 }
+
+    // getError() on a CLEAN exit must not disturb anything (code 0, no message)
+    let p4: process<uint> = spawn boom(1u, 0u)
+    let (r4, st4) = p4.await()
+    let (code4, m4) = p4.getError()
+    if code4 != 0u { return 8 }
+    if m4 != null { return 9 }
+
+    return 42
+}

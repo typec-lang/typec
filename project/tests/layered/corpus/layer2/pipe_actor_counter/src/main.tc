@@ -1,0 +1,60 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A counter actor (spawned process) receives Inc(n)/Get() messages as a variant
+// from its mailbox channel, processes them sequentially, and on Get sends the
+// current count to a reply channel. Sequential processing makes the final value
+// deterministic regardless of scheduling.
+type Msg = variant {
+    Inc(amount: uint),
+    Get(),
+    Stop()
+}
+
+fn counterActor(mailbox: channel<Msg>, reply: channel<uint>) -> void {
+    let count: uint = 0u
+    let running: bool = true
+    while running {
+        let (m, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            running = false
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            match m {
+                Msg.Inc(amount) { count = count + amount }
+                Msg.Get() { reply.send(count) }
+                Msg.Stop() { running = false }
+            }
+        }
+    }
+}
+
+fn t_actor_counter(mut rn: TestUnit) {
+    let mailbox = channel<Msg>(16)
+    let reply = channel<uint>(4)
+    spawn counterActor(mailbox, reply)
+
+    // Single producer (main) -> ordered sends to one actor: deterministic.
+    mailbox.send(Msg.Inc(5u))
+    mailbox.send(Msg.Inc(3u))
+    mailbox.send(Msg.Inc(10u))
+    mailbox.send(Msg.Get())
+    let (v1, s1) = reply.recv()
+    rn.assertEq(s1 == ChannelStatus.Ok, true)
+    if s1 != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v1, 18u)
+
+    mailbox.send(Msg.Inc(2u))
+    mailbox.send(Msg.Get())
+    let (v2, s2) = reply.recv()
+    if s2 != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v2, 20u)
+
+    mailbox.send(Msg.Stop())
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("actor-counter", "counter actor Inc/Get variant messages", t_actor_counter)
+    let set = new UnitSet("layer2/pipe_actor_counter", "pipe actor counter", [t1])
+    return set.run()
+}

@@ -1,0 +1,115 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives RobinHoodMap (open-addressing hashmap with robin-hood displacement
+// and backward-shift deletion) through enough inserts to force several
+// resizes, an in-place update, a batch removal, and dispatch through the
+// structural KeyValueStore interface. Checks are algebraic (size, live-slot
+// count, value sum via closed-form sum-of-squares) plus a structural
+// invariant (`verifyLayout`) that recomputes every occupied slot's
+// probe-sequence length from its key's home bucket and its physical
+// position, catching any drift between the PSL bookkeeping and reality —
+// which is exactly what robin-hood insertion/backward-shift deletion must
+// keep consistent.
+from robinhood import RobinHoodMap, KeyValueStore
+
+fn keyFor(i: uint) -> string = "k" + i
+
+// sum_{k=0}^{n-1} k*k, closed form.
+fn sumSquares(n: uint) -> int {
+    let m = n as int
+    return (m * (m - 1) * (2 * m - 1)) / 6
+}
+
+// Round-trips one extra key through the KeyValueStore interface (not the
+// concrete class), so put/get/remove/size dispatch structurally.
+fn checkViaStore(mut s: KeyValueStore, base: uint) -> int {
+    let sizeBefore = s.size()
+    let k = keyFor(base)
+    s.put(k, 12345)
+    if s.size() != sizeBefore + 1u { return 1 }
+    let v = s.get(k)
+    if v == null { return 2 }
+    if v != 12345 { return 3 }
+    if !s.remove(k) { return 4 }
+    if s.get(k) != null { return 5 }
+    if s.size() != sizeBefore { return 6 }
+    return 0
+}
+
+fn main() -> int {
+    let n = 60u
+    let m = new RobinHoodMap(8u)
+
+    foreach i: uint in 0u, n {
+        m.put(keyFor(i), (i * i) as int)
+    }
+
+    let expectedSum = sumSquares(n)
+    let (live0, sum0) = m.rawStats()
+    if m.size() != n { return 1 }
+    if live0 != n { return 2 }
+    if sum0 != expectedSum { return 3 }
+    // 60 keys at a 0.7 load factor from an initial capacity of 8 cannot
+    // fit without several doublings.
+    if m.capacityOf() == 8u { return 4 }
+    if m.maxProbeDistance() >= m.capacityOf() { return 5 }
+    if !m.verifyLayout() { return 6 }
+
+    // Spot-check entries survive every resize/rehash, reading insertion order.
+    foreach i: uint in 0u, n, 7u {
+        let got = m.get(keyFor(i))
+        if got == null { return 7 }
+        if got != (i * i) as int { return 8 }
+    }
+
+    // In-place update of a key that will NOT be in the later removal set:
+    // size stays put, value changes, and the delta must show up in the sum.
+    let oldEleven = m.get(keyFor(11u))
+    if oldEleven == null { return 9 }
+    let sizeBeforeUpdate = m.size()
+    m.put(keyFor(11u), -42)
+    if m.size() != sizeBeforeUpdate { return 10 }
+    if m.get(keyFor(11u))! != -42 { return 11 }
+    let delta = -42 - oldEleven!
+
+    // Remove every 5th key (0, 5, ..., 55 -> 12 keys), tallying their live
+    // values so the post-removal sum is predictable algebraically. This is
+    // the real robin-hood stress: each removal walks the backward-shift
+    // chain, decrementing PSLs of every entry it pulls back.
+    let removedSum = 0
+    foreach i: uint in 0u, n, 5u {
+        let v = m.get(keyFor(i))
+        if v == null { return 12 }
+        removedSum += v!
+        if !m.remove(keyFor(i)) { return 13 }
+    }
+
+    let expectedRemaining = n - 12u
+    let (live1, sum1) = m.rawStats()
+    if m.size() != expectedRemaining { return 14 }
+    if live1 != expectedRemaining { return 15 }
+    if sum1 != expectedSum + delta - removedSum { return 16 }
+
+    // Removed keys are gone; survivors keep their (possibly updated) value.
+    foreach i: uint in 0u, n, 5u {
+        if m.get(keyFor(i)) != null { return 17 }
+    }
+    foreach i: uint in 0u, n {
+        if i % 5u == 0u { continue }
+        let expect = if i == 11u => -42 else (i * i) as int
+        if m.get(keyFor(i))! != expect { return 18 }
+    }
+
+    // Backward-shift deletion must have kept every remaining slot's PSL
+    // consistent with its key's true home bucket.
+    if !m.verifyLayout() { return 19 }
+    if m.maxProbeDistance() >= m.capacityOf() { return 20 }
+
+    let rc = checkViaStore(m, 999u)
+    if rc != 0 { return 21 }
+    let (live2, _) = m.rawStats()
+    if live2 != expectedRemaining { return 22 }
+
+    return 42
+}

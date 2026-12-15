@@ -1,0 +1,82 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// A token-bucket limiter holds a fixed capacity of tokens and refills 1 token only
+// once every REFILL_EVERY processed requests (a deterministic schedule keyed to the
+// request index, NOT wall time). A single producer sends a known number of requests
+// through a channel; the limiter consumes each, admitting it only if a token is
+// available, and returns the admitted count as a flat scalar. Single producer +
+// single limiter => admitted count is a pure function of inputs.
+// Mix: processes/channels + class (Bucket) + closed-form arithmetic.
+
+type Bucket = class {
+    let tokens: uint
+    let capacity: uint
+    mut fn init(cap: uint) {
+        this.capacity = cap
+        this.tokens = cap
+    }
+    mut fn refillOne() -> void {
+        if this.tokens < this.capacity {
+            this.tokens = this.tokens + 1u
+        }
+    }
+    mut fn tryTake() -> bool {
+        if this.tokens > 0u {
+            this.tokens = this.tokens - 1u
+            return true
+        }
+        return false
+    }
+}
+
+fn limiter(reqs: channel<uint>) -> uint {
+    let b = new Bucket(5u)        // start with 5 tokens, cap 5
+    let admitted: uint = 0u
+    let processed: uint = 0u
+    let done: bool = false
+    while !done {
+        let (_r, st) = reqs.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if b.tryTake() {
+                admitted = admitted + 1u
+            }
+            processed = processed + 1u
+            // refill 1 token every 4 processed requests
+            if processed % 4u == 0u {
+                b.refillOne()
+            }
+        }
+    }
+    return admitted
+}
+
+fn producer(ch: channel<uint>, n: uint) -> void {
+    let i: uint = 0u
+    while i < n {
+        ch.send(i)
+        i = i + 1u
+    }
+    ch.close()
+}
+
+fn t_token_bucket_rate(mut rn: TestUnit) {
+    let reqs = channel<uint>(8)
+    let p = spawn limiter(reqs)
+    spawn producer(reqs, 20u)
+    let (admitted, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    // start tokens=5, cap 5, refill +1 after every 4th processed request, 20 requests.
+    // Hand-traced admits: first 6 (drain 5 + the one refill at proc4), then 1 each at
+    // proc9, proc13, proc17 (from the refills at proc8, proc12, proc16) = 9 total.
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(admitted, 9u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("token-bucket-rate", "limiter admits per token availability", t_token_bucket_rate)
+    let set = new UnitSet("layer2/pipe_token_bucket_rate", "pipe token bucket rate", [t1])
+    return set.run()
+}

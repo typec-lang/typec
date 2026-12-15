@@ -1,0 +1,186 @@
+// mylib.tc — vending machine coin-dispensing engine.
+//
+// A shared ChangeStrategy interface lets VendingMachine dispatch coin
+// selection polymorphically: the machine holds its strategy as an
+// interface-typed FIELD and never knows (or cares) which concrete algorithm
+// is behind it. The coin-inventory bookkeeping shared by every CoinBank
+// (count/value lookups over parallel denom/count arrays) is factored into a
+// single `impl` bundle (CoinLedger) so that logic exists exactly once.
+
+type ChangeStrategy = interface {
+    mut fn name() -> string
+    mut fn makeChange(amount: uint) -> uint[]
+}
+
+// Reusable coin-inventory bookkeeping bound to parallel arrays: denoms[i] is
+// the face value of counts[i] coins currently available. Every CoinBank
+// composes this bundle instead of re-implementing the lookups.
+type CoinLedger = impl (denoms: uint[], counts: uint[]) {
+    mut fn totalCoinsHeld() -> uint {
+        let total: uint = 0u
+        foreach c in this.counts {
+            total = total + c
+        }
+        return total
+    }
+
+    mut fn totalValueHeld() -> uint {
+        let total: uint = 0u
+        foreach idx, d in this.denoms {
+            total = total + d * this.counts[idx]
+        }
+        return total
+    }
+
+    mut fn countOf(denom: uint) -> uint {
+        foreach idx, d in this.denoms {
+            if d == denom {
+                return this.counts[idx]
+            }
+        }
+        return 0u
+    }
+}
+
+// The running numbers kept for CoinBank as a whole: main creates one and hands it to every CoinBank.
+type CoinBankStats = class {
+    let bankCount: uint = 0u
+}
+
+// A bank of physical coins available for dispensing. Every bank ever
+// constructed is tallied in a class-wide counter.
+type CoinBank = class {
+    let denoms: uint[]
+    let counts: uint[]
+    impl CoinLedger(denoms, counts)
+
+    mut fn init(mut coinBankStats: CoinBankStats, *denoms: uint[], *counts: uint[]) {
+        this.denoms = denoms
+        this.counts = counts
+        coinBankStats.bankCount = coinBankStats.bankCount + 1u
+    }
+
+    static fn getBankCount(coinBankStats: CoinBankStats) -> uint = coinBankStats.bankCount
+}
+
+// The running numbers kept for GreedyChange as a whole: main creates one and hands it to every GreedyChange.
+type GreedyChangeStats = class {
+    let dispensedCoins: uint = 0u
+}
+
+// Greedy strategy: repeatedly take the largest denomination that still fits,
+// walking bank.denoms in the order supplied (caller passes it descending).
+type GreedyChange = class ChangeStrategy {
+    let bank: CoinBank
+    let greedyChangeStats: GreedyChangeStats
+
+    mut fn init(mut *greedyChangeStats: GreedyChangeStats, *bank: CoinBank) {
+        this.greedyChangeStats = greedyChangeStats
+        this.bank = bank
+    }
+
+    fn name() -> string = "greedy"
+
+    mut fn makeChange(amount: uint) -> uint[] {
+        let result: uint[] = []
+        let remaining = amount
+        foreach idx, d in this.bank.denoms {
+            while remaining >= d && this.bank.counts[idx] > 0u {
+                result.push(d)
+                this.bank.counts[idx] = this.bank.counts[idx] - 1u
+                remaining = remaining - d
+                this.greedyChangeStats.dispensedCoins = this.greedyChangeStats.dispensedCoins + 1u
+            }
+        }
+        return result
+    }
+
+    static fn getDispensedCoins(greedyChangeStats: GreedyChangeStats) -> uint = greedyChangeStats.dispensedCoins
+}
+
+// The running numbers kept for SmallestOnlyChange as a whole: main creates one and hands it to every SmallestOnlyChange.
+type SmallestOnlyChangeStats = class {
+    let dispensedCoins: uint = 0u
+}
+
+// Single-denomination strategy: always dispenses the SMALLEST coin the bank
+// carries, one at a time, regardless of how many larger coins are sitting
+// idle. Exists to prove the interface dispatches to genuinely DIFFERENT
+// logic, not just a renamed copy of GreedyChange.
+type SmallestOnlyChange = class ChangeStrategy {
+    let bank: CoinBank
+    let smallestOnlyChangeStats: SmallestOnlyChangeStats
+
+    mut fn init(mut *smallestOnlyChangeStats: SmallestOnlyChangeStats, *bank: CoinBank) {
+        this.smallestOnlyChangeStats = smallestOnlyChangeStats
+        this.bank = bank
+    }
+
+    fn name() -> string = "smallest-only"
+
+    mut fn makeChange(amount: uint) -> uint[] {
+        let result: uint[] = []
+        let remaining = amount
+        let lastIdx: uint = this.bank.denoms.length - 1u
+        let unit = this.bank.denoms[lastIdx]
+        while remaining >= unit && this.bank.counts[lastIdx] > 0u {
+            result.push(unit)
+            this.bank.counts[lastIdx] = this.bank.counts[lastIdx] - 1u
+            remaining = remaining - unit
+            this.smallestOnlyChangeStats.dispensedCoins = this.smallestOnlyChangeStats.dispensedCoins + 1u
+        }
+        return result
+    }
+
+    static fn getDispensedCoins(smallestOnlyChangeStats: SmallestOnlyChangeStats) -> uint = smallestOnlyChangeStats.dispensedCoins
+}
+
+// The running numbers kept for VendingMachine as a whole: main creates one and hands it to every VendingMachine.
+type VendingMachineStats = class {
+    let totalRevenue: uint = 0u
+    let totalVends: uint = 0u
+}
+
+// Ties a bank to a strategy. `strategy` is held as an INTERFACE-typed field,
+// so vend() dispatches polymorphically to whatever concrete strategy the
+// caller wired up, without VendingMachine knowing which one it is.
+type VendingMachine = class {
+    let bank: CoinBank
+    let strategy: ChangeStrategy
+    let vendingMachineStats: VendingMachineStats
+
+    mut fn init(mut *vendingMachineStats: VendingMachineStats, *bank: CoinBank, *strategy: ChangeStrategy) {
+        this.vendingMachineStats = vendingMachineStats
+        this.bank = bank
+        this.strategy = strategy
+    }
+
+    // Returns (accepted, coinsGiven). Rejects underpayment outright, and
+    // rejects (without banking the sale) if the strategy could not produce
+    // exact change from the bank's current inventory.
+    mut fn vend(price: uint, paid: uint) -> (bool, uint[]) {
+        if paid < price {
+            return (false, [])
+        }
+        let due = paid - price
+        let coins = this.strategy.makeChange(due)
+        let given = sumOf(coins)
+        if given != due {
+            return (false, coins)
+        }
+        this.vendingMachineStats.totalRevenue = this.vendingMachineStats.totalRevenue + price
+        this.vendingMachineStats.totalVends = this.vendingMachineStats.totalVends + 1u
+        return (true, coins)
+    }
+
+    static fn getTotalRevenue(vendingMachineStats: VendingMachineStats) -> uint = vendingMachineStats.totalRevenue
+    static fn getTotalVends(vendingMachineStats: VendingMachineStats) -> uint = vendingMachineStats.totalVends
+}
+
+fn sumOf(coins: uint[]) -> uint {
+    let total: uint = 0u
+    foreach c in coins {
+        total = total + c
+    }
+    return total
+}

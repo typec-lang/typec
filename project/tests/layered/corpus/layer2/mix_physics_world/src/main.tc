@@ -1,0 +1,108 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_physics_world — bodies (class) + forces (variant) + integrator (closure) +
+// collision (recursion) + a process per region. 1D bodies are integrated under
+// forces (gravity/drag/none) using a semi-implicit Euler closure for a fixed
+// number of steps with a fixed timestep. A recursive function counts colliding
+// pairs (|x_i - x_j| < r). A worker process per region computes the total
+// kinetic energy of its region. Asserts a position (_pre) and the KE total.
+
+type Force = variant {
+    Gravity(g: f64),
+    Drag(c: f64),
+    NoneF()
+}
+
+type Body = class {
+    let x: f64
+    let v: f64
+    let m: f64
+    mut fn init(x: f64, v: f64, m: f64) {
+        this.x = x
+        this.v = v
+        this.m = m
+    }
+    mut fn ke() -> f64 = (1 as f64) / (2 as f64) * this.m * this.v * this.v
+}
+
+fn accelOf(f: Force, v: f64) -> f64 {
+    if f is Force.Gravity {
+        return (f as? Force.Gravity)!.g
+    }
+    if f is Force.Drag {
+        return (0 as f64) - (f as? Force.Drag)!.c * v
+    }
+    return 0.0
+}
+
+// recursive pair-collision counter: count pairs (i<j) with |xi - xj| < r
+fn collisionPairs(bodies: Body[], i: uint, j: uint, r: f64) -> uint {
+    let n = bodies.length
+    if i >= n {
+        return 0u
+    }
+    if j >= n {
+        return collisionPairs(bodies, i + 1u, i + 2u, r)
+    }
+    let dx = bodies[i].x - bodies[j].x
+    let adx = if dx < 0.0 => (0 as f64) - dx else dx
+    let here = if adx < r => 1u else 0u
+    return here + collisionPairs(bodies, i, j + 1u, r)
+}
+
+// region worker: total KE of two bodies given v and m
+fn regionKE(ch: channel<f64>, v0: f64, m0: f64, v1: f64, m1: f64) -> void {
+    let half = (1 as f64) / (2 as f64)
+    let ke = half * m0 * v0 * v0 + half * m1 * v1 * v1
+    ch.send(ke)
+}
+
+fn t_physics(mut rn: TestUnit) {
+    // single body under constant gravity g=10, dt=0.5, 4 steps, x0=0, v0=0
+    // semi-implicit Euler: v += a*dt ; x += v*dt
+    // step1: v=5,   x=2.5
+    // step2: v=10,  x=7.5
+    // step3: v=15,  x=15.0
+    // step4: v=20,  x=25.0
+    let g: Force = Force.Gravity(10.0)
+    let dt = (1 as f64) / (2 as f64)
+    let integrate = fn(mut b: Body, f: Force, dt: f64) -> void {
+        let a = accelOf(f, b.v)
+        b.v = b.v + a * dt
+        b.x = b.x + b.v * dt
+    }
+
+    let body = new Body(0.0, 0.0, 1.0)
+    let step = 0u
+    while step < 4u {
+        integrate(body, g, dt)
+        step = step + 1u
+    }
+    rn.assertEq(body.x, 25.0)
+    rn.assertEq(body.v, 20.0)
+
+    // a few bodies for collision counting
+    let bodies: Body[] = []
+    bodies.push(new Body(0.0, 0.0, 1.0))
+    bodies.push(new Body(0.5, 0.0, 1.0))   // close to body0 (within r=1)
+    bodies.push(new Body(5.0, 0.0, 1.0))
+    bodies.push(new Body(5.4, 0.0, 1.0))   // close to body2 (within r=1)
+    // pairs within r=1.0: (0,1) and (2,3) -> 2
+    let pairs = collisionPairs(bodies, 0u, 1u, 1.0)
+    rn.assertEq(pairs, 2u)
+
+    // KE: body with v=20 m=1 -> 0.5*1*400 = 200 ; another v=10 m=2 -> 0.5*2*100 = 100
+    let ch = channel<f64>(2)
+    spawn regionKE(ch, 20.0, 1.0, 10.0, 2.0)
+    let (ke, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(ke, 300.0)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-physics-world", "bodies+variant forces+integrator closure+collision recursion+process", t_physics)
+    let set = new UnitSet("layer2/mix_physics_world", "physics world kitchen sink", [t1])
+    return set.run()
+}

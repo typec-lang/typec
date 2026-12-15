@@ -1,0 +1,144 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, classes, sibling import, higher-order fn params.
+// Theme: single-car elevator dispatcher FSM. Drives it through idempotent
+// calls, a plain multi-floor trip, an obstruction-during-close fault (with
+// recovery), an obstruction-during-open timer reset, and a nearest-request-
+// first dispatch — checking algebraic/structural invariants (convergence,
+// visit order, fault counts) rather than eyeballing state names.
+from elevator import ElevatorState, ElevatorEvent, Car, DOOR_DWELL, OBSTRUCTION_CODE, stateName, phase, isIdle, isDoorOpen, isDoorClosing, isFault
+
+// Tick until `pred(car.state)` holds or `cap` ticks elapse.
+fn runUntil(mut car: Car, cap: uint, pred: fn(const ElevatorState) -> bool) -> bool {
+    let n: uint = 0u
+    while n < cap {
+        if pred(car.state) {
+            return true
+        }
+        car.step(ElevatorEvent.Tick())
+        n = n + 1u
+    }
+    return pred(car.state)
+}
+
+// Tick until settled Idle with an empty queue (or `cap` ticks elapse);
+// returns ticks actually taken. Being Idle with pending requests still
+// counts as unsettled — the next Tick is what dispatches them.
+fn runUntilIdle(mut car: Car, cap: uint) -> uint {
+    let n: uint = 0u
+    while (!isIdle(car.state) || car.queue.length > 0u) && n < cap {
+        car.step(ElevatorEvent.Tick())
+        n = n + 1u
+    }
+    return n
+}
+
+fn countMatching(history: ElevatorState[], pred: fn(const ElevatorState) -> bool) -> uint {
+    let count: uint = 0u
+    foreach s in history {
+        if pred(s) {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// First index in `history` holding a DoorOpen at exactly `floor`, else
+// history.length as a not-found sentinel.
+fn firstDoorOpenIndex(history: ElevatorState[], floor: int) -> uint {
+    let i: uint = 0u
+    while i < history.length {
+        if history[i] is ElevatorState.DoorOpen {
+            let d = (history[i] as? ElevatorState.DoorOpen)!
+            if d.floor == floor {
+                return i
+            }
+        }
+        i = i + 1u
+    }
+    return history.length
+}
+
+fn main() -> int {
+    let car = new Car(0)
+
+    // ---- idempotency: a call to the floor you're already idle at, and a
+    //      duplicate call, both collapse to a no-op on the queue ----------
+    car.step(ElevatorEvent.Call(0))
+    if car.queue.length != 0u { return 1 }
+    car.step(ElevatorEvent.Call(5))
+    car.step(ElevatorEvent.Call(5))
+    if car.queue.length != 1u { return 2 }
+
+    // ---- a single Tick from Idle just decides direction; no motion yet -
+    car.step(ElevatorEvent.Tick())
+    if !(car.state is ElevatorState.Moving) { return 3 }
+    let mv = (car.state as? ElevatorState.Moving)!
+    if mv.target != 5 || mv.dir != 1 { return 4 }
+    if car.floor != 0 { return 5 }
+
+    // ---- run the trip to completion; car must converge, not hang -------
+    let n1 = runUntilIdle(car, 50u)
+    if n1 == 0u || n1 >= 50u { return 6 }
+    if car.floor != 5 { return 7 }
+    if stateName(car.state) != "IDLE" { return 8 }
+    if phase(car.state) != "REST" { return 9 }
+
+    // ---- obstruction while doors are CLOSING -> Fault, then recovers ---
+    car.step(ElevatorEvent.Call(2))
+    if !runUntil(car, 50u, isDoorClosing) { return 10 }
+    let dc = (car.state as? ElevatorState.DoorClosing)!
+    if dc.floor != 2 { return 11 }
+
+    car.step(ElevatorEvent.Obstruction())
+    if !isFault(car.state) { return 12 }
+    let flt = (car.state as? ElevatorState.Fault)!
+    if flt.floor != 2 || flt.code != OBSTRUCTION_CODE { return 13 }
+
+    car.step(ElevatorEvent.ResetFault())
+    if !isDoorOpen(car.state) { return 14 }
+    let reopened = (car.state as? ElevatorState.DoorOpen)!
+    if reopened.floor != 2 || reopened.dwell != DOOR_DWELL { return 15 }
+
+    let n2 = runUntilIdle(car, 50u)
+    if n2 == 0u || n2 >= 50u { return 16 }
+    if car.floor != 2 { return 17 }
+    if countMatching(car.history, isFault) != 1u { return 18 }
+
+    // ---- obstruction while doors are OPEN -> timer reset, NOT a fault --
+    car.step(ElevatorEvent.Call(7))
+    if !runUntil(car, 50u, isDoorOpen) { return 19 }
+    let d1 = (car.state as? ElevatorState.DoorOpen)!
+    if d1.floor != 7 || d1.dwell != DOOR_DWELL { return 20 }
+
+    car.step(ElevatorEvent.Tick())
+    let d2 = (car.state as? ElevatorState.DoorOpen)!
+    if d2.dwell != DOOR_DWELL - 1 { return 21 }
+
+    car.step(ElevatorEvent.Obstruction())
+    if !isDoorOpen(car.state) { return 22 }
+    let d3 = (car.state as? ElevatorState.DoorOpen)!
+    if d3.floor != 7 || d3.dwell != DOOR_DWELL { return 23 }
+
+    let n3 = runUntilIdle(car, 50u)
+    if n3 == 0u || n3 >= 50u { return 24 }
+    if car.floor != 7 { return 25 }
+    // still exactly one fault ever, across the whole run
+    if countMatching(car.history, isFault) != 1u { return 26 }
+
+    // ---- nearest-request-first: from floor 7, 9 (dist 2) beats 3 (dist 4)
+    car.step(ElevatorEvent.Call(3))
+    car.step(ElevatorEvent.Call(9))
+    let n4 = runUntilIdle(car, 50u)
+    if n4 == 0u || n4 >= 50u { return 27 }
+    if car.floor != 3 { return 28 }
+    if car.queue.length != 0u { return 29 }
+
+    let idx9 = firstDoorOpenIndex(car.history, 9)
+    let idx3 = firstDoorOpenIndex(car.history, 3)
+    if idx9 >= car.history.length { return 30 }
+    if idx3 >= car.history.length { return 31 }
+    if idx9 >= idx3 { return 32 }
+
+    return 42
+}

@@ -1,0 +1,66 @@
+// Regression guard: the "provably 0/1" mark must be the CONJUNCTION over merged arms.
+//
+// typec types `&&`/`||` as bool but may leave the register truthy-ENCODED (the VM's fused
+// ISTC/ISFC test-and-copy), normalising only at observation boundaries.
+// bool_norm2 skips that normalisation when a register is marked "provably 0/1"
+// (cg_mark_b01), and emit_mov propagates the mark along copies.
+//
+// A MERGE broke the invariant. lower_e_if / lower_e_match move each arm into one result
+// register, so the marks were UNIONed: an arm from a comparison (`n > 0`, genuinely 0/1) beside
+// an arm from `&&`/`||`'s raw path left the merge falsely marked clean. bool_norm2 then skipped
+// normalisation and a raw 256 reached a bool slot, where it read as FALSE:
+//
+//     let arr: bool[] = [if c => n > 0 else s || false]   // s a string, c = false
+//     if arr[0] { … }                                    // not taken — wrong
+//
+// The raw operand used to be a number (256). Numbers stopped being truth-testable on
+// 2026-08-18 (TCE09005), so the raw value here is now a POINTER — every bit as un-0/1, and the
+// invariant and the bug are unchanged.
+//
+// A merged value is provably 0/1 only if EVERY arm is.
+// The mark is monotonic, so this is a withdrawal (cg_clear_b01), not a re-marking.
+//@exit 42
+fn viaIf(s: string?, n: int, c: bool) -> bool {
+    return if c => n > 0 else s || false
+}
+
+fn viaMatch(s: string?, n: int, k: int) -> bool {
+    return match k { 0 => n > 0, _ => s || false }
+}
+
+// both arms raw — no mark to begin with, must still normalise
+fn bothRaw(a: string?, b: string?, c: bool) -> bool {
+    return if c => a || false else b || false
+}
+
+// both arms clean — the mark is legitimate and normalisation stays skipped (no regression
+// in code quality for the common case)
+fn bothClean(n: int, c: bool) -> bool {
+    return if c => n > 0 else n < 0
+}
+
+fn main() -> int {
+    // 256 is truthy; stored into a bool slot it must read as true
+    let a1: bool[] = [viaIf("x", 256, false)]
+    if !a1[0] { return 1 }
+
+    let a2: bool[] = [viaMatch("x", 256, 1)]
+    if !a2[0] { return 2 }
+
+    let a3: bool[] = [bothRaw(null, "y", false)]
+    if !a3[0] { return 3 }
+
+    // the clean path still answers correctly
+    let a4: bool[] = [bothClean(5, true)]
+    if !a4[0] { return 4 }
+    let a5: bool[] = [bothClean(5, false)]
+    if a5[0] { return 5 }
+
+    // falsy must stay false through the same merges
+    let a6: bool[] = [viaIf(null, 0, false)]
+    if a6[0] { return 6 }
+    let a7: bool[] = [viaMatch(null, 0, 1)]
+    if a7[0] { return 7 }
+
+    return 42
+}

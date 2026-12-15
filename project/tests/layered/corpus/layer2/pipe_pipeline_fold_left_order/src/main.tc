@@ -1,0 +1,54 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// A SINGLE producer sends an ordered sequence of digits over a channel, so the
+// channel preserves a defined order. The consumer process folds them LEFT with a
+// non-commutative step `acc = acc * 10 + d` (Horner's method, building a decimal
+// number). Because fold-left over a single ordered sender is well-defined, the
+// result is deterministic — this is the legitimate use of an order-dependent fold
+// (contrast with the order-INDEPENDENT reductions used for multi-sender fan-in).
+// The injected fold step is a closure. Mix: processes/channels (single sender) +
+// closures (the fold step) + flat await + ordered fold semantics.
+
+fn producer(out: channel<uint>, digits: uint[]) -> void {
+    let i: uint = 0u
+    while i < digits.length {
+        out.send(digits[i])
+        i = i + 1u
+    }
+    out.close()
+}
+
+fn folder(inp: channel<uint>, seed: uint, step: fn(uint, uint) -> uint) -> uint {
+    let acc: uint = seed
+    let done: bool = false
+    while !done {
+        let (v, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            acc = step(acc, v)
+        }
+    }
+    return acc
+}
+
+fn t_pipeline_fold_left_order(mut rn: TestUnit) {
+    let ch = channel<uint>(16)
+    // digits 1,2,3,4,5 -> Horner -> 12345
+    let digits: uint[] = [1u, 2u, 3u, 4u, 5u]
+    spawn producer(ch, digits)
+    let p = spawn folder(ch, 0u, fn(acc: uint, d: uint) -> uint { return acc * 10u + d })
+
+    let (result, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(result, 12345u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-fold-left-order", "single sender, defined fold-left (Horner)", t_pipeline_fold_left_order)
+    let set = new UnitSet("layer2/pipe_pipeline_fold_left_order", "pipe pipeline fold left order", [t1])
+    return set.run()
+}

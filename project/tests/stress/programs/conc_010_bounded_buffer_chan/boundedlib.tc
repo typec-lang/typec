@@ -1,0 +1,56 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One item flowing through a bounded buffer: tagged with its producer id
+// and a per-producer, monotonically increasing sequence number.
+type Item = struct {
+    producer: uint,
+    seq: uint,
+    value: uint
+}
+
+// Deterministic value generator -- a fixed hash of (producer, seq), never
+// wall-clock or scheduler dependent.
+fn genValue(producerId: uint, seq: uint) -> uint {
+    let h: uint = (producerId * 7919u + seq * 104729u + 12345u) % 2147483648u
+    return (h % 1000u) + 1u
+}
+
+// Purely sequential fold of every (producer, seq) value -- the independent
+// ground truth the concurrent bounded-buffer run below is checked against.
+fn foldSum(producerCount: uint, itemsPerProducer: uint) -> uint {
+    let acc: uint = 0u
+    foreach p: uint in 0u, producerCount {
+        foreach s: uint in 0u, itemsPerProducer {
+            acc = acc + genValue(p, s)
+        }
+    }
+    return acc
+}
+
+// Same domain, combined by XOR -- a second, independent invariant.
+fn foldXor(producerCount: uint, itemsPerProducer: uint) -> uint {
+    let acc: uint = 0u
+    foreach p: uint in 0u, producerCount {
+        foreach s: uint in 0u, itemsPerProducer {
+            acc = acc ^ genValue(p, s)
+        }
+    }
+    return acc
+}
+
+// A producer feeding a bounded buffer (small-capacity channel): sends
+// items in order, blocking on `send` whenever the buffer is full -- real
+// backpressure, since capacity < itemsPerProducer here. Returns the local
+// sum of what it sent, reachable only via spawn/await, never the channel.
+fn producer(id: uint, itemsPerProducer: uint, out: sender<Item>) -> uint {
+    let localSum: uint = 0u
+    foreach s: uint in 0u, itemsPerProducer {
+        let v: uint = genValue(id, s)
+        localSum = localSum + v
+        let st: ChannelStatus = out.send({producer: id, seq: s, value: v})
+        if st != ChannelStatus.Ok {
+            localSum = localSum + 1000000000u
+        }
+    }
+    return localSum
+}

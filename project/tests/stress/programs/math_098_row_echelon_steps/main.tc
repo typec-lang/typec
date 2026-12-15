@@ -1,0 +1,105 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+// structural invariants over magic constants (Gauss-Jordan reduction to
+// reduced row echelon form with scaled partial pivoting; determinant and
+// solution recovered purely by replaying the recorded step log).
+from rowreduce import tridiagonal, swapRows, cloneMatrix, scaleRow, addVec,
+    rowScales, sumSquaresF32, augment, matVecMul, maxAbsDiff,
+    isStrictlyIncreasing, toRref, determinantFromSteps, fabs64
+
+fn main() -> int {
+    let const n: uint = 4u
+    let const eps: f64 = 1e-9
+    let const looseEps: f64 = 1e-6
+
+    // Tridiagonal Toeplitz matrix (2 on diagonal, -1 off it): closed form
+    // det = n + 1. Swapping its first/last rows forces the algorithm to
+    // undo that swap via pivoting and flips the determinant's sign.
+    let A = tridiagonal(n, 2.0, -1.0)
+    swapRows(A, 0u, n - 1u)
+    let res = toRref(A, n, n)
+
+    if res.rank != n { return 1 }   // 1. nonsingular -> full rank
+    // 2. staircase invariant: pivot columns strictly increase, one per rank.
+    if !isStrictlyIncreasing(res.pivotCols) || res.pivotCols.length != res.rank {
+        return 2
+    }
+    // 3. RREF of a nonsingular square matrix is the identity matrix.
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            let expected: f64 = if i == j => 1.0 else 0.0
+            if fabs64(res.matrix[i][j] - expected) > eps { return 3 }
+        }
+    }
+    // 4. step-log self-consistency: swap+eliminate+normalize(==rank) steps
+    //    account for every entry ever pushed onto the log.
+    if res.steps.length != res.swapCount + res.eliminateCount + res.rank {
+        return 4
+    }
+    // 5. determinant, replayed purely from the step log, matches the
+    //    closed form -(n + 1) (sign-flipped by the single forced swap).
+    let det = determinantFromSteps(res)
+    let expectedDet: f64 = 0.0 - ((n as f64) + 1.0)
+    if fabs64(det - expectedDet) > eps { return 5 }
+    if res.swapCount != 1u { return 6 }   // 6. exactly one swap was needed
+
+    // 7. elementary row swap negates the determinant (general property,
+    //    on a fresh copy so `A` itself stays untouched).
+    let b1 = cloneMatrix(A)
+    swapRows(b1, 1u, 2u)
+    let detSwapped = determinantFromSteps(toRref(b1, n, n))
+    if fabs64(detSwapped - (0.0 - det)) > looseEps { return 7 }
+
+    // 8. elementary row scale multiplies the determinant by the same
+    //    factor (general property, again on an untouched fresh copy).
+    let const k: f64 = 2.5
+    let b2 = cloneMatrix(A)
+    scaleRow(b2, 0u, k)
+    let detScaled = determinantFromSteps(toRref(b2, n, n))
+    if fabs64(detScaled - k * det) > looseEps { return 8 }
+
+    // 9-11. solve A*x = b via Gauss-Jordan on the augmented matrix: for a
+    //       full-rank system the left block reduces to the identity, so x
+    //       is read directly off the last column — no back substitution.
+    let xTrue: f64[] = [1.0, -2.0, 0.5, 2.0]
+    let b = matVecMul(A, xTrue, n)
+    let res2 = toRref(augment(A, b, n), n, n + 1u)
+    if res2.rank != n { return 9 }
+    let x: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        x[i] = res2.matrix[i][n]
+    }
+    if maxAbsDiff(x, xTrue, n) > looseEps { return 10 }
+    let bCheck = matVecMul(A, x, n)
+    if maxAbsDiff(bCheck, b, n) > looseEps { return 11 }
+
+    // 12. f32 cross-check: the scaled-pivoting row-scale vector is a real
+    //     input to pivot selection above; its energy (sum of squares in
+    //     f32) must be strictly positive.
+    let scales = rowScales(A, n, n)
+    let energy = sumSquaresF32(scales)
+    if energy <= 0.0f { return 12 }
+
+    // 13-15. genuinely singular 3x3 case: row2 = row0 + row1 (a linear
+    //        combination), so rank must drop by exactly one (row0/row1
+    //        are independent, so rank starts at 2, not 1).
+    let const n3: uint = 3u
+    let row0: f64[] = [1.0, 2.0, 3.0]
+    let row1: f64[] = [4.0, 5.0, 6.0]
+    let row2 = addVec(row0, row1)
+    let S: f64[][] = []
+    S.push(row0)
+    S.push(row1)
+    S.push(row2)
+    let res3 = toRref(S, n3, n3)
+    let deficiency: int = (n3 as int) - (res3.rank as int)
+    if deficiency != 1 { return 13 }
+    if !isStrictlyIncreasing(res3.pivotCols) || res3.pivotCols.length != res3.rank {
+        return 14
+    }
+    if res3.steps.length != res3.swapCount + res3.eliminateCount + res3.rank {
+        return 15
+    }
+
+    return 42
+}

@@ -1,0 +1,96 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_inventory_system — generic store + variant item kinds + restock process +
+// low-stock predicate closure. Generic Store<T> maps slot->T. Items are a
+// variant (Weapon/Potion/Material) with different stack caps. A restock worker
+// process computes how many units to add to reach a target (order-independent
+// per-slot scalar) and reports the grand total restock over a channel.
+
+type ItemKind = variant {
+    Weapon(dmg: uint),
+    Potion(heal: uint),
+    Material(grade: uint)
+}
+
+type Slot = struct {
+    kind: ItemKind,
+    count: uint,
+    cap: uint
+}
+
+type Store<T> = class {
+    let slots: T[]
+    mut fn init() {
+        this.slots = []
+    }
+    mut fn add(*s: T) -> void {
+        this.slots.push(s)
+    }
+    fn *at(i: uint) -> T = this.slots[i]
+    fn size() -> uint = this.slots.length
+}
+
+fn capFor(k: ItemKind) -> uint {
+    if k is ItemKind.Weapon { return 5u }
+    if k is ItemKind.Potion { return 20u }
+    return 99u
+}
+
+// restock worker: sum of (cap - count) over the four given slots
+fn restockTotal(ch: channel<uint>, d0: uint, d1: uint, d2: uint, d3: uint) -> void {
+    ch.send(d0 + d1 + d2 + d3)
+}
+
+fn t_inventory(mut rn: TestUnit) {
+    let store = new Store<Slot>()
+    let w: ItemKind = ItemKind.Weapon(12u)
+    let p: ItemKind = ItemKind.Potion(40u)
+    let m: ItemKind = ItemKind.Material(3u)
+
+    store.add({kind: w, count: 2u, cap: capFor(w)})  // weapon  2/5  -> deficit 3
+    store.add({kind: p, count: 5u, cap: capFor(p)})  // potion  5/20 -> deficit 15
+    store.add({kind: m, count: 90u, cap: capFor(m)}) // mat    90/99 -> deficit 9
+    store.add({kind: p, count: 19u, cap: capFor(p)}) // potion 19/20 -> deficit 1
+
+    rn.assertEq(store.size(), 4u)
+
+    // low-stock predicate closure: < 50% of cap
+    let lowStock = fn(s: Slot) -> bool {
+        return s.count * 2u < s.cap
+    }
+    // slot0: 4<5 true ; slot1: 10<20 true ; slot2: 180<99 false ; slot3: 38<20 false
+    let lowCount = 0u
+    let i: uint = 0u
+    while i < store.size() {
+        if lowStock(store.at(i)) {
+            lowCount = lowCount + 1u
+        }
+        i = i + 1u
+    }
+    rn.assertEq(lowCount, 2u)
+
+    // deficits per slot
+    let d0 = store.at(0u).cap - store.at(0u).count
+    let d1 = store.at(1u).cap - store.at(1u).count
+    let d2 = store.at(2u).cap - store.at(2u).count
+    let d3 = store.at(3u).cap - store.at(3u).count
+    rn.assertEq(d0, 3u)
+    rn.assertEq(d1, 15u)
+    rn.assertEq(d2, 9u)
+    rn.assertEq(d3, 1u)
+
+    // restock process: 3+15+9+1 = 28
+    let ch = channel<uint>(2)
+    spawn restockTotal(ch, d0, d1, d2, d3)
+    let (total, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 28u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-inventory-system", "generic store+variant items+restock process+closure", t_inventory)
+    let set = new UnitSet("layer2/mix_inventory_system", "inventory kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,215 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json, JsonObjectIterator, JsonArrayIterator
+
+// Witness: iterator anchors its document.
+fn build_object_iter() -> JsonObjectIterator? {
+    match parse("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8}") {
+        ParseResult.Ok(j) { return j.entries() }
+        ParseResult.Err(e) { return null }
+        ParseResult.OutOfMemory { return null }
+    }
+}
+
+fn build_array_iter() -> JsonArrayIterator? {
+    match parse("[[1],[2],[3],[4],[5],[6],[7],[8]]") {
+        ParseResult.Ok(j) { return j.values() }
+        ParseResult.Err(e) { return null }
+        ParseResult.OutOfMemory { return null }
+    }
+}
+
+// Throwaway allocation, sized to make the collector run often.
+fn churn(seed: uint) -> uint {
+    let acc: uint = seed
+    foreach r: uint in 0, 12, 1 {
+        let scratch: uint[] = []
+        scratch.resize(512, 0u)
+        foreach k: uint in 0, 512, 1 {
+            scratch[k] = k + r + seed
+        }
+        acc = acc + scratch[511]
+        let s = "churn-" + r + "-" + acc
+        acc = acc + s.length()
+        // parse unrelated documents too: a dead doc being reclaimed must not
+        // disturb the one the iterator is holding
+        match parse("{\"junk\":[1,2,3,4,5],\"more\":{\"x\":1}}") {
+            ParseResult.Ok(other) { acc = acc + (other.size() as uint) }
+            ParseResult.Err(e) {}
+            ParseResult.OutOfMemory {}
+        }
+    }
+    return acc
+}
+
+fn object_walk() -> uint {
+    let it = build_object_iter()
+    if it == null {
+        println("FAIL: object iter null")
+        return 1u
+    }
+    // pressure BEFORE the first step too: the prefetch already happened in
+    // init(), so the doc must survive from here to the first next()
+    let warm = churn(1u)
+    if warm == 0u {
+        println("FAIL: churn produced nothing")
+        return 1u
+    }
+
+    let keys = ""
+    let sum: int = 0
+    let n: uint = 0u
+    foreach k, v in it! {
+        let noise = churn(n)
+        if noise == 0u {
+            println("FAIL: churn collapsed")
+            return 1u
+        }
+        keys = keys + k
+        let x = v.asInt()
+        if x == null {
+            println("FAIL: value at " + k + " unreadable after GC")
+            return 1u
+        }
+        sum = sum + x
+        // the yielded Json must stay usable across another collection
+        let more = churn(n + 100u)
+        if more == 0u {
+            println("FAIL: churn collapsed twice")
+            return 1u
+        }
+        let again = v.asInt()
+        if again == null {
+            println("FAIL: value at " + k + " died between reads")
+            return 1u
+        }
+        if again != x {
+            println("FAIL: value at " + k + " changed under GC")
+            return 1u
+        }
+        n = n + 1u
+    }
+    if n != 8u {
+        println("FAIL: object walk length " + n)
+        return 1u
+    }
+    if keys != "abcdefgh" {
+        println("FAIL: object keys " + keys)
+        return 1u
+    }
+    if sum != 36 {
+        println("FAIL: object sum " + sum)
+        return 1u
+    }
+    return 0u
+}
+
+fn array_walk() -> uint {
+    let it = build_array_iter()
+    if it == null {
+        println("FAIL: array iter null")
+        return 1u
+    }
+    let n: uint = 0u
+    let sum: int = 0
+    // an array of arrays is NOT flat, so every step crosses the FFI with a
+    // cursor the binding must still be able to resolve
+    foreach i, v in it! {
+        let noise = churn(i + 7u)
+        if noise == 0u {
+            println("FAIL: churn collapsed")
+            return 1u
+        }
+        if !v.isArray() {
+            println("FAIL: element " + i + " is not an array after GC")
+            return 1u
+        }
+        let inner = v.at(0)
+        if inner == null {
+            println("FAIL: element " + i + " inner null")
+            return 1u
+        }
+        let x = inner!.asInt()
+        if x == null {
+            println("FAIL: element " + i + " inner unreadable")
+            return 1u
+        }
+        if x != ((i as int) + 1) {
+            println("FAIL: element " + i + " = " + x)
+            return 1u
+        }
+        sum = sum + x
+        n = n + 1u
+    }
+    if n != 8u {
+        println("FAIL: array walk length " + n)
+        return 1u
+    }
+    if sum != 36 {
+        println("FAIL: array sum " + sum)
+        return 1u
+    }
+    return 0u
+}
+
+// The Json values a walk yields outlive the iterator too: they carry the same
+// handle, so holding one of them keeps the document alive on its own.
+fn yielded_value_outlives_iter() -> uint {
+    let it = build_object_iter()
+    if it == null {
+        println("FAIL: outlive iter null")
+        return 1u
+    }
+    let held: Json? = null
+    let picked = ""
+    foreach k, v in it! {
+        if k == "c" {
+            held = v
+            picked = k
+        }
+    }
+    if held == null {
+        println("FAIL: nothing held")
+        return 1u
+    }
+    if picked != "c" {
+        println("FAIL: wrong key held")
+        return 1u
+    }
+    let noise = churn(31u)
+    if noise == 0u {
+        println("FAIL: churn collapsed")
+        return 1u
+    }
+    let x = held!.asInt()
+    if x == null {
+        println("FAIL: held value unreadable after iter died")
+        return 1u
+    }
+    if x != 3 {
+        println("FAIL: held value " + x)
+        return 1u
+    }
+    return 0u
+}
+
+fn run() -> uint {
+    let r1 = object_walk()
+    if r1 != 0u { return r1 }
+    let r2 = array_walk()
+    if r2 != 0u { return r2 }
+    let r3 = yielded_value_outlives_iter()
+    if r3 != 0u { return r3 }
+    println("OK")
+    return 0u
+}
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("drop-doc-mid-iteration", "json-v2 drop-doc-mid-iteration", t_run)
+    let set = new UnitSet("layer2/json_v2_drop_doc_mid_iteration", "json-v2 drop-doc-mid-iteration", [t1])
+    return set.run()
+}

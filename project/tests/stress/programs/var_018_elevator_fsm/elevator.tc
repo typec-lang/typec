@@ -1,0 +1,179 @@
+// elevator.tc — a discrete-time single-car elevator dispatcher FSM.
+//
+//   Idle --Tick(queue>0)--> Moving(target,dir) --arrival--> DoorOpen(floor,dwell)
+//   DoorOpen --dwell ticks down--> DoorClosing(floor)
+//   DoorClosing --queue empty--> Idle   |   DoorClosing --queue>0--> Moving(next,dir)
+//   DoorClosing --Obstruction--> Fault(floor,code) --ResetFault--> DoorOpen(floor,DOOR_DWELL)
+//   DoorOpen --Obstruction--> DoorOpen(floor,DOOR_DWELL)   (timer reset, NOT a fault)
+//
+// Call() only ever touches the pending-request queue; the state machine
+// itself advances exclusively on Tick / Obstruction / ResetFault, so a
+// dispatch decision is made exactly once per tick, deterministically.
+
+type ElevatorState = variant {
+    Idle(),
+    Moving(target: int, dir: int),
+    DoorOpen(floor: int, dwell: int),
+    DoorClosing(floor: int),
+    Fault(floor: int, code: int)
+}
+
+type ElevatorEvent = variant {
+    Call(floor: int),
+    Tick(),
+    Obstruction(),
+    ResetFault()
+}
+
+let const DOOR_DWELL: int = 2
+let const OBSTRUCTION_CODE: int = 1
+
+fn absDiff(a: int, b: int) -> int = if a > b => a - b else b - a
+
+// Nearest pending floor to `floor`; ties keep the earlier queue entry.
+fn pickNearest(queue: int[], floor: int) -> int {
+    let best: int = queue[0u]
+    let bestDist: int = absDiff(floor, best)
+    foreach f in queue {
+        let d = absDiff(floor, f)
+        if d < bestDist {
+            best = f
+            bestDist = d
+        }
+    }
+    return best
+}
+
+// Human label — exercises the match EXPRESSION form.
+fn stateName(state: ElevatorState) -> string {
+    return match state {
+        ElevatorState.Idle() => "IDLE",
+        ElevatorState.Moving(_, _) => "MOVING",
+        ElevatorState.DoorOpen(_, _) => "DOOR_OPEN",
+        ElevatorState.DoorClosing(_) => "DOOR_CLOSING",
+        ElevatorState.Fault(_, _) => "FAULT"
+    }
+}
+
+// Lifecycle bucket — exercises the match STATEMENT form (no `=>`).
+fn phase(state: ElevatorState) -> string {
+    let bucket: string = "TRANSIT"
+    match state {
+        ElevatorState.Idle() { bucket = "REST" }
+        ElevatorState.Moving(_, _) { bucket = "TRANSIT" }
+        ElevatorState.DoorOpen(_, _) { bucket = "DOORS" }
+        ElevatorState.DoorClosing(_) { bucket = "DOORS" }
+        ElevatorState.Fault(_, _) { bucket = "FAULT" }
+    }
+    return bucket
+}
+
+fn isIdle(state: const ElevatorState) -> bool = state is ElevatorState.Idle
+fn isDoorOpen(state: const ElevatorState) -> bool = state is ElevatorState.DoorOpen
+fn isDoorClosing(state: const ElevatorState) -> bool = state is ElevatorState.DoorClosing
+fn isFault(state: const ElevatorState) -> bool = state is ElevatorState.Fault
+
+type Car = class {
+    let floor: int
+    let state: ElevatorState
+    let queue: int[]
+    let history: ElevatorState[]
+
+    mut fn init(floor: int) {
+        this.floor = floor
+        this.state = ElevatorState.Idle()
+        this.queue = []
+        this.history = [this.state]
+    }
+
+    // Register a floor request. No-op if already pending, or if the car is
+    // already Idle sitting at that exact floor.
+    mut fn call(floor: int) -> void {
+        if this.queue.contains(floor) {
+            return
+        }
+        if floor == this.floor && this.state is ElevatorState.Idle {
+            return
+        }
+        this.queue.push(floor)
+    }
+
+    // Pop the nearest pending request from `floor` and turn it into the next
+    // state: DoorOpen if it's the current floor, else Moving toward it.
+    mut fn dispatchFrom(floor: int) -> ElevatorState {
+        let target = pickNearest(this.queue, floor)
+        let idx = this.queue.indexOf(target)
+        this.queue.remove(idx)
+        if target == floor {
+            return ElevatorState.DoorOpen(floor, DOOR_DWELL)
+        }
+        let dir: int = if target > floor => 1 else -1
+        return ElevatorState.Moving(target, dir)
+    }
+
+    mut fn onTick() -> void {
+        match this.state {
+            ElevatorState.Idle() {
+                if this.queue.length > 0u {
+                    this.state = this.dispatchFrom(this.floor)
+                }
+            }
+            ElevatorState.Moving(target, dir) {
+                this.floor = this.floor + dir
+                if this.floor == target {
+                    this.state = ElevatorState.DoorOpen(this.floor, DOOR_DWELL)
+                } else {
+                    this.state = ElevatorState.Moving(target, dir)
+                }
+            }
+            ElevatorState.DoorOpen(floor, dwell) {
+                if dwell > 1 {
+                    this.state = ElevatorState.DoorOpen(floor, dwell - 1)
+                } else {
+                    this.state = ElevatorState.DoorClosing(floor)
+                }
+            }
+            ElevatorState.DoorClosing(floor) {
+                if this.queue.length > 0u {
+                    this.state = this.dispatchFrom(floor)
+                } else {
+                    this.state = ElevatorState.Idle()
+                }
+            }
+            ElevatorState.Fault(_, _) {
+                // frozen until reset — a Tick while faulted is dropped
+            }
+        }
+    }
+
+    mut fn onObstruction() -> void {
+        match this.state {
+            ElevatorState.DoorClosing(floor) {
+                this.state = ElevatorState.Fault(floor, OBSTRUCTION_CODE)
+            }
+            ElevatorState.DoorOpen(floor, _) {
+                this.state = ElevatorState.DoorOpen(floor, DOOR_DWELL)
+            }
+            _ {
+                // stray signal away from the doors: dropped
+            }
+        }
+    }
+
+    mut fn onResetFault() -> void {
+        if this.state is ElevatorState.Fault {
+            let f = (this.state as? ElevatorState.Fault)!
+            this.state = ElevatorState.DoorOpen(f.floor, DOOR_DWELL)
+        }
+    }
+
+    mut fn step(event: ElevatorEvent) -> void {
+        match event {
+            ElevatorEvent.Call(floor) { this.call(floor) }
+            ElevatorEvent.Tick() { this.onTick() }
+            ElevatorEvent.Obstruction() { this.onObstruction() }
+            ElevatorEvent.ResetFault() { this.onResetFault() }
+        }
+        this.history.push(this.state)
+    }
+}

@@ -1,0 +1,98 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Token-bucket rate limiter modeled as an FSM. Two event kinds (variant):
+//   Tick()    -> refill 1 token (capped at capacity)
+//   Request() -> if tokens > 0, admit (consume 1), else drop.
+// State = current token count + tallies. No `%` used (per known-failures guidance:
+// avoid modulo on a class field through interface dispatch). Mix: variants (Event),
+// match/is, class (Bucket), closures (event builder), enum (admit outcome).
+
+type Event = variant {
+    Tick(),
+    Request()
+}
+
+type Outcome = enum {
+    Admitted,
+    Dropped,
+    Refilled
+}
+
+type Bucket = class {
+    let tokens: uint
+    let capacity: uint
+    let admitted: uint
+    let dropped: uint
+
+    mut fn init(cap: uint, start: uint) {
+        this.capacity = cap
+        this.tokens = start
+        this.admitted = 0u
+        this.dropped = 0u
+    }
+
+    mut fn handle(e: Event) -> Outcome {
+        if e is Event.Tick {
+            if this.tokens < this.capacity {
+                this.tokens = this.tokens + 1u
+            }
+            return Outcome.Refilled
+        }
+        // Request
+        if this.tokens > 0u {
+            this.tokens = this.tokens - 1u
+            this.admitted = this.admitted + 1u
+            return Outcome.Admitted
+        }
+        this.dropped = this.dropped + 1u
+        return Outcome.Dropped
+    }
+
+    fn level() -> uint = this.tokens
+}
+
+fn t_token_bucket(mut rn: TestUnit) {
+    // capacity 3, start with 2 tokens.
+    let b = new Bucket(3u, 2u)
+    // Event stream: R R R T R R T T T R
+    let events: Event[] = [
+        Event.Request(),  // admit (tok 2->1)
+        Event.Request(),  // admit (tok 1->0)
+        Event.Request(),  // drop  (tok 0)
+        Event.Tick(),     // refill (tok 0->1)
+        Event.Request(),  // admit (tok 1->0)
+        Event.Request(),  // drop
+        Event.Tick(),     // refill (tok 0->1)
+        Event.Tick(),     // refill (tok 1->2)
+        Event.Tick(),     // refill (tok 2->3, capped)
+        Event.Request()   // admit (tok 3->2)
+    ]
+    let admitOutcomes = 0u
+    let i = 0u
+    while i < events.length {
+        let o = b.handle(events[i])
+        if o == Outcome.Admitted {
+            admitOutcomes = admitOutcomes + 1u
+        }
+        i = i + 1u
+    }
+    rn.assertEq(b.admitted, 4u)
+    rn.assertEq(b.dropped, 2u)
+    rn.assertEq(admitOutcomes, 4u)
+    rn.assertEq(b.level(), 2u)
+
+    // ticking past capacity never overflows
+    let b2 = new Bucket(2u, 0u)
+    let j = 0u
+    while j < 5u {
+        b2.handle(Event.Tick())
+        j = j + 1u
+    }
+    rn.assertEq(b2.level(), 2u)   // capped at capacity
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-token-bucket-states", "token-bucket rate FSM", t_token_bucket)
+    let set = new UnitSet("layer2/fsm_token_bucket_states", "token-bucket FSM", [t1])
+    return set.run()
+}

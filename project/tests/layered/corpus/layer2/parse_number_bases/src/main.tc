@@ -1,0 +1,158 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Parse integer literals in multiple bases: 0x.. (hex), 0b.. (binary), 0o.. (octal),
+// and bare decimal. A NumberLexer scans the prefix, then accumulates digit value in
+// the detected base. Each parsed number becomes a variant token tagging its base and
+// carrying the decoded value. We assert decoded values against hand-computed numbers.
+// Mix: enum (Base), variant (NumTok), class (NumberLexer), is/as!, closures (digit
+// classifiers), recursion-free, deterministic value identities.
+
+type Base = enum {
+    Dec,
+    Hex,
+    Bin,
+    Oct
+}
+
+type NumTok = variant {
+    N(base: Base, value: uint)
+}
+
+fn isDec(c: uint) -> bool = c >= 48u && c <= 57u
+fn isBin(c: uint) -> bool = c == 48u || c == 49u
+fn isOct(c: uint) -> bool = c >= 48u && c <= 55u
+fn isHexDigit(c: uint) -> bool =
+    isDec(c) || (c >= 97u && c <= 102u) || (c >= 65u && c <= 70u)
+
+// hex digit -> value (handles 0-9, a-f, A-F)
+fn hexVal(c: uint) -> uint {
+    if c >= 48u && c <= 57u { return c - 48u }
+    if c >= 97u && c <= 102u { return c - 97u + 10u }
+    return c - 65u + 10u  // A-F
+}
+
+type NumberLexer = class {
+    let src: string
+    let pos: uint
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+    }
+    mut fn parse() -> NumTok {
+        let n = this.src.length()
+        // detect a base prefix: 0x / 0b / 0o
+        if this.pos + 1u < n && this.src.charCodeAt(this.pos) == 48u {
+            let p = this.src.charCodeAt(this.pos + 1u)
+            if p == 120u || p == 88u {  // x / X
+                this.pos = this.pos + 2u
+                // bind scan result to a local before the variant ctor (workaround)
+                let hv = this.scanHex()
+                return NumTok.N(Base.Hex, hv)
+            } else if p == 98u || p == 66u {  // b / B
+                this.pos = this.pos + 2u
+                let bv = this.scanBin()
+                return NumTok.N(Base.Bin, bv)
+            } else if p == 111u || p == 79u {  // o / O
+                this.pos = this.pos + 2u
+                let ov = this.scanOct()
+                return NumTok.N(Base.Oct, ov)
+            }
+        }
+        let dv = this.scanDec()
+        return NumTok.N(Base.Dec, dv)
+    }
+    mut fn scanDec() -> uint {
+        let n = this.src.length()
+        let v = 0u
+        while this.pos < n && isDec(this.src.charCodeAt(this.pos)) {
+            v = v * 10u + (this.src.charCodeAt(this.pos) - 48u)
+            this.pos = this.pos + 1u
+        }
+        return v
+    }
+    mut fn scanHex() -> uint {
+        let n = this.src.length()
+        let v = 0u
+        while this.pos < n && isHexDigit(this.src.charCodeAt(this.pos)) {
+            v = v * 16u + hexVal(this.src.charCodeAt(this.pos))
+            this.pos = this.pos + 1u
+        }
+        return v
+    }
+    mut fn scanBin() -> uint {
+        let n = this.src.length()
+        let v = 0u
+        while this.pos < n && isBin(this.src.charCodeAt(this.pos)) {
+            v = v * 2u + (this.src.charCodeAt(this.pos) - 48u)
+            this.pos = this.pos + 1u
+        }
+        return v
+    }
+    mut fn scanOct() -> uint {
+        let n = this.src.length()
+        let v = 0u
+        while this.pos < n && isOct(this.src.charCodeAt(this.pos)) {
+            v = v * 8u + (this.src.charCodeAt(this.pos) - 48u)
+            this.pos = this.pos + 1u
+        }
+        return v
+    }
+}
+
+fn valueOf(t: NumTok) -> uint {
+    let tn = (t as? NumTok.N)!
+    return tn.value
+}
+
+fn baseOf(t: NumTok) -> Base {
+    let tn = (t as? NumTok.N)!
+    return tn.base
+}
+
+fn t_bases(mut rn: TestUnit) {
+    // 0xFF == 255
+    let h = new NumberLexer("0xFF").parse()
+    rn.assertEq<bool>(baseOf(h) == Base.Hex, true)
+    rn.assertEq<uint>(valueOf(h), 255u)
+
+    // 0x1A2B == 6699
+    rn.assertEq<uint>(valueOf(new NumberLexer("0x1A2B").parse()), 6699u)
+
+    // 0b1011 == 11
+    let b = new NumberLexer("0b1011").parse()
+    rn.assertEq<bool>(baseOf(b) == Base.Bin, true)
+    rn.assertEq<uint>(valueOf(b), 11u)
+
+    // 0b11111111 == 255
+    rn.assertEq<uint>(valueOf(new NumberLexer("0b11111111").parse()), 255u)
+
+    // 0o17 == 15
+    let o = new NumberLexer("0o17").parse()
+    rn.assertEq<bool>(baseOf(o) == Base.Oct, true)
+    rn.assertEq<uint>(valueOf(o), 15u)
+
+    // 0o777 == 511
+    rn.assertEq<uint>(valueOf(new NumberLexer("0o777").parse()), 511u)
+
+    // bare decimal 42 == 42
+    let d = new NumberLexer("42").parse()
+    rn.assertEq<bool>(baseOf(d) == Base.Dec, true)
+    rn.assertEq<uint>(valueOf(d), 42u)
+
+    // lowercase hex letters 0xdead == 57005
+    rn.assertEq<uint>(valueOf(new NumberLexer("0xdead").parse()), 57005u)
+
+    // sanity: all four parse paths sum to a known total
+    let total = valueOf(new NumberLexer("0xFF").parse()) +   // 255
+        valueOf(new NumberLexer("0b1011").parse()) +        // 11
+        valueOf(new NumberLexer("0o17").parse()) +          // 15
+        valueOf(new NumberLexer("42").parse())            // 42
+    // 255 + 11 + 15 + 42 = 323
+    rn.assertEq<uint>(total, 323u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_number_bases", "parse 0x/0b/0o/dec literals", t_bases)
+    let set = new UnitSet("layer2/parse_number_bases", "number bases", [t1])
+    return set.run()
+}

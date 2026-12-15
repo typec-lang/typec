@@ -1,0 +1,146 @@
+// cactus.tc — a "cactus stack": a tree of stack frames where several live
+// branches share common ancestor frames instead of a single linear stack —
+// the structure language runtimes use to chain lexical scopes / saved
+// continuations across coroutines that fork off a shared prefix. Each
+// frame preallocates its local slot storage up front (`new int[](cap)`);
+// a lookup that misses locally walks the parent chain toward the root.
+
+type Scope = interface {
+    fn localSize() -> uint
+    fn get(slot: uint) -> int
+    fn getDepth() -> uint
+}
+
+type StackFrame = class Scope {
+    let parent: StackFrame?
+    let slots: int[]
+    let used: uint
+    let id: uint
+    let depth: uint
+
+    mut fn init(*parent: StackFrame?, capacity: uint, id: uint, depth: uint) {
+        this.parent = parent
+        this.slots = new int[](capacity, 0)
+        this.used = 0u
+        this.id = id
+        this.depth = depth
+    }
+
+    // Define the next local value; fails once the preallocated capacity
+    // for this frame is exhausted (no silent growth — frames are fixed
+    // size, like real activation records).
+    mut fn tryDefine(value: int) -> bool {
+        if this.used >= this.slots.length {
+            return false
+        }
+        this.slots[this.used] = value
+        this.used = this.used + 1u
+        return true
+    }
+
+    fn localSize() -> uint = this.used
+    fn get(slot: uint) -> int = this.slots[slot]
+    fn getDepth() -> uint = this.depth
+    fn getId() -> uint = this.id
+}
+
+// Manages one live cursor ("current") into a tree of frames. pushFrame
+// grows a new child of whatever is current; popFrame walks back to the
+// parent WITHOUT destroying the child, so a saved handle from snapshot()
+// can restore a branch after the cursor has wandered off to build a
+// sibling branch elsewhere in the tree — the defining "cactus" property.
+type CactusStack = class {
+    let root: StackFrame?
+    let current: StackFrame?
+    let nextId: uint
+
+    mut fn init() {
+        this.root = null
+        this.current = null
+        this.nextId = 0u
+    }
+
+    mut fn pushFrame(capacity: uint) -> void {
+        let parent = this.current
+        let hasParent = parent != null
+        let newDepth: uint = 0u
+        if hasParent {
+            newDepth = parent!.depth + 1u
+        }
+        let frame = new StackFrame(parent, capacity, this.nextId, newDepth)
+        this.nextId = this.nextId + 1u
+        let hasRoot = this.root != null
+        if !hasRoot {
+            this.root = frame
+        }
+        this.current = frame
+    }
+
+    mut fn popFrame() -> bool {
+        let hasCurrent = this.current != null
+        if !hasCurrent {
+            return false
+        }
+        let cur = this.current!
+        this.current = cur.parent
+        return true
+    }
+
+    mut fn defineHere(value: int) -> bool {
+        let hasCurrent = this.current != null
+        if !hasCurrent {
+            return false
+        }
+        let cur = this.current!
+        return cur.tryDefine(value)
+    }
+
+    fn *snapshot() -> StackFrame? = this.current
+
+    mut fn restoreTo(*frame: StackFrame?) -> void {
+        this.current = frame
+    }
+
+    mut fn currentDepth() -> uint {
+        let hasCurrent = this.current != null
+        if !hasCurrent {
+            return 0u
+        }
+        let cur = this.current!
+        return cur.depth
+    }
+
+    // Walk `depth` hops toward the root starting at the current frame.
+    // depth == 0 means the current frame itself. Returns null if the
+    // chain is shorter than `depth`.
+    fn *findFrame(depth: uint) -> StackFrame? {
+        let f: StackFrame? = this.current
+        let remaining = depth
+        while remaining > 0u {
+            let hasF = f != null
+            if !hasF {
+                return null
+            }
+            let cur = f!
+            f = cur.parent
+            remaining = remaining - 1u
+        }
+        return f
+    }
+
+    // De Bruijn-style scoped lookup: hop `depth` frames toward the root,
+    // then read local `slot` there. Null on either a too-short chain or
+    // an out-of-range slot.
+    mut fn resolveAt(depth: uint, slot: uint) -> int? {
+        let f = this.findFrame(depth)
+        let hasF = f != null
+        if !hasF {
+            return null
+        }
+        let frame = f!
+        if slot >= frame.localSize() {
+            return null
+        }
+        return frame.get(slot)
+    }
+}

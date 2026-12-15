@@ -1,0 +1,115 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Product (parallel composition) of two FSMs over a shared input alphabet {a,b}.
+//   M1: parity of 'a' symbols seen (accepting when EVEN). 'b' is ignored.
+//   M2: count of 'b' symbols mod 3 (accepting when == 0). 'a' is ignored.
+// The product machine feeds each input symbol to BOTH sub-machines; the combined
+// state is the pair (M1.state, M2.state), and the product ACCEPTS iff both accept.
+// Sub-machines implement a common `SubFSM` interface.
+// Mix: interface (SubFSM), impl (two machine classes), class (Product composing
+// both), enum/uint internal state, string scan.
+// HISTORY: filed as BUG-04, a suspected "%-via-interface register-pressure
+// miscompile." It was a TEST bug, not a VM bug — the input "ababbb" has FOUR b's
+// (a,b,a,b,b,b), not three, so M2's `count % 3 == 1` correctly REJECTS. A VM trace
+// showed every modulo/field read was correct; the assertion expected `true` for a
+// genuinely-rejecting input. Fixed by using "ababb" (2 a's, 3 b's) to match intent.
+
+type SubFSM = interface {
+    mut fn feed(sym: string) -> void
+    mut fn accepting() -> bool
+    mut fn reset() -> void
+}
+
+type ParityA = class SubFSM {
+    let even: bool
+    mut fn init() { this.even = true }
+    mut fn reset() -> void { this.even = true }
+    mut fn feed(sym: string) -> void {
+        if sym == "a" {
+            this.even = !this.even
+        }
+    }
+    fn accepting() -> bool = this.even
+}
+
+type CounterB = class SubFSM {
+    let count: uint
+    mut fn init() { this.count = 0u }
+    mut fn reset() -> void { this.count = 0u }
+    mut fn feed(sym: string) -> void {
+        if sym == "b" {
+            this.count = (this.count + 1u) % 3u
+        }
+    }
+    fn accepting() -> bool = this.count == 0u
+}
+
+type Product = class {
+    let m1: SubFSM
+    let m2: SubFSM
+
+    mut fn init() -> void {
+        this.m1 = new ParityA()
+        this.m2 = new CounterB()
+    }
+
+    mut fn charAt(s: string, i: uint) -> string = s.substring(i, i + 1u)
+
+    // Build a FRESH pair of sub-machines per run (avoids reset-through-interface).
+    mut fn run(input: string) -> void {
+        this.m1 = new ParityA()
+        this.m2 = new CounterB()
+        let n = input.length()
+        let i = 0u
+        while i < n {
+            let ch = this.charAt(input, i)
+            this.m1.feed(ch)
+            this.m2.feed(ch)
+            i = i + 1u
+        }
+    }
+
+    mut fn accepts() -> bool = this.m1.accepting() && this.m2.accepting()
+}
+
+fn t_compose(mut rn: TestUnit) {
+    let p = new Product()
+
+    // "aabbb": a-count=2 (even -> M1 accept), b-count=3 -> 0 mod 3 (M2 accept) -> accept
+    p.run("aabbb")
+    rn.assertEq(p.m1.accepting(), true)
+    rn.assertEq(p.m2.accepting(), true)
+    rn.assertEq(p.accepts(), true)
+
+    // "abbb": a-count=1 (odd -> M1 reject), b-count=3 (M2 accept) -> reject
+    p.run("abbb")
+    rn.assertEq(p.m1.accepting(), false)
+    rn.assertEq(p.m2.accepting(), true)
+    rn.assertEq(p.accepts(), false)
+
+    // "aabb": a even (accept), b-count=2 -> 2 mod 3 (reject) -> reject
+    p.run("aabb")
+    rn.assertEq(p.accepts(), false)
+
+    // "bbb": 0 a (even accept), 3 b -> 0 mod 3 (accept) -> accept (reset cleared "aabb")
+    p.run("bbb")
+    rn.assertEq(p.accepts(), true)
+
+    // "ababb": a=2 even (accept), b=3 -> 0 mod 3 (accept) -> accept
+    // (was "ababbb" = a,b,a,b,b,b = 2 a's / 4 b's; the author miscounted the b's. 4 mod 3 = 1,
+    //  so the VM correctly returned accepts()=false — this was a wrong expected value, not a miscompile.)
+    p.run("ababb")
+    rn.assertEq(p.accepts(), true)
+
+    // "ba": 1 b (reject), 1 a odd (reject) -> reject
+    p.run("ba")
+    rn.assertEq(p.m1.accepting(), false)
+    rn.assertEq(p.m2.accepting(), false)
+    rn.assertEq(p.accepts(), false)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-two-machines-compose", "product of two FSMs", t_compose)
+    let set = new UnitSet("layer2/fsm_two_machines_compose", "FSM product composition", [t1])
+    return set.run()
+}

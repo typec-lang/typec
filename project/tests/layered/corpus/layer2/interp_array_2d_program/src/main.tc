@@ -1,0 +1,120 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A tiny matrix DSL interpreter. The program is a list of Instr (struct) that a
+// VM (class) executes against a flat row-major uint grid (manual 2D indexing,
+// no nested array patterns). Ops are an enum.
+//   Fill r c v   -> grid[r][c] = v
+//   FillRow r v  -> every column in row r = v
+//   Diag v       -> set the main diagonal = v
+//   AddRC r c    -> grid[r][c] += (r+c)   (computed write)
+// After running, the VM exposes sum() and at(r,c).
+// Mixes: enums (Op), structs (Instr), classes (Grid VM), recursion-free loops,
+// closures (a reducer), tuples (dims).
+
+type Op = enum {
+    Fill,
+    FillRow,
+    Diag,
+    AddRC
+}
+
+type Instr = struct {
+    op: Op,
+    r: uint,
+    c: uint,
+    v: uint
+}
+
+fn mk(op: Op, r: uint, c: uint, v: uint) -> Instr {
+    let i: Instr = {op: op, r: r, c: c, v: v}
+    return i
+}
+
+type Grid = class {
+    let rows: uint
+    let cols: uint
+    let cells: uint[]
+    mut fn init(rows: uint, cols: uint) {
+        this.rows = rows
+        this.cols = cols
+        this.cells = []
+        foreach k in 0u, rows * cols {
+            this.cells.push(0u)
+        }
+    }
+    mut fn dims() -> (uint, uint) { return (this.rows, this.cols) }
+    mut fn at(r: uint, c: uint) -> uint { return this.cells[r * this.cols + c] }
+    mut fn setAt(r: uint, c: uint, v: uint) -> void { this.cells[r * this.cols + c] = v }
+    mut fn run(prog: Instr[]) -> void {
+        foreach ins in prog {
+            if ins.op == Op.Fill {
+                this.setAt(ins.r, ins.c, ins.v)
+            } else if ins.op == Op.FillRow {
+                foreach c in 0u, this.cols {
+                    this.setAt(ins.r, c, ins.v)
+                }
+            } else if ins.op == Op.Diag {
+                let n = if this.rows < this.cols => this.rows else this.cols
+                foreach d in 0u, n {
+                    this.setAt(d, d, ins.v)
+                }
+            } else if ins.op == Op.AddRC {
+                let cur = this.at(ins.r, ins.c)
+                this.setAt(ins.r, ins.c, cur + ins.r + ins.c)
+            }
+        }
+    }
+    // closure-driven reduction over all cells
+    fn reduce(seed: uint, f: fn(uint, uint) -> uint) -> uint {
+        let acc = seed
+        foreach x in this.cells {
+            acc = f(acc, x)
+        }
+        return acc
+    }
+}
+
+fn t_grid(mut rn: TestUnit) {
+    // 3x3 grid.
+    let g = new Grid(3u, 3u)
+    let (rws, cls) = g.dims()
+    rn.assertEq(rws, 3u)
+    rn.assertEq(cls, 3u)
+
+    // FillRow 0 -> 5 : row0 = [5,5,5]
+    // Diag -> 2      : (0,0)(1,1)(2,2) = 2   (overwrites (0,0) to 2)
+    // Fill 2 1 -> 9  : (2,1)=9
+    // AddRC 2 2      : (2,2) was 2 -> 2 + (2+2) = 6
+    let prog: Instr[] = [
+        mk(Op.FillRow, 0u, 0u, 5u),
+        mk(Op.Diag, 0u, 0u, 2u),
+        mk(Op.Fill, 2u, 1u, 9u),
+        mk(Op.AddRC, 2u, 2u, 0u)
+    ]
+    g.run(prog)
+
+    // Grid now:
+    //  row0: [2,5,5]   (FillRow=5 then diag set (0,0)=2)
+    //  row1: [0,2,0]   (diag (1,1)=2)
+    //  row2: [0,9,6]   (Fill (2,1)=9 ; (2,2)=6)
+    rn.assertEq(g.at(0u, 0u), 2u)
+    rn.assertEq(g.at(0u, 1u), 5u)
+    rn.assertEq(g.at(0u, 2u), 5u)
+    rn.assertEq(g.at(1u, 1u), 2u)
+    rn.assertEq(g.at(2u, 1u), 9u)
+    rn.assertEq(g.at(2u, 2u), 6u)
+
+    // sum of all cells: 2+5+5 + 0+2+0 + 0+9+6 = 29
+    let sumF = fn(a: uint, x: uint) -> uint { return a + x }
+    rn.assertEq(g.reduce(0u, sumF), 29u)
+
+    // max cell via closure: 9
+    let maxF = fn(a: uint, x: uint) -> uint { return if x > a => x else a }
+    rn.assertEq(g.reduce(0u, maxF), 9u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-array-2d", "matrix DSL VM", t_grid)
+    let set = new UnitSet("layer2/interp_array_2d_program", "2D array program", [t1])
+    return set.run()
+}

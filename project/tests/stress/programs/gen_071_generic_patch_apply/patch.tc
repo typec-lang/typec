@@ -1,0 +1,169 @@
+// patch.tc -- a generic patch/diff-apply system over arrays: PatchOp<T>
+// describes a single edit (Set/Swap/Copy) against a T[], applyOp/applyAll
+// are standalone generic functions that apply ops directly (generic
+// FUNCTION instantiation, independent of the generic CLASS below), and
+// PatchSet<T> is an ordered undo-log that records ops as it applies them
+// so the whole batch can later be rolled back exactly. Every rejected op
+// goes through this.reject(), a sibling-method call from inside a generic
+// class, reached from all three match arms.
+// patchWeight<T: int | uint> is a union-constrained generic function;
+// since a raw operator cannot be applied to a union type param T, every
+// term is routed through the overloaded magnitude() helper below (return
+// type kept fixed at int across both overloads, so the weight is a plain
+// int regardless of the payload type).
+
+type PatchOp<T> = variant {
+    Set(index: uint, value: T),
+    Swap(i: uint, j: uint),
+    Copy(from: uint, to: uint)
+}
+
+fn magnitude(x: int) -> int = if x < 0 => -x else x
+fn magnitude(x: uint) -> int = x as int
+
+// Sum of the "size" of a patch batch: |value| for every Set, 1 per
+// Swap/Copy (an index-only move). Ops are weighed regardless of whether
+// they would actually apply cleanly -- weight is a property of the patch
+// itself, not of a target array.
+fn patchWeight<T: int | uint>(ops: PatchOp<T>[]) -> int {
+    let total: int = 0
+    foreach op in ops {
+        match op {
+            PatchOp.Set(_, value) { total += magnitude(value) }
+            PatchOp.Swap(_, _) { total += 1 }
+            PatchOp.Copy(_, _) { total += 1 }
+        }
+    }
+    return total
+}
+
+// Applies a single op to `arr` in place. Returns false (rejected, no
+// mutation) if any index the op touches is out of range.
+fn applyOp<T>(mut arr: T[], *op: PatchOp<T>) -> bool {
+    match op {
+        PatchOp.Set(index, value) {
+            if index >= arr.length { return false }
+            arr[index] = value
+            return true
+        }
+        PatchOp.Swap(i, j) {
+            if i >= arr.length || j >= arr.length { return false }
+            let tmp = arr[i]
+            arr[i] = arr[j]
+            arr[j] = tmp
+            return true
+        }
+        PatchOp.Copy(from, to) {
+            if from >= arr.length || to >= arr.length { return false }
+            arr[to] = arr[from]
+            return true
+        }
+    }
+}
+
+// Applies every op in `ops` to `arr`, in order. Returns how many
+// succeeded (a rejected op is simply skipped, not an abort).
+fn applyAll<T>(mut arr: T[], *ops: PatchOp<T>[]) -> uint {
+    let count: uint = 0u
+    foreach op in ops {
+        if applyOp(arr, op) {
+            count += 1u
+        }
+    }
+    return count
+}
+
+// An ordered, replayable log of successfully-applied patch ops plus
+// whatever pre-op snapshot value is needed to invert each one.
+type PatchSet<T> = class {
+    let ops: PatchOp<T>[]
+    let snapshots: T[]
+    let appliedCount: uint
+    let rejectedCount: uint
+    let lastTouched: T
+
+    mut fn init(*seed: T) {
+        this.ops = []
+        this.snapshots = []
+        this.appliedCount = 0u
+        this.rejectedCount = 0u
+        this.lastTouched = seed
+    }
+
+    // Counts a rejection and reports failure. Every out-of-range arm of
+    // record() returns through here.
+    mut fn reject() -> bool {
+        this.rejectedCount += 1u
+        return false
+    }
+
+    // Applies `op` to `arr` and records it for later undo. Out-of-range
+    // ops are rejected (counted, not recorded, array untouched).
+    mut fn record(mut *arr: T[], mut *op: PatchOp<T>) -> bool {
+        match op {
+            PatchOp.Set(index, value) {
+                if index >= arr.length {
+                    return this.reject()
+                }
+                this.snapshots.push(arr[index])
+                this.ops.push(op)
+                arr[index] = value
+                this.appliedCount += 1u
+                this.lastTouched = value
+                return true
+            }
+            PatchOp.Swap(i, j) {
+                if i >= arr.length || j >= arr.length {
+                    return this.reject()
+                }
+                this.snapshots.push(arr[i])
+                this.ops.push(op)
+                let tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+                this.appliedCount += 1u
+                return true
+            }
+            PatchOp.Copy(from, to) {
+                if from >= arr.length || to >= arr.length {
+                    return this.reject()
+                }
+                this.snapshots.push(arr[to])
+                this.ops.push(op)
+                arr[to] = arr[from]
+                this.appliedCount += 1u
+                return true
+            }
+        }
+    }
+
+    // Undoes every recorded op against `arr`, most-recent first. Set is
+    // inverted by restoring its snapshot; Swap is self-inverse (swapping
+    // the same pair again restores order); Copy is inverted by restoring
+    // the overwritten destination's snapshot. Returns how many ops were
+    // undone.
+    fn *undoAll(mut arr: T[]) -> uint {
+        let n = this.ops.length
+        let count: uint = 0u
+        foreach k: uint in 0u, n {
+            let i = n - 1u - k
+            let op = this.ops[i]
+            let snap = this.snapshots[i]
+            match op {
+                PatchOp.Set(index, _) {
+                    arr[index] = snap
+                }
+                PatchOp.Swap(a, b) {
+                    let tmp = arr[a]
+                    arr[a] = arr[b]
+                    arr[b] = tmp
+                }
+                PatchOp.Copy(_, to) {
+                    arr[to] = snap
+                }
+            }
+            count += 1u
+        }
+        return count
+    }
+}

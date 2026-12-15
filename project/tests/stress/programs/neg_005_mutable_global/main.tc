@@ -1,0 +1,67 @@
+//@check-error
+// VIOLATION (mutable_global): `totalRequests` below is declared with plain
+// `let` at module (top-level) scope instead of `let const`. Type-C requires
+// ALL globals to be `let const` — a reassignable module-level binding is
+// TCE04001 ("mutable global"), because the checker must be able to treat
+// every global as a frozen, cross-thread-shareable value. This one field
+// is otherwise used exactly like a normal counter (incremented once per
+// processed request), which is precisely the pattern the rule forbids:
+// mutable shared state living at module scope. The compiler must reject
+// this whole module with TCE04001, not silently allow the counter to mutate.
+//
+// Features exercised (up to the point of the violation): sibling import of
+// a library class + free functions, class instantiation and method calls,
+// a `mut`-parameter class handle threaded through a library helper, foreach
+// over an array, a self-checking uint pipeline with distinct failure codes.
+
+from std.io import println
+from ratelimiter import TokenBucket, simulateTick, simulateSequence
+
+// The deliberate rule violation: a mutable (non-const) global. Every other
+// global-looking piece of state in this program correctly uses `let const`
+// (see below); this is the one that should not compile.
+let totalRequests: uint = 0u
+
+// Re-simulates the same costs one at a time (instead of using
+// `simulateSequence`) so we can also maintain the running request count in
+// the (illegally mutable) global above.
+fn processRequests(bucket: TokenBucket, costs: uint[]) -> uint {
+    let acceptedCount: uint = 0u
+    foreach cost in costs {
+        let accepted = simulateTick(bucket, cost)
+        totalRequests = totalRequests + 1u
+        if accepted {
+            acceptedCount = acceptedCount + 1u
+        }
+    }
+    return acceptedCount
+}
+
+fn main() -> int {
+    let const refillRate: uint = 2u
+    let const capacity: uint = 10u
+    let const costs: uint[] = [3u, 4u, 5u, 2u, 6u, 1u, 8u]
+    let const expectedAccepted: uint = 5u
+    let const expectedTotal: uint = 7u
+
+    let bucketA = new TokenBucket(capacity, refillRate)
+    let acceptedA = processRequests(bucketA, costs)
+
+    if totalRequests != expectedTotal {
+        return 1
+    }
+    if acceptedA != expectedAccepted {
+        return 2
+    }
+
+    // Cross-check against the library's own driver on a fresh bucket with
+    // the same parameters — should accept exactly the same count.
+    let bucketB = new TokenBucket(capacity, refillRate)
+    let acceptedB = simulateSequence(bucketB, costs)
+    if acceptedB != expectedAccepted {
+        return 3
+    }
+
+    println("accepted=" + acceptedA + " total=" + totalRequests)
+    return 42
+}

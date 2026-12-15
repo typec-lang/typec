@@ -1,0 +1,200 @@
+// words.tc — a tiny Forth-lite interpreter: a stack-machine word set
+// (Word variant), a static arity/underflow checker, a dictionary of
+// user-defined words, and a source-string compiler.
+//
+// Word is a flat (non-recursive) variant: leaf ops carry no payload,
+// Push carries a literal, Call carries the name of a user-defined word
+// to look up in the dictionary at run time.
+
+type Arity = struct {
+    pops: int,
+    pushes: int
+}
+
+type Word = variant {
+    Push(value: int),
+    Add(),
+    Sub(),
+    Mul(),
+    Dup(),
+    Drop(),
+    Swap(),
+    Over(),
+    Neg(),
+    Call(name: string)
+}
+
+type Definition = struct {
+    name: string,
+    body: Word[],
+    pops: int,
+    pushes: int
+}
+
+// Linear scan — the dictionary is tiny, no need for anything fancier.
+fn findDef(dict: Definition[], name: string) -> int {
+    let i: uint = 0u
+    while i < dict.length {
+        if dict[i].name == name {
+            return i as int
+        }
+        i = i + 1u
+    }
+    return -1
+}
+
+fn callArity(name: string, dict: Definition[]) -> Arity {
+    let idx = findDef(dict, name)
+    if idx >= 0 {
+        let def = dict[idx as uint]
+        return {pops: def.pops, pushes: def.pushes}
+    }
+    // Unknown call: treated as a no-op by the static checker. The
+    // interpreter itself simply ignores an unresolved Call at run time.
+    return {pops: 0, pushes: 0}
+}
+
+// Static stack effect of a single word — match EXPRESSION, one Arity
+// value per arm (no side effects, purely descriptive).
+fn wordArity(w: Word, dict: Definition[]) -> Arity {
+    return match w {
+        Word.Push(_) => ({pops: 0, pushes: 1}),
+        Word.Add() => ({pops: 2, pushes: 1}),
+        Word.Sub() => ({pops: 2, pushes: 1}),
+        Word.Mul() => ({pops: 2, pushes: 1}),
+        Word.Dup() => ({pops: 1, pushes: 2}),
+        Word.Drop() => ({pops: 1, pushes: 0}),
+        Word.Swap() => ({pops: 2, pushes: 2}),
+        Word.Over() => ({pops: 2, pushes: 3}),
+        Word.Neg() => ({pops: 1, pushes: 1}),
+        Word.Call(name) => callArity(name, dict)
+    }
+}
+
+// Simulate a word sequence's net stack effect (used to compute a
+// user-defined word's own (pops, pushes) at registration time).
+fn computeEffect(body: Word[], dict: Definition[]) -> Arity {
+    let depth: int = 0
+    let minDepth: int = 0
+    foreach w in body {
+        let a = wordArity(w, dict)
+        depth = depth - a.pops
+        if depth < minDepth {
+            minDepth = depth
+        }
+        depth = depth + a.pushes
+    }
+    let pops = if minDepth < 0 => -minDepth else 0
+    let pushes = depth + pops
+    return {pops: pops, pushes: pushes}
+}
+
+// Static underflow check: simulate available stack depth without
+// actually running the program.
+fn verifyNoUnderflow(prog: Word[], dict: Definition[]) -> bool {
+    let depth: int = 0
+    foreach w in prog {
+        let a = wordArity(w, dict)
+        depth = depth - a.pops
+        if depth < 0 {
+            return false
+        }
+        depth = depth + a.pushes
+    }
+    return true
+}
+
+// Execute a single word against the live stack — match STATEMENT, pure
+// side effect via push/pop, no per-arm value.
+fn execWord(w: Word, mut stack: int[], dict: Definition[]) -> void {
+    match w {
+        Word.Push(value) {
+            stack.push(value)
+        }
+        Word.Add() {
+            let b = stack.pop()
+            let a = stack.pop()
+            stack.push(a + b)
+        }
+        Word.Sub() {
+            let b = stack.pop()
+            let a = stack.pop()
+            stack.push(a - b)
+        }
+        Word.Mul() {
+            let b = stack.pop()
+            let a = stack.pop()
+            stack.push(a * b)
+        }
+        Word.Dup() {
+            let a = stack.pop()
+            stack.push(a)
+            stack.push(a)
+        }
+        Word.Drop() {
+            stack.pop()
+        }
+        Word.Swap() {
+            let b = stack.pop()
+            let a = stack.pop()
+            stack.push(b)
+            stack.push(a)
+        }
+        Word.Over() {
+            let b = stack.pop()
+            let a = stack.pop()
+            stack.push(a)
+            stack.push(b)
+            stack.push(a)
+        }
+        Word.Neg() {
+            let a = stack.pop()
+            stack.push(-a)
+        }
+        Word.Call(name) {
+            let idx = findDef(dict, name)
+            if idx >= 0 {
+                let def = dict[idx as uint]
+                execProgram(def.body, stack, dict)
+            }
+        }
+    }
+}
+
+fn execProgram(prog: Word[], mut stack: int[], dict: Definition[]) -> void {
+    foreach w in prog {
+        execWord(w, stack, dict)
+    }
+}
+
+fn tokenToWord(tok: string) -> Word {
+    if tok.isNumeric() {
+        return Word.Push(tok.toInt())
+    }
+    if tok == "+" { return Word.Add() }
+    if tok == "-" { return Word.Sub() }
+    if tok == "*" { return Word.Mul() }
+    if tok == "DUP" { return Word.Dup() }
+    if tok == "DROP" { return Word.Drop() }
+    if tok == "SWAP" { return Word.Swap() }
+    if tok == "OVER" { return Word.Over() }
+    if tok == "NEG" { return Word.Neg() }
+    return Word.Call(tok)
+}
+
+// Compile a space-separated Forth-lite source line into a Word program.
+fn compile(src: string) -> Word[] {
+    let toks = src.split(" ")
+    let result: Word[] = []
+    foreach t in toks {
+        result.push(tokenToWord(t))
+    }
+    return result
+}
+
+// Register a user-defined word: its own (pops, pushes) is derived by
+// simulating its body once, up front.
+fn makeDefinition(name: string, *body: Word[], dict: Definition[]) -> Definition {
+    let eff = computeEffect(body, dict)
+    return {name: name, body: body, pops: eff.pops, pushes: eff.pushes}
+}

@@ -1,0 +1,195 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat),
+//           string arrays.
+// Byte-level repeating-key XOR stream cipher: the involution law (XOR twice
+// with the same key is identity), the zero-key identity element, key-period
+// invariance, the additive-in-GF(2) composition law for equal-length keys,
+// length preservation, hex encode/decode round-trips over the FULL byte
+// range (not just printable text), an independently cross-checked hex
+// encoder, a known-plaintext single-byte-key cracker, and a split/toInt
+// driven "label:v0,v1,..." key-spec parser feeding real encryption.
+from xor import xorBytes, xorKeys, repeatKey, zeroKey, bytesEqual, toHex, fromHex, crackSingleByteKey, parseKeySpec, referenceHexDigit
+
+fn main() -> int {
+    let plaintexts: string[] = ["Attack at dawn", "The Quick Brown Fox", "Type-C Compiler", "hello world", "", "a", "XOR cipher stress test 0123456789!"]
+    let keys: byte[][] = [
+        parseKeySpec("k1:42"),
+        parseKeySpec("k2:1,2,3,4,5"),
+        parseKeySpec("k3:255,0,128,7"),
+        parseKeySpec("k4:9"),
+        parseKeySpec("k5:200,100,50,25,12,6,3"),
+        parseKeySpec("k6:1,2,3,4")
+    ]
+
+    // check 1: XOR is an involution -- encrypting twice with the same key
+    // (any key, any plaintext) reproduces the original bytes exactly
+    let i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        let j = 0u
+        while j < keys.length {
+            let once = xorBytes(data, keys[j])
+            let twice = xorBytes(once, keys[j])
+            if !bytesEqual(twice, data) { return 1 }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 2: XOR with an all-zero key of the matching length is the
+    // identity -- the zero element of the XOR group
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        let j = 0u
+        while j < keys.length {
+            let z = zeroKey(keys[j].length)
+            if !bytesEqual(xorBytes(data, z), data) { return 2 }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 3: stretching a key to 2x or 3x its length by self-repetition
+    // never changes the keystream -- the period is preserved
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        let j = 0u
+        while j < keys.length {
+            let once = xorBytes(data, keys[j])
+            if !bytesEqual(once, xorBytes(data, repeatKey(keys[j], 2u))) { return 3 }
+            if !bytesEqual(once, xorBytes(data, repeatKey(keys[j], 3u))) { return 3 }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 4: composition law -- XORing with k1 then k2 (equal key
+    // lengths) equals XORing once with their bytewise XOR
+    let pairsA: byte[][] = [keys[0], keys[2]]
+    let pairsB: byte[][] = [keys[3], keys[5]]
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        let p = 0u
+        while p < pairsA.length {
+            let composed = xorBytes(xorBytes(data, pairsA[p]), pairsB[p])
+            let direct = xorBytes(data, xorKeys(pairsA[p], pairsB[p]))
+            if !bytesEqual(composed, direct) { return 4 }
+            p = p + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 5: XOR never changes the byte length, for every plaintext x key
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        let j = 0u
+        while j < keys.length {
+            if xorBytes(data, keys[j]).length != data.length { return 5 }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 6: hex encode/decode round-trips, both for plaintext bytes and
+    // for arbitrary ciphertext bytes (XOR output is not restricted to
+    // printable ASCII)
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        if !bytesEqual(fromHex(toHex(data)), data) { return 6 }
+        let j = 0u
+        while j < keys.length {
+            let cipher = xorBytes(data, keys[j])
+            if !bytesEqual(fromHex(toHex(cipher)), cipher) { return 6 }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 7: toHex, cross-checked against an INDEPENDENTLY written hex
+    // encoder, over every possible byte value 0..255
+    let allBytes: byte[] = new byte[](256u, 0)
+    i = 0u
+    while i < 256u {
+        allBytes[i] = i as byte
+        i = i + 1u
+    }
+    let expectedHex = ""
+    i = 0u
+    while i < allBytes.length {
+        let bu = allBytes[i] as uint
+        expectedHex = expectedHex.cat(referenceHexDigit(bu / 16u)).cat(referenceHexDigit(bu % 16u))
+        i = i + 1u
+    }
+    if toHex(allBytes) != expectedHex { return 7 }
+    if !bytesEqual(fromHex(toHex(allBytes)), allBytes) { return 7 }
+
+    // check 8: the "label:v0,v1,..." key-spec parser produces exactly the
+    // manually-built byte arrays it claims to
+    let expectedK1: byte[] = [42 as byte]
+    if !bytesEqual(keys[0], expectedK1) { return 8 }
+    let expectedK3: byte[] = [255 as byte, 0 as byte, 128 as byte, 7 as byte]
+    if !bytesEqual(keys[2], expectedK3) { return 8 }
+    let expectedK5: byte[] = [200 as byte, 100 as byte, 50 as byte, 25 as byte, 12 as byte, 6 as byte, 3 as byte]
+    if !bytesEqual(keys[4], expectedK5) { return 8 }
+
+    // check 9: a known-plaintext attack recovers exactly the single-byte
+    // key that was used, and that recovered key fully decrypts the message
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        if data.length > 0u {
+            let j = 0u
+            while j < 2u {
+                let k = if j == 0u => keys[0] else keys[3]
+                let cipher = xorBytes(data, k)
+                let recovered = crackSingleByteKey(cipher, data[0u], 0u)
+                if recovered != k[0u] { return 9 }
+                let decrypted = xorBytes(cipher, [recovered])
+                if !bytesEqual(decrypted, data) { return 9 }
+                j = j + 1u
+            }
+        }
+        i = i + 1u
+    }
+
+    // check 10: XOR with a nonzero SINGLE-byte key changes EVERY byte --
+    // b ^ k == b would force k == 0, so a nonzero k can never fix a byte
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        let j = 0u
+        while j < 2u {
+            let k = if j == 0u => keys[0] else keys[3]
+            let cipher = xorBytes(data, k)
+            let m = 0u
+            while m < data.length {
+                if cipher[m] == data[m] { return 10 }
+                m = m + 1u
+            }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    // check 11: hex encoding is exactly 2 characters per byte, for both
+    // plaintext and ciphertext buffers of every length seen above
+    i = 0u
+    while i < plaintexts.length {
+        let data = plaintexts[i].bytes()
+        if toHex(data).length() != 2u * data.length { return 11 }
+        let j = 0u
+        while j < keys.length {
+            let cipher = xorBytes(data, keys[j])
+            if toHex(cipher).length() != 2u * cipher.length { return 11 }
+            j = j + 1u
+        }
+        i = i + 1u
+    }
+
+    return 42
+}

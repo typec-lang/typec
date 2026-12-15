@@ -1,0 +1,51 @@
+from std.testing.test import TestUnit, UnitSet
+
+// REGRESSION TEST for the string-array value-compare fix (was BUG-10).
+//
+// `string[].contains(s)` / `.indexOf(s)` used to compare element POINTERS, not
+// string VALUES: the ARRAY_CONTAINS / ARRAY_INDEX_OF opcodes treated an 8-byte
+// pointer-element array the same as a uint[] and ran the SIMD u64 find-first over
+// the raw pointers. So an element equal-by-value but distinct-by-pointer (the
+// common case for strings built/pushed at runtime) read as NOT-FOUND. It only
+// "worked" when a non-empty array literal happened to share an interned pointer
+// with the needle. The bug was string-specific (uint[] is unaffected — value ==
+// pointer-bits there is correct).
+//
+// FIX (typev.c tv_find_first_str): when the array is a pointer-element array
+// (isptr=1, esize=8) and the needle is a TV_OBJ_STRING, compare by value
+// (len + memcmp, matching EQ_S). Other ref element types (class/struct) keep
+// pointer-identity. Type-C string equality is by value, so this is the spec
+// behavior. Covers both interpreter modes (ARRAY ops route through the C
+// single-step fallback on the ARM64 path).
+
+fn t_string_empty_push(mut rn: TestUnit) {
+    let arr: string[] = []
+    arr.push("key")
+    rn.assertEq(arr.length, 1u)            // length reflects the push
+    rn.assertEq(arr[0u], "key")            // the stored element IS "key"
+    rn.assertEq(arr.contains("key"), true) // value compare finds it
+    rn.assertEq(arr.indexOf("key"), 0)     // at index 0
+}
+
+fn t_uint_empty_push_baseline(mut rn: TestUnit) {
+    // baseline: the SAME shape on uint[] works correctly
+    let arr: uint[] = []
+    arr.push(7u)
+    rn.assertEq(arr.contains(7u), true)    // PASS
+    rn.assertEq(arr.indexOf(7u), 0)        // PASS
+}
+
+fn t_nonempty_literal_ok(mut rn: TestUnit) {
+    // priming with a non-empty literal makes pushed elements findable
+    let arr: string[] = ["seed"]
+    arr.push("key")
+    rn.assertEq(arr.contains("key"), true) // PASS (workaround)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("string-empty-push", "string[] empty+push contains FAILS", t_string_empty_push)
+    let t2 = new TestUnit("uint-baseline", "uint[] empty+push contains OK", t_uint_empty_push_baseline)
+    let t3 = new TestUnit("nonempty-literal", "non-empty literal primes the array", t_nonempty_literal_ok)
+    let set = new UnitSet("repro", "string array push contains miscompile", [t1, t2, t3])
+    return set.run()
+}

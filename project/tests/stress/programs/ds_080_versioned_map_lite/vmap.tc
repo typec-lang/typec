@@ -1,0 +1,117 @@
+// versioned_map_lite: a fixed-capacity append-only key/value log that keeps
+// every version of every key, so callers can read either the latest value
+// or a historical snapshot "as of" a given version number.
+//
+// Each put()/remove() bumps a monotonic version counter and appends one
+// Entry record (key, value, version, tombstone-flag) into a preallocated
+// backing array. get() and getAt() scan the log for the newest entry with
+// version <= the requested bound; a tombstone entry makes the key read as
+// absent (null) from that version onward.
+
+type Entry = class {
+    let key: string
+    let value: int
+    let version: uint
+    let deleted: bool
+
+    mut fn init(key: string, value: int, version: uint, deleted: bool) {
+        this.key = key
+        this.value = value
+        this.version = version
+        this.deleted = deleted
+    }
+}
+
+type Store = interface {
+    mut fn put(key: string, value: int) -> uint
+    mut fn get(key: string) -> int?
+    mut fn getAt(key: string, asOfVersion: uint) -> int?
+    mut fn remove(key: string) -> bool
+    mut fn currentVersion() -> uint
+}
+
+type VersionedMap = class Store {
+    let entries: Entry[]
+    let count: uint
+    let capacity: uint
+    let version: uint
+
+    mut fn init(capacity: uint) {
+        this.entries = new Entry[](capacity, new Entry("", 0, 0u, false))
+        this.count = 0u
+        this.capacity = capacity
+        this.version = 0u
+    }
+
+    fn getCapacity() -> uint = this.capacity
+
+    fn currentVersion() -> uint = this.version
+
+    // Appends a new (non-tombstone) log entry unless the backing array is
+    // already full, in which case the write is dropped and the version
+    // counter does NOT advance (a distinguishable no-op).
+    mut fn put(key: string, value: int) -> uint {
+        if this.count >= this.capacity {
+            return this.version
+        }
+        this.version = this.version + 1u
+        this.entries[this.count] = new Entry(key, value, this.version, false)
+        this.count = this.count + 1u
+        return this.version
+    }
+
+    // Appends a tombstone entry for `key`, but only if the key currently
+    // resolves to a live value. Returns false (no-op, no version bump) for
+    // an absent key or a full log.
+    mut fn remove(key: string) -> bool {
+        let existing = this.get(key)
+        if existing is null {
+            return false
+        }
+        if this.count >= this.capacity {
+            return false
+        }
+        this.version = this.version + 1u
+        this.entries[this.count] = new Entry(key, 0, this.version, true)
+        this.count = this.count + 1u
+        return true
+    }
+
+    mut fn get(key: string) -> int? {
+        return this.getAt(key, this.version)
+    }
+
+    // Newest entry for `key` with version <= asOfVersion wins; ties can't
+    // happen since every write gets a strictly increasing version.
+    mut fn getAt(key: string, asOfVersion: uint) -> int? {
+        let result: int? = null
+        let bestVersion: uint = 0u
+        let found = false
+        foreach i in 0u, this.count {
+            let e = this.entries[i]
+            if e.key == key && e.version <= asOfVersion {
+                if !found || e.version >= bestVersion {
+                    bestVersion = e.version
+                    found = true
+                    if e.deleted {
+                        result = null
+                    } else {
+                        result = e.value
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    // Number of log entries (puts + removes) ever recorded for `key`.
+    mut fn historyCount(key: string) -> uint {
+        let n: uint = 0u
+        foreach i in 0u, this.count {
+            if this.entries[i].key == key {
+                n = n + 1u
+            }
+        }
+        return n
+    }
+}

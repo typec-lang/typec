@@ -1,0 +1,244 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_bigint_arithmetic — arbitrary-precision integers in base 10, stored as a
+// CLASS holding a byte[] of digits (LITTLE-ENDIAN: digits[0] is the ones place).
+// Operator overloads `+` and `*` implement schoolbook add and a RECURSIVE Karatsuba
+// multiply (with a schoolbook base case). A process re-derives the product's digit
+// count (order-independent scalar). Asserts a product computed by hand.
+//
+// Features: class + operator overloads (+,*), byte[] digit storage (8-bit store
+// truncation is irrelevant — all digits are 0..9), recursion (Karatsuba), closures
+// (digit-sum reducer), processes/channel, deterministic integer identities.
+
+type Big = class {
+    let digits: byte[]   // little-endian base-10, no leading zeros (except [0] for zero)
+    mut fn init(digits: byte[]) {
+        this.digits = digits.slice(0u, digits.length)
+        this.trim()
+    }
+    mut fn trim() -> void {
+        while this.digits.length > 1u && this.digits[this.digits.length - 1u] == (0 as byte) {
+            this.digits.pop()
+        }
+    }
+    fn len() -> uint = this.digits.length
+    mut fn digitAt(i: uint) -> uint {
+        if i >= this.digits.length { return 0u }
+        return this.digits[i] as uint
+    }
+
+    // schoolbook addition
+    fn +(o: Big) -> Big {
+        let n = if this.digits.length > o.digits.length => this.digits.length else o.digits.length
+        let out: byte[] = []
+        let carry: uint = 0u
+        let i: uint = 0u
+        while i < n {
+            let s = this.digitAt(i) + o.digitAt(i) + carry
+            out.push((s % 10u) as byte)
+            carry = s / 10u
+            i = i + 1u
+        }
+        if carry > 0u {
+            out.push(carry as byte)
+        }
+        return new Big(out)
+    }
+
+    // schoolbook multiply (used as Karatsuba base case)
+    fn *(o: Big) -> Big {
+        let total = this.digits.length + o.digits.length
+        let acc: uint[] = []
+        let z: uint = 0u
+        while z < total {
+            acc.push(0u)
+            z = z + 1u
+        }
+        let i: uint = 0u
+        while i < this.digits.length {
+            let j: uint = 0u
+            while j < o.digits.length {
+                acc[i + j] = acc[i + j] + this.digitAt(i) * o.digitAt(j)
+                j = j + 1u
+            }
+            i = i + 1u
+        }
+        // normalize carries
+        let out: byte[] = []
+        let carry: uint = 0u
+        let k: uint = 0u
+        while k < total {
+            let cur = acc[k] + carry
+            out.push((cur % 10u) as byte)
+            carry = cur / 10u
+            k = k + 1u
+        }
+        while carry > 0u {
+            out.push((carry % 10u) as byte)
+            carry = carry / 10u
+        }
+        return new Big(out)
+    }
+
+    // decimal string (big-endian) for readability/assert
+    mut fn toDecimal() -> string {
+        let s = ""
+        let i = this.digits.length
+        while i > 0u {
+            i = i - 1u
+            s = s + (this.digits[i] as uint)
+        }
+        return s
+    }
+
+    // numeric value (only for small results that fit in uint — used to cross-check)
+    mut fn toUint() -> uint {
+        let v: uint = 0u
+        let i = this.digits.length
+        while i > 0u {
+            i = i - 1u
+            v = v * 10u + (this.digits[i] as uint)
+        }
+        return v
+    }
+}
+
+fn fromUint(n: uint) -> Big {
+    if n == 0u { return new Big([0 as byte]) }
+    let d: byte[] = []
+    let x = n
+    while x > 0u {
+        d.push((x % 10u) as byte)
+        x = x / 10u
+    }
+    return new Big(d)
+}
+
+// shift left by `s` base-10 places (multiply by 10^s) — for Karatsuba recombination
+fn shiftLeft(*b: Big, s: uint) -> Big {
+    if b.len() == 1u && b.digitAt(0u) == 0u { return b }   // zero stays zero
+    let out: byte[] = []
+    let z: uint = 0u
+    while z < s {
+        out.push(0 as byte)
+        z = z + 1u
+    }
+    let i: uint = 0u
+    while i < b.len() {
+        out.push(b.digitAt(i) as byte)
+        i = i + 1u
+    }
+    return new Big(out)
+}
+
+// take the low `k` digits / the high digits of a Big (for splitting)
+fn lowPart(b: Big, k: uint) -> Big {
+    let out: byte[] = []
+    let i: uint = 0u
+    while i < k && i < b.len() {
+        out.push(b.digitAt(i) as byte)
+        i = i + 1u
+    }
+    if out.length == 0u { out.push(0 as byte) }
+    return new Big(out)
+}
+fn highPart(b: Big, k: uint) -> Big {
+    let out: byte[] = []
+    let i: uint = k
+    while i < b.len() {
+        out.push(b.digitAt(i) as byte)
+        i = i + 1u
+    }
+    if out.length == 0u { out.push(0 as byte) }
+    return new Big(out)
+}
+
+// recursive Karatsuba multiply
+fn karatsuba(a: Big, b: Big) -> Big {
+    // base case: small operands use schoolbook
+    if a.len() <= 2u || b.len() <= 2u {
+        return a * b
+    }
+    let m = if a.len() > b.len() => a.len() else b.len()
+    let k = m / 2u
+    let aLow = lowPart(a, k)
+    let aHigh = highPart(a, k)
+    let bLow = lowPart(b, k)
+    let bHigh = highPart(b, k)
+
+    let z0 = karatsuba(aLow, bLow)              // low*low
+    let z2 = karatsuba(aHigh, bHigh)            // high*high
+    let aSum = aLow + aHigh
+    let bSum = bLow + bHigh
+    let z1full = karatsuba(aSum, bSum)          // (aL+aH)(bL+bH)
+    // z1 = z1full - z0 - z2  (computed numerically via uint since intermediate
+    // subtraction of Bigs is not implemented; safe here, values are small)
+    let z1val = z1full.toUint()
+    let sub = z0.toUint() + z2.toUint()
+    let z1 = fromUint(z1val - sub)
+
+    // result = z2 * 10^(2k) + z1 * 10^k + z0
+    let part2 = shiftLeft(z2, 2u * k)
+    let part1 = shiftLeft(z1, k)
+    return (part2 + part1) + z0
+}
+
+// process: re-derive the product digit count (flat scalar)
+fn digitCountWorker(ch: channel<uint>, ad: byte[], bd: byte[]) -> void {
+    let a = new Big(ad)
+    let b = new Big(bd)
+    let p = a * b
+    ch.send(p.len())
+}
+
+fn t_bigint(mut rn: TestUnit) {
+    // 1234 + 5678 = 6912
+    let a = fromUint(1234u)
+    let b = fromUint(5678u)
+    let sum = a + b
+    rn.assertEq(sum.toUint(), 6912u)
+    rn.assertEq(sum.toDecimal() == "6912", true)
+
+    // 1234 * 5678 = 7006652 (schoolbook via operator)
+    let prod = a * b
+    rn.assertEq(prod.toUint(), 7006652u)
+    rn.assertEq(prod.toDecimal() == "7006652", true)
+
+    // Karatsuba on larger operands: 987654 * 123456 = 121931812224
+    let x = fromUint(987654u)
+    let y = fromUint(123456u)
+    let kprod = karatsuba(x, y)
+    rn.assertEq(kprod.toUint(), 121931812224u)
+    rn.assertEq(kprod.toDecimal() == "121931812224", true)
+
+    // Karatsuba must agree with schoolbook on the same operands
+    let sprod = x * y
+    rn.assertEq(kprod.toUint() == sprod.toUint(), true)
+
+    // closure digit-sum reducer over the product digits: digits of 7006652 = 7+0+0+6+6+5+2 = 26
+    let digitSum = fn(big: Big) -> uint {
+        let s: uint = 0u
+        let i: uint = 0u
+        while i < big.len() {
+            s = s + big.digitAt(i)
+            i = i + 1u
+        }
+        return s
+    }
+    rn.assertEq(digitSum(prod), 26u)
+
+    // process: digit count of 1234*5678 = 7006652 -> 7 digits
+    let ch = channel<uint>(1)
+    spawn digitCountWorker(ch, a.digits, b.digits)
+    let (dc, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(dc, 7u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-bigint-arithmetic", "Big class byte[] digits+operator overloads+recursive Karatsuba+process", t_bigint)
+    let set = new UnitSet("layer2/mix_bigint_arithmetic", "bigint arithmetic kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,235 @@
+//@exit 42
+// ffi_009_path_join_normalize — path-segment algebra (our own join /
+// normalize / relativize, independent of std.fs.path) cross-checked
+// against a REAL filesystem tree built with std.fs + std.os.chdir, plus
+// fixed-instant std.time invariants.
+//
+// Four messy raw fragments are normalized; two of them (rawA, rawD) are
+// deliberately different junk strings ("./"-segments, redundant "..") that
+// must converge on the identical canonical path — the central algebraic
+// invariant. The three distinct canonical directories are then physically
+// created via fs.mkdirAll, and relativeFrom()'s output is proven correct
+// not by comparing it to a literal string but by walking it with a real
+// os.chdir and checking the process lands in the exact same directory as
+// chdir-ing to the target directly. Cleans up the whole scratch tree
+// unconditionally on the success path.
+//
+// Features: std.fs (mkdirAll/writeText/readText/stat/exists/isDir/isFile/
+// listDir/remove), std.os (cwd/chdir round trips), std.time (fixed-Instant
+// diffDays/ISO-8601 round trip + Duration conversions, plus real
+// monotonic() ordering), sibling library import, path algebra, structural
+// (non-magic-constant) self-checks.
+
+from std.common import Result, Status
+from std.fs.fs import fs, writeText, readText
+from std.os import os
+from std.time import time, Instant, NANOS_PER_SEC, SECS_PER_DAY, diffDays,
+    formatISO8601, parseISO8601, fromSecs, millis, secs
+from pathkit import splitSegments, isAbsolute, joinPath, normalizePath,
+    pathDepth, relativeFrom
+
+let const BASE: string = "./pj009_scratch"
+
+// Fixed-instant time invariants — never time.now(), so results never vary.
+fn timeInvariantsHold() -> bool {
+    let const baseSecs: uint = 1700000000u
+    let t1: Instant = {nanos: baseSecs * NANOS_PER_SEC}
+    let t2: Instant = {nanos: (baseSecs + SECS_PER_DAY) * NANOS_PER_SEC}
+
+    if diffDays(t1, t2) != 1 { return false }
+
+    let stamp = formatISO8601(t1)
+    if stamp.length() != 20u { return false }
+
+    match parseISO8601(stamp) {
+        Result.Ok(back) { if back.nanos != t1.nanos { return false } }
+        Result.Err(_) { return false }
+    }
+
+    let dur = fromSecs(1800u)
+    if millis(dur) != 1800000u { return false }
+    if secs(dur) != 1800.0 { return false }
+    return true
+}
+
+fn main() -> int {
+    // Refuse to run against leftovers — every check below assumes a clean start.
+    if fs.exists(BASE) {
+        return 1
+    }
+
+    let originalCwd = os.cwd()
+    if originalCwd.length() == 0u {
+        return 2
+    }
+    let t0 = time.monotonic()
+
+    // --- Pure path algebra: two different messy inputs must converge. ---
+    let rawA = "alpha/./beta/../beta/gamma"
+    let rawB = "alpha/beta/../beta/delta"
+    let rawC = "alpha/./epsilon"
+    let rawD = "zeta/../alpha/beta/gamma/../gamma"
+
+    let normA = normalizePath(rawA)
+    let normB = normalizePath(rawB)
+    let normC = normalizePath(rawC)
+    let normD = normalizePath(rawD)
+
+    if normA != "alpha/beta/gamma" { return 3 }
+    if normB != "alpha/beta/delta" { return 4 }
+    if normC != "alpha/epsilon" { return 5 }
+    if normD != normA { return 6 }   // convergence: different junk, same canonical path
+
+    // Idempotency: normalizing an already-canonical path is a no-op.
+    if normalizePath(normA) != normA { return 7 }
+    if normalizePath(normC) != normC { return 8 }
+
+    // Round trip: join(split(p)) == p for a canonical p (no "." / "..", no
+    // redundant separators left to collapse).
+    if joinPath(splitSegments(normA)) != normA { return 9 }
+    if joinPath(splitSegments(normB)) != normB { return 10 }
+
+    // Structural depth invariant.
+    if pathDepth(normA) != 3u { return 11 }
+    if pathDepth(normC) != 2u { return 12 }
+    if !isAbsolute("/" + normA) { return 13 }
+    if isAbsolute(normA) { return 14 }
+
+    // Self-relative path is ".".
+    if relativeFrom(normA, normA) != "." { return 15 }
+
+    // --- Build the real directory tree at the canonical paths. ---
+    let dirGamma = joinPath([BASE, normA])
+    let dirDelta = joinPath([BASE, normB])
+    let dirEps = joinPath([BASE, normC])
+
+    match fs.mkdirAll(dirGamma) {
+        Status.Done() { }
+        Status.Failed(_) { return 16 }
+    }
+    match fs.mkdirAll(dirDelta) {
+        Status.Done() { }
+        Status.Failed(_) { return 17 }
+    }
+    match fs.mkdirAll(dirEps) {
+        Status.Done() { }
+        Status.Failed(_) { return 18 }
+    }
+    if !fs.isDir(dirGamma) || !fs.isDir(dirDelta) || !fs.isDir(dirEps) {
+        return 19
+    }
+
+    // alpha/beta must now list exactly {gamma, delta}.
+    let betaDir = joinPath([BASE, "alpha/beta"])
+    let betaEntries: string[] = []
+    match fs.listDir(betaDir) {
+        Result.Ok(entries) { betaEntries = entries }
+        Result.Err(_) { return 20 }
+    }
+    if betaEntries.length != 2u { return 21 }
+    if !betaEntries.contains("gamma") || !betaEntries.contains("delta") { return 22 }
+
+    // Write a leaf file per directory holding its own canonical path string.
+    let leafGamma = dirGamma + "/leaf.txt"
+    let leafDelta = dirDelta + "/leaf.txt"
+    let leafEps = dirEps + "/leaf.txt"
+
+    match writeText(leafGamma, normA) {
+        Status.Done() { }
+        Status.Failed(_) { return 23 }
+    }
+    match writeText(leafDelta, normB) {
+        Status.Done() { }
+        Status.Failed(_) { return 24 }
+    }
+    match writeText(leafEps, normC) {
+        Status.Done() { }
+        Status.Failed(_) { return 25 }
+    }
+
+    match readText(leafGamma) {
+        Result.Ok(content) { if content != normA { return 26 } }
+        Result.Err(_) { return 27 }
+    }
+    match fs.stat(leafGamma) {
+        Result.Ok(info) { if info.isDir || info.size != normA.bytesLength() { return 28 } }
+        Result.Err(_) { return 29 }
+    }
+
+    // --- Prove relativeFrom() against real chdir, not a literal string. ---
+    // gamma -> delta.
+    let relGtoD = relativeFrom(normA, normB)
+    if !relGtoD.contains("..") { return 30 }
+    match os.chdir(dirGamma) {
+        Status.Done() { }
+        Status.Failed(_) { return 31 }
+    }
+    match os.chdir(relGtoD) {
+        Status.Done() { }
+        Status.Failed(_) { return 32 }
+    }
+    let cwdViaRel1 = os.cwd()
+    match os.chdir(originalCwd) {
+        Status.Done() { }
+        Status.Failed(_) { return 33 }
+    }
+    match os.chdir(dirDelta) {
+        Status.Done() { }
+        Status.Failed(_) { return 34 }
+    }
+    let cwdDirect1 = os.cwd()
+    match os.chdir(originalCwd) {
+        Status.Done() { }
+        Status.Failed(_) { return 35 }
+    }
+    if cwdViaRel1 != cwdDirect1 { return 36 }
+    if os.cwd() != originalCwd { return 37 }
+
+    // epsilon -> gamma.
+    let relEtoG = relativeFrom(normC, normA)
+    if !relEtoG.contains("..") { return 38 }
+    match os.chdir(dirEps) {
+        Status.Done() { }
+        Status.Failed(_) { return 39 }
+    }
+    match os.chdir(relEtoG) {
+        Status.Done() { }
+        Status.Failed(_) { return 40 }
+    }
+    let cwdViaRel2 = os.cwd()
+    match os.chdir(originalCwd) {
+        Status.Done() { }
+        Status.Failed(_) { return 41 }
+    }
+    match os.chdir(dirGamma) {
+        Status.Done() { }
+        Status.Failed(_) { return 43 }
+    }
+    let cwdDirect2 = os.cwd()
+    match os.chdir(originalCwd) {
+        Status.Done() { }
+        Status.Failed(_) { return 44 }
+    }
+    if cwdViaRel2 != cwdDirect2 { return 45 }
+    if os.cwd() != originalCwd { return 46 }
+
+    // --- Time invariants. ---
+    let t1 = time.monotonic()
+    if t1.nanos < t0.nanos { return 47 }
+    if !timeInvariantsHold() { return 48 }
+
+    // --- Clean up, deepest-first. ---
+    match fs.remove(leafGamma) { Status.Done() { } Status.Failed(_) { return 49 } }
+    match fs.remove(leafDelta) { Status.Done() { } Status.Failed(_) { return 50 } }
+    match fs.remove(leafEps) { Status.Done() { } Status.Failed(_) { return 51 } }
+    match fs.remove(dirGamma) { Status.Done() { } Status.Failed(_) { return 52 } }
+    match fs.remove(dirDelta) { Status.Done() { } Status.Failed(_) { return 53 } }
+    match fs.remove(betaDir) { Status.Done() { } Status.Failed(_) { return 54 } }
+    match fs.remove(dirEps) { Status.Done() { } Status.Failed(_) { return 55 } }
+    match fs.remove(joinPath([BASE, "alpha"])) { Status.Done() { } Status.Failed(_) { return 56 } }
+    match fs.remove(BASE) { Status.Done() { } Status.Failed(_) { return 57 } }
+
+    if fs.exists(BASE) { return 58 }
+
+    return 42
+}

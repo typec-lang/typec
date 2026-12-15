@@ -1,0 +1,130 @@
+// currency.tc — a fixed-point ("no floats") currency system for
+// oop_058_currency_converter_fixed.
+//
+// All exchange rates are represented as `uint` micro-units-per-minor-unit,
+// scaled by 1_000_000 (a "fixed" fixed-point scale, never a float), so every
+// conversion is exact 64-bit integer arithmetic with a floor-division
+// rounding rule the caller can verify algebraically.
+//
+// - `Rateable` is the structural interface both rate sources implement:
+//   `Currency` (an explicit, directly-quoted rate) and `PeggedCurrency`
+//   (a rate derived from ANOTHER Rateable via a numerator/denominator peg —
+//   dispatched through a Rateable-typed field, not a concrete class).
+// - `Currency` keeps a registry size (per-class stats object),
+//   incremented once per instance.
+// - `Ledger` is a reusable impl bundle providing fixed-point conversion math
+//   (`baseValueMicros`) bound directly onto `Money`'s own fields.
+// - `Converter.convert` takes its target as a `Rateable`, so the very same
+//   method body dispatches to two structurally-unrelated concrete classes.
+
+type Rateable = interface {
+    fn rateMicros() -> uint
+}
+
+// The running numbers kept for Currency as a whole: main creates one and hands it to every Currency.
+type CurrencyStats = class {
+    let registrySize: uint = 0u
+}
+
+type Currency = class Rateable {
+    let code: string
+    let rate: uint
+
+    mut fn init(mut currencyStats: CurrencyStats, code: string, rate: uint) {
+        this.code = code
+        this.rate = rate
+        currencyStats.registrySize = currencyStats.registrySize + 1u
+    }
+
+    fn rateMicros() -> uint = this.rate
+
+    fn currencyCode() -> string = this.code
+
+    static fn getRegistrySize(currencyStats: CurrencyStats) -> uint = currencyStats.registrySize
+}
+
+// A rate derived from another Rateable (dispatched through the interface
+// field `target`, which may itself be a Currency or another PeggedCurrency)
+// scaled by numerator/denominator. Deliberately does NOT touch Currency's
+// registry — pegs are not base currencies.
+type PeggedCurrency = class Rateable {
+    let target: Rateable
+    let numerator: uint
+    let denominator: uint
+
+    mut fn init(*target: Rateable, numerator: uint, denominator: uint) {
+        this.target = target
+        this.numerator = numerator
+        this.denominator = denominator
+    }
+
+    fn rateMicros() -> uint = (this.target.rateMicros() * this.numerator) / this.denominator
+}
+
+// Fixed-point conversion arithmetic, reusable across any host that exposes
+// (amountMinor: int, rateMicros: uint) fields.
+type Ledger = impl (amountMinor: int, rateMicros: uint) {
+    fn baseValueMicros() -> int = this.amountMinor * (this.rateMicros as int)
+}
+
+// A concrete amount of money, minted at a snapshotted (fixed) rate — the
+// "fixed" in the theme name: the rate travels with the value instead of
+// being looked up dynamically later.
+type Money = class {
+    let amountMinor: int
+    let rateMicros: uint
+    let code: string
+
+    impl Ledger(amountMinor, rateMicros)
+
+    mut fn init(amountMinor: int, rateMicros: uint, code: string) {
+        this.amountMinor = amountMinor
+        this.rateMicros = rateMicros
+        this.code = code
+    }
+}
+
+// The running numbers kept for Converter as a whole: main creates one and hands it to every Converter.
+type ConverterStats = class {
+    let totalConversions: uint = 0u
+}
+
+type Converter = class {
+    let converterStats: ConverterStats
+
+    mut fn init(mut *converterStats: ConverterStats) { this.converterStats = converterStats }
+
+    // `target: Rateable` — interface-typed parameter; the very same body
+    // below dispatches correctly whether `target` is a Currency or a
+    // PeggedCurrency at the call site.
+    mut fn convert(m: Money, target: Rateable) -> Money {
+        let base = m.baseValueMicros()
+        let targetRate = target.rateMicros()
+        let targetMinor = base / (targetRate as int)
+        this.converterStats.totalConversions = this.converterStats.totalConversions + 1u
+        return new Money(targetMinor, targetRate, "OUT")
+    }
+
+    static fn getTotalConversions(converterStats: ConverterStats) -> uint = converterStats.totalConversions
+}
+
+// -- free helpers operating purely through the Rateable interface --
+
+fn totalRateMicros(rates: Rateable[]) -> uint {
+    let sum = 0u
+    foreach r in rates {
+        sum = sum + r.rateMicros()
+    }
+    return sum
+}
+
+fn maxRateMicros(rates: Rateable[]) -> uint {
+    let best = 0u
+    foreach r in rates {
+        let rr = r.rateMicros()
+        if rr > best {
+            best = rr
+        }
+    }
+    return best
+}

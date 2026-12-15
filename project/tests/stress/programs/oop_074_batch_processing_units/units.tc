@@ -1,0 +1,255 @@
+// units.tc — a small batch-processing fleet for oop_074_batch_processing_units.
+//
+// Three nominally distinct processing-unit classes (CpuUnit, GpuUnit, IoUnit)
+// each burn a shared capacity budget while draining a queue of job costs,
+// but apply a DIFFERENT cost rule:
+//   CpuUnit — job cost charged verbatim.
+//   GpuUnit — job cost halved (min 1), but jobs above a per-unit complexity
+//             threshold are rejected outright regardless of capacity.
+//   IoUnit  — job cost inflated by a fixed per-request overhead.
+// All three reuse the SAME `Metrics` impl bundle verbatim (bound to
+// processed/failed/capacityUsed/maxCapacity) for bookkeeping, and all three
+// implement the structural `ProcessingUnit` interface — three of its four
+// methods (unitName aside) are sourced entirely from the mixin, not from
+// the class body. Each class also tracks its own instance counter,
+// independent per class. Library-level scheduler functions (runPipeline,
+// bottleneck, totalProcessed/totalFailed) operate purely through the
+// ProcessingUnit interface.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type ProcessingUnit = interface {
+    fn unitName() -> string
+    fn processedCount() -> uint
+    fn failedCount() -> uint
+    fn utilization() -> f64
+    mut fn processBatch(jobs: uint[]) -> uint
+}
+
+// Shared bookkeeping mixin, reused verbatim by CpuUnit, GpuUnit and IoUnit.
+// processedCount/failedCount/utilization satisfy the interface directly out
+// of the mixin; recordSuccess/recordFailure/remainingCapacity/successRate
+// are class-internal helpers, not part of the contract.
+type Metrics = impl (processed: uint, failed: uint, capacityUsed: uint, maxCapacity: uint) {
+    mut fn recordSuccess(cost: uint) -> void {
+        this.processed = this.processed + 1u
+        this.capacityUsed = this.capacityUsed + cost
+    }
+
+    mut fn recordFailure() -> void {
+        this.failed = this.failed + 1u
+    }
+
+    mut fn remainingCapacity() -> uint {
+        if this.capacityUsed >= this.maxCapacity {
+            return 0u
+        }
+        return this.maxCapacity - this.capacityUsed
+    }
+
+    fn processedCount() -> uint = this.processed
+
+    fn failedCount() -> uint = this.failed
+
+    fn utilization() -> f64 = (this.capacityUsed as f64) / (this.maxCapacity as f64) * 100.0
+
+    mut fn successRate() -> f64 {
+        let total = this.processed + this.failed
+        if total == 0u {
+            return 0.0
+        }
+        return (this.processed as f64) / (total as f64) * 100.0
+    }
+}
+
+// The running numbers kept for CpuUnit as a whole: main creates one and hands it to every CpuUnit.
+type CpuUnitStats = class {
+    let unitsCreated: uint = 0u
+}
+
+// Charges each job's cost verbatim against remaining capacity.
+type CpuUnit = class ProcessingUnit {
+    let name: string
+    let processed: uint
+    let failed: uint
+    let capacityUsed: uint
+    let maxCapacity: uint
+
+    impl Metrics(processed, failed, capacityUsed, maxCapacity)
+
+    mut fn init(mut cpuUnitStats: CpuUnitStats, name: string, maxCapacity: uint) {
+        this.name = name
+        this.processed = 0u
+        this.failed = 0u
+        this.capacityUsed = 0u
+        this.maxCapacity = maxCapacity
+        cpuUnitStats.unitsCreated = cpuUnitStats.unitsCreated + 1u
+    }
+
+    fn unitName() -> string = this.name
+
+    mut fn processBatch(jobs: uint[]) -> uint {
+        let count = 0u
+        foreach job in jobs {
+            if this.remainingCapacity() >= job {
+                this.recordSuccess(job)
+                count = count + 1u
+            } else {
+                this.recordFailure()
+            }
+        }
+        return count
+    }
+}
+
+// The running numbers kept for GpuUnit as a whole: main creates one and hands it to every GpuUnit.
+type GpuUnitStats = class {
+    let unitsCreated: uint = 0u
+}
+
+// Halves job cost (min 1), but rejects jobs above maxJobCost outright,
+// regardless of how much capacity remains.
+type GpuUnit = class ProcessingUnit {
+    let name: string
+    let processed: uint
+    let failed: uint
+    let capacityUsed: uint
+    let maxCapacity: uint
+    let maxJobCost: uint
+
+    impl Metrics(processed, failed, capacityUsed, maxCapacity)
+
+    mut fn init(mut gpuUnitStats: GpuUnitStats, name: string, maxCapacity: uint, maxJobCost: uint) {
+        this.name = name
+        this.processed = 0u
+        this.failed = 0u
+        this.capacityUsed = 0u
+        this.maxCapacity = maxCapacity
+        this.maxJobCost = maxJobCost
+        gpuUnitStats.unitsCreated = gpuUnitStats.unitsCreated + 1u
+    }
+
+    fn unitName() -> string = this.name
+
+    mut fn processBatch(jobs: uint[]) -> uint {
+        let count = 0u
+        foreach job in jobs {
+            if job > this.maxJobCost {
+                this.recordFailure()
+            } else {
+                let effCost = job / 2u
+                let cost = if effCost == 0u => 1u else effCost
+                if this.remainingCapacity() >= cost {
+                    this.recordSuccess(cost)
+                    count = count + 1u
+                } else {
+                    this.recordFailure()
+                }
+            }
+        }
+        return count
+    }
+}
+
+// The running numbers kept for IoUnit as a whole: main creates one and hands it to every IoUnit.
+type IoUnitStats = class {
+    let unitsCreated: uint = 0u
+}
+
+// Inflates job cost by a fixed per-request overhead.
+type IoUnit = class ProcessingUnit {
+    let name: string
+    let processed: uint
+    let failed: uint
+    let capacityUsed: uint
+    let maxCapacity: uint
+    let ioOverhead: uint
+
+    impl Metrics(processed, failed, capacityUsed, maxCapacity)
+
+    mut fn init(mut ioUnitStats: IoUnitStats, name: string, maxCapacity: uint, ioOverhead: uint) {
+        this.name = name
+        this.processed = 0u
+        this.failed = 0u
+        this.capacityUsed = 0u
+        this.maxCapacity = maxCapacity
+        this.ioOverhead = ioOverhead
+        ioUnitStats.unitsCreated = ioUnitStats.unitsCreated + 1u
+    }
+
+    fn unitName() -> string = this.name
+
+    mut fn processBatch(jobs: uint[]) -> uint {
+        let count = 0u
+        foreach job in jobs {
+            let cost = job + this.ioOverhead
+            if this.remainingCapacity() >= cost {
+                this.recordSuccess(cost)
+                count = count + 1u
+            } else {
+                this.recordFailure()
+            }
+        }
+        return count
+    }
+}
+
+// -- library scheduler functions operating purely through ProcessingUnit --
+
+fn totalProcessed(units: ProcessingUnit[]) -> uint {
+    let sum = 0u
+    foreach u in units {
+        sum = sum + u.processedCount()
+    }
+    return sum
+}
+
+fn totalFailed(units: ProcessingUnit[]) -> uint {
+    let sum = 0u
+    foreach u in units {
+        sum = sum + u.failedCount()
+    }
+    return sum
+}
+
+// Splits jobs round-robin across units, dispatches each unit's sublist via
+// processBatch, and returns the fleet-wide successfully-processed count.
+fn runPipeline(mut units: ProcessingUnit[], jobs: uint[]) -> uint {
+    let n = units.length
+    if n == 0u {
+        return 0u
+    }
+    let buckets: uint[][] = []
+    foreach _ in units {
+        let empty: uint[] = []
+        buckets.push(empty)
+    }
+    foreach idx, job in jobs {
+        let target = idx % n
+        buckets[target].push(job)
+    }
+    let totalOk = 0u
+    foreach idx, u in units {
+        totalOk = totalOk + u.processBatch(buckets[idx])
+    }
+    return totalOk
+}
+
+// Returns the unit with the highest utilization(), or null for an empty fleet.
+fn bottleneck(*units: ProcessingUnit[]) -> ProcessingUnit? {
+    if units.length == 0u {
+        return null
+    }
+    let best = units[0u]
+    let bestUtil = best.utilization()
+    foreach u in units {
+        let util = u.utilization()
+        if util > bestUtil {
+            best = u
+            bestUtil = util
+        }
+    }
+    return best
+}

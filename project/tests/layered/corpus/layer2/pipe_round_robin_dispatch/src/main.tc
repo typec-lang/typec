@@ -1,0 +1,72 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Coordinator dispatches tasks round-robin to 3 workers via per-worker channels.
+// Each worker counts how many it received and reports (workerId, count) as a
+// struct on a results channel. The SUM of per-worker counts is order-independent
+// and equals the total dispatched.
+type Report = {
+    workerId: uint,
+    count: uint,
+}
+
+fn worker(id: uint, mailbox: channel<uint>, results: channel<Report>) -> void {
+    let c: uint = 0u
+    let done: bool = false
+    while !done {
+        let (v, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            c = c + 1u
+        }
+    }
+    let r: Report = {workerId: id, count: c}
+    results.send(r)
+}
+
+fn t_round_robin_dispatch(mut rn: TestUnit) {
+    let w0 = channel<uint>(16)
+    let w1 = channel<uint>(16)
+    let w2 = channel<uint>(16)
+    let results = channel<Report>(4)
+
+    spawn worker(0u, w0, results)
+    spawn worker(1u, w1, results)
+    spawn worker(2u, w2, results)
+
+    let totalTasks: uint = 15u
+    let i: uint = 0u
+    while i < totalTasks {
+        let target: uint = i % 3u
+        if target == 0u {
+            w0.send(i)
+        } else if target == 1u {
+            w1.send(i)
+        } else {
+            w2.send(i)
+        }
+        i = i + 1u
+    }
+    w0.close()
+    w1.close()
+    w2.close()
+
+    let totalCount: uint = 0u
+    let got: uint = 0u
+    while got < 3u {
+        let (r, st) = results.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        totalCount = totalCount + r.count
+        got = got + 1u
+    }
+    // 15 tasks dispatched, each counted exactly once
+    rn.assertEq(totalCount, 15u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("round-robin-dispatch", "round-robin to 3 workers, sum counts", t_round_robin_dispatch)
+    let set = new UnitSet("layer2/pipe_round_robin_dispatch", "pipe round robin dispatch", [t1])
+    return set.run()
+}

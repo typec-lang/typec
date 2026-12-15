@@ -1,0 +1,106 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select (dual-source
+// batch-or-flush multiplexing over two receivers into one output channel),
+// deterministic capacity-triggered AND explicit-flush-triggered batching.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from flushlib import Msg, BatchResult, genMessages, replaySource, producer, batcher
+
+fn main() -> int {
+    let const batchCap: uint = 4u
+    let const itemCountA: uint = 17u
+    let const itemCountB: uint = 15u
+    let const noFlush: uint[] = []
+    let const flushPointsB: uint[] = [3u, 11u]
+
+    let msgsA: Msg[] = genMessages(0u, itemCountA, noFlush)
+    let msgsB: Msg[] = genMessages(1u, itemCountB, flushPointsB)
+
+    // Independent, purely sequential ground truth -- no channel, no
+    // process, no concurrency at all -- to check the concurrent run
+    // against below.
+    let const (oracleBatchesA, oracleItemsA, oracleSumA, oracleXorA) = replaySource(msgsA, batchCap)
+    let const (oracleBatchesB, oracleItemsB, oracleSumB, oracleXorB) = replaySource(msgsB, batchCap)
+
+    if oracleItemsA != itemCountA { return 1 }
+    if oracleItemsB != itemCountB { return 2 }
+
+    let chanA: channel<Msg> = channel<Msg>(4u)
+    let chanB: channel<Msg> = channel<Msg>(4u)
+    let resultCh: channel<BatchResult> = channel<BatchResult>(4u)
+
+    let procA: process<uint> = spawn producer(msgsA, chanA.getSender())
+    let procB: process<uint> = spawn producer(msgsB, chanB.getSender())
+    let procBatcher: process<uint> = spawn batcher(chanA.getReceiver(), chanB.getReceiver(), batchCap, resultCh.getSender())
+
+    let seenA: bool = false
+    let seenB: bool = false
+    let lastIdxA: uint = 0u
+    let lastIdxB: uint = 0u
+    let orderOk: bool = true
+    let countA: uint = 0u
+    let countB: uint = 0u
+    let runningSum: uint = 0u
+    let runningXor: uint = 0u
+    let runningCount: uint = 0u
+    let draining: bool = true
+
+    // Drain the merged batch stream via explicit recv-with-status until
+    // the batcher closes it, folding batches with an order-independent
+    // (sum, xor, count) reduction while separately checking that each
+    // source's own batchIdx sequence is strictly increasing -- the
+    // per-sender FIFO guarantee, even though batches from the two
+    // sources may interleave arbitrarily on resultCh.
+    while draining {
+        let (batch, status) = resultCh.recv()
+        if status == ChannelStatus.Closed {
+            draining = false
+        } else {
+            if status != ChannelStatus.Ok { return 3 }
+            if batch.source == 0u {
+                if seenA && batch.batchIdx <= lastIdxA { orderOk = false }
+                seenA = true
+                lastIdxA = batch.batchIdx
+                countA = countA + 1u
+            } else {
+                if seenB && batch.batchIdx <= lastIdxB { orderOk = false }
+                seenB = true
+                lastIdxB = batch.batchIdx
+                countB = countB + 1u
+            }
+            runningSum = runningSum + batch.sum
+            runningXor = runningXor ^ batch.xorv
+            runningCount = runningCount + batch.count
+        }
+    }
+
+    if !orderOk { return 4 }
+    if countA != oracleBatchesA { return 5 }
+    if countB != oracleBatchesB { return 6 }
+    if runningCount != itemCountA + itemCountB { return 7 }
+    if runningSum != oracleSumA + oracleSumB { return 8 }
+    if runningXor != (oracleXorA ^ oracleXorB) { return 9 }
+
+    // Independent cross-check via spawn/await: each producer's own local
+    // item-sum (computed while sending, never itself sent over the
+    // channel) must equal the oracle sum for its source.
+    let (localSumA, statusA) = procA.await()
+    if statusA != ProcessStatus.Ok { return 10 }
+    if localSumA != oracleSumA { return 11 }
+
+    let (localSumB, statusB) = procB.await()
+    if statusB != ProcessStatus.Ok { return 12 }
+    if localSumB != oracleSumB { return 13 }
+
+    // The batcher's own returned batch count (via spawn/await) must
+    // match what actually arrived on resultCh.
+    let (batchesSent, statusBatcher) = procBatcher.await()
+    if statusBatcher != ProcessStatus.Ok { return 14 }
+    if batchesSent != countA + countB { return 15 }
+
+    // resultCh is already closed by the batcher -- a further recv must
+    // keep reporting Closed, never Ok/Empty.
+    let (_, drainStatus) = resultCh.recv()
+    if drainStatus != ChannelStatus.Closed { return 16 }
+
+    return 42
+}

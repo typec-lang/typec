@@ -1,0 +1,191 @@
+// cachelib.tc — a tiny direct-mapped value cache. Every lookup path returns
+// a nullable value: an empty slot, a key collision, and an "occupied but
+// unloaded" reservation are all genuine cache MISSES (null), while a
+// matching, loaded slot is a HIT (non-null). A resolveChain() helper walks
+// an ordered list of *optional* cache tiers (a disabled tier is itself
+// `null`), demonstrating ?. short-circuiting through a nullable object
+// reference on top of the nullable scalar fields inside each slot.
+
+type CacheSlot = struct {
+    key: int?,
+    value: f64?,
+    hits: uint,
+    verified: bool?
+}
+
+type Cache = class {
+    let slots: CacheSlot[]
+    let capacity: uint
+    let hitCount: uint
+    let missCount: uint
+    let evictCount: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.hitCount = 0u
+        this.missCount = 0u
+        this.evictCount = 0u
+        this.slots = new CacheSlot[](capacity, {key: null, value: null, hits: 0u, verified: null})
+        foreach i: uint in 0u, capacity {
+            this.slots[i] = {key: null, value: null, hits: 0u, verified: null}
+        }
+    }
+
+    mut fn indexFor(key: int) -> uint {
+        let mag = if key < 0 => 0 - key else key
+        return (mag as uint) % this.capacity
+    }
+
+    // A miss (null) covers three distinct cases: the slot has never been
+    // touched, it holds a DIFFERENT key (a stale/collided line), or it
+    // holds the right key but no value yet (a pending reservation).
+    mut fn get(key: int) -> f64? {
+        let idx = this.indexFor(key)
+        let slot = this.slots[idx]
+        if slot.key == null {
+            this.missCount = this.missCount + 1u
+            return null
+        } else {
+            if slot.key! != key {
+                this.missCount = this.missCount + 1u
+                return null
+            } else {
+                if slot.value == null {
+                    this.missCount = this.missCount + 1u
+                    return null
+                } else {
+                    this.hitCount = this.hitCount + 1u
+                    this.slots[idx] = {key: slot.key, value: slot.value, hits: slot.hits + 1u, verified: slot.verified}
+                    return slot.value
+                }
+            }
+        }
+    }
+
+    // Stores key/value at its slot. Returns true iff a DIFFERENT key was
+    // evicted to make room (a same-key overwrite is not an eviction).
+    mut fn put(key: int, value: f64) -> bool {
+        let idx = this.indexFor(key)
+        let slot = this.slots[idx]
+        let evicted = if slot.key == null => false else slot.key! != key
+        if evicted {
+            this.evictCount = this.evictCount + 1u
+        }
+        this.slots[idx] = {key: key, value: value, hits: 0u, verified: null}
+        return evicted
+    }
+
+    // Reserves a slot for `key` with no value loaded yet — models an
+    // in-flight fetch or an invalidated line. A get() against it is still
+    // a genuine miss even though the key matches.
+    mut fn reserve(key: int) -> void {
+        let idx = this.indexFor(key)
+        this.slots[idx] = {key: key, value: null, hits: 0u, verified: null}
+    }
+
+    // Marks the slot currently holding `key` as fresh/stale. Returns false
+    // (no-op) if that key isn't the slot's current occupant.
+    mut fn verify(key: int, fresh: bool) -> bool {
+        let idx = this.indexFor(key)
+        let slot = this.slots[idx]
+        if slot.key == null {
+            return false
+        } else {
+            if slot.key! != key {
+                return false
+            } else {
+                this.slots[idx] = {key: slot.key, value: slot.value, hits: slot.hits, verified: fresh}
+                return true
+            }
+        }
+    }
+
+    // Tristate read: null verified (never checked) and explicit false
+    // (checked stale) both read as "not fresh" — only explicit true is.
+    mut fn isFresh(key: int) -> bool {
+        let idx = this.indexFor(key)
+        let slot = this.slots[idx]
+        if slot.key == null {
+            return false
+        } else {
+            if slot.key! != key {
+                return false
+            } else {
+                if slot.verified == null {
+                    return false
+                } else {
+                    return slot.verified!
+                }
+            }
+        }
+    }
+
+    // Raw tristate accessor: null if the key isn't the slot's current
+    // occupant at all (empty or mismatched), otherwise whatever verify()
+    // last recorded (itself possibly still null — "never checked").
+    mut fn verifiedFlag(key: int) -> bool? {
+        let idx = this.indexFor(key)
+        let slot = this.slots[idx]
+        if slot.key == null {
+            return null
+        } else {
+            if slot.key! != key {
+                return null
+            } else {
+                return slot.verified
+            }
+        }
+    }
+
+    fn requestCount() -> uint = this.hitCount + this.missCount
+
+    mut fn hitRatePercent() -> uint {
+        let total = this.requestCount()
+        if total == 0u {
+            return 0u
+        } else {
+            return (this.hitCount * 100u) / total
+        }
+    }
+}
+
+// Walks an ordered list of cache tiers, some of which may be entirely
+// absent (`null` — a disabled tier). `tiers[i]?.get(key)` short-circuits
+// straight to null for a disabled tier without touching its stats. On a
+// hit at tier i, every present faster tier j < i is warmed (write-allocate)
+// so a repeat lookup climbs toward the fastest tier.
+fn resolveChain(mut tiers: Cache?[], key: int, backingDefault: f64) -> f64 {
+    let n = tiers.length
+    foreach i: uint in 0u, n {
+        let hit = tiers[i]?.get(key)
+        if hit == null {
+            // this tier missed (or was disabled) — keep walking
+        } else {
+            foreach j: uint in 0u, i {
+                let faster = tiers[j]
+                if faster == null {
+                    // disabled tier: nothing to warm
+                } else {
+                    faster!.put(key, hit!)
+                }
+            }
+            return hit!
+        }
+    }
+    return backingDefault
+}
+
+// Tristate logical AND: an unknown (null) operand makes the whole result
+// unknown, regardless of the other operand — only two definite operands
+// combine to a definite bool.
+fn tristateAnd(a: bool?, b: bool?) -> bool? {
+    if a == null {
+        return null
+    } else {
+        if b == null {
+            return null
+        } else {
+            return a! && b!
+        }
+    }
+}

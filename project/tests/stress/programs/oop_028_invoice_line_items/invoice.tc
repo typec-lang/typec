@@ -1,0 +1,199 @@
+// invoice.tc — line-item pricing engine for oop_028_invoice_line_items.
+//
+// Three LineItem kinds implement the structural `LineItem` interface.
+// BulkLineItem and PromoLineItem share the same PercentOff impl bundle for
+// their discount mechanics (bound only to the host's own qty/price/rate
+// fields); StandardLineItem uses the NoDiscount bundle instead. An Invoice
+// aggregates a LineItem[] and cross-checks two independent ways of summing
+// to the grand total.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+// Quantity-tiered volume discount schedule shared by every BulkLineItem.
+fn tierRate(qty: uint) -> f64 {
+    if qty >= 50u { return 0.20 }
+    if qty >= 20u { return 0.12 }
+    if qty >= 10u { return 0.05 }
+    return 0.0
+}
+
+type LineItem = interface {
+    fn sku() -> string
+    fn quantity() -> uint
+    fn unitPrice() -> f64
+    fn subtotal() -> f64
+    fn discount() -> f64
+    fn tax() -> f64
+    fn total() -> f64
+}
+
+// Discount mechanics, bound to the host's own qty/price(/rate) fields.
+type NoDiscount = impl (qty: uint, price: f64) {
+    fn subtotal() -> f64 = (this.qty as f64) * this.price
+    fn discount() -> f64 = 0.0
+}
+
+type PercentOff = impl (qty: uint, price: f64, rate: f64) {
+    fn subtotal() -> f64 = (this.qty as f64) * this.price
+    fn discount() -> f64 = this.subtotal() * this.rate
+}
+
+// The running numbers kept for StandardLineItem as a whole: main creates one and hands it to every StandardLineItem.
+type StandardLineItemStats = class {
+    let count: uint = 0u
+}
+
+// Plain catalog item: no discount, flat sales tax on the taxable base.
+type StandardLineItem = class LineItem {
+    let itemSku: string
+    let qty: uint
+    let price: f64
+    let taxRate: f64
+    impl NoDiscount(qty, price)
+
+    mut fn init(mut standardLineItemStats: StandardLineItemStats, itemSku: string, qty: uint, price: f64, taxRate: f64) {
+        this.itemSku = itemSku
+        this.qty = qty
+        this.price = price
+        this.taxRate = taxRate
+        standardLineItemStats.count = standardLineItemStats.count + 1u
+    }
+
+    fn sku() -> string = this.itemSku
+    fn quantity() -> uint = this.qty
+    fn unitPrice() -> f64 = this.price
+    fn tax() -> f64 = (this.subtotal() - this.discount()) * this.taxRate
+    fn total() -> f64 = this.subtotal() - this.discount() + this.tax()
+}
+
+// The running numbers kept for BulkLineItem as a whole: main creates one and hands it to every BulkLineItem.
+type BulkLineItemStats = class {
+    let count: uint = 0u
+}
+
+// Volume item: tiered percent-off from tierRate(), taxed like a standard item.
+type BulkLineItem = class LineItem {
+    let itemSku: string
+    let qty: uint
+    let price: f64
+    let rate: f64
+    let taxRate: f64
+    impl PercentOff(qty, price, rate)
+
+    mut fn init(mut bulkLineItemStats: BulkLineItemStats, itemSku: string, qty: uint, price: f64, taxRate: f64) {
+        this.itemSku = itemSku
+        this.qty = qty
+        this.price = price
+        this.taxRate = taxRate
+        this.rate = tierRate(qty)
+        bulkLineItemStats.count = bulkLineItemStats.count + 1u
+    }
+
+    fn sku() -> string = this.itemSku
+    fn quantity() -> uint = this.qty
+    fn unitPrice() -> f64 = this.price
+    fn tax() -> f64 = (this.subtotal() - this.discount()) * this.taxRate
+    fn total() -> f64 = this.subtotal() - this.discount() + this.tax()
+}
+
+// The running numbers kept for PromoLineItem as a whole: main creates one and hands it to every PromoLineItem.
+type PromoLineItemStats = class {
+    let count: uint = 0u
+}
+
+// Promo-code item: fixed percent-off from a caller-supplied rate, tax-exempt.
+type PromoLineItem = class LineItem {
+    let itemSku: string
+    let qty: uint
+    let price: f64
+    let rate: f64
+    impl PercentOff(qty, price, rate)
+
+    mut fn init(mut promoLineItemStats: PromoLineItemStats, itemSku: string, qty: uint, price: f64, rate: f64) {
+        this.itemSku = itemSku
+        this.qty = qty
+        this.price = price
+        this.rate = rate
+        promoLineItemStats.count = promoLineItemStats.count + 1u
+    }
+
+    fn sku() -> string = this.itemSku
+    fn quantity() -> uint = this.qty
+    fn unitPrice() -> f64 = this.price
+    fn tax() -> f64 = 0.0
+    fn total() -> f64 = this.subtotal() - this.discount()
+}
+
+// The running numbers kept for Invoice as a whole: main creates one and hands it to every Invoice.
+type InvoiceStats = class {
+    let instances: uint = 0u
+}
+
+type Invoice = class {
+    let items: LineItem[]
+
+    mut fn init(mut invoiceStats: InvoiceStats) {
+        this.items = []
+        invoiceStats.instances = invoiceStats.instances + 1u
+    }
+
+    mut fn addItem(*item: LineItem) -> void {
+        this.items.push(item)
+    }
+
+    fn *allItems() -> LineItem[] = this.items
+
+    fn lineCount() -> uint = this.items.length
+
+    mut fn subtotalAll() -> f64 {
+        let sum = 0.0
+        foreach it in this.items {
+            sum = sum + it.subtotal()
+        }
+        return sum
+    }
+
+    mut fn discountAll() -> f64 {
+        let sum = 0.0
+        foreach it in this.items {
+            sum = sum + it.discount()
+        }
+        return sum
+    }
+
+    mut fn taxAll() -> f64 {
+        let sum = 0.0
+        foreach it in this.items {
+            sum = sum + it.tax()
+        }
+        return sum
+    }
+
+    mut fn grandTotal() -> f64 = this.subtotalAll() - this.discountAll() + this.taxAll()
+
+    mut fn grandTotalViaLines() -> f64 {
+        let sum = 0.0
+        foreach it in this.items {
+            sum = sum + it.total()
+        }
+        return sum
+    }
+}
+
+// Priciest line by total(), found through pure interface dispatch alone.
+fn mostExpensive(*items: LineItem[]) -> LineItem {
+    let best: LineItem = items[0u]
+    let bestTotal = best.total()
+    foreach idx, it in items {
+        if idx == 0u {
+            continue
+        }
+        let t = it.total()
+        if t > bestTotal {
+            bestTotal = t
+            best = it
+        }
+    }
+    return best
+}

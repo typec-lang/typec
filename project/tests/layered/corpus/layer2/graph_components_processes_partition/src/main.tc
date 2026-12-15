@@ -1,0 +1,125 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Connected-component counting partitioned across 2 worker processes. The node set is
+// split into two halves [0,mid) and [mid,n). Each worker counts the components formed
+// by edges WHOLLY INSIDE its half (intra-partition edges only), returning a flat uint.
+// The coordinator then accounts for the boundary by union-find over cross-partition
+// edges to merge local components, and asserts the merged total equals the true global
+// component count (computed sequentially as ground truth). All worker results are flat
+// scalars and the final aggregate is order-independent (each edge is intra-A, intra-B,
+// or boundary by a fixed classification — independent of which worker finishes first).
+//
+// Mixes: processes/channels (await flat scalars), classes (DSU union-find), structs
+// (Edge), arrays.
+
+type Edge = struct {
+    a: uint,
+    b: uint
+}
+
+type DSU = class {
+    let parent: uint[]
+    let n: uint
+    mut fn init(n: uint) {
+        this.n = n
+        this.parent = []
+        for let i: uint = 0; i < n; i += 1 {
+            this.parent.push(i)
+        }
+    }
+    mut fn find(x: uint) -> uint {
+        let r = x
+        while this.parent[r] != r {
+            r = this.parent[r]
+        }
+        return r
+    }
+    mut fn union(a: uint, b: uint) -> bool {
+        let ra = this.find(a)
+        let rb = this.find(b)
+        if ra == rb {
+            return false
+        }
+        this.parent[ra] = rb
+        return true
+    }
+    mut fn componentCount() -> uint {
+        let c = 0u
+        for let i: uint = 0; i < this.n; i += 1 {
+            if this.find(i) == i {
+                c += 1u
+            }
+        }
+        return c
+    }
+}
+
+// Worker: count components within node range [lo, hi) using only edges whose BOTH
+// endpoints fall inside the range. Returns a flat uint component count.
+fn countLocal(edgesA: uint[], edgesB: uint[], lo: uint, hi: uint) -> uint {
+    let size = hi - lo
+    let dsu = new DSU(size)
+    for let i: uint = 0; i < edgesA.length; i += 1 {
+        let u = edgesA[i]
+        let v = edgesB[i]
+        if u >= lo && u < hi && v >= lo && v < hi {
+            dsu.union(u - lo, v - lo)
+        }
+    }
+    return dsu.componentCount()
+}
+
+fn t_partition(mut rn: TestUnit) {
+    // 8 nodes. edges chosen so there are 2 global components:
+    //   comp X: 0-1, 1-2, 2-3, 3-4 (spans both halves; 4 is boundary-connected)
+    //   comp Y: 5-6, 6-7
+    // node 4 connects half A (0..3) to half B (4..7) via edge 3-4 (boundary).
+    let ea: uint[] = [0u, 1u, 2u, 3u, 5u, 6u]
+    let eb: uint[] = [1u, 2u, 3u, 4u, 6u, 7u]
+    let n = 8u
+    let mid = 4u
+
+    // ground truth: global component count via full union-find (sequential)
+    let full = new DSU(n)
+    for let i: uint = 0; i < ea.length; i += 1 {
+        full.union(ea[i], eb[i])
+    }
+    let global = full.componentCount()
+    // components: {0,1,2,3,4} and {5,6,7} -> 2
+    rn.assertEq(global, 2u)
+
+    // workers count local components per half
+    let pA = spawn countLocal(ea, eb, 0u, mid)
+    let pB = spawn countLocal(ea, eb, mid, n)
+    let (locA, sA) = pA.await()
+    let (locB, sB) = pB.await()
+    rn.assertEq(sA == ProcessStatus.Ok, true)
+    rn.assertEq(sB == ProcessStatus.Ok, true)
+
+    // Half A [0,4): edges 0-1,1-2,2-3 (3-4 is boundary, excluded) -> {0,1,2,3} = 1 comp
+    if sA != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(locA, 1u)
+    // Half B [4,8): edges 5-6,6-7 (3-4 boundary excluded) -> {4},{5,6,7} = 2 comps
+    if sB != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(locB, 2u)
+
+    // Merge boundary: build a DSU over (locA + locB) local components, then for each
+    // boundary edge map endpoints to a local-component id and union them.
+    let localTotal = locA + locB
+    let merge = new DSU(localTotal)
+    // boundary edge 3-4: node 3 is in half A's single component (id 0),
+    // node 4 is in half B's component containing only {4} -> its local id is locA + 0 = 1.
+    // (Pinned from the fixed graph structure above.)
+    merge.union(0u, locA)
+    let mergedTotal = merge.componentCount()
+
+    // merged local count must equal the true global count
+    rn.assertEq(mergedTotal, global)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("partition-cc", "partitioned component count", t_partition)
+    let set = new UnitSet("layer2/graph_components_processes_partition", "Partitioned components", [t1])
+    return set.run()
+}

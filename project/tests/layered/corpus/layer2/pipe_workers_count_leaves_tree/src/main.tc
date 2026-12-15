@@ -1,0 +1,73 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// A binary tree is stored as parallel arrays (left[], right[], -1 == no child,
+// encoded as a sentinel large value). The leaf count of the whole tree equals the
+// sum of leaf counts of the subtrees rooted at the root's children plus the root
+// itself if it is a leaf. We spawn one worker per child-subtree; each worker
+// counts leaves in its subtree by RECURSION over the arrays and returns a flat
+// scalar. The coordinator awaits each and sums. Leaf count is additive across the
+// disjoint subtrees so the result is order-independent. Mix: processes/channels
+// (await flat scalar) + recursion (leaf count) + arrays (tree storage) + structs
+// (a small Tree wrapper passed by value).
+
+let const NONE: uint = 999999u
+
+type Tree = {
+    left: uint[],
+    right: uint[]
+}
+
+// recursive leaf count of the subtree rooted at `node`
+fn countLeaves(t: Tree, node: uint) -> uint {
+    if node == NONE {
+        return 0u
+    }
+    let l: uint = t.left[node]
+    let r: uint = t.right[node]
+    if l == NONE && r == NONE {
+        return 1u
+    }
+    return countLeaves(t, l) + countLeaves(t, r)
+}
+
+fn t_workers_count_leaves_tree(mut rn: TestUnit) {
+    // Build a tree of 9 nodes (0..8). Layout:
+    //          0
+    //        /   \
+    //       1     2
+    //      / \   / \
+    //     3   4 5   6
+    //    / \
+    //   7   8
+    // leaves: 5,6,7,8 and... node4 (no children) -> leaf. So leaves = {4,5,6,7,8} = 5 leaves
+    let left: uint[]  = [1u, 3u, 5u, 7u, NONE, NONE, NONE, NONE, NONE]
+    let right: uint[] = [2u, 4u, 6u, 8u, NONE, NONE, NONE, NONE, NONE]
+    let t: Tree = { left, right }
+
+    // root 0 has children 1 and 2; spawn one worker per child subtree.
+    let p0 = spawn countLeaves(t, 1u)   // subtree at 1: leaves {4,7,8} = 3
+    let p1 = spawn countLeaves(t, 2u)   // subtree at 2: leaves {5,6}    = 2
+
+    let total: uint = 0u
+    let (a, sa) = p0.await()
+    rn.assertEq(sa == ProcessStatus.Ok, true)
+    if sa != ProcessStatus.Ok { throw "status not Ok" }
+    total = total + a
+    let (b, sb) = p1.await()
+    rn.assertEq(sb == ProcessStatus.Ok, true)
+    if sb != ProcessStatus.Ok { throw "status not Ok" }
+    total = total + b
+
+    // root 0 itself is not a leaf (has children), so total leaves = 3 + 2 = 5
+    rn.assertEq(total, 5u)
+
+    // cross-check sequentially over the whole tree
+    rn.assertEq(countLeaves(t, 0u), 5u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-count-leaves-tree", "distribute subtree leaf counts, sum", t_workers_count_leaves_tree)
+    let set = new UnitSet("layer2/pipe_workers_count_leaves_tree", "pipe workers count leaves tree", [t1])
+    return set.run()
+}

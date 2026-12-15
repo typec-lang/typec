@@ -1,0 +1,109 @@
+// mylib.tc — generic snapshot store + diff/merge toolkit.
+//
+// Snapshot<T> is a generic class holding ordered key/value entries. Two
+// snapshots of the same T can be compared (diffSnapshots<T> — plain,
+// unconstrained generic; the equality predicate is supplied by the caller
+// so no operator ever touches a raw T) or reconciled (mergeSnapshots<T:
+// int | string> — union-constrained; the "keep the old value if the new
+// one looks like a reset" rule is expressed via the union-constrained
+// generic pickPreferred, which only ever forwards T through, never applies
+// a raw operator to it, so it is safe at either member of the union).
+
+type Entry<T> = struct {
+    key: string,
+    value: T
+}
+
+type DiffResult = struct {
+    addedCount: uint,
+    removedCount: uint,
+    changedCount: uint,
+    sameCount: uint
+}
+
+type Snapshot<T> = class {
+    let entries: Entry<T>[]
+
+    mut fn init() {
+        this.entries = []
+    }
+
+    mut fn add(key: string, *value: T) -> void {
+        this.entries.push({key: key, value: value})
+    }
+
+    fn size() -> uint = this.entries.length
+}
+
+// Plain (unconstrained) generic function: compares two same-typed
+// snapshots key-by-key using a caller-supplied equality predicate.
+// Instantiated both explicitly (<int>) and by inference below.
+fn diffSnapshots<T>(oldSnap: Snapshot<T>, newSnap: Snapshot<T>, eq: fn(const T, const T) -> bool) -> DiffResult {
+    let added: uint = 0u
+    let removed: uint = 0u
+    let changed: uint = 0u
+    let same: uint = 0u
+
+    foreach ne in newSnap.entries {
+        let foundOld = false
+        foreach oe in oldSnap.entries {
+            if oe.key == ne.key {
+                foundOld = true
+                if eq(oe.value, ne.value) {
+                    same = same + 1u
+                } else {
+                    changed = changed + 1u
+                }
+            }
+        }
+        if !foundOld {
+            added = added + 1u
+        }
+    }
+
+    foreach oe in oldSnap.entries {
+        let foundNew = false
+        foreach ne in newSnap.entries {
+            if ne.key == oe.key {
+                foundNew = true
+            }
+        }
+        if !foundNew {
+            removed = removed + 1u
+        }
+    }
+
+    return {addedCount: added, removedCount: removed, changedCount: changed, sameCount: same}
+}
+
+// Union-constrained generic (T: int | string): never applies a raw operator
+// to T — it only forwards values and calls a caller-supplied predicate, so
+// it is safe to instantiate at either member of the union (no dependency on
+// per-type overload dispatch inside the generic body).
+fn pickPreferred<T: int | string>(*newVal: T, *oldVal: T, isReset: fn(const T) -> bool) -> T {
+    if isReset(newVal) {
+        return oldVal
+    }
+    return newVal
+}
+
+// Builds a merged snapshot from old+new: for every key present in newSnap,
+// keep the new value unless it looks like a reset (per isReset) AND the key
+// already existed in oldSnap, in which case the old value survives.
+// Union-constrained (forwards T into pickPreferred with the same bound).
+fn mergeSnapshots<T: int | string>(*oldSnap: Snapshot<T>, mut *newSnap: Snapshot<T>, isReset: fn(const T) -> bool) -> Snapshot<T> {
+    let merged = new Snapshot<T>()
+    foreach ne in newSnap.entries {
+        let oldVal = ne.value
+        let hadOld = false
+        foreach oe in oldSnap.entries {
+            if oe.key == ne.key {
+                oldVal = oe.value
+                hadOld = true
+            }
+        }
+        let chosen = if hadOld => pickPreferred(ne.value, oldVal, isReset) else ne.value
+        merged.add(ne.key, chosen)
+    }
+    return merged
+}

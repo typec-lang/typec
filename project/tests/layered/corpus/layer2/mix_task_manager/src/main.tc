@@ -1,0 +1,141 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// mix_task_manager — tasks (class) + priority heap (generic) + state enum +
+// worker process + completion channel. A generic min-heap orders tasks by
+// priority. We pop them in priority order (deterministic), "execute" each by a
+// worker process that returns the task's workload, and reduce total work over a
+// channel. Asserts pop order, completed count, and total work.
+
+type TaskState = enum {
+    Pending,
+    Running,
+    Done
+}
+
+type Task = class {
+    let id: uint
+    let priority: int
+    let work: uint
+    let state: TaskState
+    mut fn init(id: uint, priority: int, work: uint) {
+        this.id = id
+        this.priority = priority
+        this.work = work
+        this.state = TaskState.Pending
+    }
+    mut fn markDone() -> void { this.state = TaskState.Done }
+}
+
+// generic binary min-heap keyed by an extracted int priority
+type Heap<T> = class {
+    let data: T[]
+    let keyOf: fn(const T) -> int
+    mut fn init(*keyOf: fn(const T) -> int) {
+        this.data = []
+        this.keyOf = keyOf
+    }
+    fn size() -> uint = this.data.length
+    mut fn push(*x: T) -> void {
+        this.data.push(x)
+        let i = this.data.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            if this.keyOf(this.data[i]) < this.keyOf(this.data[parent]) {
+                let tmp = this.data[i]
+                this.data[i] = this.data[parent]
+                this.data[parent] = tmp
+                i = parent
+            } else {
+                break
+            }
+        }
+    }
+    mut fn *pop() -> T {
+        let top = this.data[0u]
+        let last = this.data.length - 1u
+        this.data[0u] = this.data[last]
+        this.data.resize(last)
+        let n = this.data.length
+        let i: uint = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let smallest = i
+            if l < n {
+                if this.keyOf(this.data[l]) < this.keyOf(this.data[smallest]) {
+                    smallest = l
+                }
+            }
+            if r < n {
+                if this.keyOf(this.data[r]) < this.keyOf(this.data[smallest]) {
+                    smallest = r
+                }
+            }
+            if smallest == i { break }
+            let tmp = this.data[i]
+            this.data[i] = this.data[smallest]
+            this.data[smallest] = tmp
+            i = smallest
+        }
+        return top
+    }
+}
+
+// worker process: returns the task's workload (flat scalar)
+fn execute(work: uint) -> uint {
+    return work
+}
+
+fn t_tasks(mut rn: TestUnit) {
+    let priOf = fn(t: const Task) -> int { return t.priority }
+    let heap = new Heap<Task>(priOf)
+
+    heap.push(new Task(1u, 5, 10u))
+    heap.push(new Task(2u, 1, 20u))
+    heap.push(new Task(3u, 3, 30u))
+    heap.push(new Task(4u, 2, 40u))
+
+    rn.assertEq(heap.size(), 4u)
+
+    // pop in priority order: priorities 1,2,3,5 -> task ids 2,4,3,1
+    let order: uint[] = []
+    let ch = channel<uint>(8)
+    let completed = 0u
+    while heap.size() > 0u {
+        let t = heap.pop()
+        order.push(t.id)
+        let p = spawn execute(t.work)
+        let (w, st) = p.await()
+        rn.assertEq(st == ProcessStatus.Ok, true)
+        if st != ProcessStatus.Ok { throw "status not Ok" }
+        ch.send(w)
+        t.markDone()
+        if t.state == TaskState.Done {
+            completed = completed + 1u
+        }
+    }
+
+    rn.assertEq(order[0u], 2u)
+    rn.assertEq(order[1u], 4u)
+    rn.assertEq(order[2u], 3u)
+    rn.assertEq(order[3u], 1u)
+    rn.assertEq(completed, 4u)
+
+    // reduce total work over the channel: 10+20+30+40 = 100
+    let total = 0u
+    let got = 0u
+    while got < 4u {
+        let (w, st) = ch.recv()
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        total = total + w
+        got = got + 1u
+    }
+    rn.assertEq(total, 100u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-task-manager", "tasks+generic heap+enum+process+channel", t_tasks)
+    let set = new UnitSet("layer2/mix_task_manager", "task manager kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,153 @@
+from std.concurrent.primitives import ChannelStatus
+
+// A offers `grain` units of grain for `tools` units of tools, round-tagged
+// so both sides evaluate the exact same deterministic rule independently.
+type Offer = struct {
+    grain: uint,
+    tools: uint,
+    round: uint
+}
+
+// What actually changed hands (zero on rejection) plus the verdict.
+type Trade = struct {
+    grainMoved: uint,
+    toolsMoved: uint,
+    accepted: bool
+}
+
+// Reported back through await(): final holdings, offers processed,
+// offers accepted, running checksum over accepted trades, channel ops
+// that reported non-Ok, and whether the stop handshake was observed.
+type TraderResult = struct {
+    grainBal: uint,
+    toolsBal: uint,
+    trades: uint,
+    accepted: uint,
+    checksum: uint,
+    opFailures: uint,
+    gotStop: bool
+}
+
+// Deterministic offer schedule, a pure function of the round index, so
+// both traders (and the oracle) agree on round r without coordination.
+fn grainOfferFor(round: uint) -> uint = 5u + (round % 3u) * 2u
+fn toolsRequestFor(round: uint) -> uint = 2u + (round % 2u)
+
+// B rejects one round out of four (its "too many tools" rule); the rest
+// are accepted at face value. Shared by the live trader and the oracle.
+fn isRejectedRound(round: uint) -> bool = (round % 4u) == 3u
+
+fn evaluateOffer(offer: Offer) -> Trade {
+    if isRejectedRound(offer.round) {
+        return {grainMoved: 0u, toolsMoved: 0u, accepted: false}
+    }
+    return {grainMoved: offer.grain, toolsMoved: offer.tools, accepted: true}
+}
+
+// Rolling checksum over accepted trades -- both traders fold their own
+// stream through this and must land on the same value as the oracle.
+fn nextChecksum(chk: uint, trade: Trade) -> uint = (chk + trade.grainMoved * 31u + trade.toolsMoved * 17u) % 1000003u
+
+// Sequential ground truth: replay the barter with no concurrency, from
+// the same 500u/500u endowment the live traders start with.
+fn oracle(rounds: uint) -> (uint, uint, uint, uint, uint, uint) {
+    let aGrain: uint = 500u
+    let aTools: uint = 0u
+    let bGrain: uint = 0u
+    let bTools: uint = 500u
+    let acceptedCount: uint = 0u
+    let checksum: uint = 0u
+
+    foreach r: uint in 0u, rounds {
+        let offer: Offer = {grain: grainOfferFor(r), tools: toolsRequestFor(r), round: r}
+        let trade: Trade = evaluateOffer(offer)
+        if trade.accepted {
+            aGrain = aGrain - trade.grainMoved
+            aTools = aTools + trade.toolsMoved
+            bGrain = bGrain + trade.grainMoved
+            bTools = bTools - trade.toolsMoved
+            acceptedCount = acceptedCount + 1u
+            checksum = nextChecksum(checksum, trade)
+        }
+    }
+
+    return (aGrain, aTools, bGrain, bTools, acceptedCount, checksum)
+}
+
+// Trader A: initiator, holds a grain surplus and no tools. Sends one
+// Offer per round and blocks for B's verdict before moving on (lockstep,
+// no select needed). Signals B to stop once the last verdict is in.
+fn traderA(rounds: uint, offersOut: sender<Offer>, tradesIn: receiver<Trade>, ctrlOut: sender<bool>) -> TraderResult {
+    let grainBal: uint = 500u
+    let toolsBal: uint = 0u
+    let tradesCount: uint = 0u
+    let acceptedCount: uint = 0u
+    let checksum: uint = 0u
+    let opFailures: uint = 0u
+
+    foreach r: uint in 0u, rounds {
+        let offer: Offer = {grain: grainOfferFor(r), tools: toolsRequestFor(r), round: r}
+
+        let sendStatus: ChannelStatus = offersOut.send(offer)
+        if sendStatus != ChannelStatus.Ok {
+            opFailures = opFailures + 1u
+        }
+
+        let (trade, recvStatus) = tradesIn.recv()
+        if recvStatus != ChannelStatus.Ok {
+            opFailures = opFailures + 1u
+        }
+
+        tradesCount = tradesCount + 1u
+        if recvStatus != ChannelStatus.Ok { throw "status not Ok" }
+        if trade.accepted {
+            grainBal = grainBal - trade.grainMoved
+            toolsBal = toolsBal + trade.toolsMoved
+            acceptedCount = acceptedCount + 1u
+            checksum = nextChecksum(checksum, trade)
+        }
+    }
+
+    let ctrlStatus: ChannelStatus = ctrlOut.send(true)
+
+    return {grainBal: grainBal, toolsBal: toolsBal, trades: tradesCount, accepted: acceptedCount, checksum: checksum, opFailures: opFailures, gotStop: ctrlStatus == ChannelStatus.Ok}
+}
+
+// Trader B: responder, holds a tools surplus and no grain. Selects each
+// iteration between the next Offer and the stop signal; A only sends stop
+// after every offer got a verdict, so the two arms are never both ready
+// at once -- which one fires is determined by the protocol, not by
+// scheduling.
+fn traderB(rounds: uint, offersIn: receiver<Offer>, tradesOut: sender<Trade>, ctrlIn: receiver<bool>) -> TraderResult {
+    let grainBal: uint = 0u
+    let toolsBal: uint = 500u
+    let tradesCount: uint = 0u
+    let acceptedCount: uint = 0u
+    let checksum: uint = 0u
+    let opFailures: uint = 0u
+    let stopped: bool = false
+
+    while !stopped {
+        select {
+            offer << offersIn {
+                let trade: Trade = evaluateOffer(offer)
+                tradesCount = tradesCount + 1u
+                if trade.accepted {
+                    grainBal = grainBal + trade.grainMoved
+                    toolsBal = toolsBal - trade.toolsMoved
+                    acceptedCount = acceptedCount + 1u
+                    checksum = nextChecksum(checksum, trade)
+                }
+                let sendStatus: ChannelStatus = tradesOut.send(trade)
+                if sendStatus != ChannelStatus.Ok {
+                    opFailures = opFailures + 1u
+                }
+            }
+            s << ctrlIn {
+                stopped = s
+            }
+        }
+    }
+
+    return {grainBal: grainBal, toolsBal: toolsBal, trades: tradesCount, accepted: acceptedCount, checksum: checksum, opFailures: opFailures, gotStop: stopped}
+}

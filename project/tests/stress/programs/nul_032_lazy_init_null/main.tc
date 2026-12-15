@@ -1,0 +1,213 @@
+//@exit 42
+// nul_032_lazy_init_null
+// Features: nullable BASIC types int?/f64?/bool?, ?? (nullish coalescing),
+// ! (denull), ?. optional-chain, null checks with real logic on BOTH
+// branches. Domain: lazy initialization -- a self-referential config-
+// resolution chain that memoizes into nullable fields, plus a lazily
+// cached statistics accumulator, both verified by counting exactly how
+// many times the underlying "expensive" computation actually ran.
+
+from lazylib import ConfigNode, Reading, LazyStats, newRoot, newChild,
+    resolve, resolveEnabled, peekParentCached, peekEffective,
+    newStats, addReading, count, sum, allValid, mean
+
+fn main() -> int {
+    // ---- check 1: three-node chain, int? lazy resolution ----
+    // root has its own override (5); mid and leaf both inherit, so
+    // resolving leaf must cascade all the way up to root.
+    let root = newRoot("root", 5, null)
+    let mid = newChild("mid", null, false, root)
+    let leaf = newChild("leaf", null, null, mid)
+
+    if root.valueComputes != 0 || mid.valueComputes != 0 || leaf.valueComputes != 0 {
+        return 1
+    }
+    let firstResolve = resolve(leaf)
+    if firstResolve != 5 {
+        return 1
+    }
+    // resolving leaf had to compute leaf, mid AND root exactly once each
+    if leaf.valueComputes != 1 || mid.valueComputes != 1 || root.valueComputes != 1 {
+        return 1
+    }
+
+    // ---- check 2: memoization -- a second resolve is a pure cache hit,
+    // it must NOT re-walk (and must not re-increment) anything above leaf.
+    let secondResolve = resolve(leaf)
+    if secondResolve != firstResolve {
+        return 2
+    }
+    if leaf.valueComputes != 1 || mid.valueComputes != 1 || root.valueComputes != 1 {
+        return 2
+    }
+
+    // ---- check 3: bool? tri-state chain. mid sets its own flag (false),
+    // so resolving leaf must reach mid but must NEVER touch root at all --
+    // laziness means an untouched branch stays permanently uncomputed.
+    let enabledResult = resolveEnabled(leaf)
+    if enabledResult {
+        return 3
+    } else {
+        // expected: inherited false from mid
+    }
+    if leaf.enabledComputes != 1 || mid.enabledComputes != 1 {
+        return 3
+    }
+    if root.enabledComputes != 0 {
+        return 3
+    } else {
+        // expected: root's enabled flag was never needed, never computed
+    }
+
+    // ---- check 4: ?. / ?? peeking at a fresh, never-resolved chain ----
+    let freshRoot = newRoot("freshRoot", 3, null)
+    let freshChild = newChild("freshChild", null, null, freshRoot)
+
+    let peekBefore = peekParentCached(freshChild)
+    if peekBefore is null {
+        // expected: freshRoot has never been resolved, nothing cached yet
+    } else {
+        return 4
+    }
+    let effectiveBefore = peekEffective(freshChild)
+    if effectiveBefore != 0 {
+        return 4
+    }
+
+    let rootValue = resolve(freshRoot)
+    if rootValue != 3 {
+        return 4
+    }
+
+    let peekAfter = peekParentCached(freshChild)
+    if peekAfter is null {
+        return 4
+    } else {
+        if peekAfter! != 3 {
+            return 4
+        }
+    }
+    let effectiveAfter = peekEffective(freshChild)
+    if effectiveAfter != 3 {
+        return 4
+    }
+    // freshChild itself was never resolved -- peeking must not force it
+    if freshChild.cachedValue is null {
+        // expected: still untouched
+    } else {
+        return 4
+    }
+
+    // ---- check 5: lazy stats on an empty accumulator. Both mean() and
+    // allValid() must be well-defined (null mean; vacuously-true allValid)
+    // and a cached ZERO count must be trusted, not mistaken for "unset".
+    let stats = newStats()
+
+    let emptyMean = mean(stats)
+    if emptyMean is null {
+        // expected: no readings, no meaningful mean
+    } else {
+        return 5
+    }
+    if stats.computeCalls != 1 {
+        return 5
+    }
+    let emptyValid = allValid(stats)
+    if emptyValid {
+        // expected: vacuously true over zero readings
+    } else {
+        return 5
+    }
+    if stats.computeCalls != 2 {
+        return 5
+    }
+    // repeat both -- pure cache hits, computeCalls must not move, and the
+    // cached-zero count must still read back as exactly zero
+    let repeatCount = count(stats)
+    if repeatCount != 0 || stats.computeCalls != 2 {
+        return 5
+    }
+
+    // ---- check 6: three valid readings; count/sum/mean/allValid all
+    // compute exactly once each, then every repeat is a cache hit.
+    addReading(stats, {value: 10.0, valid: true})
+    addReading(stats, {value: 20.0, valid: true})
+    addReading(stats, {value: 30.0, valid: true})
+
+    let c1 = count(stats)
+    let s1 = sum(stats)
+    let v1 = allValid(stats)
+    let m1 = mean(stats)
+    if c1 != 3 || s1 != 60.0 {
+        return 6
+    }
+    if v1 {
+        // expected: all three readings are valid
+    } else {
+        return 6
+    }
+    if m1 is null {
+        return 6
+    } else {
+        if m1! != 20.0 {
+            return 6
+        }
+    }
+    if stats.computeCalls != 5 {
+        return 6
+    }
+    // second full round of the same four accessors: nothing recomputes
+    let c1b = count(stats)
+    let s1b = sum(stats)
+    let v1b = allValid(stats)
+    let m1b = mean(stats)
+    if c1b != c1 || s1b != s1 || v1b != v1 || m1b != m1 {
+        return 6
+    }
+    if stats.computeCalls != 5 {
+        return 6
+    }
+
+    // ---- check 7: a fourth, INVALID reading invalidates every cache.
+    // Access order deliberately differs from check 6 (allValid first) to
+    // prove invalidation resets each of the three caches independently.
+    addReading(stats, {value: 5.0, valid: false})
+
+    let v2 = allValid(stats)
+    if v2 {
+        return 7
+    } else {
+        // expected: the new reading broke validity
+    }
+    if stats.computeCalls != 6 {
+        return 7
+    }
+    let c2 = count(stats)
+    if c2 != 4 {
+        return 7
+    }
+    if stats.computeCalls != 7 {
+        return 7
+    }
+    let s2 = sum(stats)
+    if s2 != 65.0 {
+        return 7
+    }
+    if stats.computeCalls != 8 {
+        return 7
+    }
+    let m2 = mean(stats)
+    if m2 is null {
+        return 7
+    } else {
+        if m2! != 16.25 {
+            return 7
+        }
+    }
+    // mean() reused the now-cached count/sum -- no extra compute
+    if stats.computeCalls != 8 {
+        return 7
+    }
+
+    return 42
+}

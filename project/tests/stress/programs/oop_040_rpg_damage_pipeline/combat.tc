@@ -1,0 +1,284 @@
+// combat.tc — a small RPG damage pipeline for oop_040_rpg_damage_pipeline.
+//
+// Every incoming hit runs through the SAME ordered pipeline no matter which
+// class receives it: elemental resistance scaling -> (optional) flat armor
+// mitigation -> a deterministic combo-crit doubler -> HP loss, floored at
+// zero. Four impl bundles supply the stages. Health, Elemental and
+// ComboTracker are reused VERBATIM by all three classes below; Armored is
+// reused by Knight and Golem only — Sorcerer has no armor field at all, so
+// its pipeline genuinely skips that stage rather than mitigating by zero.
+// All three classes implement the structural Damageable interface; the
+// helpers at the bottom dispatch purely through it.
+
+let const ELEM_PHYSICAL: uint = 0u
+let const ELEM_FIRE: uint = 1u
+let const ELEM_ICE: uint = 2u
+
+type Damageable = interface {
+    fn name() -> string
+    fn currentHp() -> int
+    fn isAlive() -> bool
+    mut fn receiveDamage(raw: int, element: uint) -> int
+    mut fn describe() -> string
+}
+
+// HP pool: clamp-floored loss, clamp-ceilinged heal. Reused by all three.
+type Health = impl (hp: int, maxHp: int) {
+    mut fn applyLoss(amount: int) -> void {
+        this.hp = this.hp - amount
+        if this.hp < 0 {
+            this.hp = 0
+        }
+    }
+
+    mut fn heal(amount: int) -> void {
+        this.hp = this.hp + amount
+        if this.hp > this.maxHp {
+            this.hp = this.maxHp
+        }
+    }
+
+    fn isAlive() -> bool = this.hp > 0
+
+    mut fn hpPercent() -> uint = ((this.hp as uint) * 100u) / (this.maxHp as uint)
+}
+
+// Percent-scaling elemental resistance: 100 = normal, <100 = resistant,
+// >100 = weak (amplifies incoming damage). Reused by all three classes.
+type Elemental = impl (physicalResist: uint, fireResist: uint, iceResist: uint) {
+    mut fn resistFor(element: uint) -> uint {
+        return match element {
+            0u => this.physicalResist,
+            1u => this.fireResist,
+            2u => this.iceResist,
+            _ => 100u
+        }
+    }
+
+    mut fn applyResist(raw: int, element: uint) -> int {
+        let pct = this.resistFor(element) as int
+        return (raw * pct) / 100
+    }
+}
+
+// Flat damage reduction, floored at zero. Reused by Knight and Golem only.
+type Armored = impl (armor: int) {
+    mut fn mitigate(raw: int) -> int {
+        let reduced = raw - this.armor
+        return if reduced > 0 => reduced else 0
+    }
+}
+
+// Deterministic combo tracker: every 4th hit RECEIVED is a critical (no
+// randomness — purely a function of how many hits landed so far).
+// Reused by all three classes.
+type ComboTracker = impl (hitsTaken: uint) {
+    mut fn registerHit() -> bool {
+        this.hitsTaken = this.hitsTaken + 1u
+        return this.hitsTaken % 4u == 0u
+    }
+}
+
+// The running numbers kept for Knight as a whole: main creates one and hands it to every Knight.
+type KnightStats = class {
+    let instanceCount: uint = 0u
+    let totalDamageTaken: uint = 0u
+}
+
+type Knight = class Damageable {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let armor: int
+    let physicalResist: uint
+    let fireResist: uint
+    let iceResist: uint
+    let hitsTaken: uint
+    let knightStats: KnightStats
+
+    impl Health(hp, maxHp)
+    impl Elemental(physicalResist, fireResist, iceResist)
+    impl Armored(armor)
+    impl ComboTracker(hitsTaken)
+
+    mut fn init(mut *knightStats: KnightStats, entName: string, hp: int, armor: int, physicalResist: uint, fireResist: uint, iceResist: uint) {
+        this.knightStats = knightStats
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.armor = armor
+        this.physicalResist = physicalResist
+        this.fireResist = fireResist
+        this.iceResist = iceResist
+        this.hitsTaken = 0u
+        knightStats.instanceCount = knightStats.instanceCount + 1u
+    }
+
+    fn name() -> string = this.entName
+    fn currentHp() -> int = this.hp
+
+    // Elemental -> Armored -> ComboTracker -> Health, composing FOUR
+    // different mixins in one authored method.
+    mut fn receiveDamage(raw: int, element: uint) -> int {
+        let afterElement = this.applyResist(raw, element)
+        let afterArmor = this.mitigate(afterElement)
+        let crit = this.registerHit()
+        let dealt = if crit => afterArmor * 2 else afterArmor
+        this.applyLoss(dealt)
+        this.knightStats.totalDamageTaken = this.knightStats.totalDamageTaken + (dealt as uint)
+        return dealt
+    }
+
+    fn describe() -> string = this.entName + " [knight] hp=" + this.hp + "/" + this.maxHp
+}
+
+// The running numbers kept for Golem as a whole: main creates one and hands it to every Golem.
+type GolemStats = class {
+    let instanceCount: uint = 0u
+    let totalDamageTaken: uint = 0u
+}
+
+// Same mixin PAIR (Health+Elemental+Armored+ComboTracker) as Knight, but a
+// fully distinct nominal class with independent counters.
+type Golem = class Damageable {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let armor: int
+    let physicalResist: uint
+    let fireResist: uint
+    let iceResist: uint
+    let hitsTaken: uint
+    let golemStats: GolemStats
+
+    impl Health(hp, maxHp)
+    impl Elemental(physicalResist, fireResist, iceResist)
+    impl Armored(armor)
+    impl ComboTracker(hitsTaken)
+
+    mut fn init(mut *golemStats: GolemStats, entName: string, hp: int, armor: int, physicalResist: uint, fireResist: uint, iceResist: uint) {
+        this.golemStats = golemStats
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.armor = armor
+        this.physicalResist = physicalResist
+        this.fireResist = fireResist
+        this.iceResist = iceResist
+        this.hitsTaken = 0u
+        golemStats.instanceCount = golemStats.instanceCount + 1u
+    }
+
+    fn name() -> string = this.entName
+    fn currentHp() -> int = this.hp
+
+    mut fn receiveDamage(raw: int, element: uint) -> int {
+        let afterElement = this.applyResist(raw, element)
+        let afterArmor = this.mitigate(afterElement)
+        let crit = this.registerHit()
+        let dealt = if crit => afterArmor * 2 else afterArmor
+        this.applyLoss(dealt)
+        this.golemStats.totalDamageTaken = this.golemStats.totalDamageTaken + (dealt as uint)
+        return dealt
+    }
+
+    fn describe() -> string = this.entName + " [golem] hp=" + this.hp + "/" + this.maxHp
+}
+
+// The running numbers kept for Sorcerer as a whole: main creates one and hands it to every Sorcerer.
+type SorcererStats = class {
+    let instanceCount: uint = 0u
+    let totalDamageTaken: uint = 0u
+}
+
+// Health + Elemental + ComboTracker, no armor at all: the pipeline skips
+// the mitigation stage entirely for this class.
+type Sorcerer = class Damageable {
+    let entName: string
+    let hp: int
+    let maxHp: int
+    let physicalResist: uint
+    let fireResist: uint
+    let iceResist: uint
+    let hitsTaken: uint
+    let sorcererStats: SorcererStats
+
+    impl Health(hp, maxHp)
+    impl Elemental(physicalResist, fireResist, iceResist)
+    impl ComboTracker(hitsTaken)
+
+    mut fn init(mut *sorcererStats: SorcererStats, entName: string, hp: int, physicalResist: uint, fireResist: uint, iceResist: uint) {
+        this.sorcererStats = sorcererStats
+        this.entName = entName
+        this.hp = hp
+        this.maxHp = hp
+        this.physicalResist = physicalResist
+        this.fireResist = fireResist
+        this.iceResist = iceResist
+        this.hitsTaken = 0u
+        sorcererStats.instanceCount = sorcererStats.instanceCount + 1u
+    }
+
+    fn name() -> string = this.entName
+    fn currentHp() -> int = this.hp
+
+    mut fn receiveDamage(raw: int, element: uint) -> int {
+        let afterElement = this.applyResist(raw, element)
+        let crit = this.registerHit()
+        let dealt = if crit => afterElement * 2 else afterElement
+        this.applyLoss(dealt)
+        this.sorcererStats.totalDamageTaken = this.sorcererStats.totalDamageTaken + (dealt as uint)
+        return dealt
+    }
+
+    fn describe() -> string = this.entName + " [sorcerer] hp=" + this.hp + "/" + this.maxHp
+}
+
+// -- library helpers operating purely through the Damageable interface --
+
+fn aliveCount(entities: Damageable[]) -> uint {
+    let n = 0u
+    foreach e in entities {
+        if e.isAlive() {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn describeAll(mut entities: Damageable[]) -> string {
+    let s = ""
+    foreach idx, e in entities {
+        if idx > 0u {
+            s = s + " | "
+        }
+        s = s + e.describe()
+    }
+    return s
+}
+
+// Applies the SAME raw hit + element to every squad member and returns the
+// sum of the actual damage the pipeline dealt.
+fn pipelineBarrage(mut entities: Damageable[], raw: int, element: uint) -> int {
+    let total = 0
+    foreach e in entities {
+        total = total + e.receiveDamage(raw, element)
+    }
+    return total
+}
+
+// Highest-HP entity still alive (or null if the squad is wiped).
+fn tankiest(*entities: Damageable[]) -> Damageable? {
+    let best: Damageable? = null
+    foreach e in entities {
+        if !e.isAlive() {
+            continue
+        }
+        if best == null {
+            best = e
+        } else if e.currentHp() > best!.currentHp() {
+            best = e
+        }
+    }
+    return best
+}

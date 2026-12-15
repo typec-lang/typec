@@ -1,0 +1,165 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A typed mini-language with a static type-check PASS that runs before eval.
+// Values are Int or Bool. `Add` requires both operands Int; `And` requires both
+// Bool; `If` requires a Bool condition and matching branch types. The checker
+// returns a Result variant Ok(Ty)/TypeErr(msg); a well-typed program then
+// evaluates to a tagged Value. Ill-typed programs are rejected BEFORE eval.
+// Mixes: variants (Expr + Ty + CheckResult + Value), recursion (check + eval),
+// enums (Ty/VKind), match.
+
+type Ty = enum { TInt, TBool }
+
+type Expr = variant {
+    Lit(v: int),
+    Tru(),
+    Fls(),
+    Add(a: Expr, b: Expr),
+    And(a: Expr, b: Expr),
+    If(c: Expr, t: Expr, e: Expr)
+}
+
+type CheckResult = variant {
+    Ok(ty: Ty),
+    TypeErr(msg: string)
+}
+
+type VKind = enum { VInt, VBool }
+type Value = struct {
+    kind: VKind,
+    i: int,
+    b: bool
+}
+
+fn vInt(v: int) -> Value {
+    let r: Value = {kind: VKind.VInt, i: v, b: false}
+    return r
+}
+fn vBool(v: bool) -> Value {
+    let r: Value = {kind: VKind.VBool, i: 0, b: v}
+    return r
+}
+
+fn isOk(r: CheckResult) -> bool {
+    return match r {
+        CheckResult.Ok(_) => true,
+        CheckResult.TypeErr(_) => false
+    }
+}
+
+fn okTy(r: CheckResult) -> Ty {
+    return match r {
+        CheckResult.Ok(t) => t,
+        _ => Ty.TInt
+    }
+}
+
+// Static type-check pass.
+fn check(e: Expr) -> CheckResult {
+    return match e {
+        Expr.Lit(_) => CheckResult.Ok(Ty.TInt),
+        Expr.Tru() => CheckResult.Ok(Ty.TBool),
+        Expr.Fls() => CheckResult.Ok(Ty.TBool),
+        Expr.Add(a, b) => do {
+            let ca = check(a)
+            let cb = check(b)
+            if !isOk(ca) { return ca }
+            if !isOk(cb) { return cb }
+            if okTy(ca) == Ty.TInt && okTy(cb) == Ty.TInt {
+                return CheckResult.Ok(Ty.TInt)
+            }
+            return CheckResult.TypeErr("Add requires Int operands")
+        },
+        Expr.And(a, b) => do {
+            let ca = check(a)
+            let cb = check(b)
+            if !isOk(ca) { return ca }
+            if !isOk(cb) { return cb }
+            if okTy(ca) == Ty.TBool && okTy(cb) == Ty.TBool {
+                return CheckResult.Ok(Ty.TBool)
+            }
+            return CheckResult.TypeErr("And requires Bool operands")
+        },
+        Expr.If(c, t, el) => do {
+            let cc = check(c)
+            if !isOk(cc) { return cc }
+            if okTy(cc) != Ty.TBool {
+                return CheckResult.TypeErr("If condition must be Bool")
+            }
+            let ct = check(t)
+            let ce = check(el)
+            if !isOk(ct) { return ct }
+            if !isOk(ce) { return ce }
+            if okTy(ct) == okTy(ce) {
+                return CheckResult.Ok(okTy(ct))
+            }
+            return CheckResult.TypeErr("If branches must match")
+        }
+    }
+}
+
+// Evaluate (only called on well-typed programs).
+fn eval(e: Expr) -> Value {
+    return match e {
+        Expr.Lit(v) => vInt(v),
+        Expr.Tru() => vBool(true),
+        Expr.Fls() => vBool(false),
+        Expr.Add(a, b) => vInt(eval(a).i + eval(b).i),
+        Expr.And(a, b) => vBool(eval(a).b && eval(b).b),
+        Expr.If(c, t, el) => do {
+            if eval(c).b { return eval(t) }
+            return eval(el)
+        }
+    }
+}
+
+fn t_well_typed(mut rn: TestUnit) {
+    // if (true && false) then 1 else (2+3) -> else branch -> 5
+    let prog: Expr = Expr.If(
+        Expr.And(Expr.Tru(), Expr.Fls()),
+        Expr.Lit(1),
+        Expr.Add(Expr.Lit(2), Expr.Lit(3))
+    )
+    let c = check(prog)
+    rn.assertEq(isOk(c), true)
+    rn.assertEq(okTy(c) == Ty.TInt, true)
+    let v = eval(prog)
+    rn.assertEq(v.kind == VKind.VInt, true)
+    rn.assertEq(v.i, 5)
+}
+
+fn t_add_bool_err(mut rn: TestUnit) {
+    // 1 + true -> type error, rejected before eval
+    let prog: Expr = Expr.Add(Expr.Lit(1), Expr.Tru())
+    let c = check(prog)
+    rn.assertEq(c is CheckResult.TypeErr, true)
+    let e = (c as? CheckResult.TypeErr)!
+    rn.assertEq(e.msg, "Add requires Int operands")
+}
+
+fn t_if_nonbool_err(mut rn: TestUnit) {
+    // if 5 then true else false -> condition not Bool
+    let prog: Expr = Expr.If(Expr.Lit(5), Expr.Tru(), Expr.Fls())
+    let c = check(prog)
+    rn.assertEq(c is CheckResult.TypeErr, true)
+    let e = (c as? CheckResult.TypeErr)!
+    rn.assertEq(e.msg, "If condition must be Bool")
+}
+
+fn t_if_branch_mismatch(mut rn: TestUnit) {
+    // if true then 1 else false -> branch types differ
+    let prog: Expr = Expr.If(Expr.Tru(), Expr.Lit(1), Expr.Fls())
+    let c = check(prog)
+    rn.assertEq(c is CheckResult.TypeErr, true)
+    let e = (c as? CheckResult.TypeErr)!
+    rn.assertEq(e.msg, "If branches must match")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-tc-ok", "well-typed program evaluates", t_well_typed)
+    let t2 = new TestUnit("interp-tc-add", "add-bool rejected", t_add_bool_err)
+    let t3 = new TestUnit("interp-tc-if", "non-bool condition rejected", t_if_nonbool_err)
+    let t4 = new TestUnit("interp-tc-branch", "branch mismatch rejected", t_if_branch_mismatch)
+    let set = new UnitSet("layer2/interp_eval_with_typecheck_pass", "Eval with typecheck pass", [t1, t2, t3, t4])
+    return set.run()
+}

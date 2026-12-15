@@ -1,0 +1,146 @@
+// fftlib.tc — iterative radix-2 Cooley-Tukey FFT specialized for real-valued
+// input, plus an independent O(n^2) naive DFT used only as a cross-check
+// (it shares no code path with fftCore). All lengths handled here must be a
+// power of two; callers only ever pass power-of-two-sized signals.
+
+from std.math import sin, cos, TAU
+
+type Cplx = struct { re: f64, im: f64 }
+
+prototype Cplx {
+    fn +(o: Cplx) -> Cplx = {re: this.re + o.re, im: this.im + o.im}
+    fn -(o: Cplx) -> Cplx = {re: this.re - o.re, im: this.im - o.im}
+    fn *(o: Cplx) -> Cplx = {re: this.re * o.re - this.im * o.im, im: this.re * o.im + this.im * o.re}
+    fn norm2() -> f64 = this.re * this.re + this.im * this.im
+}
+
+fn zerosC(n: uint) -> Cplx[] {
+    let out: Cplx[] = []
+    foreach i: uint in 0u, n { out.push({re: 0.0, im: 0.0}) }
+    return out
+}
+
+fn zerosF(n: uint) -> f64[] {
+    let out: f64[] = []
+    foreach i: uint in 0u, n { out.push(0.0) }
+    return out
+}
+
+// Number of bits needed to index n slots (n assumed a power of two, n >= 1).
+fn log2u(n: uint) -> uint {
+    let bits: uint = 0u
+    let m: uint = n
+    while m > 1u {
+        m = m >> 1u
+        bits = bits + 1u
+    }
+    return bits
+}
+
+// Reverse the low `bits` bits of x.
+fn bitReverse(x: uint, bits: uint) -> uint {
+    let r: uint = 0u
+    let v: uint = x
+    foreach i: uint in 0u, bits {
+        r = (r << 1u) | (v & 1u)
+        v = v >> 1u
+    }
+    return r
+}
+
+fn realToCplx(x: f64[]) -> Cplx[] {
+    let n: uint = x.length
+    let out = zerosC(n)
+    foreach i: uint in 0u, n { out[i] = {re: x[i], im: 0.0} }
+    return out
+}
+
+// Shared butterfly core. invert=false is the forward transform; invert=true
+// runs the same butterflies with the conjugated twiddle sign (caller is
+// responsible for the 1/n scaling on the way back — see ifft).
+fn fftCore(*input: Cplx[], invert: bool) -> Cplx[] {
+    let n: uint = input.length
+    let bits = log2u(n)
+    let a = zerosC(n)
+    foreach i: uint in 0u, n { a[bitReverse(i, bits)] = input[i] }
+
+    let sign: f64 = if invert => 1.0 else -1.0
+    let len: uint = 2u
+    while len <= n {
+        let ang: f64 = sign * TAU / (len as f64)
+        let wlen: Cplx = {re: cos(ang), im: sin(ang)}
+        let half: uint = len / 2u
+        let i: uint = 0u
+        while i < n {
+            let w: Cplx = {re: 1.0, im: 0.0}
+            foreach j: uint in 0u, half {
+                let u = a[i + j]
+                let v = a[i + j + half] * w
+                a[i + j] = u + v
+                a[i + j + half] = u - v
+                w = w * wlen
+            }
+            i = i + len
+        }
+        len = len * 2u
+    }
+    return a
+}
+
+fn fft(x: f64[]) -> Cplx[] = fftCore(realToCplx(x), false)
+
+fn ifft(x: Cplx[]) -> Cplx[] {
+    let n: uint = x.length
+    let y = fftCore(x, true)
+    let scale: f64 = 1.0 / (n as f64)
+    let out = zerosC(n)
+    foreach i: uint in 0u, n { out[i] = {re: y[i].re * scale, im: y[i].im * scale} }
+    return out
+}
+
+// Independent O(n^2) reference transform — deliberately does not reuse
+// fftCore's bit-reversal/butterfly machinery, so agreement between the two
+// is a genuine cross-check rather than shared-bug-masking.
+fn dftNaive(x: Cplx[]) -> Cplx[] {
+    let n: uint = x.length
+    let out = zerosC(n)
+    foreach k: uint in 0u, n {
+        let acc: Cplx = {re: 0.0, im: 0.0}
+        foreach t: uint in 0u, n {
+            let ang: f64 = 0.0 - TAU * (k as f64) * (t as f64) / (n as f64)
+            let w: Cplx = {re: cos(ang), im: sin(ang)}
+            acc = acc + x[t] * w
+        }
+        out[k] = acc
+    }
+    return out
+}
+
+fn circularShift(x: f64[], s: uint) -> f64[] {
+    let n: uint = x.length
+    let out = zerosF(n)
+    foreach i: uint in 0u, n { out[(i + s) % n] = x[i] }
+    return out
+}
+
+// Count bins whose squared magnitude exceeds eps — int accumulator over a
+// uint-indexed sweep (int/uint mixing).
+fn countSignificant(spec: Cplx[], eps: f64) -> int {
+    let count: int = 0
+    foreach i: uint in 0u, spec.length {
+        if spec[i].norm2() > eps { count = count + 1 }
+    }
+    return count
+}
+
+// f32 cross-check: time-domain signal energy accumulated at reduced
+// precision (independent of the f64 Parseval computation in main).
+fn energy32(x: f64[]) -> f32 {
+    let e: f32 = 0.0f
+    let n: uint = x.length
+    foreach i: uint in 0u, n {
+        let v: f32 = x[i] as f32
+        e = e + v * v
+    }
+    return e
+}

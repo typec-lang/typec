@@ -1,0 +1,68 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic take-while pipeline shared between a hand-driven coroutine
+// consumer (main.tc Parts 1-2) and a worker pool that computes the same
+// kind of early-break cutoff concurrently (main.tc Part 3).
+
+let const SAMPLE_COUNT: uint = 20u
+let const SENTINEL: int = -1000
+let const NUM_WORKERS: uint = 3u
+let const THRESH_LO: int = 15
+let const THRESH_MID: int = 25
+let const THRESH_HI: int = 35
+
+// One worker's take-while result: its threshold, the cutoff count/sum it
+// found, and whether its start gate + output send both succeeded.
+type TakeResult = struct {
+    workerId: uint,
+    threshold: int,
+    count: uint,
+    sum: int,
+    sendOk: bool
+}
+
+// Deterministic, non-monotonic signal (wraps mod 41): formula(i) in [0, 40].
+fn sampleFormula(i: uint) -> int = ((i * 7u + 3u) % 41u) as int
+
+// Coroutine: yields SAMPLE_COUNT real (non-negative) samples, then a
+// negative sentinel that can never satisfy a "value >= 0" predicate -- a
+// clean, deterministic take-while terminator. Every path ends in `return`.
+cfn signalGen() -> int {
+    let i: uint = 0u
+    while i < SAMPLE_COUNT {
+        yield sampleFormula(i)
+        i = i + 1u
+    }
+    return SENTINEL
+}
+
+// Early-break take-while: scans the shared formula in order, stopping at
+// the first sample that is NOT < threshold. Returns (count, sum) over the
+// taken prefix. This is what each worker process runs.
+fn takeWhileLessThan(threshold: int) -> (uint, int) {
+    let count: uint = 0u
+    let sum: int = 0
+    while count < SAMPLE_COUNT {
+        let v: int = sampleFormula(count)
+        if v >= threshold {
+            break
+        }
+        sum = sum + v
+        count = count + 1u
+    }
+    return (count, sum)
+}
+
+// One pool worker: waits on a start gate (explicit recv-with-status), runs
+// the early-break take-while for its own threshold, streams the result over
+// `out` (same struct instance it then returns via await), so main.tc can
+// cross-check the channel path against the awaited path.
+fn takeWhileWorker(workerId: uint, threshold: int, out: sender<TakeResult>, ctrl: receiver<bool>) -> TakeResult {
+    let (go, gateStatus) = ctrl.recv()
+    let (count, sum) = takeWhileLessThan(threshold)
+    if gateStatus != ChannelStatus.Ok { throw "status not Ok" }
+    let sendOk: bool = go && gateStatus == ChannelStatus.Ok
+    let result: TakeResult = {workerId: workerId, threshold: threshold, count: count, sum: sum, sendOk: sendOk}
+    out.send(result)
+    return result
+}

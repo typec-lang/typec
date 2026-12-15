@@ -1,0 +1,105 @@
+// slablib.tc — slab allocator: growable list of fixed-capacity Slabs.
+// Each Slab pre-allocates its bookkeeping arrays once (new T[](n)) and
+// runs a LIFO free-list stack, so alloc()/free() are O(1) and reuse is
+// deterministic. alloc() first-fits across slabs; past maxSlabs -> null.
+
+type Block = class {
+    let slabIndex: uint
+    let blockIndex: uint
+    let tag: int
+    mut fn init(slabIndex: uint, blockIndex: uint, tag: int) {
+        this.slabIndex = slabIndex
+        this.blockIndex = blockIndex
+        this.tag = tag
+    }
+    fn globalId() -> uint = this.slabIndex * 4096u + this.blockIndex
+}
+
+type Allocator = interface {
+    mut fn alloc(tag: int) -> Block?
+    mut fn free(b: Block) -> bool
+    mut fn usedCount() -> uint
+    mut fn totalCapacity() -> uint
+    mut fn slabCount() -> uint
+}
+
+type Slab = class {
+    let index: uint
+    let capacity: uint
+    let used: bool[]
+    let freeStack: uint[]
+    let freeTop: uint
+    mut fn init(index: uint, capacity: uint) {
+        this.index = index
+        this.capacity = capacity
+        this.used = new bool[](capacity, false)
+        this.freeStack = new uint[](capacity, 0u)
+        foreach i: uint in 0u, capacity {
+            this.used[i] = false
+            // descending fill -> popping the top yields 0,1,2,... first
+            this.freeStack[i] = capacity - 1u - i
+        }
+        this.freeTop = capacity
+    }
+    fn hasFree() -> bool = this.freeTop > 0u
+    mut fn takeFree() -> uint {
+        this.freeTop -= 1u
+        let idx = this.freeStack[this.freeTop]
+        this.used[idx] = true
+        return idx
+    }
+    mut fn giveFree(idx: uint) -> bool {
+        if idx >= this.capacity || !this.used[idx] { return false }
+        this.used[idx] = false
+        this.freeStack[this.freeTop] = idx
+        this.freeTop += 1u
+        return true
+    }
+    fn usedCount() -> uint = this.capacity - this.freeTop
+}
+
+type SlabAllocator = class Allocator {
+    let slabs: Slab[]
+    let blocksPerSlab: uint
+    let maxSlabs: uint
+    let allocCount: uint
+    let freeCount: uint
+    mut fn init(blocksPerSlab: uint, maxSlabs: uint) {
+        this.blocksPerSlab = blocksPerSlab
+        this.maxSlabs = maxSlabs
+        this.slabs = []
+        this.slabs.push(new Slab(0u, blocksPerSlab))
+        this.allocCount = 0u
+        this.freeCount = 0u
+    }
+    mut fn alloc(tag: int) -> Block? {
+        let n = this.slabs.length
+        foreach i: uint in 0u, n {
+            let s = this.slabs[i]
+            if s.hasFree() {
+                let idx = s.takeFree()
+                this.allocCount += 1u
+                return new Block(i, idx, tag)
+            }
+        }
+        if n >= this.maxSlabs { return null }
+        let fresh = new Slab(n, this.blocksPerSlab)
+        this.slabs.push(fresh)
+        let idx2 = fresh.takeFree()
+        this.allocCount += 1u
+        return new Block(n, idx2, tag)
+    }
+    mut fn free(b: Block) -> bool {
+        if b.slabIndex >= this.slabs.length { return false }
+        let ok = this.slabs[b.slabIndex].giveFree(b.blockIndex)
+        if ok { this.freeCount += 1u }
+        return ok
+    }
+    mut fn usedCount() -> uint {
+        let total: uint = 0u
+        foreach s in this.slabs { total += s.usedCount() }
+        return total
+    }
+    fn totalCapacity() -> uint = this.slabs.length * this.blocksPerSlab
+    fn slabCount() -> uint = this.slabs.length
+}

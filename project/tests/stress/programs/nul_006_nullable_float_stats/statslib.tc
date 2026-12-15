@@ -1,0 +1,157 @@
+// statslib.tc — nullable-aware float statistics over confidence-weighted
+// sensor batches. Each Batch carries a nullable reading (a missing sample
+// is null, never a bogus zero), a nullable confidence flag (true = high
+// confidence, false = low confidence, null = unknown), and a nullable raw
+// sample count. A Summary accumulates count/sum/sumSq/min/max so mean,
+// variance, stddev, range and z-scores can all be derived without
+// re-scanning the batches.
+
+from std.math import sqrt
+
+type Batch = struct { value: f64?, confidence: bool?, sampleCount: int? }
+type Summary = struct { count: uint, sum: f64, sumSq: f64, min: f64?, max: f64? }
+type Station = struct { name: string, latest: Batch?, backupSampleCount: int? }
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// High confidence counts double, low confidence counts half, an unknown
+// (null) confidence counts as one ordinary sample.
+fn confidenceWeight(c: bool?) -> f64 {
+    if c == null {
+        return 1.0
+    } else {
+        if c! {
+            return 2.0
+        } else {
+            return 0.5
+        }
+    }
+}
+
+fn emptySummary() -> Summary = {count: 0u, sum: 0.0, sumSq: 0.0, min: null, max: null}
+
+// Fold one batch into a running summary. A missing reading (value == null)
+// leaves the summary untouched -- both branches of the null check do real
+// work: the null branch is a genuine no-op, the non-null branch updates
+// every field including the running min/max.
+fn foldBatch(*s: Summary, b: Batch) -> Summary {
+    if b.value == null {
+        return s
+    } else {
+        let v = b.value!
+        let newMin = if s.min == null => v else if v < s.min! => v else s.min!
+        let newMax = if s.max == null => v else if v > s.max! => v else s.max!
+        return {count: s.count + 1u, sum: s.sum + v, sumSq: s.sumSq + v * v, min: newMin, max: newMax}
+    }
+}
+
+fn summarize(batches: Batch[]) -> Summary {
+    let s = emptySummary()
+    foreach b in batches {
+        s = foldBatch(s, b)
+    }
+    return s
+}
+
+fn mean(s: Summary) -> f64? {
+    if s.count == 0u {
+        return null
+    } else {
+        return s.sum / (s.count as f64)
+    }
+}
+
+// Population variance; undefined (null) below two samples.
+fn variance(s: Summary) -> f64? {
+    if s.count < 2u {
+        return null
+    } else {
+        let m = s.sum / (s.count as f64)
+        return s.sumSq / (s.count as f64) - m * m
+    }
+}
+
+fn stddevOrNull(s: Summary) -> f64? {
+    let v = variance(s)
+    if v == null {
+        return null
+    } else {
+        return sqrt(v!)
+    }
+}
+
+fn rangeOf(s: Summary) -> f64? {
+    if s.min == null || s.max == null {
+        return null
+    } else {
+        return s.max! - s.min!
+    }
+}
+
+// z-score of a nullable reading against a summary's mean/stddev. null
+// propagates through a missing reading, an undersized summary, or a
+// zero-variance summary (avoid a division by zero).
+fn zscore(x: f64?, s: Summary) -> f64? {
+    if x == null {
+        return null
+    } else {
+        let m = mean(s)
+        let sd = stddevOrNull(s)
+        if m == null || sd == null {
+            return null
+        } else {
+            if sd! == 0.0 {
+                return null
+            } else {
+                return (x! - m!) / sd!
+            }
+        }
+    }
+}
+
+// Confidence-weighted mean computed directly over the batches -- an
+// independent path from `mean`/`summarize`, used as a cross-check.
+fn weightedMean(batches: Batch[]) -> f64? {
+    let wsum = 0.0
+    let wtotal = 0.0
+    foreach b in batches {
+        if b.value == null {
+            // no reading: contributes nothing to either accumulator
+        } else {
+            let w = confidenceWeight(b.confidence)
+            wsum = wsum + w * b.value!
+            wtotal = wtotal + w
+        }
+    }
+    if wtotal == 0.0 {
+        return null
+    } else {
+        return wsum / wtotal
+    }
+}
+
+fn sampleCountOrDefault(b: Batch, def: int) -> int = b.sampleCount ?? def
+
+fn totalSamples(batches: Batch[], def: int) -> int {
+    let total = 0
+    foreach b in batches {
+        total = total + sampleCountOrDefault(b, def)
+    }
+    return total
+}
+
+prototype Summary {
+    mut fn meanValue() -> f64? = mean(this)
+    mut fn stddevValue() -> f64? = stddevOrNull(this)
+    fn isEmpty() -> bool = this.count == 0u
+}
+
+prototype Station {
+    // 1-level chain: Batch? -> value (f64?), flattened to f64? by `?.`.
+    fn latestValue() -> f64? = this.latest?.value
+
+    // Chain through the nullable `latest` batch to its nullable sample
+    // count, then fall back to the station's own backup count, then to a
+    // caller-supplied default -- three `??` links deep.
+    fn latestSampleCount(def: int) -> int = this.latest?.sampleCount ?? this.backupSampleCount ?? def
+}

@@ -1,0 +1,4449 @@
+/*
+** Type-V VM x86_64 DynASM interpreter.
+** Hand-written x86_64 assembly for maximum dispatch speed.
+**
+** C equivalent: typev.c (tv_core_run)
+** Reference: LuaJIT vm_x86.dasc, vm_arm64.dasc (sister file)
+**
+** Build: minilua dynasm.lua -D X64 -o vm_x86_64_gen.h vm_x86_64.dasc
+*/
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+|.arch x64
+|.actionlist build_actionlist
+|.globals GLOB_
+|.globalnames globnames
+|.externnames extnames
+
+/*
+** =====================================================================
+** Struct Types — DynASM .type declarations
+** =====================================================================
+**
+** DynASM .type binds C struct types to registers, enabling typed
+** field access: TVCORE->base expands to [r14 + offsetof(tv_core, base)].
+** Register overrides: TVCORE:rdi->base uses rdi instead of r14.
+** =====================================================================
+*/
+
+#include "../typev.h"
+#include "../tv_process.h"
+
+
+
+/*
+** =====================================================================
+** Register Assignment (x86_64 System V ABI)
+** =====================================================================
+**
+** Callee-saved (rbx, rbp, r12-r15): pinned VM state
+** Caller-saved (rax, rcx, rdx, rsi, rdi, r8-r11): temporaries
+**
+** By pinning hot VM state to callee-saved registers, we avoid
+** load/store on every dispatch. C calls preserve these for free.
+*/
+
+|.define PC,      r12     // Bytecode program counter
+|.define REGS,    r13     // Register file base (&rf->regs[BASE])
+|.define CORE,    r14     // tv_core*
+|.define DISP,    r15     // Dispatch table base (256 * 8 entries)
+|.define KBASE,   rbx     // Constant base (frame base for negative index access)
+|.define BASE,    ebp     // base_index (32-bit, callee-saved)
+|.define BASEq,   rbp     // 64-bit alias for address computation
+
+|// Typed struct access — DynASM generates offsetof() automatically
+|.type TVCORE,    tv_core,              CORE    // r14, pinned
+|.type TVRF,      tv_regfile,           rax
+|.type TVPROG,    tv_loaded_program,    rax
+|.type TVFUNC,    tv_loaded_function,   rax
+|.type TVFFI,     tv_ffi_entry,         rax
+|.type TVARR,     tv_array,             rax
+|.type TVSTRUCT,  tv_struct,            rax
+|.type TVCLS,     tv_class,             rax
+|.type TVPROC,    tv_process,           rdi
+|.type TVCORO,    tv_coroutine,         rax
+// TVFRAME type retired — tv_frame deleted (Phase-3 flat-stack migration)
+|.type TVCL,      tv_closure,           rax
+|.type TVWRAP,    tv_proc_wrapper,      rax
+|.type TVUOBJB,   tv_uobj,              rdi
+|.type TVUOBJC,   tv_uobj,              r11
+
+/*
+** After ins_NEXT:
+**   eax = full 32-bit instruction
+**   ecx = RA (bits 8-15)
+**   edi = opcode (bits 0-7) — clobbered by handler
+**
+** Each handler re-decodes B and C from eax as needed.
+** rcx is used for register indexing: [REGS + rcx*8]
+*/
+
+/* Dispatch table helper offsets (after 256 opcode slots * 8 bytes = 2048) */
+|.define DISP_SAFEPOINT,      2056
+|.define DISP_FALLBACK,       2064
+|.define DISP_REGFILE_GROW,   2080
+|.define DISP_FS_RET,         2088
+|.define DISP_WRITE_BARRIER,  2096
+|.define DISP_GUARD_PUSH,    2104
+|.define DISP_FMODF,         2112
+|.define DISP_FMOD,          2120
+|.define DISP_CLASS_ALLOC,   2128
+
+|// C argument registers: Microsoft x64 under X64WIN, System V otherwise.
+|.if X64WIN
+|.define CARG1,  rcx
+|.define CARG2,  rdx
+|.define CARG3,  r8
+|.define CARG2d, edx
+|.define CARG3d, r8d
+|.else
+|.define CARG1,  rdi
+|.define CARG2,  rsi
+|.define CARG3,  rdx
+|.define CARG2d, esi
+|.define CARG3d, edx
+|.endif
+
+|// Every C call goes through this: Microsoft x64 wants 32 bytes of shadow space.
+|.if X64WIN
+|.macro ccall, target
+|  sub rsp, 32
+|  call target
+|  add rsp, 32
+|.endmacro
+|.else
+|.macro ccall, target
+|  call target
+|.endmacro
+|.endif
+|// bytes 2048/2072/2136 are reserved slots nothing writes or reads
+
+/*
+** =====================================================================
+** Dispatch: Fetch next instruction and jump to handler
+** =====================================================================
+**
+** Replicated dispatch: each handler has its own copy of ins_NEXT.
+** This gives the branch predictor a different PC for each handler's
+** indirect branch, improving prediction accuracy.
+*/
+
+|.macro ins_NEXT
+|  mov eax, dword [PC]        // eax = full instruction
+|  add PC, 4                  // PC += 4 (advance past instruction)
+|  movzx edi, al              // edi = opcode (bits 0-7)
+|  movzx ecx, ah              // ecx = RA (bits 8-15)
+|  jmp qword [DISP + rdi*8]   // dispatch[opcode]
+|.endmacro
+
+/*
+** =====================================================================
+** Save/Restore VM state for C calls
+** =====================================================================
+*/
+
+|.macro save_state
+|  mov qword TVCORE->resume_pc, PC
+|.endmacro
+
+|.macro sync_frame_to_core
+|  mov qword TVCORE->base, REGS
+|  mov qword TVCORE->const_base, KBASE
+|.endmacro
+
+|.macro load_frame_from_core
+|  mov REGS, qword TVCORE->base
+|  mov KBASE, qword TVCORE->const_base
+|  // Derive BASE (slot index) = (REGS - rf->regs) / 8
+|  mov rax, qword TVCORE->active_regfile
+|  mov rax, qword TVRF->regs
+|  mov BASEq, REGS
+|  sub BASEq, rax
+|  shr BASEq, 3
+|.endmacro
+
+/*
+** =====================================================================
+** Interpreter Entry / Exit
+** =====================================================================
+*/
+
+|.section code_op
+
+/*
+** vm_entry: Main interpreter entry point.
+**   rdi = tv_core* core
+**   rsi = uint32_t* pc (start address)
+**   rdx = void** dispatch_table (256 entries)
+**   Returns: int (TV_RUN_OK, TV_RUN_ERROR, TV_PREEMPT, TV_BLOCKED)
+*/
+static void build_vm(dasm_State** Dst) {
+
+  /* ---- Entry point ---- */
+  |->vm_entry:
+  |
+  |  // Save callee-saved registers (System V ABI)
+  |  push rbx
+  |  push rbp
+  |  push r12
+  |  push r13
+  |  push r14
+  |  push r15
+  |.if X64WIN
+  |  push rdi                     // callee-saved on Microsoft x64, scratch here
+  |  push rsi                     // 8 pushes + ret = 72, +8 below = 80: still aligned
+  |.endif
+  |  sub rsp, 8                   // Align stack to 16 bytes (6 pushes + ret addr = 56, +8 = 64)
+  |
+  |  // Pin VM state to registers
+  |  mov CORE, CARG1              // CORE = tv_core* (arg0)
+  |  mov PC, CARG2                // PC = start pc (arg1)
+  |  mov DISP, CARG3              // DISP = dispatch table (arg2)
+  |
+  |  // Load cached frame state
+  |  mov REGS, qword TVCORE->base                // REGS = core->base (current frame ptr)
+  |  mov KBASE, qword TVCORE->const_base
+  |  // Derive BASE (slot index) = (REGS - rf->regs) / 8
+  |  mov rax, qword TVCORE->active_regfile
+  |  mov rax, qword TVRF->regs
+  |  mov BASEq, REGS
+  |  sub BASEq, rax
+  |  shr BASEq, 3
+  |
+  |  // Start dispatching
+  |  ins_NEXT
+
+  /* ---- Exit: return to C caller ---- */
+  |->vm_exit:
+  |  // Sync pinned REGS back to core->base before leaving interpreter
+  |  mov qword TVCORE->base, REGS
+  |->vm_exit_nosync:
+  |  // eax already has return code. Entered directly (skipping the REGS sync) when the
+  |  // C side's core state is authoritative — the fallback's preempt/blocked returns.
+  |  // Restore callee-saved registers
+  |  add rsp, 8
+  |.if X64WIN
+  |  pop rsi
+  |  pop rdi
+  |.endif
+  |  pop r15
+  |  pop r14
+  |  pop r13
+  |  pop r12
+  |  pop rbp
+  |  pop rbx
+  |  ret
+
+  |->vm_exit_ok:
+  |  xor eax, eax                 // TV_RUN_OK = 0
+  |  jmp ->vm_exit
+
+  |->vm_exit_error:
+  |  mov eax, -1                  // TV_RUN_ERROR = -1
+  |  jmp ->vm_exit
+
+  /*
+  ** Division/modulo by zero: set proc->error_code = TV_ERR_DIV_BY_ZERO
+  ** (=2), then fall through to vm_exit_error. Mirrors ARM64 handler
+  ** (vm_arm64.dasc:316) and the C interpreter (typev.c:790).
+  ** Without this, T05a / T08b / T05d in completeness_test fail on
+  ** x86_64 with error_code=0 but pass on TV_NO_ASM=1.
+  */
+  |->vm_exit_div_by_zero:
+  |  mov rdi, qword TVCORE->owner_process
+  |  test rdi, rdi
+  |  jz ->vm_exit_error            // standalone mode: no proc to update
+  |  mov byte TVPROC->error_code, 2  // TV_ERR_DIV_BY_ZERO
+  |  jmp ->vm_exit_error
+
+  /* Register-file growth refused the request. The C interpreter names the
+  ** two kinds apart; without this the assembler reports neither. */
+  |->vm_exit_stack_overflow:
+  |  mov rdi, qword TVCORE->owner_process
+  |  test rdi, rdi
+  |  jz ->vm_exit_error
+  |  mov byte TVPROC->error_code, 5  // TV_ERR_STACK_OVERFLOW
+  |  jmp ->vm_exit_error
+
+  |->vm_exit_preempt:
+  |  mov qword TVCORE->resume_pc, PC
+  |  sync_frame_to_core
+  |  mov eax, 1                   // TV_PREEMPT = 1
+  |  jmp ->vm_exit
+
+  /*
+  ** ==================================================================
+  ** C fallback: for opcodes not yet implemented in assembly.
+  ** Saves state, calls tv_asm_fallback_op(core, inst, &pc), restores.
+  ** ==================================================================
+  */
+  |->vm_fallback:
+  |  // PC points PAST the instruction (post-increment in ins_NEXT)
+  |  lea rdi, [PC - 4]             // point back to current instruction
+  |  mov qword TVCORE->resume_pc, rdi
+  |  sync_frame_to_core
+  |
+  |  // Call C fallback: int tv_asm_fallback(tv_core* core)
+  |  mov CARG1, CORE                 // arg 0: tv_core*
+  |  ccall qword [DISP + DISP_FALLBACK]
+  |
+  |  // Check return code — rc==0 (continue) is the common fast path
+  |  test eax, eax
+  |  js ->vm_exit_error            // < 0 = error
+  |  jnz >1                        // nonzero = preempt(1) or blocked(2)
+  |
+  |  // rc==0: single-step completed — reload frame and continue ASM
+  |  load_frame_from_core
+  |  mov PC, qword TVCORE->resume_pc
+  |  mov qword TVCORE->resume_pc, 0
+  |  ins_NEXT
+  |1:
+  |  // rc==1 (preempt) or rc==2 (blocked) — eax already holds the code.
+  |  // rc==3 = clean exit: a root-frame FS_RET_N ran the process's final
+  |  // return inside the C fallback. There is no next instruction — the old
+  |  // "continue" path ran off the end of the function and stamped a bogus
+  |  // NULL_DEREF on a child that had finished cleanly. Report TV_RUN_OK.
+  |  // Do NOT sync_frame_to_core here: the C fallback already set core state
+  |  // (resume_pc, fregs, etc.) and syncing would overwrite with stale ASM values.
+  |  // Exit directly without touching core state.
+  |  cmp eax, 3
+  |  jne >2
+  |  xor eax, eax                  // 3 → TV_RUN_OK
+  |2:
+  |  jmp ->vm_exit_nosync
+
+  /*
+  ** ==================================================================
+  ** OPCODE HANDLERS
+  ** ==================================================================
+  **
+  ** Convention:
+  **   eax  = full 32-bit instruction (from ins_NEXT)
+  **   ecx  = RA (decoded A field, 8-bit)
+  **   PC   = points to NEXT instruction (post-increment)
+  **   REGS = register file base (&rf->regs[BASE])
+  **   KBASE = const base
+  **   BASE = base_index (ebp)
+  */
+
+  /* ================================================================
+  ** Move Operations
+  ** ================================================================ */
+
+  /* 0: MOV_RR — R[A] = R[B] (scalar) */
+  |->BC_MOV_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // r10d = B
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 2: MOV_RI — R[A] = (int64_t)(int16_t)D */
+  |->BC_MOV_RI:
+  |  mov edi, eax
+  |  sar edi, 16                   // sign-extend D (bits 16-31)
+  |  movsxd rdi, edi               // sign-extend 32→64
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 3: MOV_RK_32 — R[A] = const_base[-D] (32-bit) */
+  |->BC_MOV_RK_32:
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = D (unsigned 16-bit)
+  |  neg edi                       // -D
+  |  movsxd rdi, edi
+  |  mov edi, dword [KBASE + rdi*4] // 32-bit load from base[-D]
+  |  mov qword [REGS + rcx*8], rdi // zero-extend to 64
+  |  ins_NEXT
+
+  /* 4: MOV_RK_64 — R[A] = 64-bit constant from two 32-bit pool slots */
+  |->BC_MOV_RK_64:
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = D
+  |  neg edi                       // -D
+  |  movsxd rsi, edi
+  |  mov edi, dword [KBASE + rsi*4] // lo = base[-D]
+  |  dec rsi                        // -D-1 (full 64-bit decrement)
+  |  mov r8d, dword [KBASE + rsi*4] // hi = base[-D-1]
+  |  shl r8, 32
+  |  or rdi, r8                    // combine: (hi << 32) | lo
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 5: MOV_RG — R[A] = G[D] (unified globals table) */
+  |->BC_MOV_RG:
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = D
+  |  mov rsi, qword TVCORE->G
+  |  mov rdi, qword [rsi + rdi*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 6: MOV_GR — G[D] = R[A]; pointer globals take the C publish path */
+  |->BC_MOV_GR:
+  |  mov r10d, eax
+  |  shr r10d, 16                  // r10d = D
+  |  movzx eax, word TVCORE->n_ptr_globals
+  |  cmp r10d, eax
+  |  jb >1                                // ptr global -> C publish path
+  |  mov rsi, qword TVCORE->G
+  |  mov rdi, qword [REGS + rcx*8]
+  |  mov qword [rsi + r10*8], rdi
+  |  ins_NEXT
+  |1:
+  |  jmp ->vm_fallback
+
+  /* 9: MOV_NULL — R[A] = 0 */
+  |->BC_MOV_NULL:
+  |  mov qword [REGS + rcx*8], 0
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Comparison Operations
+  ** Pattern: if (condition) pc++ (skip next instruction)
+  ** ================================================================ */
+
+  /* 28: LT_I — if R[A].i64 < R[B].i64 then pc++ (branchless) */
+  /* SKIP-NEXT COMPARES ARE BRANCHES. Every compare below used to be branchless:
+   * `setcc r10b; movzx r10d, r10b; lea PC, [PC + r10*4]`. That turns a predictable
+   * CONTROL dependency into a DATA dependency on the one thing the pipeline cannot
+   * run ahead of: the next instruction fetch (`mov eax, [PC]` in ins_NEXT) and the
+   * dispatch load behind it now wait for the compare's operand loads to resolve.
+   * Measured on Zen 4 (2026-08-28): compare+branch cost 5.6 ns vs the C
+   * interpreter's 2.8 ns, a tight counted loop 0.93 s vs 0.51 s -- with everything
+   * else at parity or faster. A real branch (this is what arm64 does: `bhs >1; add
+   * PC, PC, #4`) lets the predictor carry the outcome and the fetch proceed
+   * speculatively: 0.25 s / 0.48 s, ahead of the interpreter. Float forms: the
+   * "ordered AND" compares branch away on the inverse condition AND on PF=1
+   * (unordered -> no skip); NE branches TO the skip on PF=1 (unordered -> not equal). */
+  |->BC_LT_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // r10d = B
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jge >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 29: LT_U — if R[A].u64 < R[B].u64 then pc++ (branchless) */
+  |->BC_LT_U:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jae >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 30: LT_F — float compare (branchless, NaN→false) */
+  |->BC_LT_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + rcx*8]
+  |  comiss xmm0, dword [REGS + r10*8]
+  |  jae >1                        // not b -> no skip
+  |  jp >1                         // unordered -> no skip
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 31: LT_D — double compare (branchless, NaN→false) */
+  |->BC_LT_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + rcx*8]
+  |  comisd xmm0, qword [REGS + r10*8]
+  |  jae >1                        // not b -> no skip
+  |  jp >1                         // unordered -> no skip
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 32: GE_I (branchless) */
+  |->BC_GE_I:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jl >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 33: GE_U (branchless) */
+  |->BC_GE_U:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jb >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 34: GE_F (branchless, NaN→false) */
+  |->BC_GE_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + rcx*8]
+  |  comiss xmm0, dword [REGS + r10*8]
+  |  jb >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 35: GE_D (branchless, NaN→false) */
+  |->BC_GE_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + rcx*8]
+  |  comisd xmm0, qword [REGS + r10*8]
+  |  jb >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 36: LE_I (branchless) */
+  |->BC_LE_I:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jg >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 37: LE_U (branchless) */
+  |->BC_LE_U:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  ja >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 38: LE_F (branchless, NaN→false) */
+  |->BC_LE_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + r10*8]   // xmm0 = R[B]
+  |  comiss xmm0, dword [REGS + rcx*8]  // B vs A
+  |  jb >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 39: LE_D (branchless, NaN→false) */
+  |->BC_LE_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  comisd xmm0, qword [REGS + rcx*8]
+  |  jb >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 40: GT_I (branchless) */
+  |->BC_GT_I:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jle >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 41: GT_U (branchless) */
+  |->BC_GT_U:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jbe >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 42: GT_F (branchless, NaN→false — was BUGGY: jae missed NaN) */
+  |->BC_GT_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + r10*8]   // xmm0 = R[B]
+  |  comiss xmm0, dword [REGS + rcx*8]  // B vs A
+  |  jae >1                        // not b -> no skip
+  |  jp >1                         // unordered -> no skip
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 43: GT_D (branchless, NaN→false — was BUGGY: jae missed NaN) */
+  |->BC_GT_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + r10*8]   // xmm0 = R[B]
+  |  comisd xmm0, qword [REGS + rcx*8]  // B vs A
+  |  jae >1                        // not b -> no skip
+  |  jp >1                         // unordered -> no skip
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 44: EQ_IU (branchless) */
+  |->BC_EQ_IU:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  jne >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 45: EQ_F (branchless, NaN→false) */
+  |->BC_EQ_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + rcx*8]
+  |  comiss xmm0, dword [REGS + r10*8]
+  |  jne >1                        // not e -> no skip
+  |  jp >1                         // unordered -> no skip
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 46: EQ_D (branchless, NaN→false) */
+  |->BC_EQ_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + rcx*8]
+  |  comisd xmm0, qword [REGS + r10*8]
+  |  jne >1                        // not e -> no skip
+  |  jp >1                         // unordered -> no skip
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 48: NE_IU (branchless) */
+  |->BC_NE_IU:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  cmp rdi, qword [REGS + r10*8]
+  |  je >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 49: NE_F (branchless, NaN→true) */
+  |->BC_NE_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + rcx*8]
+  |  comiss xmm0, dword [REGS + r10*8]
+  |  jp >2                         // unordered -> skip
+  |  je >1                         // equal -> no skip
+  |2:
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 50: NE_D (branchless, NaN→true) */
+  |->BC_NE_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + rcx*8]
+  |  comisd xmm0, qword [REGS + r10*8]
+  |  jp >2                         // unordered -> skip
+  |  je >1                         // equal -> no skip
+  |2:
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 52: EQ_S — string equality: ptr identity → length → inline content compare */
+  |->BC_EQ_S:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // r10d = B
+  |  mov rdi, qword [REGS + rcx*8] // R[A] = string ptr
+  |  mov rsi, qword [REGS + r10*8] // R[B] = string ptr
+  |  cmp rdi, rsi                  // pointer identity?
+  |  je >2                         // same pointer → equal
+  |  mov r11, qword [rdi + 8]     // s1->len (offset 8)
+  |  cmp r11, qword [rsi + 8]     // s2->len
+  |  jne >1                        // different lengths → not equal
+  |  // Same length, different ptr → inline content compare
+  |  // Save rcx (RA) — repe cmpsb clobbers rcx, rdi, rsi
+  |  mov r8, rcx                   // save RA
+  |  mov rcx, r11                  // rcx = byte count
+  |  mov rdi, qword [rdi + 24]    // s1->data (offset 24)
+  |  mov rsi, qword [rsi + 24]    // s2->data (offset 24)
+  |  repe
+  |  cmpsb                         // compare rcx bytes
+  |  jne >1                        // mismatch → not equal
+  |  add PC, 4                     // equal → skip next
+  |  ins_NEXT
+  |1:                              // not equal
+  |  ins_NEXT
+  |2:                              // same pointer → equal
+  |  add PC, 4
+  |  ins_NEXT
+
+  /* 53: NE_S — string inequality: ptr identity → length → inline content compare */
+  |->BC_NE_S:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + rcx*8]
+  |  mov rsi, qword [REGS + r10*8]
+  |  cmp rdi, rsi                  // pointer identity?
+  |  je >2                         // same pointer → equal → NE is false
+  |  mov r11, qword [rdi + 8]     // s1->len
+  |  cmp r11, qword [rsi + 8]     // s2->len
+  |  jne >1                        // different lengths → NE is true
+  |  // Same length, different ptr → inline content compare
+  |  mov r8, rcx                   // save RA
+  |  mov rcx, r11                  // rcx = byte count
+  |  mov rdi, qword [rdi + 24]    // s1->data
+  |  mov rsi, qword [rsi + 24]    // s2->data
+  |  repe
+  |  cmpsb                         // compare rcx bytes
+  |  je >2                         // match → equal → NE is false
+  |1:                              // not equal → NE is true → skip next
+  |  add PC, 4
+  |  ins_NEXT
+  |2:                              // equal → NE is false → don't skip
+  |  ins_NEXT
+
+  /* 55: ISTRUE — if R[A] != 0 then pc++ (branchless) */
+  |->BC_ISTRUE:
+  |  mov rdi, qword [REGS + rcx*8]
+  |  test rdi, rdi
+  |  je >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 56: ISFALSE — if R[A] == 0 then pc++ (branchless) */
+  |->BC_ISFALSE:
+  |  mov rdi, qword [REGS + rcx*8]
+  |  test rdi, rdi
+  |  jne >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 57: ISTC — if R[B] truthy: R[A] = R[B], pc++ */
+  |->BC_ISTC:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  test rdi, rdi
+  |  jz >1
+  |  mov qword [REGS + rcx*8], rdi
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* 58: ISFC — if R[B] falsy: R[A] = R[B], pc++ */
+  |->BC_ISFC:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  test rdi, rdi
+  |  jnz >1
+  |  mov qword [REGS + rcx*8], rdi
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Comparison register-immediate — branchless skip-next.
+  ** C = sign-extended 8-bit immediate (bits 16-23). setCC + lea
+  ** advances PC by 4 when the condition holds. _U variants use
+  ** unsigned setCC (setb/setae/setbe/seta); immediate sign-extended
+  ** for raw-bits parity with MOV_RI.
+  ** ================================================================ */
+
+  |->BC_LT_I_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jge >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_LT_U_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jae >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GE_I_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jl >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GE_U_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jb >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_LE_I_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jg >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_LE_U_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  ja >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GT_I_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jle >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_GT_U_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jbe >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_EQ_IU_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  jne >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  |->BC_NE_IU_RI:
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  cmp qword [REGS + rcx*8], r11
+  |  je >1                        // skip-next as a BRANCH (not a data-dependent PC): see the note at BC_LT_I
+  |  add PC, 4
+  |1:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Unary Operations
+  ** ================================================================ */
+
+  /* 59: NOT — R[A] = !R[B] */
+  |->BC_NOT:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  test rdi, rdi
+  |  sete al
+  |  movzx edi, al
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 60: NEG_I — R[A] = -R[B] */
+  |->BC_NEG_I:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  neg rdi
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 61: NEG_F — R[A] = -R[B] */
+  |->BC_NEG_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + r10*8]
+  |  mov edi, 0x80000000           // sign bit mask
+  |  movd xmm1, edi
+  |  xorps xmm0, xmm1             // flip sign bit
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 62: NEG_D — R[A] = -R[B] */
+  |->BC_NEG_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  pcmpeqd xmm1, xmm1           // xmm1 = all 1s
+  |  psllq xmm1, 63               // xmm1 = 0x8000000000000000 in each qword
+  |  xorpd xmm0, xmm1
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Arithmetic Operations
+  ** ================================================================ */
+
+  /* 63: ADD_IU_RR — R[A] = R[B] + R[C] */
+  |->BC_ADD_IU_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C
+  |  mov rdi, qword [REGS + r10*8]
+  |  add rdi, qword [REGS + r11*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 64: ADD_IU_RI — R[A] = R[B] + sign_ext(C) */
+  |->BC_ADD_IU_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b               // sign-extend C (bits 16-23) from 8 bits to 64
+  |  mov rdi, qword [REGS + r10*8]
+  |  add rdi, r11
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 65: ADD_F_RR */
+  |->BC_ADD_F_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movss xmm0, dword [REGS + r10*8]
+  |  addss xmm0, dword [REGS + r11*8]
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 66: ADD_F_RI — R[A] = R[B] + (float)sign_ext(C) */
+  |->BC_ADD_F_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b              // sign-extend C (8-bit) to 32-bit
+  |  movss xmm0, dword [REGS + r10*8]
+  |  cvtsi2ss xmm1, r11d          // convert int → float
+  |  addss xmm0, xmm1
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 67: ADD_D_RR */
+  |->BC_ADD_D_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  addsd xmm0, qword [REGS + r11*8]
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 68: ADD_D_RI — R[A] = R[B] + (double)sign_ext(C) */
+  |->BC_ADD_D_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  cvtsi2sd xmm1, r11d
+  |  addsd xmm0, xmm1
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 69: SUB_IU_RR */
+  |->BC_SUB_IU_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  sub rdi, qword [REGS + r11*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 70: SUB_IU_RI */
+  |->BC_SUB_IU_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  mov rdi, qword [REGS + r10*8]
+  |  sub rdi, r11
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 71: SUB_F_RR */
+  |->BC_SUB_F_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movss xmm0, dword [REGS + r10*8]
+  |  subss xmm0, dword [REGS + r11*8]
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 72: SUB_F_RI */
+  |->BC_SUB_F_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b
+  |  movss xmm0, dword [REGS + r10*8]
+  |  cvtsi2ss xmm1, r11d
+  |  subss xmm0, xmm1
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 73: SUB_D_RR */
+  |->BC_SUB_D_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  subsd xmm0, qword [REGS + r11*8]
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 74: SUB_D_RI */
+  |->BC_SUB_D_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  cvtsi2sd xmm1, r11d
+  |  subsd xmm0, xmm1
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 75: MUL_IU_RR */
+  |->BC_MUL_IU_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  imul rdi, qword [REGS + r11*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 76: MUL_IU_RI */
+  |->BC_MUL_IU_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  mov rdi, qword [REGS + r10*8]
+  |  imul rdi, r11
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 77: MUL_F_RR */
+  |->BC_MUL_F_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movss xmm0, dword [REGS + r10*8]
+  |  mulss xmm0, dword [REGS + r11*8]
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 78: MUL_F_RI */
+  |->BC_MUL_F_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b
+  |  movss xmm0, dword [REGS + r10*8]
+  |  cvtsi2ss xmm1, r11d
+  |  mulss xmm0, xmm1
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 79: MUL_D_RR */
+  |->BC_MUL_D_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  mulsd xmm0, qword [REGS + r11*8]
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 80: MUL_D_RI */
+  |->BC_MUL_D_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  cvtsi2sd xmm1, r11d
+  |  mulsd xmm0, xmm1
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 81: DIV_I_RR — x86_64 uses idiv rax:rdx */
+  |->BC_DIV_I_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C
+  |  mov r8, rcx                   // save RA
+  |  mov rax, qword [REGS + r10*8] // dividend
+  |  mov rsi, qword [REGS + r11*8] // divisor
+  |  test rsi, rsi
+  |  jz ->vm_exit_div_by_zero
+  |  cmp rsi, -1                    // n/-1 wraps (idiv would #DE on INT64_MIN)
+  |  je >1
+  |  cqo                            // sign-extend rax → rdx:rax
+  |  idiv rsi                       // rax = quotient
+  |  mov qword [REGS + r8*8], rax  // R[A] = quotient
+  |  ins_NEXT
+  |1:
+  |  neg rax                        // -n; INT64_MIN stays INT64_MIN (defined wrap)
+  |  mov qword [REGS + r8*8], rax
+  |  ins_NEXT
+
+  /* 82: DIV_I_RI */
+  |->BC_DIV_I_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b               // sign-extend C
+  |  test r11, r11                 // zero-divisor check (parity w/ C interp + ARM64)
+  |  jz ->vm_exit_div_by_zero
+  |  mov r8, rcx                   // save RA
+  |  mov rax, qword [REGS + r10*8]
+  |  cmp r11, -1                   // same wrap contract as DIV_I_RR
+  |  je >1
+  |  cqo
+  |  idiv r11
+  |  mov qword [REGS + r8*8], rax
+  |  ins_NEXT
+  |1:
+  |  neg rax
+  |  mov qword [REGS + r8*8], rax
+  |  ins_NEXT
+
+  /* 83: DIV_U_RR */
+  |->BC_DIV_U_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov r8, rcx
+  |  mov rax, qword [REGS + r10*8]
+  |  mov rsi, qword [REGS + r11*8]
+  |  test rsi, rsi
+  |  jz ->vm_exit_div_by_zero
+  |  xor edx, edx                  // zero-extend for unsigned div
+  |  div rsi
+  |  mov qword [REGS + r8*8], rax
+  |  ins_NEXT
+
+  /* 84: DIV_U_RI */
+  |->BC_DIV_U_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // unsigned C
+  |  test r11, r11                 // zero-divisor check (parity w/ C interp + ARM64)
+  |  jz ->vm_exit_div_by_zero
+  |  mov r8, rcx
+  |  mov rax, qword [REGS + r10*8]
+  |  xor edx, edx
+  |  mov rsi, r11                  // zero-extended
+  |  div rsi
+  |  mov qword [REGS + r8*8], rax
+  |  ins_NEXT
+
+  /* 85: DIV_F_RR */
+  |->BC_DIV_F_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movss xmm0, dword [REGS + r10*8]
+  |  divss xmm0, dword [REGS + r11*8]
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 86: DIV_F_RI */
+  |->BC_DIV_F_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b
+  |  movss xmm0, dword [REGS + r10*8]
+  |  cvtsi2ss xmm1, r11d
+  |  divss xmm0, xmm1
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 87: DIV_D_RR */
+  |->BC_DIV_D_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  divsd xmm0, qword [REGS + r11*8]
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 88: DIV_D_RI */
+  |->BC_DIV_D_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11d, r11b
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  cvtsi2sd xmm1, r11d
+  |  divsd xmm0, xmm1
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 89: MOD_I_RR — remainder via idiv */
+  |->BC_MOD_I_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov r8, rcx
+  |  mov rax, qword [REGS + r10*8]
+  |  mov rsi, qword [REGS + r11*8]
+  |  test rsi, rsi
+  |  jz ->vm_exit_div_by_zero
+  |  cmp rsi, -1                    // n%-1 == 0 for every n (idiv would #DE on INT64_MIN)
+  |  je >1
+  |  cqo
+  |  idiv rsi
+  |  mov qword [REGS + r8*8], rdx  // rdx = remainder
+  |  ins_NEXT
+  |1:
+  |  xor edx, edx
+  |  mov qword [REGS + r8*8], rdx
+  |  ins_NEXT
+
+  /* 90: MOD_I_RI */
+  |->BC_MOD_I_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  test r11, r11                 // zero-divisor check (parity w/ C interp + ARM64)
+  |  jz ->vm_exit_div_by_zero
+  |  mov r8, rcx
+  |  mov rax, qword [REGS + r10*8]
+  |  cmp r11, -1                   // same contract as MOD_I_RR
+  |  je >1
+  |  cqo
+  |  idiv r11
+  |  mov qword [REGS + r8*8], rdx
+  |  ins_NEXT
+  |1:
+  |  xor edx, edx
+  |  mov qword [REGS + r8*8], rdx
+  |  ins_NEXT
+
+  /* 91: MOD_U_RR */
+  |->BC_MOD_U_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov r8, rcx
+  |  mov rax, qword [REGS + r10*8]
+  |  mov rsi, qword [REGS + r11*8]
+  |  test rsi, rsi
+  |  jz ->vm_exit_div_by_zero
+  |  xor edx, edx
+  |  div rsi
+  |  mov qword [REGS + r8*8], rdx
+  |  ins_NEXT
+
+  /* 92: MOD_U_RI */
+  |->BC_MOD_U_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  test r11, r11                 // zero-divisor check (parity w/ C interp + ARM64)
+  |  jz ->vm_exit_div_by_zero
+  |  mov r8, rcx
+  |  mov rax, qword [REGS + r10*8]
+  |  xor edx, edx
+  |  mov rsi, r11
+  |  div rsi
+  |  mov qword [REGS + r8*8], rdx
+  |  ins_NEXT
+
+  /* 93: MOD_F_RR — fmodf(R[B], R[C])
+   * Calls C fmodf() for exact IEEE 754 edge-case parity with C interpreter. */
+  |->BC_MOD_F_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C
+  |  movss xmm0, dword [REGS + r10*8]  // a = R[B]
+  |  movss xmm1, dword [REGS + r11*8]  // b = R[C]
+  |  push rcx                        // save RA (rsp now mod 16 = 8)
+  |  sub rsp, 8                      // pad to mod 16 = 0 for the call
+  |  ccall qword [DISP + DISP_FMODF]
+  |  add rsp, 8                      // undo pad
+  |  pop rcx                         // restore RA
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 94: MOD_F_RI — fmodf(R[B], (float)C) */
+  |->BC_MOD_F_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C (uint8_t)
+  |  movss xmm0, dword [REGS + r10*8]  // a = R[B]
+  |  movsx r11d, r11b                // sign-extend to int32
+  |  cvtsi2ss xmm1, r11d            // b = (float)C
+  |  push rcx                        // save RA (rsp now mod 16 = 8)
+  |  sub rsp, 8                      // pad to mod 16 = 0 for the call
+  |  ccall qword [DISP + DISP_FMODF]
+  |  add rsp, 8                      // undo pad
+  |  pop rcx
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 95: MOD_D_RR — fmod(R[B], R[C]) */
+  |->BC_MOD_D_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  movsd xmm1, qword [REGS + r11*8]
+  |  push rcx                        // save RA (rsp now mod 16 = 8)
+  |  sub rsp, 8                      // pad to mod 16 = 0 for the call
+  |  ccall qword [DISP + DISP_FMOD]
+  |  add rsp, 8                      // undo pad
+  |  pop rcx
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* 96: MOD_D_RI — fmod(R[B], (double)C) */
+  |->BC_MOD_D_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  movsx r11d, r11b
+  |  cvtsi2sd xmm1, r11d
+  |  push rcx                        // save RA (rsp now mod 16 = 8)
+  |  sub rsp, 8                      // pad to mod 16 = 0 for the call
+  |  ccall qword [DISP + DISP_FMOD]
+  |  add rsp, 8                      // undo pad
+  |  pop rcx
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Bit/Shift Operations
+  ** ================================================================ */
+
+  /* 97: SHL_RR — BMI2 shlx (no cl/rcx dance needed) */
+  |->BC_SHL_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C
+  |  mov rdi, qword [REGS + r10*8] // value
+  |  mov rsi, qword [REGS + r11*8] // shift amount (any register)
+  |  shlx rdi, rdi, rsi            // rdi <<= rsi
+  |  mov qword [REGS + rcx*8], rdi // rcx still = RA
+  |  ins_NEXT
+
+  /* 98: SHL_RI — BMI2 shlx */
+  |->BC_SHL_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C (immediate shift amount)
+  |  mov rdi, qword [REGS + r10*8]
+  |  shlx rdi, rdi, r11            // r11 already has shift amount
+  |  mov qword [REGS + rcx*8], rdi // rcx still = RA
+  |  ins_NEXT
+
+  /* 99: SHR_I_RR (arithmetic) — BMI2 sarx */
+  |->BC_SHR_I_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov rsi, qword [REGS + r11*8] // shift amount (any register)
+  |  sarx rdi, rdi, rsi            // rdi >>= rsi (arithmetic)
+  |  mov qword [REGS + rcx*8], rdi // rcx still = RA
+  |  ins_NEXT
+
+  /* 100: SHR_I_RI — BMI2 sarx */
+  |->BC_SHR_I_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  sarx rdi, rdi, r11            // r11 already has shift amount
+  |  mov qword [REGS + rcx*8], rdi // rcx still = RA
+  |  ins_NEXT
+
+  /* 101: SHR_U_RR (logical) — BMI2 shrx */
+  |->BC_SHR_U_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov rsi, qword [REGS + r11*8] // shift amount (any register)
+  |  shrx rdi, rdi, rsi            // rdi >>= rsi (logical)
+  |  mov qword [REGS + rcx*8], rdi // rcx still = RA
+  |  ins_NEXT
+
+  /* 102: SHR_U_RI — BMI2 shrx */
+  |->BC_SHR_U_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  shrx rdi, rdi, r11            // r11 already has shift amount
+  |  mov qword [REGS + rcx*8], rdi // rcx still = RA
+  |  ins_NEXT
+
+  /* 103: AND_RR (logical) */
+  |->BC_AND_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  test rdi, rdi
+  |  setne al
+  |  mov rsi, qword [REGS + r11*8]
+  |  test rsi, rsi
+  |  setne dl
+  |  and al, dl
+  |  movzx edi, al
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 104: OR_RR (logical) */
+  |->BC_OR_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  or rdi, qword [REGS + r11*8]
+  |  test rdi, rdi
+  |  setne al
+  |  movzx edi, al
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 105: BAND_RR */
+  |->BC_BAND_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  and rdi, qword [REGS + r11*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 108: BAND_RI */
+  |->BC_BAND_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  mov rdi, qword [REGS + r10*8]
+  |  and rdi, r11
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* BAND_RK — R[A] &= zero_ext(const_base[-D]) */
+  |->BC_BAND_RK:
+  |  mov edi, eax
+  |  shr edi, 16                   // D
+  |  neg edi
+  |  movsxd rdi, edi
+  |  mov edi, dword [KBASE + rdi*4] // 32-bit const (zero-extended)
+  |  mov rsi, qword [REGS + rcx*8]
+  |  and rsi, rdi
+  |  mov qword [REGS + rcx*8], rsi
+  |  ins_NEXT
+
+  /* 106: BOR_RR */
+  |->BC_BOR_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  or rdi, qword [REGS + r11*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 110: BOR_RI */
+  |->BC_BOR_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  mov rdi, qword [REGS + r10*8]
+  |  or rdi, r11
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* BOR_RK */
+  |->BC_BOR_RK:
+  |  mov edi, eax
+  |  shr edi, 16
+  |  neg edi
+  |  movsxd rdi, edi
+  |  mov edi, dword [KBASE + rdi*4]
+  |  mov rsi, qword [REGS + rcx*8]
+  |  or rsi, rdi
+  |  mov qword [REGS + rcx*8], rsi
+  |  ins_NEXT
+
+  /* 111: BXOR_RR */
+  |->BC_BXOR_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  xor rdi, qword [REGS + r11*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* 112: BXOR_RI */
+  |->BC_BXOR_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  movsx r11, r11b
+  |  mov rdi, qword [REGS + r10*8]
+  |  xor rdi, r11
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* BXOR_RK */
+  |->BC_BXOR_RK:
+  |  mov edi, eax
+  |  shr edi, 16
+  |  neg edi
+  |  movsxd rdi, edi
+  |  mov edi, dword [KBASE + rdi*4]
+  |  mov rsi, qword [REGS + rcx*8]
+  |  xor rsi, rdi
+  |  mov qword [REGS + rcx*8], rsi
+  |  ins_NEXT
+
+  /* 114: BNOT */
+  |->BC_BNOT:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  not rdi
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Cast Operations
+  ** ================================================================ */
+
+  /* CAST — generic dispatcher: B=sub-opcode, dispatches to BC_CAST_* */
+  |->BC_CAST:
+  |  mov r10d, eax
+  |  shr r10d, 16
+  |  and r10d, 0xff                // r10d = B (sub-opcode)
+  |  cmp r10d, 11
+  |  ja ->vm_fallback              // unknown sub-op → fallback
+  |  lea r11, [->BC_CAST_I_F]     // base of cast handler table (first handler)
+  |  // Use a static jump table via cmp/je chain (DynASM doesn't support lea-based computed jumps easily)
+  |  test r10d, r10d
+  |  jz ->BC_CAST_I_F
+  |  cmp r10d, 1
+  |  je ->BC_CAST_F_I
+  |  cmp r10d, 2
+  |  je ->BC_CAST_U_F
+  |  cmp r10d, 3
+  |  je ->BC_CAST_F_U
+  |  cmp r10d, 4
+  |  je ->BC_CAST_I_D
+  |  cmp r10d, 5
+  |  je ->BC_CAST_D_I
+  |  cmp r10d, 6
+  |  je ->BC_CAST_U_D
+  |  cmp r10d, 7
+  |  je ->BC_CAST_D_U
+  |  cmp r10d, 8
+  |  je ->BC_CAST_I_U
+  |  cmp r10d, 9
+  |  je ->BC_CAST_U_I
+  |  cmp r10d, 10
+  |  je ->BC_CAST_F_D
+  |  jmp ->BC_CAST_D_F
+
+  /* CAST_I_F: R[A] = (int64_t)(float)R[B] — int FROM float
+   * fcvtzs semantics (arm64 parity; C engine tv_cast_f64_i64): NaN → 0, >= 2^63 → INT64_MAX,
+   * < -2^63 → INT64_MIN. Only the first two need code: cvttss2si's out-of-range "integer
+   * indefinite" IS 0x8000000000000000, so the negative saturation is already right. */
+  |->BC_CAST_I_F:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // r10d = B (source register)
+  |  movss xmm0, dword [REGS + r10*8]
+  |  ucomiss xmm0, xmm0             // self-compare: PF=1 iff unordered (NaN)
+  |  jp >3                           // NaN → 0
+  |  mov r11d, 0x5f000000            // 2^63 as float
+  |  movd xmm1, r11d
+  |  comiss xmm0, xmm1
+  |  jae >4                          // >= 2^63 → INT64_MAX
+  |  cvttss2si rdi, xmm0            // in range, or < -2^63 → indefinite == INT64_MIN
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |3:
+  |  mov qword [REGS + rcx*8], 0
+  |  ins_NEXT
+  |4:
+  |  mov rdi, -1
+  |  shr rdi, 1                      // 0x7fffffffffffffff (no imm64 form in this dasc)
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* CAST_F_I: R[A] = (float)(int64_t)R[B] — float FROM int */
+  |->BC_CAST_F_I:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  cvtsi2ss xmm0, rdi
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* CAST_U_F: R[A] = (uint64_t)(float)R[B] — uint FROM float
+   * Matches GCC codegen. comiss value, 2^63 (Intel syntax):
+   *   value < 2^63 → CF=1 → jnb not taken → direct cvttss2si
+   *   value >= 2^63 → CF=0 → jnb taken → subtract + btc path
+   *   NaN → CF=1 → jnb not taken → cvttss2si returns indefinite, matching C */
+  |->BC_CAST_U_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + r10*8]
+  |  // fcvtzu semantics (arm64 parity; C engine tv_cast_f64_u64): NaN/negative/(0,1) → 0, ≥ 2^64 → max.
+  |  xorps xmm1, xmm1
+  |  comiss xmm0, xmm1              // unordered (NaN) → ZF=PF=CF=1; value <= 0 → CF|ZF
+  |  jbe >3                          // → 0
+  |  mov r11d, 0x5f800000            // 2^64 as float
+  |  movd xmm1, r11d
+  |  comiss xmm0, xmm1
+  |  jae >4                          // value >= 2^64 → UINT64_MAX
+  |  mov r11d, 0x5f000000            // 2^63 as float
+  |  movd xmm1, r11d
+  |  comiss xmm0, xmm1
+  |  jae >1                          // [2^63, 2^64): subtract path
+  |  cvttss2si rdi, xmm0            // (0, 2^63): direct
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |1:
+  |  subss xmm0, xmm1               // value -= 2^63
+  |  cvttss2si rdi, xmm0
+  |  btc rdi, 63                     // add back 2^63
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |3:
+  |  mov qword [REGS + rcx*8], 0
+  |  ins_NEXT
+  |4:
+  |  mov rdi, -1
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* CAST_F_U: R[A] = (float)(uint64_t)R[B] — float FROM uint */
+  |->BC_CAST_F_U:
+  |  // x86_64 has no direct uint64→float conversion. Use two-step approach.
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  test rdi, rdi
+  |  js >1
+  |  cvtsi2ss xmm0, rdi            // positive: direct conversion
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+  |1:
+  |  // High bit set: (rdi >> 1) | (rdi & 1), convert, then double
+  |  mov rsi, rdi
+  |  and rsi, 1                    // rsi = rdi & 1
+  |  shr rdi, 1                    // rdi = rdi >> 1
+  |  or rdi, rsi                   // rdi = (rdi >> 1) | (rdi & 1)
+  |  cvtsi2ss xmm0, rdi
+  |  addss xmm0, xmm0
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* CAST_I_D: R[A] = (int64_t)(double)R[B] — int FROM double
+   * fcvtzs semantics, same shape as CAST_I_F above. */
+  |->BC_CAST_I_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  ucomisd xmm0, xmm0             // PF=1 iff NaN
+  |  jp >3
+  |  mov r11d, 0x43e00000            // high 32 bits of 2^63 as double
+  |  shl r11, 32
+  |  movq xmm1, r11
+  |  comisd xmm0, xmm1
+  |  jae >4                          // >= 2^63 → INT64_MAX
+  |  cvttsd2si rdi, xmm0            // in range, or < -2^63 → indefinite == INT64_MIN
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |3:
+  |  mov qword [REGS + rcx*8], 0
+  |  ins_NEXT
+  |4:
+  |  mov rdi, -1
+  |  shr rdi, 1                      // 0x7fffffffffffffff
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* CAST_D_I: R[A] = (double)(int64_t)R[B] — double FROM int */
+  |->BC_CAST_D_I:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  cvtsi2sd xmm0, rdi
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* CAST_U_D: R[A] = (uint64_t)(double)R[B] — uint FROM double
+   * Two-step approach matching GCC codegen for values >= 2^63.
+   * 2^63 as double = 0x43e0_0000_0000_0000 (low 32 bits zero).
+   * jnb handles NaN correctly (falls through to direct cvttsd2si). */
+  |->BC_CAST_U_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + r10*8]
+  |  // fcvtzu semantics (arm64 parity; C engine tv_cast_f64_u64): NaN/negative/(0,1) → 0, ≥ 2^64 → max.
+  |  xorpd xmm1, xmm1
+  |  comisd xmm0, xmm1              // unordered (NaN) → ZF=PF=CF=1; value <= 0 → CF|ZF
+  |  jbe >3                          // → 0
+  |  mov r11d, 0x43f00000            // high 32 bits of 2^64 as double
+  |  shl r11, 32
+  |  movq xmm1, r11
+  |  comisd xmm0, xmm1
+  |  jae >4                          // value >= 2^64 → UINT64_MAX
+  |  mov r11d, 0x43e00000            // high 32 bits of 2^63 as double
+  |  shl r11, 32
+  |  movq xmm1, r11                  // xmm1 = 2^63
+  |  comisd xmm0, xmm1
+  |  jae >1                          // [2^63, 2^64): subtract path
+  |  cvttsd2si rdi, xmm0            // (0, 2^63): direct
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |1:
+  |  subsd xmm0, xmm1               // value -= 2^63
+  |  cvttsd2si rdi, xmm0
+  |  btc rdi, 63                     // add back 2^63
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |3:
+  |  mov qword [REGS + rcx*8], 0
+  |  ins_NEXT
+  |4:
+  |  mov rdi, -1
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  |->BC_CAST_D_U:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  test rdi, rdi
+  |  js >1
+  |  cvtsi2sd xmm0, rdi
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+  |1:
+  |  mov rsi, rdi
+  |  and rsi, 1                    // rsi = rdi & 1 (preserve full 64-bit)
+  |  shr rdi, 1                    // rdi = rdi >> 1
+  |  or rdi, rsi                   // rdi = (rdi >> 1) | (rdi & 1)
+  |  cvtsi2sd xmm0, rdi
+  |  addsd xmm0, xmm0
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* CAST_F_D: R[A] = (double)(float)R[B] — double FROM float */
+  |->BC_CAST_F_D:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movss xmm0, dword [REGS + r10*8]    // load f32 (zero-extends upper bits)
+  |  cvtss2sd xmm0, xmm0                  // convert f32→f64
+  |  movsd qword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* CAST_D_F: R[A] = (float)(double)R[B] — float FROM double */
+  |->BC_CAST_D_F:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  movsd xmm0, qword [REGS + r10*8]    // load f64
+  |  cvtsd2ss xmm0, xmm0                  // convert f64→f32
+  |  movss dword [REGS + rcx*8], xmm0
+  |  ins_NEXT
+
+  /* CAST_I_U / CAST_U_I: bit pattern is identical, but must copy R[B] → R[A] */
+  |->BC_CAST_I_U:
+  |->BC_CAST_U_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // r10d = B (source register)
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov qword [REGS + rcx*8], rdi // R[A] = R[B]
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Control Flow
+  ** ================================================================ */
+
+  /* FORI/FORL family (epoch v0): ascending-only, strict `<`, wrapping 64-bit
+  ** induction add, NO step-direction test — see the contract note in tvbc.h.
+  ** R[A]=iter, R[A+1]=limit, R[A+2]=step. */
+
+  /* 105: FORII — signed loop entry: skip loop if !((i64)iter < (i64)limit) */
+  |->BC_FORII:
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = D
+  |  mov rsi, qword [REGS + rcx*8]  // R[A] = counter
+  |  lea r8, [rcx + 1]
+  |  mov r9, qword [REGS + r8*8]    // R[A+1] = limit
+  |  cmp rsi, r9
+  |  jl >1                          // (signed) iter < limit -> enter loop
+  |  // !(iter < limit): jump past loop
+  |  sub edi, 0x8000                // unbias
+  |  movsxd rdi, edi               // sign-extend 32→64
+  |  lea PC, [PC + rdi*4]          // PC += offset * 4
+  |1:
+  |  ins_NEXT
+
+  /* 106: FORIU — unsigned loop entry: skip loop if !((u64)iter < (u64)limit) */
+  |->BC_FORIU:
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = D
+  |  mov rsi, qword [REGS + rcx*8]  // R[A] = counter
+  |  lea r8, [rcx + 1]
+  |  mov r9, qword [REGS + r8*8]    // R[A+1] = limit
+  |  cmp rsi, r9
+  |  jb >1                          // (unsigned) iter < limit -> enter loop
+  |  // !(iter < limit): jump past loop
+  |  sub edi, 0x8000                // unbias
+  |  movsxd rdi, edi               // sign-extend 32→64
+  |  lea PC, [PC + rdi*4]          // PC += offset * 4
+  |1:
+  |  ins_NEXT
+
+  /* 107: FORLI — signed loop back-edge: iter += step; continue if (i64)iter < (i64)limit */
+  |->BC_FORLI:
+  |  mov rdi, qword [REGS + rcx*8]  // counter
+  |  lea r8, [rcx + 2]
+  |  add rdi, qword [REGS + r8*8]   // counter += step (wrapping)
+  |  mov qword [REGS + rcx*8], rdi  // R[A] = new counter
+  |  lea r8, [rcx + 1]
+  |  cmp rdi, qword [REGS + r8*8]   // cmp counter, limit
+  |  jge >2                          // (signed) !(iter < limit) → done
+  |  // Jump back (loop body)
+  |  mov edi, eax
+  |  shr edi, 16
+  |  sub edi, 0x8000
+  |  movsxd rdi, edi
+  |  lea PC, [PC + rdi*4]
+  |  // Safepoint check on backward jump
+  |  mov esi, dword TVCORE->safepoint_counter
+  |  dec esi                        // dec sets SF/ZF/OF; mov below preserves flags
+  |  mov dword TVCORE->safepoint_counter, esi
+  |  jg >1                          // use flags from dec directly (no test needed)
+  |  // Safepoint slow path
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_SAFEPOINT]
+  |  cmp eax, 1
+  |  je ->vm_exit_preempt
+  |  cmp eax, -1
+  |  je ->vm_exit_error
+  |  load_frame_from_core
+  |1:
+  |  ins_NEXT
+  |2:
+  |  ins_NEXT
+
+  /* 108: FORLU — unsigned loop back-edge: iter += step; continue if (u64)iter < (u64)limit */
+  |->BC_FORLU:
+  |  mov rdi, qword [REGS + rcx*8]  // counter
+  |  lea r8, [rcx + 2]
+  |  add rdi, qword [REGS + r8*8]   // counter += step (wrapping)
+  |  mov qword [REGS + rcx*8], rdi  // R[A] = new counter
+  |  lea r8, [rcx + 1]
+  |  cmp rdi, qword [REGS + r8*8]   // cmp counter, limit
+  |  jae >2                          // (unsigned) !(iter < limit) → done
+  |  // Jump back (loop body)
+  |  mov edi, eax
+  |  shr edi, 16
+  |  sub edi, 0x8000
+  |  movsxd rdi, edi
+  |  lea PC, [PC + rdi*4]
+  |  // Safepoint check on backward jump
+  |  mov esi, dword TVCORE->safepoint_counter
+  |  dec esi                        // dec sets SF/ZF/OF; mov below preserves flags
+  |  mov dword TVCORE->safepoint_counter, esi
+  |  jg >1                          // use flags from dec directly (no test needed)
+  |  // Safepoint slow path
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_SAFEPOINT]
+  |  cmp eax, 1
+  |  je ->vm_exit_preempt
+  |  cmp eax, -1
+  |  je ->vm_exit_error
+  |  load_frame_from_core
+  |1:
+  |  ins_NEXT
+  |2:
+  |  ins_NEXT
+
+  /* 109: JMP — unconditional jump with safepoint on backward */
+  |->BC_JMP:
+  |  mov edi, eax
+  |  shr edi, 16
+  |  sub edi, 0x8000
+  |  movsxd rdi, edi
+  |  lea PC, [PC + rdi*4]
+  |  // Safepoint on backward jump (offset < 0)
+  |  test rdi, rdi
+  |  jge >1
+  |  mov esi, dword TVCORE->safepoint_counter
+  |  dec esi                        // dec sets SF/ZF/OF; mov below preserves flags
+  |  mov dword TVCORE->safepoint_counter, esi
+  |  jg >1                          // use flags from dec directly (no test needed)
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_SAFEPOINT]
+  |  cmp eax, 1
+  |  je ->vm_exit_preempt
+  |  cmp eax, -1
+  |  je ->vm_exit_error
+  |  load_frame_from_core
+  |1:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Object Operations — struct/class/array
+  ** ================================================================ */
+
+  |->BC_STRUCT_ALLOC_I:
+  |->BC_STRUCT_ALLOC_R:
+  |  jmp ->vm_fallback
+
+  /* STRUCT_GET_R — R[A] = struct(R[B]).data[R[C]] */
+  |->BC_STRUCT_GET_R:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov r8, qword [REGS + r11*8]  // R[C] = field index
+  |  mov rsi, qword TVSTRUCT:rdi->data
+  |  mov rdi, qword [rsi + r8*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* STRUCT_GET_I — R[A] = struct(R[B]).data[C] */
+  |->BC_STRUCT_GET_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C
+  |  mov rdi, qword [REGS + r10*8] // struct ptr
+  |  mov rsi, qword TVSTRUCT:rdi->data // s->data
+  |  mov rdi, qword [rsi + r11*8]  // data[C]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* STRUCT_SET_R — struct(R[B]).data[R[C]] = R[A] */
+  |->BC_STRUCT_SET_R:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov r8, qword [REGS + r11*8]  // field index
+  |  mov rsi, qword TVSTRUCT:rdi->data
+  |  mov r9, qword [REGS + rcx*8]  // value
+  |  mov qword [rsi + r8*8], r9
+  |  ins_NEXT
+
+  /* STRUCT_SET_I — struct(R[B]).data[C] = R[A] */
+  |->BC_STRUCT_SET_I:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov rsi, qword TVSTRUCT:rdi->data
+  |  mov r8, qword [REGS + rcx*8]  // value
+  |  mov qword [rsi + r11*8], r8
+  |  ins_NEXT
+
+  /* CLASS_ALLOC — complex (GC alloc + template memcpy); keep fallback */
+  |->BC_CLASS_ALLOC:
+  |  // R[A] = class_alloc(const_base[-D]) — mirror of vm_arm64.dasc's native C-call
+  |  // (replaces the vm_fallback round-trip: 7.36M/run on binary_trees, 18% of wall).
+  |  mov r10d, eax
+  |  shr r10d, 16                   // D
+  |  neg r10d
+  |  movsxd r10, r10d
+  |  mov r10d, dword [KBASE + r10*4] // shape_id = const_base[-D]
+  |  sync_frame_to_core             // roots visible (GC may run)
+  |  lea rax, [PC - 4]
+  |  mov qword TVCORE->gc_saved_pc, rax // GC-map anchor for the top-frame scan (tvgc.c:2849)
+  |  push rcx                       // RA is caller-saved on SysV
+  |  sub rsp, 8                     // align rsp%16==0 for the call
+  |  mov CARG1, CORE                // arg1 = core
+  |  mov CARG2d, r10d               // arg2 = shape_id
+  |  ccall qword [DISP + DISP_CLASS_ALLOC] // tv_op_class_alloc(core, shape_id)
+  |  add rsp, 8
+  |  pop rcx
+  |  test rax, rax
+  |  jz ->vm_fallback               // alloc failure -> C error path (re-runs the op)
+  |  mov r10, rax                   // save result — load_frame_from_core clobbers rax
+  |  load_frame_from_core
+  |  mov qword [REGS + rcx*8], r10  // R[A] = obj
+  |  ins_NEXT
+
+  /* CLASS_GET_R — R[A] = *(u64*)(cls->data + cls->foffset[R[C]]) */
+  |->BC_CLASS_GET_R:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = class reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = field id reg
+  |  mov rdi, qword [REGS + r10*8] // cls ptr
+  |  mov rsi, qword [REGS + r11*8] // fid = R[C]
+  |  mov r8, qword TVCLS:rdi->foffset
+  |  movzx r10d, word [r8 + rsi*2] // foffset[fid] (uint16_t byte offset)
+  |  mov r9, qword TVCLS:rdi->data
+  |  mov rdi, qword [r9 + r10]     // load 8 bytes
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* CLASS_GET_I — R[A] = *(u64*)(cls->data + cls->foffset[C]) */
+  |->BC_CLASS_GET_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = class reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = field index (immediate)
+  |  mov rdi, qword [REGS + r10*8] // cls ptr
+  |  mov r8, qword TVCLS:rdi->foffset
+  |  movzx r10d, word [r8 + r11*2] // foffset[C]
+  |  mov r9, qword TVCLS:rdi->data
+  |  mov rdi, qword [r9 + r10]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* CLASS_SET_R — *(u64*)(cls->data + cls->foffset[R[C]]) = R[A]; + write barrier */
+  |->BC_CLASS_SET_R:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = class reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = field id reg
+  |  mov rdi, qword [REGS + r10*8] // cls ptr
+  |  mov rsi, qword [REGS + r11*8] // fid = R[C]
+  |  mov r8, qword TVCLS:rdi->foffset
+  |  movzx r10d, word [r8 + rsi*2] // foffset[fid]
+  |  add r10, qword TVCLS:rdi->data // slot address
+  |  mov r8, qword [REGS + rcx*8]  // value = R[A]
+  |  mov r11, rsi
+  |  shr r11, 6                    // fid / 64
+  |  mov r9, qword TVCLS:rdi->ptrbm
+  |  mov r9, qword [r9 + r11*8]
+  |  shrx r9, r9, rsi
+  |  test r9, 1
+  |  jz >1
+  |  test byte [rdi], 0x10         // container header byte 0, _gc_fast
+  |  jz >2
+  |1:
+  |  mov qword [r10], r8           // store
+  |  ins_NEXT
+  |2:
+  |  test byte [rdi], 0x40         // _shared: C checks, then stores
+  |  jnz ->vm_fallback
+  |  mov qword [r10], r8
+  |  jmp ->ref_barrier_a
+
+  /* CLASS_SET_I — *(u64*)(cls->data + cls->foffset[C]) = R[A]; + write barrier */
+  |->BC_CLASS_SET_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = class reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = field index (immediate)
+  |  mov rdi, qword [REGS + r10*8] // cls ptr
+  |  mov r8, qword TVCLS:rdi->foffset
+  |  movzx r10d, word [r8 + r11*2] // foffset[C]
+  |  add r10, qword TVCLS:rdi->data // slot address
+  |  mov r8, qword [REGS + rcx*8]  // value = R[A]
+  |  mov esi, r11d
+  |  shr esi, 6                    // C / 64
+  |  mov r9, qword TVCLS:rdi->ptrbm
+  |  mov r9, qword [r9 + rsi*8]
+  |  shrx r9, r9, r11
+  |  test r9, 1
+  |  jz >1
+  |  test byte [rdi], 0x10         // container header byte 0, _gc_fast
+  |  jz >2
+  |1:
+  |  mov qword [r10], r8           // store
+  |  ins_NEXT
+  |2:
+  |  test byte [rdi], 0x40         // _shared: C checks, then stores
+  |  jnz ->vm_fallback
+  |  mov qword [r10], r8
+  |  jmp ->ref_barrier_a
+
+  /* CLASS_GET_METHOD_R — R[A] = cls->gmethods[R[C]] */
+  |->BC_CLASS_GET_METHOD_R:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = class reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = slot reg
+  |  mov rdi, qword [REGS + r10*8] // cls ptr
+  |  mov rsi, qword [REGS + r11*8] // slot = R[C]
+  |  mov r8, qword TVCLS:rdi->gmethods
+  |  mov r10d, dword [r8 + rsi*4]  // gmethods[slot] (uint32_t)
+  |  mov qword [REGS + rcx*8], r10
+  |  ins_NEXT
+
+  /* CLASS_GET_METHOD_I — R[A] = cls->gmethods[C] */
+  |->BC_CLASS_GET_METHOD_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = class reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = slot (immediate)
+  |  mov rdi, qword [REGS + r10*8] // cls ptr
+  |  mov r8, qword TVCLS:rdi->gmethods
+  |  mov r10d, dword [r8 + r11*4]  // gmethods[C] (uint32_t)
+  |  mov qword [REGS + rcx*8], r10
+  |  ins_NEXT
+
+  /* Interface/alloc/extend — complex; keep fallback */
+  |->BC_OP_INTERFACE_IS_C_I:
+  |->BC_OP_I_HAS_M_I:
+  |->BC_ARRAY_ALLOC:
+  |->BC_ARRAY_EXTEND_R:
+  |->BC_ARRAY_EXTEND_I:
+  |->BC_ARRAY_SLICE:
+  |->BC_ARRAY_EXTEND_FROM:
+  |  jmp ->vm_fallback
+
+  /* ARRAY_LENGTH — R[A] = arr->len; B = arr register */
+  |->BC_ARRAY_LENGTH:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov rsi, qword TVARR:rdi->len
+  |  mov qword [REGS + rcx*8], rsi
+  |  ins_NEXT
+
+  /* Array GET/SET — fused esize-aware, non-null. Element width from
+  ** arr->esize (1/2/4/8) at runtime; replaces width-split _8/_32/_64
+  ** handlers. _NB variants (with nullbm tracking) fall back to C on x64. */
+
+  |->BC_ARRAY_GET_N_R:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = arr reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = index reg
+  |  mov rdi, qword [REGS + r10*8]   // arr
+  |  mov rsi, qword [REGS + r11*8]   // idx
+  |  cmp rsi, qword TVARR:rdi->len   // bounds check (mirrors vm_arm64.dasc / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword TVARR:rdi->data
+  |  movzx r9d, byte TVARR:rdi->esize
+  |  cmp r9d, 8
+  |  je >4
+  |  cmp r9d, 4
+  |  je >3
+  |  cmp r9d, 2
+  |  je >2
+  |  movzx edi, byte [r8 + rsi]      // esize 1
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |2:
+  |  movzx edi, word [r8 + rsi*2]    // esize 2
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |3:
+  |  mov edi, dword [r8 + rsi*4]     // esize 4 (zero-extends to rdi)
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |4:
+  |  mov rdi, qword [r8 + rsi*8]     // esize 8
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  |->BC_ARRAY_GET_N_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = arr reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = immediate index
+  |  mov rdi, qword [REGS + r10*8]
+  |  cmp r11, qword TVARR:rdi->len   // bounds check (mirrors vm_arm64.dasc / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword TVARR:rdi->data
+  |  movzx r9d, byte TVARR:rdi->esize
+  |  cmp r9d, 8
+  |  je >4
+  |  cmp r9d, 4
+  |  je >3
+  |  cmp r9d, 2
+  |  je >2
+  |  movzx edi, byte [r8 + r11]      // esize 1
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |2:
+  |  movzx edi, word [r8 + r11*2]    // esize 2
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |3:
+  |  mov edi, dword [r8 + r11*4]     // esize 4
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+  |4:
+  |  mov rdi, qword [r8 + r11*8]     // esize 8
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  /* SET: A=arr, B=index, C=value */
+  |->BC_ARRAY_SET_N_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = index reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = value reg
+  |  mov rdi, qword [REGS + rcx*8]   // arr
+  |  mov rsi, qword [REGS + r10*8]   // idx
+  |  cmp rsi, qword TVARR:rdi->len   // bounds check (mirrors vm_arm64.dasc / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword [REGS + r11*8]    // val
+  |  mov r9, qword TVARR:rdi->data
+  |  movzx edi, byte TVARR:rdi->esize
+  |  cmp edi, 8
+  |  je >4
+  |  cmp edi, 4
+  |  je >3
+  |  cmp edi, 2
+  |  je >2
+  |  mov byte [r9 + rsi], r8b        // esize 1
+  |  ins_NEXT
+  |2:
+  |  mov word [r9 + rsi*2], r8w      // esize 2
+  |  ins_NEXT
+  |3:
+  |  mov dword [r9 + rsi*4], r8d     // esize 4
+  |  ins_NEXT
+  |4:
+  |  mov qword [r9 + rsi*8], r8      // esize 8
+  |  ins_NEXT
+
+  |->BC_ARRAY_SET_N_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = immediate index
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = value reg
+  |  mov rdi, qword [REGS + rcx*8]   // arr
+  |  cmp r10, qword TVARR:rdi->len   // bounds check (mirrors vm_arm64.dasc / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword [REGS + r11*8]    // val
+  |  mov r9, qword TVARR:rdi->data
+  |  movzx edi, byte TVARR:rdi->esize
+  |  cmp edi, 8
+  |  je >4
+  |  cmp edi, 4
+  |  je >3
+  |  cmp edi, 2
+  |  je >2
+  |  mov byte [r9 + r10], r8b        // esize 1
+  |  ins_NEXT
+  |2:
+  |  mov word [r9 + r10*2], r8w      // esize 2
+  |  ins_NEXT
+  |3:
+  |  mov dword [r9 + r10*4], r8d     // esize 4
+  |  ins_NEXT
+  |4:
+  |  mov qword [r9 + r10*8], r8      // esize 8
+  |  ins_NEXT
+
+  /* ARRAY_SET_IR — store immediate C into arr[R[B]], esize-aware */
+
+  /* ================================================================
+  ** BNT arrays (nullable-element arrays, T?[]) — ports of the vm_arm64.dasc handlers.
+  ** Register plan: rdi=arr, rsi=idx, r8=val/data, r9=data/nullbm, r10/r11 = B/C decode
+  ** then scratch. Bounds-checked like every other array op. The regfile null-bit read/
+  ** write follows THIS file's convention (TVCORE->active_regfile → TVRF->null_bits),
+  ** as STRUCT_SET_NB_I / CLASS_SET_NB_I above do.
+  ** ================================================================ */
+
+  /* ARRAY_GET_NB_R — R[A] = arr[R[C]] (esize-aware) + copy arr nullbm[idx] → rf null_bits[base+A]
+  ** ABC: A=dst, B=arr reg, C=idx reg. C: typev.c ARRAY_GET_NB_R. */
+  |->BC_ARRAY_GET_NB_R:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = arr reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = idx reg
+  |  mov rdi, qword [REGS + r10*8]   // arr
+  |  mov rsi, qword [REGS + r11*8]   // idx
+  |  cmp rsi, qword TVARR:rdi->len   // bounds check
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword TVARR:rdi->data
+  |  movzx r9d, byte TVARR:rdi->esize
+  |  cmp r9d, 8
+  |  je >4
+  |  cmp r9d, 4
+  |  je >3
+  |  cmp r9d, 2
+  |  je >2
+  |  movzx r10d, byte [r8 + rsi]     // esize 1 (zero-extends: sub-word contract)
+  |  jmp >5
+  |2:
+  |  movzx r10d, word [r8 + rsi*2]   // esize 2
+  |  jmp >5
+  |3:
+  |  mov r10d, dword [r8 + rsi*4]    // esize 4
+  |  jmp >5
+  |4:
+  |  mov r10, qword [r8 + rsi*8]     // esize 8
+  |5:
+  |  mov qword [REGS + rcx*8], r10   // R[A] = value
+  |  // Bitmap copy: only if arr->nullbm != NULL && rf->null_bits != NULL
+  |  mov r9, qword TVARR:rdi->nullbm
+  |  test r9, r9
+  |  jz >9                           // no nullbm → done
+  |  mov rax, qword TVCORE->active_regfile
+  |  mov r8, qword TVRF->null_bits   // r8 = rf->null_bits (rax = rf)
+  |  test r8, r8
+  |  jz >9                           // NB == NULL → done
+  |  // source bit = arr->nullbm[idx >> 3] >> (idx & 7) & 1
+  |  mov rdx, rsi
+  |  shr rdx, 3                      // byte_idx
+  |  movzx r11d, byte [r9 + rdx]     // nullbm byte
+  |  mov edi, esi
+  |  and edi, 7                      // bit_pos
+  |  shrx r11d, r11d, edi
+  |  and r11d, 1                     // r11d = source bit
+  |  // rf->null_bits[base + A]: word (abs_a >> 6), mask 1 << (abs_a & 63)
+  |  lea edi, [BASE + ecx]           // abs_a
+  |  mov edx, edi
+  |  shr edx, 6                      // word_idx
+  |  and edi, 63                     // bit_pos
+  |  mov r10, 1
+  |  shlx r10, r10, rdi              // rf_mask
+  |  mov r9, qword [r8 + rdx*8]      // rf_word
+  |  test r11d, r11d
+  |  jz >7
+  |  or r9, r10                      // SET
+  |  mov qword [r8 + rdx*8], r9
+  |  jmp >9
+  |7:
+  |  not r10
+  |  and r9, r10                     // CLR
+  |  mov qword [r8 + rdx*8], r9
+  |9:
+  |  ins_NEXT
+
+  /* ARRAY_SET_NB_RR — arr[R[B]] = R[C] (esize-aware) + copy rf null_bits[base+C] → arr nullbm[idx]
+  ** ABC: A=arr reg, B=idx reg, C=val reg. A NULL rf->null_bits reads as source bit 0 (clear),
+  ** matching the C interpreter's `if (NB && NB_GET) SET; else CLR;`. */
+  |->BC_ARRAY_SET_NB_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = idx reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = val reg
+  |  mov rdi, qword [REGS + rcx*8]   // arr
+  |  mov rsi, qword [REGS + r10*8]   // idx
+  |  cmp rsi, qword TVARR:rdi->len   // bounds check
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword [REGS + r11*8]    // val
+  |  mov r9, qword TVARR:rdi->data
+  |  movzx r10d, byte TVARR:rdi->esize
+  |  cmp r10d, 8
+  |  je >4
+  |  cmp r10d, 4
+  |  je >3
+  |  cmp r10d, 2
+  |  je >2
+  |  mov byte [r9 + rsi], r8b        // esize 1
+  |  jmp >5
+  |2:
+  |  mov word [r9 + rsi*2], r8w      // esize 2
+  |  jmp >5
+  |3:
+  |  mov dword [r9 + rsi*4], r8d     // esize 4
+  |  jmp >5
+  |4:
+  |  mov qword [r9 + rsi*8], r8      // esize 8
+  |5:
+  |  mov r9, qword TVARR:rdi->nullbm
+  |  test r9, r9
+  |  jz >9                           // no nullbm → done
+  |  // source bit from rf->null_bits[base + C], default 0
+  |  xor r10d, r10d                  // r10d = source bit (default 0)
+  |  mov rax, qword TVCORE->active_regfile
+  |  mov r8, qword TVRF->null_bits
+  |  test r8, r8
+  |  jz >6
+  |  lea edi, [BASE + r11d]          // abs_c = base + C
+  |  mov edx, edi
+  |  shr edx, 6                      // word_idx
+  |  and edi, 63                     // bit_pos
+  |  mov r8, qword [r8 + rdx*8]      // rf_word
+  |  shrx r8, r8, rdi
+  |  and r8d, 1
+  |  mov r10d, r8d                   // r10d = source bit
+  |6:
+  |  // arr->nullbm[idx >> 3] bit (idx & 7)
+  |  mov rdx, rsi
+  |  shr rdx, 3                      // byte_idx
+  |  movzx r8d, byte [r9 + rdx]      // current byte
+  |  mov edi, esi
+  |  and edi, 7                      // bit_pos
+  |  mov r11d, 1
+  |  shlx r11d, r11d, edi            // mask
+  |  test r10d, r10d
+  |  jz >7
+  |  or r8d, r11d                    // SET
+  |  mov byte [r9 + rdx], r8b
+  |  jmp >9
+  |7:
+  |  not r11d
+  |  and r8d, r11d                   // CLR
+  |  mov byte [r9 + rdx], r8b
+  |9:
+  |  ins_NEXT
+
+  /* ARRAY_SET_NB_NN_RR — arr[R[B]] = R[C] (esize-aware) + clear arr nullbm[idx]. The source is
+  ** statically non-null (compiler peephole): no rf null-bit read. */
+  |->BC_ARRAY_SET_NB_NN_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = idx reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = val reg
+  |  mov rdi, qword [REGS + rcx*8]   // arr
+  |  mov rsi, qword [REGS + r10*8]   // idx
+  |  cmp rsi, qword TVARR:rdi->len   // bounds check
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword [REGS + r11*8]    // val
+  |  mov r9, qword TVARR:rdi->data
+  |  movzx r10d, byte TVARR:rdi->esize
+  |  cmp r10d, 8
+  |  je >4
+  |  cmp r10d, 4
+  |  je >3
+  |  cmp r10d, 2
+  |  je >2
+  |  mov byte [r9 + rsi], r8b        // esize 1
+  |  jmp >5
+  |2:
+  |  mov word [r9 + rsi*2], r8w      // esize 2
+  |  jmp >5
+  |3:
+  |  mov dword [r9 + rsi*4], r8d     // esize 4
+  |  jmp >5
+  |4:
+  |  mov qword [r9 + rsi*8], r8      // esize 8
+  |5:
+  |  mov r9, qword TVARR:rdi->nullbm
+  |  test r9, r9
+  |  jz >9                           // no nullbm → done
+  |  mov rdx, rsi
+  |  shr rdx, 3                      // byte_idx
+  |  movzx r8d, byte [r9 + rdx]      // current byte
+  |  mov edi, esi
+  |  and edi, 7                      // bit_pos
+  |  mov r11d, 1
+  |  shlx r11d, r11d, edi            // mask
+  |  not r11d
+  |  and r8d, r11d                   // clear
+  |  mov byte [r9 + rdx], r8b
+  |9:
+  |  ins_NEXT
+
+  |->BC_ARRAY_SET_IR:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = index reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = immediate value
+  |  mov rdi, qword [REGS + rcx*8]  // arr
+  |  mov rsi, qword [REGS + r10*8]  // idx = R[B]
+  |  cmp rsi, qword TVARR:rdi->len   // bounds check (mirrors ARRAY_SET_N_* / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword TVARR:rdi->data
+  |  movzx r9d, byte TVARR:rdi->esize
+  |  cmp r9d, 8
+  |  je >4
+  |  cmp r9d, 4
+  |  je >3
+  |  cmp r9d, 2
+  |  je >2
+  |  // esize == 1
+  |  mov byte [r8 + rsi], r11b
+  |  ins_NEXT
+  |2:
+  |  mov word [r8 + rsi*2], r11w
+  |  ins_NEXT
+  |3:
+  |  mov dword [r8 + rsi*4], r11d
+  |  ins_NEXT
+  |4:
+  |  mov qword [r8 + rsi*8], r11
+  |  ins_NEXT
+
+  /* ARRAY_SET_II — store immediate C into arr[B], esize-aware */
+  |->BC_ARRAY_SET_II:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = immediate index
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                  // C = immediate value
+  |  mov rdi, qword [REGS + rcx*8]  // arr
+  |  cmp r10, qword TVARR:rdi->len   // bounds check (mirrors ARRAY_SET_N_* / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword TVARR:rdi->data
+  |  movzx r9d, byte TVARR:rdi->esize
+  |  cmp r9d, 8
+  |  je >4
+  |  cmp r9d, 4
+  |  je >3
+  |  cmp r9d, 2
+  |  je >2
+  |  // esize == 1
+  |  mov byte [r8 + r10], r11b
+  |  ins_NEXT
+  |2:
+  |  mov word [r8 + r10*2], r11w
+  |  ins_NEXT
+  |3:
+  |  mov dword [r8 + r10*4], r11d
+  |  ins_NEXT
+  |4:
+  |  mov qword [r8 + r10*8], r11
+  |  ins_NEXT
+
+  /* ARRAY_SET_RK — fallback; the branch is load-bearing */
+  |->BC_ARRAY_SET_RK:
+  |  jmp ->vm_fallback
+
+  /* ARRAY_SET_IK — ABC: arr=R[A], B=const_idx→array_index, C=value_reg
+  ** Loads index from const_base[-B], stores R[C] into arr->data at esize stride */
+  |->BC_ARRAY_SET_IK:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = const pool index
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = value reg
+  |  mov rdi, qword [REGS + rcx*8] // rdi = arr (tv_array*)
+  |  neg r10d
+  |  movsxd r10, r10d
+  |  mov r10d, dword [KBASE + r10*4] // r10d = const_base[-B] (array index)
+  |  cmp r10, qword TVARR:rdi->len   // bounds check (mirrors ARRAY_SET_N_* / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword TVARR:rdi->data // r8 = arr->data
+  |  movzx r9d, byte TVARR:rdi->esize
+  |  mov rsi, qword [REGS + r11*8] // rsi = R[C] (value)
+  |  mov r11, rsi                  // r11 = value (use r11 for byte-addressable r11b)
+  |  cmp r9d, 4
+  |  je >3
+  |  ja >4
+  |  cmp r9d, 2
+  |  je >2
+  |  // esize == 1: store byte
+  |  mov byte [r8 + r10], r11b
+  |  ins_NEXT
+  |2: // esize == 2: store halfword
+  |  mov word [r8 + r10*2], r11w
+  |  ins_NEXT
+  |3: // esize == 4: store dword
+  |  mov dword [r8 + r10*4], r11d
+  |  ins_NEXT
+  |4: // esize == 8: store qword
+  |  mov qword [r8 + r10*8], r11
+  |  ins_NEXT
+
+  /* STRUCT_SET_PTR_RI — with write barrier */
+  |->BC_STRUCT_SET_PTR_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = struct reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = field index
+  |  mov rdi, qword [REGS + r10*8] // struct ptr (keep for barrier)
+  |  mov rsi, qword TVSTRUCT:rdi->data
+  |  mov r8, qword [REGS + rcx*8]  // value (ptr)
+  |  test byte [rdi], 0x10         // container header byte 0, _gc_fast
+  |  jz >2
+  |  mov qword [rsi + r11*8], r8
+  |  ins_NEXT
+  |2:
+  |  test byte [rdi], 0x40         // _shared: C checks, then stores
+  |  jnz ->vm_fallback
+  |  mov qword [rsi + r11*8], r8
+  |  jmp ->ref_barrier_a
+
+  /* STRUCT_SET_PTR_RR — with write barrier */
+  |->BC_STRUCT_SET_PTR_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff
+  |  mov rdi, qword [REGS + r10*8]
+  |  mov r8, qword [REGS + r11*8]  // field index
+  |  mov rsi, qword TVSTRUCT:rdi->data
+  |  mov r9, qword [REGS + rcx*8]  // value (ptr)
+  |  test byte [rdi], 0x10         // container header byte 0, _gc_fast
+  |  jz >2
+  |  mov qword [rsi + r8*8], r9
+  |  ins_NEXT
+  |2:
+  |  test byte [rdi], 0x40         // _shared: C checks, then stores
+  |  jnz ->vm_fallback
+  |  mov qword [rsi + r8*8], r9
+  |  jmp ->ref_barrier_a
+
+  /* ARRAY_PUSH — append R[B] to the array R[A] when it has room. A null array, a full array and
+   * an array with a null bitmap go to C, which re-runs the instruction: nothing is written
+   * before the branch. */
+  |->BC_ARRAY_PUSH:
+  |  mov r10d, eax
+  |  shr r10d, 24                    // B = value reg
+  |  mov rdi, qword [REGS + rcx*8]   // arr
+  |  test rdi, rdi
+  |  jz ->vm_fallback                // null: C reports it
+  |  mov rsi, qword TVARR:rdi->len
+  |  cmp rsi, qword TVARR:rdi->cap
+  |  jae ->push_full                 // no room: C grows the array, or the guard pushes
+  |  cmp qword TVARR:rdi->nullbm, 0
+  |  jne ->vm_fallback               // nullable elements: C sets the bit
+  |  mov r8, qword [REGS + r10*8]    // val
+  |  mov r9, qword TVARR:rdi->data
+  |  movzx r11d, byte TVARR:rdi->esize
+  |  cmp r11d, 8
+  |  je >4
+  |  cmp r11d, 4
+  |  je >3
+  |  cmp r11d, 2
+  |  je >2
+  |  mov byte [r9 + rsi], r8b        // esize 1
+  |  jmp >5
+  |2:
+  |  mov word [r9 + rsi*2], r8w      // esize 2
+  |  jmp >5
+  |3:
+  |  mov dword [r9 + rsi*4], r8d     // esize 4
+  |  jmp >5
+  |4:
+  |  cmp byte TVARR:rdi->isptr, 0
+  |  je >6                           // no pointers: no test of the header
+  |  test byte [rdi], 0x10           // container header byte 0, _gc_fast
+  |  jz >7
+  |6:
+  |  mov qword [r9 + rsi*8], r8      // esize 8
+  |5:
+  |  add rsi, 1
+  |  mov qword TVARR:rdi->len, rsi
+  |  ins_NEXT
+  |7:
+  |  test byte [rdi], 0x40           // _shared: C checks, then stores
+  |  jnz ->vm_fallback
+  |  jmp ->push_ref_slow
+
+  /* ARRAY_SET_PTR_RR — with write barrier */
+  |->BC_ARRAY_SET_PTR_RR:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = index reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = value reg
+  |  mov rdi, qword [REGS + rcx*8] // arr ptr (keep for barrier)
+  |  mov rsi, qword [REGS + r10*8] // index
+  |  cmp rsi, qword TVARR:rdi->len   // bounds check (mirrors vm_arm64.dasc / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword [REGS + r11*8]  // value
+  |  mov r9, qword TVARR:rdi->data
+  |  test byte [rdi], 0x10         // container header byte 0, _gc_fast
+  |  jz >2
+  |  mov qword [r9 + rsi*8], r8
+  |  ins_NEXT
+  |2:
+  |  test byte [rdi], 0x40         // _shared: C checks, then stores
+  |  jnz ->vm_fallback
+  |  mov qword [r9 + rsi*8], r8
+  |  jmp ->ref_barrier_c
+
+  /* ARRAY_SET_PTR_RI — with write barrier */
+  |->BC_ARRAY_SET_PTR_RI:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = immediate index
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = value reg
+  |  mov rdi, qword [REGS + rcx*8] // arr ptr (keep for barrier)
+  |  cmp r10, qword TVARR:rdi->len   // bounds check (mirrors vm_arm64.dasc / C ARR_BOUNDS)
+  |  jae ->vm_exit_index_oob
+  |  mov r8, qword [REGS + r11*8]  // value
+  |  mov r9, qword TVARR:rdi->data
+  |  test byte [rdi], 0x10         // container header byte 0, _gc_fast
+  |  jz >2
+  |  mov qword [r9 + r10*8], r8
+  |  ins_NEXT
+  |2:
+  |  test byte [rdi], 0x40         // _shared: C checks, then stores
+  |  jnz ->vm_fallback
+  |  mov qword [r9 + r10*8], r8
+  |  jmp ->ref_barrier_c
+
+  /* ================================================================
+  ** Closure / Coroutine ops — fallback to C
+  ** ================================================================ */
+  |->BC_CLOSURE_ALLOC:
+  |->BC_CLOSURE_PUSH_ENV:
+  |->BC_CLOSURE_PUSH_ENV_PTR:
+  |->BC_CLOSURE_CALL:
+  |->BC_CORO_ALLOC:
+  |->BC_CORO_ALLOC_FROM:
+  |  jmp ->vm_fallback
+
+  /* CORO_STATE — AB: R[A] = (uint8_t)coro->state, coro = R[B] */
+  |->BC_CORO_STATE:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = coro reg (bits 24-31)
+  |  mov rdi, qword [REGS + r10*8] // rdi = coro ptr (tv_coroutine*)
+  |  mov r8d, dword TVCORO:rdi->state // state (enum, 32-bit)
+  |  and r8d, 0xff                 // mask to uint8_t
+  |  mov qword [REGS + rcx*8], r8  // R[A] = state
+  |  ins_NEXT
+
+  /* ================================================================
+  ** CORO_CALL — resume a coroutine (native fast path for SUSPENDED)
+  ** Only handles SUSPENDED (state==2) fast. CREATED/FINISHED → fallback.
+  ** ================================================================ */
+  |->BC_CORO_CALL:
+  |  mov rdi, qword [REGS + rcx*8] // rdi = R[A] = tv_coroutine*
+  |
+  |  // Check state — only handle SUSPENDED (2) fast
+  |  mov r8d, dword TVCORO:rdi->state
+  |  cmp r8d, 2                    // TV_COROUTINE_SUSPENDED == 2
+  |  jne ->vm_fallback             // CREATED(0) or FINISHED(3) → C handler
+  |
+  |  // Mark coroutine as RUNNING (state = 1)
+  |  mov dword TVCORO:rdi->state, 1
+  |
+  |  // core->activeCoroutine = coro
+  |  mov qword TVCORE->activeCoroutine, rdi
+  |
+  |  // --- Save caller's flat-stack state into coroutine ---
+  |  // coro->saved_caller_regfile = core->active_regfile
+  |  mov rsi, qword TVCORE->active_regfile
+  |  mov qword TVCORO:rdi->saved_caller_regfile, rsi
+  |
+  |  // coro->saved_caller_base_index = BASE (pinned in ebp)
+  |  mov dword TVCORO:rdi->saved_caller_base_index, BASE
+  |
+  |  // coro->saved_caller_max_reg = core->current_max_reg
+  |  movzx r8d, byte TVCORE->current_max_reg
+  |  mov byte TVCORO:rdi->saved_caller_max_reg, r8b
+  |
+  |  // coro->saved_caller_func_idx = core->current_func_idx
+  |  movzx r8d, word TVCORE->current_func_idx
+  |  mov word TVCORO:rdi->saved_caller_func_idx, r8w
+  |
+  |  // coro->saved_caller_pc = PC — caller's resume point (post-incremented).
+  |  // Phase-3: the tv_frame chain was retired; the caller is fully recovered
+  |  // from coro->saved_caller_* on yield/return.
+  |  // x86 runtime-verified 2026-06-20: coroutine benchmark (10M iters, sum
+  |  //   49999995000000 correct) + CALL/YIELD parity with the C interpreter.
+  |  mov qword TVCORO:rdi->saved_caller_pc, PC
+  |
+  |  // --- Switch to coroutine's regfile ---
+  |  // core->active_regfile = &coro->regfile (embedded at offset 16)
+  |  lea r9, [rdi + 16]                           // r9 = &coro->regfile
+  |  mov qword TVCORE->active_regfile, r9
+  |
+  |  // BASE = coro->base_index
+  |  mov BASE, dword TVCORO:rdi->base_index
+  |
+  |  // core->current_max_reg = coro->current_max_reg
+  |  movzx r10d, byte TVCORO:rdi->current_max_reg
+  |  mov byte TVCORE->current_max_reg, r10b
+  |
+  |  // core->current_func_idx = coro->current_func_idx
+  |  movzx r10d, word TVCORO:rdi->current_func_idx
+  |  mov word TVCORE->current_func_idx, r10w
+  |
+  |  // REGS = &coro->regfile.regs[base_index]
+  |  mov REGS, qword TVRF:r9->regs           // REGS = coro->regfile.regs
+  |  mov r10d, BASE
+  |  lea REGS, [REGS + r10*8]                     // REGS = &regs[base_index]
+  |
+  |  // KBASE = coro->saved_kbase
+  |  mov KBASE, qword TVCORO:rdi->saved_kbase
+  |
+  |  // PC = coro->ip (saved post-incremented PC from last yield)
+  |  mov PC, qword TVCORO:rdi->ip
+  |
+  |  // Sync pinned regs to core (base/const_base; base_index dropped)
+  |  mov qword TVCORE->base, REGS
+  |  mov qword TVCORE->const_base, KBASE
+  |
+  |  ins_NEXT
+
+  /* ================================================================
+  ** CORO_YIELD — suspend the current coroutine, resume caller
+  ** ================================================================ */
+  |->BC_CORO_YIELD:
+  |  // The YIELDING coroutine is the one whose regfile is active — NOT activeCoroutine,
+  |  // which after a NESTED resume points at the inner coroutine (nested-coroutine hang;
+  |  // see the verified ARM64 fix in vm_arm64.dasc BC_CORO_YIELD and typev.c). regfile is
+  |  // embedded at offset 16, so coro = active_regfile - 16.
+  |  // NOTE: mirror of the verified ARM64/C fix; NOT rebuilt/tested on this arm64 host.
+  |  mov rdi, qword TVCORE->active_regfile
+  |  sub rdi, 16
+  |
+  |  // coro->state = TV_COROUTINE_SUSPENDED (2)
+  |  mov dword TVCORO:rdi->state, 2
+  |
+  |  // coro->ip = PC (post-incremented — resume point)
+  |  mov qword TVCORO:rdi->ip, PC
+  |
+  |  // SUSPENSION BARRIER (see typev.c CORO_YIELD and the arm64 twin): a
+  |  // coroutine blackened at an earlier yield is gen-skipped by later
+  |  // minors, so locals written since would be swept mid-suspension.
+  |  // Re-gray on every yield; SATB makes repeats free. rdi (coro) is
+  |  // caller-saved: the push/pop pair below preserves it across the call,
+  |  // exactly as the CLASS_SET tails do.
+  |  //
+  |  // STACK: a handler runs at rsp%16 == 0 (the prologue's `sub rsp, 8`
+  |  // after six pushes and the return address -- see the top of build_vm),
+  |  // and SysV wants rsp%16 == 0 AT the call. The pad exists only to undo
+  |  // the push: push (8) + sub (8) = 16 keeps the alignment. A lone
+  |  // `sub rsp, 8` puts the call at rsp%16 == 8 -- what this hunk did from
+  |  // b97d2e857 to bf62a5e86 (and its twin below), tolerated only
+  |  // because the barrier callee spills no aligned SSE state. Same shape as
+  |  // MOD_D_RR's `push rcx` + `sub rsp, 8`. Copy the pair, never the sub alone.
+  |  test byte [rdi], 0x10          // coro header byte 0, _gc_gray
+  |  jnz >7                         // already gray -> nothing to do
+  |  push rdi                       // keep coro (rsp now %16 == 8)
+  |  sub rsp, 8                     // pad back to %16 == 0 for the call
+  |  mov CARG2, rdi                 // arg2 = container (the coroutine)
+  |  mov CARG1, qword TVCORE->gc    // arg1 = gc
+  |  xor CARG3d, CARG3d             // arg3 = NULL (backward barrier ignores it)
+  |  ccall qword [DISP + DISP_WRITE_BARRIER]
+  |  add rsp, 8                     // undo pad
+  |  pop rdi                        // coro again
+  |7:
+  |
+  |  // --- Save coroutine's flat-stack state ---
+  |  mov dword TVCORO:rdi->base_index, BASE
+  |  movzx r8d, byte TVCORE->current_max_reg
+  |  mov byte TVCORO:rdi->current_max_reg, r8b
+  |  movzx r8d, word TVCORE->current_func_idx
+  |  mov word TVCORO:rdi->current_func_idx, r8w
+  |  mov qword TVCORO:rdi->saved_kbase, KBASE
+  |
+  |  // Phase-3: tv_frame chain retired — no caller frame to restore; the caller
+  |  // is recovered entirely from coro->saved_caller_* below + saved_caller_pc.
+  |  // x86 runtime-verified 2026-06-20 (coroutine benchmark + CALL/YIELD parity
+  |  //   with the C interpreter; multi-yield/multi-call correct).
+  |
+  |  // --- Restore caller's flat-stack state ---
+  |  // BASE = coro->saved_caller_base_index
+  |  mov BASE, dword TVCORO:rdi->saved_caller_base_index
+  |
+  |  // core->current_max_reg = coro->saved_caller_max_reg
+  |  movzx r8d, byte TVCORO:rdi->saved_caller_max_reg
+  |  mov byte TVCORE->current_max_reg, r8b
+  |
+  |  // core->current_func_idx = coro->saved_caller_func_idx
+  |  movzx r10d, word TVCORO:rdi->saved_caller_func_idx
+  |  mov word TVCORE->current_func_idx, r10w
+  |
+  |  // core->active_regfile = coro->saved_caller_regfile
+  |  mov r9, qword TVCORO:rdi->saved_caller_regfile  // r9 = caller regfile
+  |  mov qword TVCORE->active_regfile, r9
+  |
+  |  // REGS = &caller_rf->regs[base_index]
+  |  mov REGS, qword TVRF:r9->regs
+  |  mov r8d, BASE
+  |  lea REGS, [REGS + r8*8]
+  |
+  |  // KBASE = functions[current_func_idx].base (per-fn blob: end-of-pool == code start)
+  |  // sizeof(tv_loaded_function) = 64, so index with *64 (shl 6).
+  |  mov r8, qword TVCORE->program
+  |  mov r8, qword TVPROG:r8->functions      // r8 = prog->functions
+  |  // r10d = func_idx (already zero-extended from movzx above)
+  |  shl r10, 6                                    // * 64
+  |  add r8, r10                                   // &functions[func_idx]
+  |  mov KBASE, qword TVFUNC:r8->base       // KBASE = fn->base
+  |
+  |  // PC = coro->saved_caller_pc  (was caller->saved_pc; rdi still = coro)
+  |  mov PC, qword TVCORO:rdi->saved_caller_pc
+  |
+  |  // Sync pinned regs to core (base_index dropped: only base ptr needed)
+  |  mov qword TVCORE->base, REGS
+  |  mov qword TVCORE->const_base, KBASE
+  |
+  |  // core->activeCoroutine = coro (the yielder) — CORO_GET_RET_R reads it next
+  |  mov qword TVCORE->activeCoroutine, rdi
+  |  ins_NEXT
+
+  /* Remaining coro ops — fallback */
+  |->BC_CORO_RETURN:
+  |->BC_CORO_RESET:
+  |->BC_CORO_FINISH:
+  |->BC_CORO_FN_ALLOC:
+  |  jmp ->vm_fallback
+
+  /* CORO_GET_RET_R — read return value from yielded/returned coro.
+   * B is offset-from-top of the coroutine's frame (0 = topmost result);
+   * absolute slot = coro->current_max_reg - B, resolved at runtime.
+   * Mirrors the C handler in typev.c — keep in lockstep. */
+  |->BC_CORO_GET_RET_R:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = offset from coro frame top
+  |  mov rdi, qword TVCORE->activeCoroutine // coro ptr
+  |  movzx r9d, byte TVCORO:rdi->current_max_reg // r9d = coro->current_max_reg
+  |  sub r9d, r10d                 // r9d = current_max_reg - B (abs slot)
+  |  mov rsi, qword TVCORO:rdi->regfile.regs // coro->regfile.regs
+  |  mov r8, qword [rsi + r9*8]    // coro->regfile.regs[slot]
+  |  mov qword [REGS + rcx*8], r8  // R[A] = val
+  |  ins_NEXT
+
+  /* CORO_SET_ARG — ABC: coro=R[A], value=R[B], slot=C */
+  |->BC_CORO_SET_ARG:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = value reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = slot index
+  |  mov rdi, qword [REGS + rcx*8] // rdi = coro ptr (tv_coroutine*)
+  |  mov rsi, qword TVCORO:rdi->regfile.regs // rsi = coro->regfile.regs
+  |  mov r8, qword [REGS + r10*8]  // r8 = R[B].u64 (value)
+  |  mov qword [rsi + r11*8], r8   // coro->regfile.regs[C] = value
+  |  // ARGUMENT-DELIVERY BARRIER (see typev.c CORO_SET_ARG and the arm64
+  |  // twin): the yield re-gray is consumed by the next
+  |  // traversal; an argument stored after that lands in a BLACK suspended
+  |  // coroutine that minors gen-skip. Re-gray; SATB makes repeats free.
+  |  // Nothing needed after the call: ins_NEXT reloads from PC, and
+  |  // REGS/PC/DISP are callee-saved (same note as the CLASS_SET tail).
+  |  // STACK: push + sub = 16 keeps the handler's rsp%16 == 0 at the call;
+  |  // see the note in BC_CORO_YIELD -- a lone `sub rsp, 8` misaligns it.
+  |  test byte [rdi], 0x10          // coro header byte 0, _gc_gray
+  |  jnz >7                         // already gray -> nothing to do
+  |  push rdi                       // (rsp now %16 == 8)
+  |  sub rsp, 8                     // pad back to %16 == 0 for the call
+  |  mov CARG2, rdi                 // arg2 = container (the coroutine)
+  |  mov CARG1, qword TVCORE->gc    // arg1 = gc
+  |  xor CARG3d, CARG3d             // arg3 = NULL (backward barrier ignores it)
+  |  ccall qword [DISP + DISP_WRITE_BARRIER]
+  |  add rsp, 8                     // undo pad
+  |  pop rdi
+  |7:
+  |  ins_NEXT
+
+  /* ================================================================
+  ** String Operations — the two literal loads are inline (a literal is
+  ** one permanent object per program: prog->literals[K[-D]]); the rest
+  ** fall back to C.
+  ** ================================================================ */
+  |->BC_STR_EALLOC:
+  |  mov r8, qword TVCORE->program
+  |  mov rdi, qword TVPROG:r8->empty_literal
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  |->BC_STR_ALLOC:
+  |  mov edi, eax
+  |  shr edi, 16
+  |  neg edi
+  |  movsxd rdi, edi
+  |  mov edi, dword [KBASE + rdi*4]     // edi = string index (zero-extends)
+  |  mov r8, qword TVCORE->program
+  |  mov r8, qword TVPROG:r8->literals
+  |  mov rdi, qword [r8 + rdi*8]
+  |  mov qword [REGS + rcx*8], rdi
+  |  ins_NEXT
+
+  |->BC_STR_BALLOC:
+  |->BC_STR_OP:
+  |->BC_STR_CAT_S_R:
+  |->BC_STR_CAT_S_K:
+  |->BC_STR_CAT_I_R:
+  |->BC_STR_CAT_I_K:
+  |->BC_STR_CAT_U_R:
+  |->BC_STR_CAT_U_K:
+  |->BC_STR_CAT_F_R:
+  |->BC_STR_CAT_F_K:
+  |->BC_STR_CAT_D_R:
+  |->BC_STR_CAT_D_K:
+  |->BC_STR_CAT_PTR_R:
+  |  jmp ->vm_fallback
+
+  /* ================================================================
+  ** FFI Operations
+  ** ================================================================ */
+
+  /* ================================================================
+  ** FFI_CALL_D — Register-direct FFI call (AD format)
+  ** A = base register, D = ffi_table index
+  ** Native hot path: non-blocking FFI calls.
+  ** ================================================================ */
+  |->BC_FFI_CALL_D:
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = D (16-bit ffi_table index)
+  |  // GC-map anchor BEFORE the blocking test, so the vm_fallback path carries it too: the
+  |  // plugin allocates through the VM API, and a collection inside it maps this frame at
+  |  // gc_saved_pc -- without this store, at the LAST allocating opcode's pc, a different
+  |  // safepoint with a different live set (typev.c FFI_CALL_D; stress str_025 under GC stress).
+  |  lea rax, [PC - 4]
+  |  mov qword TVCORE->gc_saved_pc, rax
+  |
+  |  // Load ffi_table base from program
+  |  mov r8, qword TVCORE->program
+  |  mov r9, qword TVPROG:r8->ffi_table      // r9 = prog->ffi_table
+  |
+  |  // Bounds check: D < ffi_table_count
+  |  movzx r10d, word TVPROG:r8->ffi_table_count
+  |  cmp edi, r10d
+  |  jae ->vm_exit_error           // out of range → error exit
+  |
+  |  // Index into ffi_table: entry = &ffi_table[D] (sizeof=32, _Static_assert in tvloader.h)
+  |  mov r10d, edi
+  |  shl r10, 5                    // D * 32
+  |  add r9, r10                   // r9 = &ffi_table[D]
+  |
+  |  // Load entry fields
+  |  mov r10, qword TVFFI:r9->fn             // r10 = entry->fn
+  |  test r10, r10
+  |  jz ->vm_exit_error            // NULL fn → error exit
+  |  movzx r11d, byte TVFFI:r9->flags        // r11 = entry->flags
+  |
+  |  // Check blocking flag → fall back to C for IO pool submit
+  |  test r11d, 0x04               // TVFFI_SIG_FLAG_BLOCKING = 0x04
+  |  jnz ->vm_fallback             // blocking → C handles IO pool
+  |
+  |  // More results than arguments, or a window past register 255: the C
+  |  // fallback zeroes the extra result slots and refuses the overflow, as
+  |  // the C interpreter does; the fast path only runs the common shape.
+  |  movzx r8d, byte TVFFI:r9->nrets
+  |  movzx r11d, byte TVFFI:r9->nargs
+  |  cmp r8d, r11d
+  |  ja ->vm_fallback              // nrets > nargs → C zeroes and calls
+  |  add r11d, ecx                 // A + nargs (nargs >= nrets here)
+  |  cmp r11d, 256
+  |  ja ->vm_fallback              // window overflow → C refuses
+  |
+  |  // Store ffi_base = A on core
+  |  mov byte TVCORE->ffi_base, cl      // cl = RA
+  |
+  |  // Save fn pointer on stack (r10 is caller-saved, will be clobbered by call)
+  |  push r10
+  |
+  |  // Save state for C call
+  |  save_state
+  |  sync_frame_to_core
+  |
+  |  // Call: fn(core, &regs[A])
+  |  lea CARG2, [REGS + rcx*8]    // arg 1: &regs[A] (first: CARG1 may be rcx)
+  |  mov CARG1, CORE               // arg 0: tv_core*
+  |  pop r10                       // restore fn ptr
+  |  ccall r10                     // call fn
+  |
+  |  // Restore state (C code may have triggered GC, changed frame)
+  |  load_frame_from_core
+  |
+  |  // Check io_request_pending → fall back to C for IO submit
+  |  movzx r8d, byte TVCORE->io_request_pending
+  |  test r8d, r8d
+  |  jnz ->vm_fallback             // IO pending → C handles submit + state
+  |
+  |  // Hot path complete — dispatch next instruction
+  |  ins_NEXT
+
+  /* FFI ops (fallback-only) — keep in order matching tvbc.h */
+  |->BC_FFI_CLOSE:
+  |  jmp ->vm_fallback
+
+  |->BC_THROW:
+  |  jmp ->vm_fallback
+
+  |->BC_EXIT:
+  |  jmp ->vm_fallback
+
+  /* ================================================================
+  ** Process ops — mostly fallback
+  ** ================================================================ */
+  |->BC_PROC_SPAWN:
+  |->BC_PROC_SPAWN_CL:
+  |->BC_PROC_SET_ARG_CHAN:
+  |->BC_PROC_START:
+  |->BC_PROC_AWAIT:
+  |->BC_PROC_KILL:
+  |->BC_CHAN_NEW:
+  |->BC_CHAN_SEND:
+  |->BC_CHAN_RECV:
+  |->BC_CHAN_CLOSE:
+  |->BC_CHAN_TRY_RECV:
+  |->BC_CHAN_TRY_SEND:
+  |->BC_CHAN_CH_PREFIX:
+  |->BC_SELECT_BEGIN:
+  |->BC_SELECT_ADD_SEND:
+  |->BC_SELECT_ADD_RECV:
+  |->BC_SELECT_WAIT:
+  |->BC_PROC_RUN_AWAIT:
+  |->BC_PROC_GET_ERR:
+  |->BC_REACTOR_WAIT:
+  |  jmp ->vm_fallback
+
+  /* PROC_SELF — R[A] = current process PID (native) */
+  |->BC_PROC_SELF:
+  |  mov rdi, qword TVCORE->owner_process
+  |  test rdi, rdi
+  |  jz >1
+  |  mov rsi, qword TVPROC->public_pid
+  |  mov qword [REGS + rcx*8], rsi
+
+  |  ins_NEXT
+  |1:
+  |  mov qword [REGS + rcx*8], 0
+
+  |  ins_NEXT
+
+  /* PROC_PID — R[A] = wrapper->pid (ABC: A=dest, B=wrapper reg). Mirrors vm_arm64.dasc:
+  ** wrapper->pid is set at spawn and stable for the wrapper's lifetime; a uint32_t stored
+  ** zero-extended (as PROC_SELF). NULL handle → pid 0. */
+  |->BC_PROC_PID:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = wrapper reg
+  |  mov rdi, qword [REGS + r10*8] // rdi = tv_proc_wrapper*
+  |  test rdi, rdi
+  |  jz >1                         // null handle → pid 0
+  |  mov rsi, qword TVWRAP:rdi->public_pid
+  |  mov qword [REGS + rcx*8], rsi
+  |  ins_NEXT
+  |1:
+  |  mov qword [REGS + rcx*8], 0
+  |  ins_NEXT
+
+  /* PROC_YIELD — voluntary process yield (native) */
+  |->BC_PROC_YIELD:
+  |  mov rdi, qword TVCORE->owner_process
+  |  test rdi, rdi
+  |  jz >1
+  |  jmp ->vm_exit_preempt
+  |1:
+  |  ins_NEXT
+
+  /* PROC_GET_RET — R[A] = wrapper->result (scalar) */
+  |->BC_PROC_GET_RET:
+  |  mov r10d, eax
+  |  shr r10d, 24
+  |  mov rdi, qword [REGS + r10*8]  // wrapper
+  |  mov rsi, qword TVWRAP:rdi->result
+  |  mov qword [REGS + rcx*8], rsi
+  |  ins_NEXT
+
+  /* PROC_SET_ARG — ABC: child=R[A], value=R[B], slot=C */
+  |->BC_PROC_SET_ARG:
+  |  mov r10d, eax
+  |  shr r10d, 24                  // B = value reg
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                // C = slot index
+  |  mov rdi, qword [REGS + rcx*8] // rdi = child process ptr (tv_process*)
+  |  mov rsi, TVPROC->core.base    // rsi = child->core.base (typed; core is NOT at proc offset 0 -- slab layout)
+  |  mov r8, qword [REGS + r10*8]  // r8 = R[B].u64 (value)
+  |  mov qword [rsi + r11*8], r8   // child->core.base[C] = value
+  |  ins_NEXT
+
+  /* ================================================================
+  ** Flat-Stack Call/Return
+  **
+  ** Phase 3 regfile: no ptr_flags. Pointer tracking via compile-time
+  ** GC maps (tv_gcmap_lookup). Frame links are 2 slots in regfile:
+  **   [base+mr+1] = saved_PC   (kbase is reconstructed on return)
+  **   [base+mr+2] = metadata (dest|caller_mr|type|caller_fi)
+  ** new_base = base + mr + 3 = FRAME_STRIDE(mr)
+  ** ================================================================ */
+
+  /* ================================================================
+  ** FS_CALL — flat-stack function call (AD format)
+  ** A = dest_reg, D = const_pool_index → func_idx
+  **
+  ** Register usage in this handler:
+  **   ecx  = RA (dest_reg, from ins_NEXT — clobbered during metadata build)
+  **   r8   = rf->regs (derived from REGS - BASE*8)
+  **   r9   = rf (active_regfile pointer)
+  **   r10  = func_idx (preserved across grow)
+  **   r11  = &functions[func_idx] (preserved across grow)
+  **   edx  = slot index / new_base
+  **   esi  = mr / max_reg
+  **   rdi  = scratch
+  ** ================================================================ */
+  |->BC_FS_CALL:
+  |  // Safepoint check on every call (ensures preemptability in pure recursion)
+  |  mov r8d, dword TVCORE->safepoint_counter
+  |  sub r8d, 1
+  |  mov dword TVCORE->safepoint_counter, r8d
+  |  jle >2                        // safepoint expired → slow path
+  |1:
+  |  // 1. Resolve func_idx = const_base[-(int)D]
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = D (unsigned 16-bit)
+  |  neg edi
+  |  movsxd rdi, edi               // sign-extend to 64
+  |  mov r10d, dword [KBASE + rdi*4]  // r10d = func_idx
+  |
+  |  // 2. Load function pointer: fn = &prog->functions[func_idx * 64]
+  |  mov rdi, qword TVCORE->program
+  |  mov r11, qword TVPROG:rdi->functions   // r11 = prog->functions
+  |  mov rdi, r10
+  |  shl rdi, 6                    // func_idx * 64 (sizeof tv_loaded_function)
+  |  add r11, rdi                  // r11 = &functions[func_idx]
+  |
+  |  // 3. Derive regfile base pointer: rf->regs = REGS - BASE*8
+  |  mov r8d, BASE
+  |  neg r8
+  |  lea r8, [REGS + r8*8]        // r8 = rf->regs
+  |  movzx esi, byte TVCORE->current_max_reg // esi = mr
+  |  mov r9, qword TVCORE->active_regfile    // r9 = rf
+  |
+  |  // 4. Write frame link (2 slots): saved_PC, metadata
+  |  mov edx, BASE
+  |  add edx, esi                  // edx = base + mr
+  |  add edx, 1                   // edx = base + mr + 1 (slot 1 index)
+  |  movsxd rdx, edx
+  |  mov qword [r8 + rdx*8], PC           // slot 1: saved_PC (kbase not stored)
+  |
+  |  // Slot 2: metadata — dest(byte0), caller_mr(byte1), type=0(byte2), caller_fi(bytes4-5)
+  |  movzx eax, word TVCORE->current_func_idx
+  |  shl rax, 32                   // caller_fi in bits 32-47
+  |  or rax, rcx                   // | dest (byte 0) — rcx = RA
+  |  mov edi, esi
+  |  shl edi, 8                    // mr << 8
+  |  or rax, rdi                   // | mr (byte 1)
+  |  // type=0 (FRAME_TYPE_CALL) — already zero in byte 2
+  |  mov qword [r8 + rdx*8 + 8], rax    // store metadata at slot 2
+  |  mov rcx, r8                          // rcx = rf->regs (needed at label 5 for REGS update)
+  |
+  |  // 5. Compute new_base = slot1_idx + 2 = base + mr + 3
+  |  add edx, 2                   // edx = new_base
+  |
+  |  // Capacity check: new_base + framesize <= rf->capacity?
+  |  mov eax, dword TVFUNC:r11->framesize
+  |  add eax, edx                  // new_base + framesize
+  |  mov edi, dword TVRF:r9->capacity
+  |  cmp eax, edi
+  |  ja >8                         // grow needed
+  |
+  |  // Hot path: load callee max_reg
+  |  movzx esi, byte TVFUNC:r11->max_reg
+  |
+  |5:
+  |  // 6. Update core + pinned registers
+  |  mov BASE, edx                 // BASE = new_base (pinned)
+  |  mov r8d, esi
+  |  mov byte TVCORE->current_max_reg, r8b
+  |  mov word TVCORE->current_func_idx, r10w
+  |  movsxd rdx, edx
+  |  lea REGS, [rcx + rdx*8]      // REGS = &rf->regs[new_base]
+  |
+  |  // 7. KBASE/PC: PC and KBASE are both the function's own blob base.
+  |  mov PC, qword TVFUNC:r11->base            // PC = callee entry (code region)
+  |  mov KBASE, qword TVFUNC:r11->base         // KBASE = fn->base (end-of-pool == code start)
+  |  ins_NEXT
+  |
+  |8:
+  |  // Slow path: stack growth — call tv_regfile_grow
+  |  push r10                      // func_idx
+  |  push r11                      // fn ptr
+  |  push rdx                      // new_base
+  |  sub rsp, 8                    // align stack to 16
+  |  mov CARG1, r9                   // arg1: rf
+  |  mov CARG2d, eax                  // arg2: needed capacity (new_base + framesize)
+  |  ccall qword [DISP + DISP_REGFILE_GROW]
+  |  test eax, eax
+  |  jnz >9                        // grow failed
+  |  add rsp, 8
+  |  pop rdx                       // restore new_base
+  |  pop r11                       // restore fn ptr
+  |  pop r10                       // restore func_idx
+  |  // Reload rf arrays (grow may have reallocated)
+  |  mov rdi, qword TVCORE->active_regfile  // rdi = rf
+  |  mov rcx, qword TVRF:rdi->regs               // rcx = rf->regs
+  |  movzx esi, byte TVFUNC:r11->max_reg         // esi = max_reg
+  |  jmp <5
+  |9:
+  |  add rsp, 32                   // clean stack (8 align + 3 pushes * 8)
+  |  cmp eax, -2                   // TV_ERR_STACK_OVF
+  |  je ->vm_exit_stack_overflow
+  |  jmp ->vm_exit_error
+  |2:
+  |  // Safepoint slow path for FS_CALL
+  |  lea PC, [PC - 4]
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_SAFEPOINT]
+  |  cmp eax, 1
+  |  je ->vm_exit_preempt
+  |  cmp eax, -1
+  |  je ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT
+
+  /* ================================================================
+  ** FS_CALL_R — indirect flat-stack call (func_idx from register)
+  ** ABC format: A = dest_reg, B = func_idx_reg
+  ** Same as FS_CALL but func_idx comes from R[B] instead of const pool.
+  ** Frame metadata type = 1 (FRAME_TYPE_CALL_R).
+  ** ================================================================ */
+  |->BC_FS_CALL_R:
+  |  // Safepoint check
+  |  mov r8d, dword TVCORE->safepoint_counter
+  |  sub r8d, 1
+  |  mov dword TVCORE->safepoint_counter, r8d
+  |  jle >2
+  |1:
+  |  // 1. Resolve func_idx = R[B].u32
+  |  mov edi, eax
+  |  shr edi, 24                   // edi = B
+  |  mov r10d, dword [REGS + rdi*8]  // r10d = R[B].u32 = func_idx
+  |
+  |  // 2. Bounds check: func_idx >= prog->num_functions → error
+  |  mov rdi, qword TVCORE->program
+  |  movzx esi, word TVPROG:rdi->num_functions
+  |  cmp r10d, esi
+  |  jae ->vm_exit_error           // func_idx >= num_functions
+  |
+  |  // 3. Load function pointer: fn = &prog->functions[func_idx * 64]
+  |  mov r11, qword TVPROG:rdi->functions
+  |  mov rdi, r10
+  |  shl rdi, 6                    // func_idx * 64
+  |  add r11, rdi                  // r11 = &functions[func_idx]
+  |
+  |  // 4. Derive regfile base pointer
+  |  mov r8d, BASE
+  |  neg r8
+  |  lea r8, [REGS + r8*8]        // r8 = rf->regs
+  |  movzx esi, byte TVCORE->current_max_reg
+  |  mov r9, qword TVCORE->active_regfile   // r9 = rf
+  |
+  |  // 5. Write frame link (2 slots): saved_PC, metadata
+  |  mov edx, BASE
+  |  add edx, esi
+  |  add edx, 1
+  |  movsxd rdx, edx
+  |  mov qword [r8 + rdx*8], PC           // slot 1: saved_PC (kbase not stored)
+  |
+  |  // Slot 2: metadata: dest(0) | mr(1) | type=1(2) | caller_fi(4-5)
+  |  movzx eax, word TVCORE->current_func_idx
+  |  shl rax, 32
+  |  or rax, rcx                   // | dest (byte 0)
+  |  mov edi, esi
+  |  shl edi, 8
+  |  or rax, rdi                    // | mr (byte 1)
+  |  or rax, 0x10000               // | type=1 FRAME_TYPE_CALL_R (byte 2)
+  |  mov qword [r8 + rdx*8 + 8], rax    // store metadata at slot 2
+  |  mov rcx, r8                          // rcx = rf->regs (needed at label 5 for REGS update)
+  |
+  |  // 6. new_base = slot1_idx + 2
+  |  add edx, 2
+  |
+  |  // Capacity check
+  |  mov eax, dword TVFUNC:r11->framesize
+  |  add eax, edx
+  |  mov edi, dword TVRF:r9->capacity
+  |  cmp eax, edi
+  |  ja >8
+  |
+  |  // Hot path: load callee max_reg
+  |  movzx esi, byte TVFUNC:r11->max_reg
+  |
+  |5:
+  |  // Update core + pinned registers
+  |  mov BASE, edx
+  |  mov r8d, esi
+  |  mov byte TVCORE->current_max_reg, r8b
+  |  mov word TVCORE->current_func_idx, r10w
+  |  movsxd rdx, edx
+  |  lea REGS, [rcx + rdx*8]
+  |
+  |  mov PC, qword TVFUNC:r11->base            // PC = callee entry (code region)
+  |  mov KBASE, qword TVFUNC:r11->base         // KBASE = fn->base (end-of-pool == code start)
+  |  ins_NEXT
+  |
+  |8:
+  |  push r10
+  |  push r11
+  |  push rdx
+  |  sub rsp, 8
+  |  mov CARG1, r9                   // arg1: rf
+  |  mov CARG2d, eax                  // arg2: needed capacity
+  |  ccall qword [DISP + DISP_REGFILE_GROW]
+  |  test eax, eax
+  |  jnz >9
+  |  add rsp, 8
+  |  pop rdx
+  |  pop r11
+  |  pop r10
+  |  mov rdi, qword TVCORE->active_regfile
+  |  mov rcx, qword TVRF:rdi->regs
+  |  movzx esi, byte TVFUNC:r11->max_reg
+  |  jmp <5
+  |9:
+  |  add rsp, 32
+  |  cmp eax, -2                   // TV_ERR_STACK_OVF
+  |  je ->vm_exit_stack_overflow
+  |  jmp ->vm_exit_error
+  |2:
+  |  lea PC, [PC - 4]
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_SAFEPOINT]
+  |  cmp eax, 1
+  |  je ->vm_exit_preempt
+  |  cmp eax, -1
+  |  je ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT
+
+  /* ================================================================
+  ** FS_CALL_CL — flat-stack closure call
+  ** ABC format: A = dest_reg, B = closure_reg
+  ** Includes upvalue injection loop (values only — no ptr_flags).
+  ** Safepoint expired → ->vm_safepoint_fs_call_cl (mirrors FS_CALL).
+  ** ================================================================ */
+  |->BC_FS_CALL_CL:
+  |  // Safepoint check — expired: safepoint slow path. It sits behind a global
+  |  // label past the handler body because local labels 1-9 are all taken here.
+  |  mov r8d, dword TVCORE->safepoint_counter
+  |  sub r8d, 1
+  |  mov dword TVCORE->safepoint_counter, r8d
+  |  jle ->vm_safepoint_fs_call_cl
+  |1:
+  |  // 1. Decode B=closure_reg, load closure pointer
+  |  mov edi, eax
+  |  shr edi, 24                   // edi = B
+  |  mov rdi, qword [REGS + rdi*8] // rdi = cl (closure ptr)
+  |  push rdi                      // [rsp] = cl ptr (saved for upvalue injection)
+  |
+  |  movzx r10d, word TVCL:rdi->func_index  // r10d = func_idx
+  |
+  |  // 2. Load function descriptor: fn = &prog->functions[func_idx * 64]
+  |  mov rsi, qword TVCORE->program
+  |  mov r11, qword TVPROG:rsi->functions
+  |  mov rsi, r10
+  |  shl rsi, 6                    // func_idx * 64
+  |  add r11, rsi                  // r11 = &functions[func_idx]
+  |
+  |  // 3. Derive regfile base pointer
+  |  mov r8d, BASE
+  |  neg r8
+  |  lea r8, [REGS + r8*8]        // r8 = rf->regs
+  |  movzx esi, byte TVCORE->current_max_reg
+  |  mov r9, qword TVCORE->active_regfile  // r9 = rf
+  |
+  |  // 4. Write frame link (2 slots): saved_PC, metadata
+  |  mov edx, BASE
+  |  add edx, esi
+  |  add edx, 1
+  |  movsxd rdx, edx
+  |  mov qword [r8 + rdx*8], PC           // slot 1: saved_PC (kbase not stored)
+  |
+  |  // Slot 2: metadata: dest(0) | mr(1) | type=2 FRAME_TYPE_CLOSURE(2) | caller_fi(4-5)
+  |  movzx eax, word TVCORE->current_func_idx
+  |  shl rax, 32
+  |  or rax, rcx                   // | dest
+  |  mov edi, esi
+  |  shl edi, 8
+  |  or rax, rdi                    // | mr
+  |  or rax, 0x20000               // | type=2 FRAME_TYPE_CLOSURE
+  |  mov qword [r8 + rdx*8 + 8], rax    // store metadata at slot 2
+  |  mov rcx, r8                          // rcx = rf->regs (needed for upvalue injection)
+  |
+  |  // 5. new_base = slot1_idx + 2
+  |  add edx, 2
+  |
+  |  // Capacity check
+  |  mov eax, dword TVFUNC:r11->framesize
+  |  add eax, edx
+  |  mov edi, dword TVRF:r9->capacity
+  |  cmp eax, edi
+  |  ja >8
+  |
+  |  // Hot path: TMP0 = rf->regs (rcx still valid from re-derive)
+  |3:
+  |
+  |  // 6. Inject upvalues: regs[new_base + offset + i] = cl->ups[i]
+  |  mov rdi, qword [rsp]         // rdi = cl
+  |  movzx eax, byte TVCL:rdi->envsize
+  |  test eax, eax
+  |  jz >4                         // no upvalues → skip
+  |
+  |  movzx esi, byte TVCL:rdi->offset
+  |  mov r8, qword TVCL:rdi->ups  // r8 = cl->ups
+  |  // Compute dest base: &regs[new_base + offset]
+  |  movsxd rdi, edx               // rdi = new_base (64-bit)
+  |  add esi, edi                  // esi = new_base + offset (32-bit)
+  |  movsxd rsi, esi
+  |  lea rdi, [rcx + rsi*8]       // rdi = &regs[new_base + offset]
+  |  // Loop: copy values only (no ptr_flags)
+  |  xor esi, esi                  // i = 0
+  |9:
+  |  mov r9, qword [r8 + rsi*8]   // ups[i]
+  |  mov qword [rdi + rsi*8], r9  // regs[new_base+offset+i] = ups[i]
+  |  add esi, 1
+  |  cmp esi, eax                  // i < envsize?
+  |  jl <9
+  |
+  |  // 6b. TCE176 lift (mirrors typev.c FS_CALL_CL): restore each captured value's NULL BIT into
+  |  //     the callee's regfile NB — set from cl->upbm[i], cleared otherwise, UNCONDITIONALLY per
+  |  //     slot (a frame's NB slots can be stale from a prior occupant, so even an all-non-null
+  |  //     capture must clear them). Until 2026-08-16 x86-64 injected values only, so inside a
+  |  //     closure `u_n ?? 7` read a captured null as non-null 0 (layered corpus:
+  |  //     nullables_closures_per_type_capture). arm64 gates this case to the C fallback; this
+  |  //     is the native form. rf->null_bits is read AFTER any grow above. r11 (fn) is preserved.
+  |  mov rax, qword TVCORE->active_regfile
+  |  mov r9, qword TVRF->null_bits         // r9 = rf->null_bits (rax = rf)
+  |  test r9, r9
+  |  jz >4                                 // non-BNT program: nothing to restore
+  |  mov r10, qword [rsp]                  // cl
+  |  mov r8, qword TVCL:r10->upbm          // r8 = cl->upbm
+  |  test r8, r8
+  |  jz >4                                 // no bitmap recorded: leave NB alone
+  |  movzx esi, byte TVCL:r10->offset
+  |  add esi, edx                          // esi = abs slot base = new_base + offset
+  |  movzx eax, byte TVCL:r10->envsize
+  |  push rax                              // [rsp] = envsize (loop bound); [rsp+8] = cl
+  |  xor edi, edi                          // i = 0
+  |2:
+  |  mov r10d, edi
+  |  shr r10d, 3
+  |  movzx r10d, byte [r8 + r10]           // upbm byte for i
+  |  mov edx, edi
+  |  and edx, 7
+  |  shrx r10d, r10d, edx
+  |  and r10d, 1                           // r10d = captured null bit
+  |  lea edx, [rsi + rdi]                  // abs slot
+  |  mov ecx, edx
+  |  shr ecx, 6                            // word_idx
+  |  and edx, 63                           // bit_pos
+  |  mov rax, 1
+  |  shlx rax, rax, rdx                    // rf_mask
+  |  mov rdx, qword [r9 + rcx*8]           // rf_word
+  |  test r10d, r10d
+  |  jz >5
+  |  or rdx, rax                           // SET
+  |  jmp >7
+  |5:
+  |  not rax
+  |  and rdx, rax                          // CLR
+  |7:
+  |  mov qword [r9 + rcx*8], rdx
+  |  add edi, 1
+  |  cmp edi, dword [rsp]
+  |  jl <2
+  |  pop rax
+  |
+  |4:
+  |  // 7. Finalize: reload rf and update core + pinned regs. Everything below is re-derived from
+  |  //    memory — INCLUDING the callee func_index from the closure — so it depends on nothing the
+  |  //    injection loops above happen to keep in a register (r10 was assumed live here; the null-bit
+  |  //    loop clobbers it, and a garbage current_func_idx meant a wrong GC map → flaky garbage).
+  |  mov r10, qword [rsp]                        // cl (still on the stack)
+  |  movzx r10d, word TVCL:r10->func_index       // r10d = func_idx
+  |  mov rdi, qword TVCORE->active_regfile  // rdi = rf
+  |  mov rcx, qword TVRF:rdi->regs               // rcx = rf->regs
+  |  movzx esi, byte TVFUNC:r11->max_reg         // esi = callee max_reg
+  |
+  |  // Re-derive new_base from caller state (BASE not yet updated):
+  |  //   new_base = BASE + FRAME_STRIDE(mr) = BASE + (mr + 1) + 2 link slots = BASE + mr + 3,
+  |  //   exactly what step 5 computed and the upvalue injection above used. This said "+ 4"
+  |  //   until 2026-08-16: every closure call on x86-64 landed one slot too high — the callee
+  |  //   read its upvalues shifted by one and FS_RET read the wrong link slot; a later call then
+  |  //   saw a stale frame link as its receiver (SEGV in CLASS_GET_I). arm64 and the C engine
+  |  //   were always +3. Found by TV_ASM_FALLBACK_OPS bisection on the layered corpus.
+  |  movzx eax, byte TVCORE->current_max_reg
+  |  mov edx, BASE
+  |  add edx, eax
+  |  add edx, 3                   // edx = new_base = BASE + mr + 3
+  |
+  |  // Pop cl from stack
+  |  add rsp, 8
+  |
+  |  // Update core + pinned registers
+  |  mov BASE, edx
+  |  mov r8d, esi
+  |  mov byte TVCORE->current_max_reg, r8b
+  |  mov word TVCORE->current_func_idx, r10w
+  |  movsxd rdx, edx
+  |  lea REGS, [rcx + rdx*8]
+  |
+  |  mov PC, qword TVFUNC:r11->base            // PC = callee entry (code region)
+  |  mov KBASE, qword TVFUNC:r11->base         // KBASE = fn->base (end-of-pool == code start)
+  |  ins_NEXT
+  |
+  |8:
+  |  // Slow path: stack growth
+  |  // Stack: [rsp]=cl. 1 push → rsp mod 16 = 8. Need 3 more for alignment.
+  |  push r10
+  |  push r11
+  |  push rdx
+  |  // Stack now: cl, r10, r11, rdx → 4 pushes = 32 bytes → rsp mod 16 = 8+32=40...
+  |  // Entry stack was 16-aligned. 1 push (cl) = 8 → mod 16 = 8. 3 pushes = 24 → total 32 → mod 16 = 0. Aligned.
+  |  mov CARG1, r9                   // arg1: rf (r9 still from step 3)
+  |  mov CARG2d, eax                  // arg2: needed capacity
+  |  ccall qword [DISP + DISP_REGFILE_GROW]
+  |  test eax, eax
+  |  jnz >6
+  |  pop rdx
+  |  pop r11
+  |  pop r10
+  |  // Reload rf arrays (grow may have reallocated)
+  |  mov r9, qword TVCORE->active_regfile
+  |  mov rcx, qword TVRF:r9->regs
+  |  jmp <3                        // continue at upvalue injection
+  |6:
+  |  add rsp, 24                   // pop r10, r11, rdx (3 * 8)
+  |  add rsp, 8                    // pop the cl ptr too
+  |  cmp eax, -2                   // TV_ERR_STACK_OVF
+  |  je ->vm_exit_stack_overflow
+  |  jmp ->vm_exit_error
+
+  |->vm_safepoint_fs_call_cl:
+  |  // FS_CALL_CL's safepoint slow path (mirror FS_CALL): back up PC so a
+  |  // preempt re-executes the call, then re-dispatch.
+  |  lea PC, [PC - 4]
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_SAFEPOINT]
+  |  cmp eax, 1
+  |  je ->vm_exit_preempt
+  |  cmp eax, -1
+  |  je ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT
+
+  /* ================================================================
+  ** FS_RET — flat-stack return
+  ** AD format: A = rbase (first return reg), D = nresults
+  ** ================================================================ */
+  |->BC_FS_RET:
+  |  // Decode: RA=rbase (already in ecx from ins_NEXT), D=nresults
+  |  mov edi, eax
+  |  shr edi, 16                   // edi = nresults (D field)
+  |
+  |  // Check for root frame (BASE pinned in ebp)
+  |  test BASE, BASE
+  |  jz >8                         // base == 0 → process exit
+  |
+  |  // Mask out ptr flag (bit 15) before nresults comparison.
+  |  // Root-frame exit (label 8) uses the unmasked value saved in r11d.
+  |  and edi, 0x7FFF               // edi = actual nresults
+  |
+  |  // Multi-return (nresults > 1): delegate to C helper BEFORE inline frame restore.
+  |  // Bug fix: the inline path restores BASE to caller_base. If caller is root frame
+  |  // (caller_base=0), sync_frame_to_core writes base_index=0 and the C helper
+  |  // misidentifies it as root-frame exit. By branching early, the C helper sees the
+  |  // callee's base_index (non-zero) and handles the full FS_RET correctly.
+  |  cmp edi, 1
+  |  ja >9
+  |
+  |  // Derive regfile base pointer from pinned registers
+  |  mov r8d, BASE
+  |  neg r8
+  |  lea r8, [REGS + r8*8]        // r8 = rf->regs
+  |
+  |  // Read frame link (2 slots before current BASE)
+  |  mov edx, BASE
+  |  sub edx, 2
+  |  movsxd rdx, edx
+  |  mov PC, qword [r8 + rdx*8]           // PC = saved_pc (kbase not stored)
+  |
+  |  // Read metadata: [0]=dest, [1]=caller_mr
+  |  mov rsi, qword [r8 + rdx*8 + 8]     // metadata u64 (slot 2, +8 bytes from saved_pc)
+  |  mov edx, esi
+  |  and edx, 0xff                        // edx = dest_reg (byte 0)
+  |  mov r10d, esi
+  |  shr r10d, 8
+  |  and r10d, 0xff                       // r10d = caller_mr (byte 1)
+  |
+  |  // Save callee_base for return value copy
+  |  mov r11d, BASE                       // r11d = callee_base
+  |
+  |  // Derive caller_base = base - caller_mr - 3
+  |  mov eax, BASE
+  |  sub eax, r10d                        // base - caller_mr
+  |  sub eax, 3                           // caller_base
+  |
+  |  // Restore caller context
+  |  mov BASE, eax                        // BASE = caller_base (pinned)
+  |  mov byte TVCORE->current_max_reg, r10b  // caller_mr
+  |  // Extract caller_func_idx from metadata bytes 4-5
+  |  shr rsi, 32
+  |  mov word TVCORE->current_func_idx, si
+  |
+  |  // Update pinned REGS
+  |  movsxd rax, eax               // caller_base as 64-bit for address math
+  |  lea REGS, [r8 + rax*8]       // REGS = &rf->regs[caller_base]
+  |
+  |  // Reconstruct KBASE = functions[caller_func_idx].base (per-fn blob).
+  |  // Use r9 (free after regfile lookup) and r10 (caller_mr already stored).
+  |  movzx r9, word TVCORE->current_func_idx   // r9 = caller_func_idx (zero-extended)
+  |  mov r10, qword TVCORE->program             // r10 = core->program
+  |  mov r10, qword TVPROG:r10->functions       // r10 = prog->functions
+  |  shl r9, 6                                  // r9 = func_idx * 64 (stride)
+  |  add r10, r9                                // r10 = &functions[caller_func_idx]
+  |  mov KBASE, qword TVFUNC:r10->base          // KBASE = fn->base
+  |
+  |  // Copy return values: callee rbase → caller dest_reg
+  |  test edi, edi
+  |  jz >5                         // nresults == 0: void
+  |
+  |  // nresults == 1 (only case remaining — nresults > 1 branched to >9)
+  |  mov eax, r11d
+  |  add eax, ecx                  // eax = callee_base + rbase (ecx = RA)
+  |  movsxd rax, eax
+  |  mov rsi, qword [r8 + rax*8]  // val = rf->regs[callee_base + rbase]
+  |  mov qword [REGS + rdx*8], rsi // R[dest_reg] = val
+  |
+  |5:
+  |  ins_NEXT
+  |
+  |9:
+  |  // Multi-return path: callee state is still live in pinned registers.
+  |  save_state
+  |  sync_frame_to_core
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_FS_RET]
+  |  test eax, eax
+  |  js ->vm_exit_error
+  |  jg ->vm_exit_ok
+  |  load_frame_from_core
+  |  mov PC, qword TVCORE->resume_pc
+  |  mov qword TVCORE->resume_pc, 0
+  |  ins_NEXT
+  |
+  |8:
+  |  // Root-frame return — process exit.
+  |  // edi = raw D field (bit 15 = result_is_ptr, bits 14:0 = nresults).
+  |  // Save raw D before clobbering rdi with process pointer.
+  |  mov r11d, edi                   // r11d = raw D field
+  |  mov rdi, qword TVCORE->owner_process
+  |  test rdi, rdi
+  |  jz ->vm_exit_ok
+  |
+  |  test r11d, r11d
+  |  jz ->vm_exit_ok                // D == 0 → void return
+  |
+  |  mov rsi, qword [REGS + rcx*8]  // R[rbase]
+  |  mov qword TVPROC->result, rsi
+  |
+  |  // Extract ptr flag from bit 15 and store result_is_ptr
+  |  shr r11d, 15                    // r11d = (D >> 15) & 1
+  |  mov byte TVPROC->result_is_ptr, r11b
+  |
+  |  test r11d, r11d
+  |  jz ->vm_exit_ok                // not a pointer → done
+  |
+  |  // Set TV_FEAT_RESULT_IS_PTR in features
+  |  movzx eax, word TVPROC->features
+  |  or eax, 16                     // TV_FEAT_RESULT_IS_PTR = 1<<4
+  |  mov word TVPROC->features, ax
+  |  jmp ->vm_exit_ok
+
+  /* ================================================================
+  ** BNT opcodes (211-230) — Nullable type support
+  ** ================================================================ */
+
+  /* 211: BNT_MOV_NULL — R[A] = 0, set null bit at base+A */
+  |->BC_BNT_MOV_NULL:
+  |  mov qword [REGS + rcx*8], 0          // R[A] = 0
+  |  // Set null bit for slot base+A
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (TVRF base)
+  |  mov rdi, qword TVRF->null_bits       // rdi = rf->null_bits
+  |  test rdi, rdi
+  |  jz >1                                // no null_bits → skip
+  |  lea r8d, [BASE + ecx]                // abs_slot = base + A
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // word_idx = abs_slot >> 6
+  |  and r8d, 63                          // bit_pos = abs_slot & 63
+  |  mov r10, 1
+  |  shlx r10, r10, r8                    // mask = 1ULL << bit_pos (BMI2)
+  |  or qword [rdi + r9*8], r10           // null_bits[word_idx] |= mask
+  |1:
+  |  ins_NEXT
+
+  /* 212: CLR_NULL — clear null bit at base+A */
+  |->BC_CLR_NULL:
+  |  mov rax, qword TVCORE->active_regfile
+  |  mov rdi, qword TVRF->null_bits
+  |  test rdi, rdi
+  |  jz >1
+  |  lea r8d, [BASE + ecx]                // abs_slot = base + A
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // word_idx
+  |  and r8d, 63                          // bit_pos
+  |  mov r10, 1
+  |  shlx r10, r10, r8                    // mask
+  |  not r10                              // ~mask
+  |  and qword [rdi + r9*8], r10          // null_bits[word_idx] &= ~mask
+  |1:
+  |  ins_NEXT
+
+  /* 213: MOV_RR_N — R[A] = R[B]; copy null bit from (base+B) to (base+A) */
+  |->BC_MOV_RR_N:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // r10d = B
+  |  mov rdi, qword [REGS + r10*8]        // rdi = R[B]
+  |  mov qword [REGS + rcx*8], rdi        // R[A] = R[B]
+  |  // Copy null bit from src to dst
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (TVRF base)
+  |  mov rdi, qword TVRF->null_bits       // rdi = null_bits
+  |  test rdi, rdi
+  |  jz >2                                // no null_bits → skip
+  |  // Read source bit (base+B)
+  |  lea r8d, [BASE + r10d]               // abs_src = base + B
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // src_word_idx
+  |  and r8d, 63                          // src_bit_pos
+  |  mov r11, 1
+  |  shlx r11, r11, r8                    // src_mask
+  |  mov rsi, qword [rdi + r9*8]         // src_word
+  |  test rsi, r11                        // test src bit
+  |  setnz r10b                           // r10b = src_bit_set; preserves the test result
+  |                                       // across the dst calc (SHR/AND clobber ZF)
+  |  // Compute dest bit (base+A)
+  |  lea r8d, [BASE + ecx]                // abs_dst = base + A
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // dst_word_idx
+  |  and r8d, 63                          // dst_bit_pos
+  |  mov r11, 1
+  |  shlx r11, r11, r8                    // dst_mask
+  |  mov rsi, qword [rdi + r9*8]         // dst_word
+  |  test r10b, r10b
+  |  jz >1                                // src bit was 0 → clear dst
+  |  // Set dst bit
+  |  or rsi, r11
+  |  mov qword [rdi + r9*8], rsi
+  |  jmp >2
+  |1:
+  |  // Clear dst bit
+  |  not r11
+  |  and rsi, r11
+  |  mov qword [rdi + r9*8], rsi
+  |2:
+  |  ins_NEXT
+
+  /* 214: IS_NULL — R[A] = (null_bit[base+B] ? 1 : 0) */
+  |->BC_IS_NULL:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // r10d = B
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (TVRF base)
+  |  mov rdi, qword TVRF->null_bits       // rdi = null_bits
+  |  test rdi, rdi
+  |  jz >1                                // no null_bits → result = 0
+  |  lea r8d, [BASE + r10d]               // abs_slot = base + B
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // word_idx
+  |  and r8d, 63                          // bit_pos
+  |  mov r10, 1
+  |  shlx r10, r10, r8                    // mask
+  |  mov r11, qword [rdi + r9*8]         // word
+  |  test r11, r10                        // test bit
+  |  setne r8b                            // r8b = bit ? 1 : 0
+  |  movzx r8d, r8b
+  |  mov qword [REGS + rcx*8], r8        // R[A] = result
+  |  ins_NEXT
+  |1:
+  |  mov qword [REGS + rcx*8], 0         // R[A] = 0 (no null_bits → not null)
+  |  ins_NEXT
+
+  /* 215: IS_NOT_NULL — if (!null_bit[base+A]) pc++ (skip-next) */
+  |->BC_IS_NOT_NULL:
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (TVRF base)
+  |  mov rdi, qword TVRF->null_bits       // rdi = null_bits
+  |  test rdi, rdi
+  |  jz >2                                // no null_bits → not null → skip
+  |  lea r8d, [BASE + ecx]                // abs_slot = base + A
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // word_idx
+  |  and r8d, 63                          // bit_pos
+  |  mov r10, 1
+  |  shlx r10, r10, r8                    // mask
+  |  mov r11, qword [rdi + r9*8]         // word
+  |  test r11, r10                        // test bit
+  |  jnz >1                               // bit set → is null → don't skip
+  |2:
+  |  add PC, 4                            // skip next instruction
+  |1:
+  |  ins_NEXT
+
+  /* UOBJ_EQ — R[A] = native pointers of wrappers R[B] and R[C] equal; a null wrapper equals only null */
+  |->BC_UOBJ_EQ:
+  |  mov r10d, eax
+  |  shr r10d, 24                         // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                       // C
+  |  mov rdi, qword [REGS + r10*8]        // wrapper B
+  |  mov r11, qword [REGS + r11*8]        // wrapper C
+  |  test rdi, rdi
+  |  jz >1
+  |  test r11, r11
+  |  jz >1
+  |  mov rdi, qword TVUOBJB->ptr
+  |  mov r11, qword TVUOBJC->ptr
+  |1:
+  |  xor eax, eax
+  |  cmp rdi, r11
+  |  sete al
+  |  mov qword [REGS + rcx*8], rax
+  |  ins_NEXT
+
+  /* 216: STRUCT_GET_N_I — R[A] = struct(R[B]).data[C] + copy struct nullbm → regfile */
+  |->BC_STRUCT_GET_NB_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                        // C
+  |  mov rdi, qword [REGS + r10*8]        // struct ptr
+  |  mov rsi, qword TVSTRUCT:rdi->data    // rsi = s->data (uint64_t*)
+  |  mov r8, qword [rsi + r11*8]          // r8 = data[C] (value)
+  |  mov qword [REGS + rcx*8], r8         // R[A] = value
+  |  // Compute struct nullbm address: data + nfields * 8
+  |  movzx r8d, byte TVSTRUCT:rdi->nfields // r8d = nfields
+  |  lea r9, [rsi + r8*8]                 // r9 = nullbm base (uint8_t*)
+  |  // Read struct nullbm bit C: byte = nullbm[C/8], bit = C & 7
+  |  mov r10d, r11d
+  |  shr r10d, 3                           // r10d = C >> 3 (byte index)
+  |  movzx r10d, byte [r9 + r10]          // r10d = nullbm byte
+  |  mov edi, r11d
+  |  and edi, 7                            // edi = C & 7
+  |  // Shift bit to position 0 — need shift in cl, but ecx=RA. Use BMI2 shrx.
+  |  shrx r10, r10, rdi                   // r10 >>= bit_pos (BMI2)
+  |  and r10d, 1                           // isolate bit → struct null flag
+  |  // Transfer to regfile null_bits
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (clobbers TVSTRUCT)
+  |  mov rsi, qword TVRF->null_bits
+  |  test rsi, rsi
+  |  jz >1                                // no null_bits → skip
+  |  lea r8d, [BASE + ecx]                // abs_a = base + A
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // word_idx
+  |  and r8d, 63                          // bit_pos
+  |  mov rdi, 1
+  |  shlx rdi, rdi, r8                    // rf_mask
+  |  mov r8, qword [rsi + r9*8]          // rf_word
+  |  test r10d, r10d
+  |  jz >3                                // struct bit=0 → clear rf bit
+  |  // Set rf bit
+  |  or r8, rdi
+  |  mov qword [rsi + r9*8], r8
+  |  jmp >1
+  |3:
+  |  // Clear rf bit
+  |  not rdi
+  |  and r8, rdi
+  |  mov qword [rsi + r9*8], r8
+  |1:
+  |  ins_NEXT
+
+  /* 217: STRUCT_SET_N_I — struct(R[B]).data[C] = R[A] + copy regfile → struct nullbm */
+  |->BC_STRUCT_SET_NB_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                        // C
+  |  mov rdi, qword [REGS + r10*8]        // struct ptr
+  |  mov rsi, qword TVSTRUCT:rdi->data    // rsi = s->data
+  |  mov r8, qword [REGS + rcx*8]         // r8 = R[A] (value)
+  |  mov qword [rsi + r11*8], r8           // data[C] = R[A]
+  |  // Compute struct nullbm base: data + nfields * 8
+  |  movzx r8d, byte TVSTRUCT:rdi->nfields
+  |  lea r9, [rsi + r8*8]                 // r9 = nullbm base
+  |  // Read regfile null bit for base+A
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (clobbers TVSTRUCT)
+  |  mov rsi, qword TVRF->null_bits
+  |  // Determine source bit: rf->null_bits && bit set?
+  |  xor r10d, r10d                        // default: source bit = 0 (not null)
+  |  test rsi, rsi
+  |  jz >4                                // no null_bits → treat as not null
+  |  lea r8d, [BASE + ecx]                // abs_a = base + A
+  |  mov edx, r8d
+  |  shr edx, 6                           // word_idx
+  |  and r8d, 63                          // bit_pos
+  |  mov r10, 1
+  |  shlx r10, r10, r8                    // rf_mask
+  |  mov r8, qword [rsi + rdx*8]         // rf_word
+  |  test r8, r10                         // test rf bit
+  |  setne r10b                           // r10b = 1 if null, 0 if not
+  |  movzx r10d, r10b
+  |4:
+  |  // Write struct nullbm bit C (r11d still holds C from initial decode)
+  |  mov edx, r11d
+  |  shr edx, 3                           // byte_idx = C >> 3
+  |  movzx r8d, byte [r9 + rdx]          // nullbm byte
+  |  mov edi, r11d
+  |  and edi, 7                            // bit_pos = C & 7
+  |  mov esi, 1
+  |  shlx esi, esi, edi                   // struct_mask (8-bit)
+  |  test r10d, r10d
+  |  jz >5                                // source bit=0 → clear struct bit
+  |  // Set struct nullbm bit
+  |  or r8d, esi
+  |  mov byte [r9 + rdx], r8b
+  |  jmp >1
+  |5:
+  |  // Clear struct nullbm bit
+  |  not esi
+  |  and r8d, esi
+  |  mov byte [r9 + rdx], r8b
+  |1:
+  |  ins_NEXT
+
+  /* STRUCT_SET_NB_NN_I — data[C] = R[A] + clear struct nullbm[C]. Phase 9 fusion of
+  ** CLR_NULL + STRUCT_SET_NB_I: the source is statically known non-null (compiler
+  ** peephole), so there is no regfile null-bit read at all. Mirrors vm_arm64.dasc. */
+  |->BC_STRUCT_SET_NB_NN_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                        // C
+  |  mov rdi, qword [REGS + r10*8]        // struct ptr
+  |  mov rsi, qword TVSTRUCT:rdi->data    // rsi = s->data
+  |  mov r8, qword [REGS + rcx*8]         // r8 = R[A]
+  |  mov qword [rsi + r11*8], r8           // data[C] = R[A]
+  |  movzx r8d, byte TVSTRUCT:rdi->nfields
+  |  lea r9, [rsi + r8*8]                 // r9 = nullbm base = data + nfields*8
+  |  mov edx, r11d
+  |  shr edx, 3                           // byte_idx = C >> 3
+  |  movzx r8d, byte [r9 + rdx]          // current byte
+  |  and r11d, 7                          // bit_pos = C & 7
+  |  mov esi, 1
+  |  shlx esi, esi, r11d                  // mask
+  |  not esi
+  |  and r8d, esi                         // clear the bit
+  |  mov byte [r9 + rdx], r8b
+  |  ins_NEXT
+
+  /* 218: CLASS_GET_N_I — R[A] = class field[C] + copy class nullbm → regfile */
+  |->BC_CLASS_GET_NB_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                        // C
+  |  mov rdi, qword [REGS + r10*8]        // cls ptr
+  |  mov r8, qword TVCLS:rdi->foffset     // r8 = cls->foffset (uint16_t*)
+  |  movzx r10d, word [r8 + r11*2]        // r10d = foffset[C] (byte offset)
+  |  mov rsi, qword TVCLS:rdi->data       // rsi = cls->data (uint8_t*)
+  |  // Load value from cls->data + foffset[C]
+  |  mov r8, qword [rsi + r10]            // r8 = value (8 bytes)
+  |  mov qword [REGS + rcx*8], r8         // R[A] = value
+  |  // Compute class nullbm: data + nfields * 8
+  |  movzx r8d, byte TVCLS:rdi->nfields   // r8d = nfields
+  |  lea rdi, [rsi + r8*8]                // rdi = nullbm base (clobbers cls ptr)
+  |  // Read class nullbm bit C
+  |  mov r10d, r11d
+  |  shr r10d, 3                           // byte_idx = C >> 3
+  |  movzx r10d, byte [rdi + r10]         // nullbm byte
+  |  mov r8d, r11d
+  |  and r8d, 7                            // bit_pos = C & 7
+  |  shrx r10, r10, r8                    // shift bit to position 0 (BMI2)
+  |  and r10d, 1                           // isolate bit
+  |  // Transfer to regfile null_bits
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (clobbers TVCLS)
+  |  mov rsi, qword TVRF->null_bits
+  |  test rsi, rsi
+  |  jz >1                                // no null_bits → skip
+  |  lea r8d, [BASE + ecx]                // abs_a = base + A
+  |  mov r9d, r8d
+  |  shr r9d, 6                           // word_idx
+  |  and r8d, 63                          // bit_pos
+  |  mov rdi, 1
+  |  shlx rdi, rdi, r8                    // rf_mask
+  |  mov r8, qword [rsi + r9*8]          // rf_word
+  |  test r10d, r10d
+  |  jz >3                                // class bit=0 → clear rf bit
+  |  // Set rf bit
+  |  or r8, rdi
+  |  mov qword [rsi + r9*8], r8
+  |  jmp >1
+  |3:
+  |  // Clear rf bit
+  |  not rdi
+  |  and r8, rdi
+  |  mov qword [rsi + r9*8], r8
+  |1:
+  |  ins_NEXT
+
+  /* 219: CLASS_SET_N_I — class field[C] = R[A] + copy regfile → class nullbm */
+  |->BC_CLASS_SET_NB_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                        // C
+  |  mov rdi, qword [REGS + r10*8]        // cls ptr
+  |  mov r8, qword TVCLS:rdi->foffset     // r8 = cls->foffset
+  |  movzx r10d, word [r8 + r11*2]        // r10d = foffset[C]
+  |  mov rsi, qword TVCLS:rdi->data       // rsi = cls->data
+  |  // Store value: cls->data[foffset[C]] = R[A]
+  |  mov r8, qword [REGS + rcx*8]         // r8 = R[A]
+  |  mov qword [rsi + r10], r8            // store value
+  |  // Compute class nullbm: data + nfields * 8
+  |  movzx r8d, byte TVCLS:rdi->nfields   // r8d = nfields
+  |  lea r9, [rsi + r8*8]                 // r9 = nullbm base (uint8_t*)
+  |  // Read regfile null bit for base+A
+  |  mov rax, qword TVCORE->active_regfile // rax = rf (clobbers TVCLS)
+  |  mov rsi, qword TVRF->null_bits
+  |  xor r10d, r10d                        // default: source = not null
+  |  test rsi, rsi
+  |  jz >4                                // no null_bits → treat as not null
+  |  lea r8d, [BASE + ecx]                // abs_a = base + A
+  |  mov edx, r8d
+  |  shr edx, 6                           // word_idx
+  |  and r8d, 63                          // bit_pos
+  |  mov r10, 1
+  |  shlx r10, r10, r8                    // rf_mask
+  |  mov r8, qword [rsi + rdx*8]         // rf_word
+  |  test r8, r10                         // test rf bit
+  |  setne r10b                           // r10b = 1 if null
+  |  movzx r10d, r10b
+  |4:
+  |  // Write class nullbm bit C (r11d still holds C from initial decode)
+  |  mov edx, r11d
+  |  shr edx, 3                           // byte_idx = C >> 3
+  |  movzx r8d, byte [r9 + rdx]          // nullbm byte
+  |  mov edi, r11d
+  |  and edi, 7                            // bit_pos = C & 7
+  |  mov esi, 1
+  |  shlx esi, esi, edi                   // class_mask
+  |  test r10d, r10d
+  |  jz >5                                // source=0 → clear class bit
+  |  // Set class nullbm bit
+  |  or r8d, esi
+  |  mov byte [r9 + rdx], r8b
+  |  jmp >1
+  |5:
+  |  // Clear class nullbm bit
+  |  not esi
+  |  and r8d, esi
+  |  mov byte [r9 + rdx], r8b
+  |1:
+  |  ins_NEXT
+
+  /* CLASS_SET_NB_NN_I — cls->data[foffset[C]] = R[A] + clear class nullbm[C]. Phase 9
+  ** fusion of CLR_NULL + CLASS_SET_NB_I; no source null-bit read (statically non-null).
+  ** Mirrors vm_arm64.dasc. */
+  |->BC_CLASS_SET_NB_NN_I:
+  |  mov r10d, eax
+  |  shr r10d, 24                          // B
+  |  mov r11d, eax
+  |  shr r11d, 16
+  |  and r11d, 0xff                        // C
+  |  mov rdi, qword [REGS + r10*8]        // cls ptr
+  |  mov r8, qword TVCLS:rdi->foffset     // r8 = cls->foffset
+  |  movzx r10d, word [r8 + r11*2]        // r10d = foffset[C]
+  |  mov rsi, qword TVCLS:rdi->data       // rsi = cls->data
+  |  mov r8, qword [REGS + rcx*8]         // r8 = R[A]
+  |  mov qword [rsi + r10], r8            // store value
+  |  movzx r8d, byte TVCLS:rdi->nfields   // r8d = nfields
+  |  lea r9, [rsi + r8*8]                 // r9 = nullbm base
+  |  mov edx, r11d
+  |  shr edx, 3                           // byte_idx = C >> 3
+  |  movzx r8d, byte [r9 + rdx]          // current byte
+  |  and r11d, 7                          // bit_pos = C & 7
+  |  mov esi, 1
+  |  shlx esi, esi, r11d                  // mask
+  |  not esi
+  |  and r8d, esi                         // clear the bit
+  |  mov byte [r9 + rdx], r8b
+  |  ins_NEXT
+
+  /* 220-225: ARRAY_GET/SET_N_* — fallback to C (complex + low frequency) */
+  /* 226: FS_RET_N — fallback to C (FS_RET already complex; BNT adds more) */
+  /* 227-230: PROC_SET_ARG_N, PROC_GET_RET_N, CORO_SET_ARG_N, CORO_GET_RET_N — fallback */
+
+  /* PREFIX_F — aggregate float-load prefix. The interpreter is type-agnostic (the following
+  ** *_GET copies the raw 64-bit union, so float bits load correctly), so this is a pure no-op
+  ** skip: ins_NEXT already advanced PC past this 1-word instruction. Mirrors vm_arm64.dasc. */
+  |->BC_PREFIX_F:
+  |  ins_NEXT
+
+  /* TAILREC — self-tail-recursion: reuse the CURRENT frame instead of growing it. The args
+  ** were staged in the overlap zone R[mr+3+j] (exactly as FS_CALL stages a callee's R[j]);
+  ** copy them DOWN onto this frame's param slots R[0..nargs-1] and jump back to the function
+  ** entry. No frame link, no base advance, no FS_RET — tail recursion becomes an O(1)-space
+  ** loop. RA (ecx) = nargs, D = const-pool offset of the callee func index (== self).
+  ** Mirrors vm_arm64.dasc; the safepoint discipline is FS_CALL's (a tail-recursion loop never
+  ** hits a forward call or FORL/JMP, so it must poll here to stay preemptible). */
+  |->BC_TAILREC:
+  |  mov r8d, dword TVCORE->safepoint_counter
+  |  sub r8d, 1
+  |  mov dword TVCORE->safepoint_counter, r8d
+  |  jle >2                          // safepoint expired → slow path
+  |1:
+  |  // Copy overlap args down: src = &R[mr+3], dst = &R[0], count = RA (nargs)
+  |  movzx r10d, byte TVCORE->current_max_reg   // mr
+  |  add r10d, 3                                 // mr+3
+  |  lea rsi, [REGS + r10*8]                     // src = &R[mr+3]
+  |  mov rdi, REGS                               // dst = &R[0]
+  |  mov r11d, ecx                               // count = nargs
+  |  test r11d, r11d
+  |  jz >5
+  |3:
+  |  mov r8, qword [rsi]
+  |  mov qword [rdi], r8
+  |  add rsi, 8
+  |  add rdi, 8
+  |  sub r11d, 1
+  |  jnz <3
+  |5:
+  |  // Re-enter at function entry, reusing the current frame: func_idx = const_base[-D]
+  |  mov edi, eax
+  |  shr edi, 16                    // D
+  |  neg edi
+  |  movsxd rdi, edi
+  |  mov r10d, dword [KBASE + rdi*4]  // func_idx
+  |  mov rdi, qword TVCORE->program
+  |  mov r11, qword TVPROG:rdi->functions
+  |  mov rdi, r10
+  |  shl rdi, 6                     // * sizeof(tv_loaded_function) == 64 (as FS_CALL)
+  |  add r11, rdi                   // r11 = &functions[func_idx]
+  |  mov PC, qword TVFUNC:r11->base     // PC = callee entry (code region)
+  |  mov KBASE, qword TVFUNC:r11->base  // KBASE = fn->base (end-of-pool == code start)
+  |  ins_NEXT
+  |2:
+  |  // Safepoint slow path (mirror FS_CALL): back up PC to re-execute TAILREC.
+  |  lea PC, [PC - 4]
+  |  sync_frame_to_core
+  |  save_state
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_SAFEPOINT]
+  |  cmp eax, 1
+  |  je ->vm_exit_preempt
+  |  cmp eax, -1
+  |  je ->vm_exit_error
+  |  load_frame_from_core
+  |  ins_NEXT
+
+  /*
+  ** Illegal-access Phase 2 exit stubs — at the TAIL deliberately (mirrors vm_arm64.dasc):
+  ** vm_exit_null_deref is reached only by the SIGSEGV handler (vm_asm.c tv_null_trap_*)
+  ** rewriting the faulting mcontext RIP to its absolute address, never by a branch from a
+  ** hot handler, so keeping it out of the hot-handler region avoids shifting their addresses.
+  ** PC (r12) still holds the post-fetch bytecode pointer (a faulting LOAD never writes r12);
+  ** stash it for C-side attribution, set error_code, exit like div-by-zero. Runs in NORMAL
+  ** thread context (post-sigreturn): callee-saved CORE/REGS intact, epilogue valid.
+  */
+  |->vm_exit_null_deref:
+  |  mov qword TVCORE->gc_saved_pc, PC
+  |  mov rdi, qword TVCORE->owner_process
+  |  test rdi, rdi
+  |  jz ->vm_exit_error
+  |  mov byte TVPROC->error_code, 3   // TV_ERR_NULL_DEREF
+  |  jmp ->vm_exit_error
+
+  /*
+  ** Illegal-access (bounds): reached by `jae ->vm_exit_index_oob` from the native array
+  ** handlers (an OOB index — the load/store would corrupt or read garbage; OOB can't use the
+  ** null trap because it doesn't fault). Sets error_code; the C wrapper (tv_core_run_asm)
+  ** formats the message. idx/len are not stashed — the ASM message is function+pc; the C
+  ** interpreter keeps the full index/length text.
+  */
+  |->vm_exit_index_oob:
+  |  mov qword TVCORE->gc_saved_pc, PC
+  |  mov rdi, qword TVCORE->owner_process
+  |  test rdi, rdi
+  |  jz ->vm_exit_error
+  |  mov byte TVPROC->error_code, 4   // TV_ERR_INDEX_OOB
+  |  jmp ->vm_exit_error
+
+  /* A push found no room (rdi = the array, r10 = the value's register). A frozen array of numbers
+   * that nobody reads is pushed to by the guard (tv_guard_push_asm), the array still frozen;
+   * anything else goes to C. rsp is 16-aligned here, as in the handlers. */
+  |->push_full:
+  |  test byte [rdi], 0x40           // _shared
+  |  jz ->vm_fallback
+  |  mov CARG3, qword [REGS + r10*8] // the value (read before rdi is overwritten below)
+  |  mov CARG2, rdi
+  |  mov CARG1, CORE
+  |  ccall qword [DISP + DISP_GUARD_PUSH]
+  |  test eax, eax
+  |  jz ->vm_fallback
+  |  ins_NEXT
+
+  |->push_ref_slow:
+  |  mov qword [r9 + rsi*8], r8
+  |  add rsi, 1
+  |  mov qword TVARR:rdi->len, rsi
+  |  mov r11, r10                     // the pushed value's register
+  |->ref_barrier_c:
+  |  push rdi
+  |  sub rsp, 8                       // SysV: align rsp%16==0 for the call
+  |  mov CARG3, qword [REGS + r11*8]  // arg3 = target (stored value; reload)
+  |  mov CARG2, rdi                   // arg2 = container
+  |  mov CARG1, qword TVCORE->gc      // arg1 = gc
+  |  ccall qword [DISP + DISP_WRITE_BARRIER]
+  |  add rsp, 8                       // undo align pad
+  |  pop rdi
+  |  ins_NEXT
+
+  |->ref_barrier_a:
+  |  push rdi
+  |  sub rsp, 8                       // SysV: align rsp%16==0 for the call
+  |  mov CARG3, qword [REGS + rcx*8]  // arg3 = target (stored value; reload)
+  |  mov CARG2, rdi                   // arg2 = container
+  |  mov CARG1, qword TVCORE->gc      // arg1 = gc
+  |  ccall qword [DISP + DISP_WRITE_BARRIER]
+  |  add rsp, 8                       // undo align pad
+  |  pop rdi
+  |  ins_NEXT
+
+} /* end build_vm */

@@ -1,0 +1,78 @@
+// Regression guard: a tuple returned through an INDIRECT call must deliver every element,
+// with its null bit.
+//
+// Two independent defects, both silent wrong answers
+// (tail-forwarding a multi-value return, where the reference
+// miscompiles and typec is deliberately on its own, so no corpus covered it):
+//
+//  1. tc_emit.c TC_IROP_CALL_INDIRECT named dests[0] as the single destination and stopped. It
+//     never copied dests[1..N-1] out of the return window and never applied dest_nb — while its
+//     siblings TC_IROP_CALL and TC_IROP_FFI_CALL both do. So every element past the first was
+//     dropped: `return g(x)` forwarding a lambda's (uint, uint) gave 0 for the second element at
+//     both optimisation levels. The instruction-SIZE estimate agreed the copy-out MOVs were never
+//     meant to exist, so the estimate and the emission had to move together.
+//
+//  2. lower_ret_values' forwarding path handed back the callee's dest registers but left the
+//     per-element null-bit vector NULL, so the RET copied them into the return window with plain
+//     MOVs. A nullable member then arrived NON-null. The tuple-LITERAL path immediately above it
+//     computes those bits; the two now agree. The direct-call form happened to survive this; the
+//     indirect one did not.
+//@exit 42
+fn twoOfThem(x: uint) -> (uint, uint) {
+    let cap = 100u
+    let g = fn(y: uint) -> (uint, uint) { return (y + cap, y + cap + 1u) }
+    return g(x)                                    // tail-forward through a closure
+}
+
+fn threeOfThem() -> (uint, uint, uint) {
+    let g = fn() -> (uint, uint, uint) { return (10u, 15u, 42u) }
+    return g()
+}
+
+fn throughParam(g: fn() -> (uint, uint)) -> (uint, uint) { return g() }
+
+fn mixedKinds() -> (int, string) {
+    let g = fn() -> (int, string) { return (42, "hi") }
+    return g()
+}
+
+// the null bit must survive the forward (defect 2)
+fn nullableMember() -> (int, int?) {
+    let g = fn() -> (int, int?) { return (42, null) }
+    return g()
+}
+
+fn nonNullMember() -> (int, int?) {
+    let g = fn() -> (int, int?) { return (1, 42) }
+    return g()
+}
+
+fn main() -> int {
+    let (a, b) = twoOfThem(5u)
+    if a != 105u { return 1 }
+    if b != 106u { return 2 }                      // was 0: the element was dropped
+
+    let (p, q, r) = threeOfThem()
+    if p != 10u { return 3 }
+    if q != 15u { return 4 }
+    if r != 42u { return 5 }
+
+    let (s, t) = throughParam(fn() -> (uint, uint) { return (7u, 42u) })
+    if s != 7u { return 6 }
+    if t != 42u { return 7 }
+
+    let (n, str) = mixedKinds()
+    if n != 42 { return 8 }
+    if str != "hi" { return 9 }
+
+    let (v, mNull) = nullableMember()
+    if v != 42 { return 10 }
+    if mNull != null { return 11 }                 // was non-null: the bit was dropped
+
+    let (w, mSet) = nonNullMember()
+    if w != 1 { return 12 }
+    if mSet == null { return 13 }
+    if mSet != 42 { return 14 }        // narrowed non-null here, so no `!` needed
+
+    return 42
+}

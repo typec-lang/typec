@@ -1,0 +1,90 @@
+//@exit 42
+// Features: spawn/await (chunk-worker pool), channel send/recv with status,
+// select-based fan-in over two channels (chunk stats + XOR checksums),
+// deterministic balanced-remainder chunk partitioning of one dataset.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from chunklib import ChunkStat, buildDataset, computeBoundaries, computeChunkStat, computeChecksum, mergeStat, worker
+
+fn main() -> int {
+    let const N: uint = 97u
+    let const K: uint = 5u
+
+    let data: uint[] = buildDataset(N)
+    let bounds: uint[] = computeBoundaries(N, K)
+
+    // Structural invariant: boundaries partition [0, N] exactly into K
+    // non-empty, contiguous, gap-free, non-overlapping chunks.
+    if bounds.length != K + 1u { return 1 }
+    if bounds[0u] != 0u { return 2 }
+    if bounds[K] != N { return 3 }
+    foreach i: uint in 0u, K {
+        if bounds[i + 1u] <= bounds[i] { return 4 }
+    }
+
+    // Serial oracle over the whole dataset, computed with no concurrency at
+    // all -- the independent ground truth every fan-out path is checked
+    // against.
+    let oracleStat: ChunkStat = computeChunkStat(data, 0u, N)
+    let oracleChecksum: uint = computeChecksum(data, 0u, N)
+    if oracleStat.count != N { return 5 }
+
+    let statChan: channel<ChunkStat> = channel<ChunkStat>(K)
+    let checksumChan: channel<uint> = channel<uint>(K)
+
+    let workers: process<uint>[] = []
+    foreach i: uint in 0u, K {
+        workers.push(spawn worker(data, i, bounds[i], bounds[i + 1u], statChan, checksumChan))
+    }
+
+    // Fan-in via select: drain both channels until every worker has
+    // reported exactly one stat and one checksum. Arrival order is
+    // irrelevant -- mergeStat is associative/commutative and XOR is
+    // commutative, so the merged result is order-independent.
+    let statsReceived: uint = 0u
+    let checksumsReceived: uint = 0u
+    let mergedStat: ChunkStat = {sum: 0u, sumSq: 0u, minV: 0u, maxV: 0u, count: 0u}
+    let haveMerged: bool = false
+    let mergedChecksum: uint = 0u
+    while statsReceived < K || checksumsReceived < K {
+        select {
+            s << statChan {
+                mergedStat = if haveMerged => mergeStat(mergedStat, s) else s
+                haveMerged = true
+                statsReceived = statsReceived + 1u
+            }
+            c << checksumChan {
+                mergedChecksum = mergedChecksum ^ c
+                checksumsReceived = checksumsReceived + 1u
+            }
+        }
+    }
+
+    if mergedStat.count != oracleStat.count { return 6 }
+    if mergedStat.sum != oracleStat.sum { return 7 }
+    if mergedStat.sumSq != oracleStat.sumSq { return 8 }
+    if mergedStat.minV != oracleStat.minV { return 9 }
+    if mergedStat.maxV != oracleStat.maxV { return 10 }
+    if mergedChecksum != oracleChecksum { return 11 }
+
+    // Independent cross-check via spawn/await: the sum of each worker's own
+    // locally-computed sum (returned directly, never sent over a channel)
+    // must also equal the oracle sum.
+    let awaitedSum: uint = 0u
+    foreach p in workers {
+        let (localSum, status) = p.await()
+        if status != ProcessStatus.Ok { return 12 }
+        awaitedSum = awaitedSum + localSum
+    }
+    if awaitedSum != oracleStat.sum { return 13 }
+
+    // Explicit recv-with-status: after close, a receive on a drained,
+    // closed channel must report Closed.
+    statChan.close()
+    checksumChan.close()
+    let (_, statDrainStatus) = statChan.recv()
+    if statDrainStatus != ChannelStatus.Closed { return 14 }
+    let (_, checksumDrainStatus) = checksumChan.recv()
+    if checksumDrainStatus != ChannelStatus.Closed { return 15 }
+
+    return 42
+}

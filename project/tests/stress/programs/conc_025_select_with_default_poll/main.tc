@@ -1,0 +1,162 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status (control-gate
+// handshake + post-close drain probe), select STATEMENT with a default arm
+// used as a non-blocking poll. Determinism comes from only polling while
+// the polled channels are *provably* not-yet-ready: once before the
+// workers' start gates are opened (they are still parked in ctrl.recv(),
+// so their output channels cannot possibly hold a message, and a probe
+// channel with no receiver anywhere can never accept a send), and once
+// again after every sample has been drained. Between those two poll
+// phases, a blocking select-based fan-in merges the two real streams.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from polllib import Sample, WorkerReport, foldRange, worker
+
+fn main() -> int {
+    let const numA: uint = 9u
+    let const numB: uint = 7u
+    let const total: uint = numA + numB
+
+    // Independent, purely sequential ground truth -- no concurrency
+    // involved -- used both as the expected per-worker totals and to check
+    // an algebraic split/merge invariant on the fold itself: summing two
+    // adjacent ranges must equal summing their union.
+    let const expectedA: uint = foldRange(0u, numA)
+    let const expectedB: uint = foldRange(numA, numB)
+    let const expectedTotal: uint = foldRange(0u, total)
+    if expectedA + expectedB != expectedTotal {
+        return 1
+    }
+
+    let chA: channel<Sample> = channel<Sample>(4u)
+    let chB: channel<Sample> = channel<Sample>(4u)
+    let ctrlA: channel<bool> = channel<bool>(1u)
+    let ctrlB: channel<bool> = channel<bool>(1u)
+    // An unbuffered probe channel nobody ever receives from: a send to it
+    // can never complete a rendezvous, so a select-with-default over it
+    // must *always* fall through to the default arm, regardless of the
+    // scheduler.
+    let probe: channel<uint> = channel<uint>()
+
+    let pA = spawn worker(0u, numA, chA.getSender(), ctrlA.getReceiver())
+    let pB = spawn worker(numA, numB, chB.getSender(), ctrlB.getReceiver())
+
+    // Pre-release poll phase: both workers are still parked on ctrl.recv(),
+    // so chA/chB are provably empty and `probe` provably has no receiver.
+    // Every round MUST take the default arm -- a real recv/send winning
+    // here would mean a worker ran before its gate opened, or a rendezvous
+    // happened on a channel nobody ever reads: either way, a compiler bug.
+    let const pollRounds: uint = 5u
+    let pollHits: uint = 0u
+    foreach round: uint in 0u, pollRounds {
+        select {
+            a << chA {
+                return 2
+            }
+            b << chB {
+                return 3
+            }
+            probe >> 777u {
+                return 4
+            }
+            _ {
+                pollHits = pollHits + 1u
+            }
+        }
+    }
+    if pollHits != pollRounds {
+        return 5
+    }
+
+    // Open both start gates -- explicit send-with-status.
+    let gA: ChannelStatus = ctrlA.send(true)
+    let gB: ChannelStatus = ctrlB.send(true)
+    if gA != ChannelStatus.Ok || gB != ChannelStatus.Ok {
+        return 6
+    }
+
+    // Blocking select-based fan-in: whichever worker channel is ready
+    // fires next. Each channel is single-producer, so within one channel
+    // samples must arrive in strictly increasing local seq order even
+    // though the *interleaving* between chA and chB (decided by select) is
+    // not fixed.
+    let received: uint = 0u
+    let mergedSum: uint = 0u
+    let nextSeqA: uint = 0u
+    let nextSeqB: uint = 0u
+    while received < total {
+        select {
+            a << chA {
+                if a.seq != nextSeqA {
+                    return 7
+                }
+                mergedSum = mergedSum + a.value
+                nextSeqA = nextSeqA + 1u
+                received = received + 1u
+            }
+            b << chB {
+                if b.seq != nextSeqB {
+                    return 8
+                }
+                mergedSum = mergedSum + b.value
+                nextSeqB = nextSeqB + 1u
+                received = received + 1u
+            }
+        }
+    }
+    if nextSeqA != numA || nextSeqB != numB {
+        return 9
+    }
+    if mergedSum != expectedTotal {
+        return 10
+    }
+
+    // Post-drain poll phase: both workers have now sent every sample they
+    // will ever send (just verified above), so chA/chB are provably empty
+    // again -- a second, causally different scenario in which
+    // select-with-default must still always take the default arm.
+    let drainedPollHits: uint = 0u
+    foreach round: uint in 0u, pollRounds {
+        select {
+            a << chA {
+                return 11
+            }
+            b << chB {
+                return 12
+            }
+            _ {
+                drainedPollHits = drainedPollHits + 1u
+            }
+        }
+    }
+    if drainedPollHits != pollRounds {
+        return 13
+    }
+
+    let (rA, stA) = pA.await()
+    let (rB, stB) = pB.await()
+    if stA != ProcessStatus.Ok || stB != ProcessStatus.Ok {
+        return 14
+    }
+    if rA.sent != numA || rB.sent != numB {
+        return 15
+    }
+    if rA.sendFailures != 0u || rB.sendFailures != 0u {
+        return 16
+    }
+    if !rA.gotGo || !rB.gotGo {
+        return 17
+    }
+    if rA.total != expectedA || rB.total != expectedB {
+        return 18
+    }
+
+    // Explicit recv-with-status: after close, a drained closed channel must
+    // report Closed rather than Ok/Empty.
+    chA.close()
+    let (drainVal, drainStatus) = chA.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 19
+    }
+
+    return 42
+}

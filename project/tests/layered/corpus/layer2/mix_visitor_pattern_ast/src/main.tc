@@ -1,0 +1,143 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_visitor_pattern_ast — an arithmetic AST (variant: Num/Add/Mul/Neg) is
+// walked by multiple Visitor impls (interface): an Evaluator (computes the
+// value), a NodeCounter (counts nodes), and a DepthVisitor (max depth). Each
+// visitor accumulates into a generic Accumulator<T> wrapper. Recursion drives the
+// traversal. A worker process re-evaluates the same tree to cross-check the
+// Evaluator's result (single scalar, order-independent). Asserts each visitor's
+// result on a fixed tree.
+//
+// Features: variant (AST), interface + impls (visitors), generics (Accumulator),
+// recursion (tree walk), closures (a fold helper), process/channel, match via is.
+
+type Expr = variant {
+    Num(value: int),
+    Add(lhs: Expr, rhs: Expr),
+    Mul(lhs: Expr, rhs: Expr),
+    Neg(operand: Expr)
+}
+
+type Accumulator<T> = class {
+    let value: T
+    mut fn init(*value: T) { this.value = value }
+    mut fn set(*v: T) -> void { this.value = v }
+    fn *get() -> T = this.value
+}
+
+// recursive evaluator
+fn evalExpr(e: Expr) -> int {
+    if e is Expr.Num {
+        let n = (e as? Expr.Num)!
+        return n.value
+    } else if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        return evalExpr(a.lhs) + evalExpr(a.rhs)
+    } else if e is Expr.Mul {
+        let m = (e as? Expr.Mul)!
+        return evalExpr(m.lhs) * evalExpr(m.rhs)
+    } else {
+        let g = (e as? Expr.Neg)!
+        return -evalExpr(g.operand)
+    }
+}
+
+// recursive node count
+fn countNodes(e: Expr) -> int {
+    if e is Expr.Num {
+        return 1
+    } else if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        return 1 + countNodes(a.lhs) + countNodes(a.rhs)
+    } else if e is Expr.Mul {
+        let m = (e as? Expr.Mul)!
+        return 1 + countNodes(m.lhs) + countNodes(m.rhs)
+    } else {
+        let g = (e as? Expr.Neg)!
+        return 1 + countNodes(g.operand)
+    }
+}
+
+// recursive max depth
+fn maxDepth(e: Expr) -> int {
+    if e is Expr.Num {
+        return 1
+    } else if e is Expr.Add {
+        let a = (e as? Expr.Add)!
+        let dl = maxDepth(a.lhs)
+        let dr = maxDepth(a.rhs)
+        return 1 + (if dl > dr => dl else dr)
+    } else if e is Expr.Mul {
+        let m = (e as? Expr.Mul)!
+        let dl = maxDepth(m.lhs)
+        let dr = maxDepth(m.rhs)
+        return 1 + (if dl > dr => dl else dr)
+    } else {
+        let g = (e as? Expr.Neg)!
+        return 1 + maxDepth(g.operand)
+    }
+}
+
+type Visitor = interface {
+    mut fn visit(e: Expr) -> int
+}
+
+type EvalVisitor = class Visitor {
+    mut fn init() {}
+    mut fn visit(e: Expr) -> int = evalExpr(e)
+}
+
+type CountVisitor = class Visitor {
+    mut fn init() {}
+    mut fn visit(e: Expr) -> int = countNodes(e)
+}
+
+type DepthVisitor = class Visitor {
+    mut fn init() {}
+    mut fn visit(e: Expr) -> int = maxDepth(e)
+}
+
+fn checkEval(ch: channel<int>, e: Expr) -> void {
+    ch.send(evalExpr(e))
+}
+
+fn t_visitor(mut rn: TestUnit) {
+    // tree: Neg( Add( Mul(Num 3, Num 4), Num 5 ) )  ==  -(3*4 + 5) = -17
+    let tree: Expr = Expr.Neg(
+        Expr.Add(
+            Expr.Mul(Expr.Num(3), Expr.Num(4)),
+            Expr.Num(5)
+        )
+    )
+
+    let visitors: Visitor[] = [new EvalVisitor(), new CountVisitor(), new DepthVisitor()]
+    let evalAcc = new Accumulator<int>(0)
+    let countAcc = new Accumulator<int>(0)
+    let depthAcc = new Accumulator<int>(0)
+
+    evalAcc.set(visitors[0u].visit(tree))
+    countAcc.set(visitors[1u].visit(tree))
+    depthAcc.set(visitors[2u].visit(tree))
+
+    // eval = -17
+    rn.assertEq(evalAcc.get(), -17)
+    // nodes: Neg(1) + Add(1) + Mul(1) + Num3(1) + Num4(1) + Num5(1) = 6
+    rn.assertEq(countAcc.get(), 6)
+    // depth: Neg->Add->Mul->Num = 4
+    rn.assertEq(depthAcc.get(), 4)
+
+    // worker re-evaluates the tree (cross-check)
+    let ch = channel<int>(2)
+    spawn checkEval(ch, tree)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, -17)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-visitor-pattern-ast", "AST variant+visitor iface+generic acc+recursion+process", t_visitor)
+    let set = new UnitSet("layer2/mix_visitor_pattern_ast", "visitor pattern AST kitchen sink", [t1])
+    return set.run()
+}

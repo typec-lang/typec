@@ -1,0 +1,153 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_priority_dispatcher — a job dispatcher. Jobs are a variant (Compute/Io/Sleep)
+// each carrying an id and a "cost" (work units). A generic min-heap orders jobs by
+// an extracted priority key (a closure policy). The dispatcher pops jobs in priority
+// order; the total work units are computed by two worker processes each summing a
+// disjoint half of the pop sequence and reporting a flat scalar into a channel
+// (order-independent sum). Asserts the exact pop order AND the reduced total.
+//
+// Features: variant, generic heap class, closure policy + closure cost extractor,
+// processes/channel reduction, recursion (none; iterative heapify), match-via-is.
+
+type Job = variant {
+    Compute(id: uint, cost: uint),
+    Io(id: uint, cost: uint),
+    Sleep(id: uint, cost: uint)
+}
+
+fn jobId(j: const Job) -> uint {
+    if j is Job.Compute { return (j as const Job.Compute).id }
+    if j is Job.Io { return (j as const Job.Io).id }
+    return (j as const Job.Sleep).id
+}
+
+fn jobCost(j: const Job) -> uint {
+    if j is Job.Compute { return (j as const Job.Compute).cost }
+    if j is Job.Io { return (j as const Job.Io).cost }
+    return (j as const Job.Sleep).cost
+}
+
+// generic binary min-heap keyed by an extracted int (lower = popped first)
+type Heap<T> = class {
+    let data: T[]
+    let keyOf: fn(const T) -> int
+    mut fn init(*keyOf: fn(const T) -> int) {
+        this.data = []
+        this.keyOf = keyOf
+    }
+    fn size() -> uint = this.data.length
+    mut fn push(*x: T) -> void {
+        this.data.push(x)
+        let i = this.data.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            if this.keyOf(this.data[i]) < this.keyOf(this.data[parent]) {
+                let tmp = this.data[i]
+                this.data[i] = this.data[parent]
+                this.data[parent] = tmp
+                i = parent
+            } else {
+                break
+            }
+        }
+    }
+    mut fn *pop() -> T {
+        let top = this.data[0u]
+        let last = this.data.length - 1u
+        this.data[0u] = this.data[last]
+        this.data.resize(last)
+        let n = this.data.length
+        let i: uint = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let smallest = i
+            if l < n {
+                if this.keyOf(this.data[l]) < this.keyOf(this.data[smallest]) { smallest = l }
+            }
+            if r < n {
+                if this.keyOf(this.data[r]) < this.keyOf(this.data[smallest]) { smallest = r }
+            }
+            if smallest == i { break }
+            let tmp = this.data[i]
+            this.data[i] = this.data[smallest]
+            this.data[smallest] = tmp
+            i = smallest
+        }
+        return top
+    }
+}
+
+// worker process: sum a slice of costs (flat scalar reduction, order-independent)
+fn sumWorker(ch: channel<uint>, costs: uint[], start: uint, end: uint) -> void {
+    let s: uint = 0u
+    let i = start
+    while i < end {
+        s = s + costs[i]
+        i = i + 1u
+    }
+    ch.send(s)
+}
+
+fn t_dispatch(mut rn: TestUnit) {
+    // priority policy closure: Compute jobs are highest priority (smallest key),
+    // ties broken by cost (cheaper first). Io medium, Sleep lowest.
+    let policy = fn(j: const Job) -> int {
+        let base = if j is Job.Compute => 0
+                   else if j is Job.Io => 1000
+                   else 2000
+        return base + (jobCost(j) as int)
+    }
+
+    let heap = new Heap<Job>(policy)
+
+    let incoming: Job[] = []
+    incoming.push(Job.Io(1u, 30u))        // key 1030
+    incoming.push(Job.Compute(2u, 50u))   // key 50
+    incoming.push(Job.Sleep(3u, 5u))      // key 2005
+    incoming.push(Job.Compute(4u, 20u))   // key 20  (highest priority)
+    incoming.push(Job.Io(5u, 10u))        // key 1010
+
+    let i: uint = 0u
+    while i < incoming.length {
+        heap.push(incoming[i])
+        i = i + 1u
+    }
+    rn.assertEq(heap.size(), 5u)
+
+    // expected pop order by key:
+    //   Compute(4,20)=20, Compute(2,50)=50, Io(5,10)=1010, Io(1,30)=1030, Sleep(3,5)=2005
+    let popIds: uint[] = []
+    let popCosts: uint[] = []
+    while heap.size() > 0u {
+        let j = heap.pop()
+        popIds.push(jobId(j))
+        popCosts.push(jobCost(j))
+    }
+    rn.assertEq(popIds.length, 5u)
+    rn.assertEq(popIds[0u], 4u)
+    rn.assertEq(popIds[1u], 2u)
+    rn.assertEq(popIds[2u], 5u)
+    rn.assertEq(popIds[3u], 1u)
+    rn.assertEq(popIds[4u], 3u)
+
+    // total work = 20 + 50 + 10 + 30 + 5 = 115; split across two workers
+    let ch = channel<uint>(2)
+    spawn sumWorker(ch, popCosts, 0u, 2u)   // 20 + 50 = 70
+    spawn sumWorker(ch, popCosts, 2u, 5u)   // 10 + 30 + 5 = 45
+    let (a, sa) = ch.recv()
+    let (b, sb) = ch.recv()
+    rn.assertEq(sa == ChannelStatus.Ok, true)
+    rn.assertEq(sb == ChannelStatus.Ok, true)
+    if sb != ChannelStatus.Ok { throw "status not Ok" }
+    if sa != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(a + b, 115u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-priority-dispatcher", "job variant+generic heap+closure policy+worker processes", t_dispatch)
+    let set = new UnitSet("layer2/mix_priority_dispatcher", "priority dispatcher kitchen sink", [t1])
+    return set.run()
+}

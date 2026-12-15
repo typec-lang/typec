@@ -1,0 +1,170 @@
+// frames.tc — a tiny stack machine: Frame = preallocated locals + operand
+// stack; CallStack = a preallocated pool of Frames handed out per call.
+// Op is implemented by several instruction classes; CallOp recurses into
+// the owning StackMachine, pushing/popping real frames (not just values).
+
+type Frame = class {
+    let locals: int[]
+    let stack: int[]
+    let sp: uint
+
+    mut fn init(localCount: uint, stackCap: uint) {
+        this.locals = new int[](localCount, 0)
+        this.stack = new int[](stackCap, 0)
+        this.sp = 0u
+    }
+
+    mut fn push(v: int) -> void {
+        this.stack[this.sp] = v
+        this.sp = this.sp + 1u
+    }
+
+    mut fn pop() -> int {
+        this.sp = this.sp - 1u
+        return this.stack[this.sp]
+    }
+
+    mut fn peek() -> int? {
+        if this.sp == 0u { return null }
+        return this.stack[this.sp - 1u]
+    }
+
+    mut fn setLocal(idx: uint, v: int) -> void { this.locals[idx] = v }
+    fn getLocal(idx: uint) -> int = this.locals[idx]
+    fn depth() -> uint = this.sp
+}
+
+type CallStack = class {
+    let frames: Frame[]
+    let top: uint
+
+    mut fn init(maxDepth: uint, frameSize: uint) {
+        this.frames = new Frame[](maxDepth, new Frame(0u, 0u))
+        this.top = 0u
+        foreach i: uint in 0u, maxDepth {
+            this.frames[i] = new Frame(frameSize, frameSize)
+        }
+    }
+
+    mut fn *pushFrame() -> Frame {
+        let f = this.frames[this.top]
+        this.top = this.top + 1u
+        return f
+    }
+
+    mut fn popFrame() -> void { this.top = this.top - 1u }
+
+    fn *currentFrame() -> Frame? {
+        if this.top == 0u { return null }
+        return this.frames[this.top - 1u]
+    }
+
+    fn depth() -> uint = this.top
+}
+
+type Op = interface {
+    mut fn apply(mut f: Frame) -> void
+}
+
+type PushOp = class Op {
+    let value: int
+    mut fn init(value: int) { this.value = value }
+    mut fn apply(mut f: Frame) -> void { f.push(this.value) }
+}
+
+type AddOp = class Op {
+    mut fn init() { }
+    mut fn apply(mut f: Frame) -> void {
+        let b = f.pop()
+        let a = f.pop()
+        f.push(a + b)
+    }
+}
+
+type SubOp = class Op {
+    mut fn init() { }
+    mut fn apply(mut f: Frame) -> void {
+        let b = f.pop()
+        let a = f.pop()
+        f.push(a - b)
+    }
+}
+
+type MulOp = class Op {
+    mut fn init() { }
+    mut fn apply(mut f: Frame) -> void {
+        let b = f.pop()
+        let a = f.pop()
+        f.push(a * b)
+    }
+}
+
+type LoadLocalOp = class Op {
+    let idx: uint
+    mut fn init(idx: uint) { this.idx = idx }
+    mut fn apply(mut f: Frame) -> void { f.push(f.getLocal(this.idx)) }
+}
+
+type StoreLocalOp = class Op {
+    let idx: uint
+    mut fn init(idx: uint) { this.idx = idx }
+    mut fn apply(mut f: Frame) -> void { f.setLocal(this.idx, f.pop()) }
+}
+
+// StackMachine drives execution: pull a frame from the pool, bind args to
+// locals, run the ops, read top-of-stack as the result, release the frame.
+type StackMachine = class {
+    let callStack: CallStack
+    let squareProgram: Op[]
+    let sumProgram: Op[]
+
+    mut fn init(maxDepth: uint, frameSize: uint) {
+        this.callStack = new CallStack(maxDepth, frameSize)
+        this.squareProgram = []
+        this.sumProgram = []
+    }
+
+    mut fn setSquareProgram(mut *ops: Op[]) -> void { this.squareProgram = ops }
+    mut fn setSumProgram(mut *ops: Op[]) -> void { this.sumProgram = ops }
+
+    mut fn runFunction(funcId: uint, args: int[]) -> int? {
+        let f = this.callStack.pushFrame()
+        f.sp = 0u
+        foreach idx, v in args {
+            f.setLocal(idx, v)
+        }
+        let prog = if funcId == 0u => this.squareProgram else this.sumProgram
+        foreach op in prog {
+            op.apply(f)
+        }
+        let result = f.peek()
+        this.callStack.popFrame()
+        return result
+    }
+}
+
+// CallOp is a real nested call: pop args off the CALLER's frame, run the
+// callee in a fresh frame from the shared pool, push its result back onto
+// the caller's frame.
+type CallOp = class Op {
+    let funcId: uint
+    let argc: uint
+    let machine: StackMachine
+
+    mut fn init(funcId: uint, argc: uint, *machine: StackMachine) {
+        this.funcId = funcId
+        this.argc = argc
+        this.machine = machine
+    }
+
+    mut fn apply(mut f: Frame) -> void {
+        let args: int[] = new int[](this.argc, 0)
+        let i = this.argc
+        while i > 0u {
+            i = i - 1u
+            args[i] = f.pop()
+        }
+        let result = this.machine.runFunction(this.funcId, args)
+        f.push(result ?? 0)
+    }
+}

@@ -1,0 +1,164 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` nullish coalescing,
+// `!` denull, `?.` optional chains (2-hop through an optional struct field),
+// and explicit null checks handling BOTH branches — over a small directed
+// weighted graph whose adjacency matrix stores nullable edge weights.
+// Domain: nullable graph edges.
+
+from graphlib import Graph, PathInfo, RouteBox, boxedDistance
+
+fn main() -> int {
+    // 5 nodes: 0,1,2,3 form a connected fragment; 4 is fully isolated.
+    let n: uint = 5u
+    let g = new Graph(n)
+    g.addEdge(0u, 1u, 2.0)
+    g.addEdge(0u, 2u, 10.0)
+    g.addEdge(1u, 2u, 3.0)
+    g.addEdge(2u, 3u, 1.0)
+
+    // ---- hasEdge: explicit null check, BOTH branches ----------------------
+    if g.hasEdge(0u, 1u) != true { return 1 }
+    if g.hasEdge(1u, 0u) != false { return 2 }
+    if g.hasEdge(4u, 0u) != false { return 3 }
+
+    // ---- edgeWeight: `??` sentinel for a missing edge ----------------------
+    if g.edgeWeight(0u, 1u) != 2.0 { return 4 }
+    if g.edgeWeight(3u, 0u) != -1.0 { return 5 }
+
+    // ---- degree: counts non-null row entries -------------------------------
+    if g.degree(0u) != 2u { return 6 }
+    if g.degree(3u) != 0u { return 7 }
+    if g.degree(4u) != 0u { return 8 }
+
+    // ---- totalWeight: cross-checked against an independent manual fold ----
+    // over rawWeight() + `??`, instead of trusting the library's own loop.
+    let manualTotal: f64 = 0.0
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            manualTotal = manualTotal + (g.rawWeight(i, j) ?? 0.0)
+        }
+    }
+    if g.totalWeight() != manualTotal { return 9 }
+    if g.totalWeight() != 16.0 { return 10 }
+
+    // ---- minOutEdge: `!` denull after a guard, BOTH branches ---------------
+    let m0 = g.minOutEdge(0u)
+    if m0 is null {
+        return 11
+    } else {
+        if m0 != 2.0 { return 11 }
+    }
+
+    let m3 = g.minOutEdge(3u)
+    if m3 is null {
+        // node 3 has no outgoing edges at all — expected
+    } else {
+        return 12
+    }
+
+    // ---- bestPath: direct edge vs. one-hop detour, structural check -------
+    let p02 = g.bestPath(0u, 2u)
+    if p02 is null {
+        return 13
+    } else {
+        let info = p02
+        // 0->1->2 (2.0+3.0=5.0) beats the direct 0->2 edge (10.0).
+        if info.distance != 5.0 { return 14 }
+        if (info.via ?? -1) != 1 { return 15 }
+    }
+
+    let p03 = g.bestPath(0u, 3u)
+    if p03 is null {
+        return 16
+    } else {
+        let info2 = p03
+        // no direct 0->3 edge; only detour is 0->2->3 (10.0+1.0=11.0).
+        if info2.distance != 11.0 { return 17 }
+        if (info2.via ?? -1) != 2 { return 18 }
+    }
+
+    let p30 = g.bestPath(3u, 0u)
+    if p30 is null {
+        // node 3 has zero out-degree, so no path (direct or detour) exists
+    } else {
+        return 19
+    }
+
+    // ---- reachableFlags: bool? BFS discovery, BOTH branches ---------------
+    let flags = g.reachableFlags(0u)
+    if flags.length != n { return 20 }
+
+    let expectedReach: bool[] = [true, true, true, true]
+    foreach i in 0u, 4u {
+        let f = flags[i]
+        if f is null {
+            return 21
+        } else {
+            if f != expectedReach[i] { return 21 }
+        }
+    }
+    if flags[4u] is null {
+        // node 4 is isolated — never discovered, stays unknown
+    } else {
+        return 22
+    }
+
+    // plain int? local, filled in by an independent scan over the flags
+    // array — cross-checks that node 4 is the (only) unreachable node.
+    let firstUnreachable: int? = null
+    foreach i, f in flags {
+        if f is null {
+            if firstUnreachable is null {
+                firstUnreachable = i as int
+            } else {
+                // already recorded the first gap; ignore any later ones
+            }
+        } else {
+            // reachable — nothing to record
+        }
+    }
+    if firstUnreachable is null {
+        return 23
+    } else {
+        if firstUnreachable != 4 { return 23 }
+    }
+
+    // ---- plain f64?/bool? locals used directly, BOTH branches -------------
+    // The presence check here goes through hasEdge() (an opaque bool method,
+    // not `sampleWeight is null` itself) so the checker cannot correlate the
+    // two calls — `!` is genuinely required to denull, not just redundant
+    // sugar over narrowing already proven by the guard.
+    let sampleWeight: f64? = g.rawWeight(0u, 1u)
+    if g.hasEdge(0u, 1u) {
+        if sampleWeight! != 2.0 { return 24 }
+    } else {
+        return 24
+    }
+
+    let missingWeight: f64? = g.rawWeight(4u, 0u)
+    if missingWeight is null {
+        // isolated node — truly no edge, either direction
+    } else {
+        return 25
+    }
+
+    let edgeExists: bool? = null
+    edgeExists = g.hasEdge(0u, 1u)
+    if edgeExists is null {
+        return 26
+    } else {
+        if edgeExists != true { return 26 }
+    }
+
+    // ---- boxedDistance: genuine 2-hop `?.` chain, all three null levels ---
+    let boxFull: RouteBox? = {path: g.bestPath(0u, 2u)}
+    if boxedDistance(boxFull) != 5.0 { return 27 }
+
+    let boxInnerNull: RouteBox? = {path: g.bestPath(3u, 0u)}
+    if boxedDistance(boxInnerNull) != -1.0 { return 28 }
+
+    let boxOuterNull: RouteBox? = null
+    if boxedDistance(boxOuterNull) != -1.0 { return 29 }
+
+    return 42
+}

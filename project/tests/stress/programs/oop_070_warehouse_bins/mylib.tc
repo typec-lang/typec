@@ -1,0 +1,287 @@
+// mylib.tc — a small warehouse bin-management engine for
+// oop_070_warehouse_bins.
+//
+// A `Bin` interface lets store/withdraw/capacity logic dispatch through an
+// interface-typed variable (a local handle, and a `Bin[]` field inside
+// Warehouse) regardless of which concrete bin class backs it. Two impl
+// bundles are shared across all three bin classes: `CapacityOps` owns the
+// capacity/used bookkeeping (and even supplies the interface's own
+// `freeSpace()` method — never re-declared by any class body, so interface
+// dispatch has to reach the impl-bundle-contributed method), and
+// `LabelOps` formats a human-readable slot label used outside the
+// interface contract. Each concrete bin class authors its OWN `store()`
+// and `withdraw()`, applying a class-specific admission rule (whole-stack
+// multiples for pallets, a per-call batch cap for cold storage, no extra
+// rule for plain shelving) before delegating the actual bookkeeping to
+// CapacityOps. Each bin class keeps its own `created` counter; a
+// `Warehouse` class carries a system-wide ledger (store/withdraw
+// attempts, successes, and cumulative units moved) shared across every
+// warehouse it manages.
+
+type Bin = interface {
+    fn code() -> string
+    fn totalCapacity() -> uint
+    fn currentUsed() -> uint
+    fn freeSpace() -> uint
+    mut fn store(qty: uint) -> bool
+    mut fn withdraw(qty: uint) -> bool
+}
+
+// Capacity/used bookkeeping, reused by every bin class below. `used` never
+// exceeds `capacity` as long as callers only mutate it through
+// tryStore/tryWithdraw. `freeSpace` here is what satisfies the `Bin`
+// interface's `freeSpace()` requirement for every implementor.
+type CapacityOps = impl (capacity: uint, used: uint) {
+    fn freeSpace() -> uint = this.capacity - this.used
+
+    fn utilizationPct() -> uint =
+        if this.capacity == 0u => 0u else (this.used * 100u) / this.capacity
+
+    mut fn tryStore(qty: uint) -> bool {
+        if qty == 0u || this.used + qty > this.capacity {
+            return false
+        }
+        this.used = this.used + qty
+        return true
+    }
+
+    mut fn tryWithdraw(qty: uint) -> bool {
+        if qty == 0u || qty > this.used {
+            return false
+        }
+        this.used = this.used - qty
+        return true
+    }
+}
+
+// A short human-readable slot label, reused by every bin class at its own
+// zone code. Called directly on concrete instances, outside the `Bin`
+// contract.
+type LabelOps = impl (zone: string, used: uint) {
+    fn label() -> string = this.zone + "#" + this.used
+}
+
+// The running numbers kept for ShelfBin as a whole: main creates one and hands it to every ShelfBin.
+type ShelfBinStats = class {
+    let created: uint = 0u
+}
+
+// Plain shelving: any positive quantity up to free space may be stored or
+// withdrawn.
+type ShelfBin = class Bin {
+    let zone: string
+    let capacity: uint
+    let used: uint
+
+    impl CapacityOps(capacity, used)
+    impl LabelOps(zone, used)
+
+    mut fn init(mut shelfBinStats: ShelfBinStats, zone: string, capacity: uint) {
+        this.zone = zone
+        this.capacity = capacity
+        this.used = 0u
+        shelfBinStats.created = shelfBinStats.created + 1u
+    }
+
+    fn code() -> string = this.zone
+    fn totalCapacity() -> uint = this.capacity
+    fn currentUsed() -> uint = this.used
+
+    mut fn store(qty: uint) -> bool = this.tryStore(qty)
+    mut fn withdraw(qty: uint) -> bool = this.tryWithdraw(qty)
+
+    static fn getCreated(shelfBinStats: ShelfBinStats) -> uint = shelfBinStats.created
+}
+
+// The running numbers kept for PalletBin as a whole: main creates one and hands it to every PalletBin.
+type PalletBinStats = class {
+    let created: uint = 0u
+}
+
+// Pallet storage: stock only moves in whole stacks (a multiple of
+// `unitsPerStack`), on top of the shared capacity check.
+type PalletBin = class Bin {
+    let zone: string
+    let capacity: uint
+    let used: uint
+    let unitsPerStack: uint
+
+    impl CapacityOps(capacity, used)
+    impl LabelOps(zone, used)
+
+    mut fn init(mut palletBinStats: PalletBinStats, zone: string, capacity: uint, unitsPerStack: uint) {
+        this.zone = zone
+        this.capacity = capacity
+        this.used = 0u
+        this.unitsPerStack = unitsPerStack
+        palletBinStats.created = palletBinStats.created + 1u
+    }
+
+    fn code() -> string = this.zone
+    fn totalCapacity() -> uint = this.capacity
+    fn currentUsed() -> uint = this.used
+
+    // Composes a class-authored admission rule with CapacityOps.tryStore().
+    mut fn store(qty: uint) -> bool {
+        if qty % this.unitsPerStack != 0u {
+            return false
+        }
+        return this.tryStore(qty)
+    }
+
+    mut fn withdraw(qty: uint) -> bool {
+        if qty % this.unitsPerStack != 0u {
+            return false
+        }
+        return this.tryWithdraw(qty)
+    }
+
+    static fn getCreated(palletBinStats: PalletBinStats) -> uint = palletBinStats.created
+}
+
+// The running numbers kept for ColdBin as a whole: main creates one and hands it to every ColdBin.
+type ColdBinStats = class {
+    let created: uint = 0u
+}
+
+// Cold storage: each individual store call is capped at `maxBatch` units
+// (to bound how long the door stays open); withdrawal has no such cap,
+// only the shared capacity check.
+type ColdBin = class Bin {
+    let zone: string
+    let capacity: uint
+    let used: uint
+    let maxBatch: uint
+
+    impl CapacityOps(capacity, used)
+    impl LabelOps(zone, used)
+
+    mut fn init(mut coldBinStats: ColdBinStats, zone: string, capacity: uint, maxBatch: uint) {
+        this.zone = zone
+        this.capacity = capacity
+        this.used = 0u
+        this.maxBatch = maxBatch
+        coldBinStats.created = coldBinStats.created + 1u
+    }
+
+    fn code() -> string = this.zone
+    fn totalCapacity() -> uint = this.capacity
+    fn currentUsed() -> uint = this.used
+
+    mut fn store(qty: uint) -> bool {
+        if qty == 0u || qty > this.maxBatch {
+            return false
+        }
+        return this.tryStore(qty)
+    }
+
+    mut fn withdraw(qty: uint) -> bool = this.tryWithdraw(qty)
+
+    static fn getCreated(coldBinStats: ColdBinStats) -> uint = coldBinStats.created
+}
+
+// The running numbers kept for Warehouse as a whole: main creates one and hands it to every Warehouse.
+type WarehouseStats = class {
+    let totalStoreAttempts: uint = 0u
+    let totalStoreSuccesses: uint = 0u
+    let totalUnitsStored: uint = 0u
+    let totalWithdrawAttempts: uint = 0u
+    let totalWithdrawSuccesses: uint = 0u
+    let totalUnitsWithdrawn: uint = 0u
+}
+
+// A warehouse. Holds bins purely through the `Bin` interface, so
+// storeToBin/withdrawFromBin/totalUsedAcrossBins/totalFreeAcrossBins never
+// know which concrete bin class backs any given slot. A ledger on
+// Warehouse totals store/withdraw attempts, successes, and cumulative
+// units moved across every Warehouse instance (class-level on purpose,
+// mirroring a shared site-wide reporting system).
+type Warehouse = class {
+    let bins: Bin[]
+    let warehouseStats: WarehouseStats
+
+    mut fn init(mut *warehouseStats: WarehouseStats) {
+        this.warehouseStats = warehouseStats
+        this.bins = []
+    }
+
+    mut fn addBin(*b: Bin) -> void {
+        this.bins.push(b)
+    }
+
+    fn *findBin(target: string) -> Bin? {
+        foreach b in this.bins {
+            if b.code() == target {
+                return b
+            }
+        }
+        return null
+    }
+
+    // Stores `qty` units in the bin coded `target`. Returns false (leaving
+    // the success/units tallies untouched) if the code is unknown or the
+    // bin's own store() refuses the request; the attempt tally always
+    // moves.
+    mut fn storeToBin(target: string, qty: uint) -> bool {
+        this.warehouseStats.totalStoreAttempts = this.warehouseStats.totalStoreAttempts + 1u
+        let found = this.findBin(target)
+        if found is null {
+            return false
+        }
+        let b = found!
+        if b.store(qty) {
+            this.warehouseStats.totalStoreSuccesses = this.warehouseStats.totalStoreSuccesses + 1u
+            this.warehouseStats.totalUnitsStored = this.warehouseStats.totalUnitsStored + qty
+            return true
+        }
+        return false
+    }
+
+    mut fn withdrawFromBin(target: string, qty: uint) -> bool {
+        this.warehouseStats.totalWithdrawAttempts = this.warehouseStats.totalWithdrawAttempts + 1u
+        let found = this.findBin(target)
+        if found is null {
+            return false
+        }
+        let b = found!
+        if b.withdraw(qty) {
+            this.warehouseStats.totalWithdrawSuccesses = this.warehouseStats.totalWithdrawSuccesses + 1u
+            this.warehouseStats.totalUnitsWithdrawn = this.warehouseStats.totalUnitsWithdrawn + qty
+            return true
+        }
+        return false
+    }
+
+    mut fn totalUsedAcrossBins() -> uint {
+        let sum = 0u
+        foreach b in this.bins {
+            sum = sum + b.currentUsed()
+        }
+        return sum
+    }
+
+    mut fn totalCapacityAcrossBins() -> uint {
+        let sum = 0u
+        foreach b in this.bins {
+            sum = sum + b.totalCapacity()
+        }
+        return sum
+    }
+
+    // Every summand here dispatches through the Bin interface straight to
+    // CapacityOps.freeSpace() — no concrete class ever re-declares it.
+    mut fn totalFreeAcrossBins() -> uint {
+        let sum = 0u
+        foreach b in this.bins {
+            sum = sum + b.freeSpace()
+        }
+        return sum
+    }
+
+    static fn getTotalStoreAttempts(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalStoreAttempts
+    static fn getTotalStoreSuccesses(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalStoreSuccesses
+    static fn getTotalUnitsStored(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalUnitsStored
+    static fn getTotalWithdrawAttempts(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalWithdrawAttempts
+    static fn getTotalWithdrawSuccesses(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalWithdrawSuccesses
+    static fn getTotalUnitsWithdrawn(warehouseStats: WarehouseStats) -> uint = warehouseStats.totalUnitsWithdrawn
+}

@@ -1,0 +1,289 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A mini scripting language interpreter mixing many features:
+//   - variants:   Expr + Stmt AST, and an EvalResult variant (Ok / DivByZero)
+//   - classes:    a parent-chained Env for lexical scoping (let blocks)
+//   - closures:   native builtins (max/min/abs) registered as fn-typed values
+//   - recursion:  the evaluator recurses over the AST
+//   - coroutine:  a "step clock" coroutine yields successive ints, consumed by a
+//                 builtin `tick()` so repeated calls return 1,2,3,... deterministically
+//   - Result:     division by zero short-circuits to a DivByZero result
+//
+// The driver runs a ~15-statement script that computes a known number, plus a
+// division-by-zero script asserting the error arm. All asserts are hand-derived.
+
+// ----- AST -----
+type Expr = variant {
+    Num(v: int),
+    Var(name: string),
+    Add(a: Expr, b: Expr),
+    Sub(a: Expr, b: Expr),
+    Mul(a: Expr, b: Expr),
+    Div(a: Expr, b: Expr),
+    CallMax(a: Expr, b: Expr),
+    CallMin(a: Expr, b: Expr),
+    CallAbs(a: Expr),
+    CallTick()                  // returns the next clock value (1,2,3,...)
+}
+
+type Stmt = variant {
+    Assign(name: string, value: Expr),
+    Block(stmts: Stmt[])
+}
+
+// result of evaluating an expression: a value, or a div-by-zero error
+type EvalResult = variant {
+    Ok(v: int),
+    DivByZero()
+}
+
+// ----- Env (parent chain) -----
+type Env = class {
+    let names: string[]
+    let vals: int[]
+    let parent: Env?
+    mut fn init(*parent: Env?) {
+        this.names = []
+        this.vals = []
+        this.parent = parent
+    }
+    fn has(name: string) -> bool {
+        foreach nm in this.names {
+            if nm == name { return true }
+        }
+        return false
+    }
+    fn localGet(name: string) -> int {
+        for let i: int = (this.names.length as int) - 1; i >= 0; i -= 1 {
+            if this.names[i as uint] == name { return this.vals[i as uint] }
+        }
+        return 0
+    }
+    fn lookup(name: string) -> int {
+        if this.has(name) { return this.localGet(name) }
+        let p = this.parent
+        if p == null { return 0 }
+        return p!.lookup(name)
+    }
+    mut fn assign(name: string, v: int) -> void {
+        // update existing local binding, else define new
+        if this.has(name) {
+            for let i: int = (this.names.length as int) - 1; i >= 0; i -= 1 {
+                if this.names[i as uint] == name { this.vals[i as uint] = v return }
+            }
+        }
+        this.names.push(name)
+        this.vals.push(v)
+    }
+}
+
+// ----- builtins as closures -----
+let const maxFn = fn(a: int, b: int) -> int { return if a > b => a else b }
+let const minFn = fn(a: int, b: int) -> int { return if a < b => a else b }
+let const absFn = fn(a: int) -> int { return if a < 0 => -a else a }
+
+// ----- clock coroutine: yields 1,2,3,... -----
+cfn clockGen() -> int {
+    let n = 0
+    while true {
+        n = n + 1
+        yield n
+    }
+}
+
+// ----- Interpreter class wiring env + clock together -----
+type Interp = class {
+    let clock: coro() -> int
+    mut fn init() {
+        this.clock = coro clockGen
+    }
+    mut fn tick() -> int {
+        return this.clock()
+    }
+
+    // Evaluate an expression to an EvalResult (propagating DivByZero).
+    mut fn eval(e: Expr, env: Env) -> EvalResult {
+        if e is Expr.Num {
+            let n = (e as? Expr.Num)!.v
+            return EvalResult.Ok(n)
+        }
+        if e is Expr.Var {
+            let nm = (e as? Expr.Var)!.name
+            let v = env.lookup(nm)               // bind to local before ctor
+            return EvalResult.Ok(v)
+        }
+        if e is Expr.Add {
+            let a = (e as? Expr.Add)!
+            let lr = this.eval(a.a, env)
+            if lr is EvalResult.DivByZero { return lr }
+            let rr = this.eval(a.b, env)
+            if rr is EvalResult.DivByZero { return rr }
+            let s = (lr as? EvalResult.Ok)!.v + (rr as? EvalResult.Ok)!.v
+            return EvalResult.Ok(s)
+        }
+        if e is Expr.Sub {
+            let a = (e as? Expr.Sub)!
+            let lr = this.eval(a.a, env)
+            if lr is EvalResult.DivByZero { return lr }
+            let rr = this.eval(a.b, env)
+            if rr is EvalResult.DivByZero { return rr }
+            let s = (lr as? EvalResult.Ok)!.v - (rr as? EvalResult.Ok)!.v
+            return EvalResult.Ok(s)
+        }
+        if e is Expr.Mul {
+            let a = (e as? Expr.Mul)!
+            let lr = this.eval(a.a, env)
+            if lr is EvalResult.DivByZero { return lr }
+            let rr = this.eval(a.b, env)
+            if rr is EvalResult.DivByZero { return rr }
+            let s = (lr as? EvalResult.Ok)!.v * (rr as? EvalResult.Ok)!.v
+            return EvalResult.Ok(s)
+        }
+        if e is Expr.Div {
+            let a = (e as? Expr.Div)!
+            let lr = this.eval(a.a, env)
+            if lr is EvalResult.DivByZero { return lr }
+            let rr = this.eval(a.b, env)
+            if rr is EvalResult.DivByZero { return rr }
+            let dv = (rr as? EvalResult.Ok)!.v
+            if dv == 0 { return EvalResult.DivByZero() }
+            let s = (lr as? EvalResult.Ok)!.v / dv
+            return EvalResult.Ok(s)
+        }
+        if e is Expr.CallMax {
+            let a = (e as? Expr.CallMax)!
+            let lr = this.eval(a.a, env)
+            if lr is EvalResult.DivByZero { return lr }
+            let rr = this.eval(a.b, env)
+            if rr is EvalResult.DivByZero { return rr }
+            let m = maxFn((lr as? EvalResult.Ok)!.v, (rr as? EvalResult.Ok)!.v)
+            return EvalResult.Ok(m)
+        }
+        if e is Expr.CallMin {
+            let a = (e as? Expr.CallMin)!
+            let lr = this.eval(a.a, env)
+            if lr is EvalResult.DivByZero { return lr }
+            let rr = this.eval(a.b, env)
+            if rr is EvalResult.DivByZero { return rr }
+            let m = minFn((lr as? EvalResult.Ok)!.v, (rr as? EvalResult.Ok)!.v)
+            return EvalResult.Ok(m)
+        }
+        if e is Expr.CallAbs {
+            let a = (e as? Expr.CallAbs)!
+            let lr = this.eval(a.a, env)
+            if lr is EvalResult.DivByZero { return lr }
+            let m = absFn((lr as? EvalResult.Ok)!.v)
+            return EvalResult.Ok(m)
+        }
+        // CallTick
+        let tv = this.tick()
+        return EvalResult.Ok(tv)
+    }
+
+    // Execute a statement, returning false if a DivByZero aborted execution.
+    mut fn exec(s: Stmt, mut env: Env) -> bool {
+        if s is Stmt.Assign {
+            let a = (s as? Stmt.Assign)!
+            let r = this.eval(a.value, env)
+            if r is EvalResult.DivByZero { return false }
+            let v = (r as? EvalResult.Ok)!.v
+            env.assign(a.name, v)
+            return true
+        }
+        // Block
+        let b = (s as? Stmt.Block)!
+        foreach st in b.stmts {
+            let ok = this.exec(st, env)
+            if !ok { return false }
+        }
+        return true
+    }
+}
+
+// Build the demonstration script (~15 statements):
+//   a = 6
+//   b = 7
+//   c = a * b            // 42
+//   d = max(c, 40)       // 42
+//   e = min(d, 100)      // 42
+//   f = abs(0 - e)       // 42
+//   g = f + tick()       // 42 + 1 = 43
+//   h = g + tick()       // 43 + 2 = 45
+//   i = h - tick()       // 45 - 3 = 42
+//   j = i / 6            // 7
+//   k = j * j            // 49
+//   m = k - 7            // 42
+//   n = m + tick()       // 42 + 4 = 46
+//   result = n - 4       // 42
+fn buildScript() -> Stmt {
+    return Stmt.Block([
+        Stmt.Assign("a", Expr.Num(6)),
+        Stmt.Assign("b", Expr.Num(7)),
+        Stmt.Assign("c", Expr.Mul(Expr.Var("a"), Expr.Var("b"))),
+        Stmt.Assign("d", Expr.CallMax(Expr.Var("c"), Expr.Num(40))),
+        Stmt.Assign("e", Expr.CallMin(Expr.Var("d"), Expr.Num(100))),
+        Stmt.Assign("f", Expr.CallAbs(Expr.Sub(Expr.Num(0), Expr.Var("e")))),
+        Stmt.Assign("g", Expr.Add(Expr.Var("f"), Expr.CallTick())),
+        Stmt.Assign("h", Expr.Add(Expr.Var("g"), Expr.CallTick())),
+        Stmt.Assign("i", Expr.Sub(Expr.Var("h"), Expr.CallTick())),
+        Stmt.Assign("j", Expr.Div(Expr.Var("i"), Expr.Num(6))),
+        Stmt.Assign("k", Expr.Mul(Expr.Var("j"), Expr.Var("j"))),
+        Stmt.Assign("m", Expr.Sub(Expr.Var("k"), Expr.Num(7))),
+        Stmt.Assign("n", Expr.Add(Expr.Var("m"), Expr.CallTick())),
+        Stmt.Assign("result", Expr.Sub(Expr.Var("n"), Expr.Num(4)))
+    ])
+}
+
+fn t_script(mut rn: TestUnit) {
+    let ip = new Interp()
+    let env = new Env(null)
+    let ok = ip.exec(buildScript(), env)
+    rn.assertEq(ok, true)
+    // hand-derived (see comments): result == 42
+    rn.assertEq(env.lookup("result"), 42)
+    // intermediate checks
+    rn.assertEq(env.lookup("c"), 42)
+    rn.assertEq(env.lookup("g"), 43)   // 42 + tick#1
+    rn.assertEq(env.lookup("h"), 45)   // 43 + tick#2
+    rn.assertEq(env.lookup("i"), 42)   // 45 - tick#3
+    rn.assertEq(env.lookup("j"), 7)
+    rn.assertEq(env.lookup("k"), 49)
+    rn.assertEq(env.lookup("n"), 46)   // 42 + tick#4
+}
+
+fn t_divzero(mut rn: TestUnit) {
+    // x = 10 ; y = x / 0 ; z = 99   -> exec aborts at the Div, z never assigned
+    let prog: Stmt = Stmt.Block([
+        Stmt.Assign("x", Expr.Num(10)),
+        Stmt.Assign("y", Expr.Div(Expr.Var("x"), Expr.Num(0))),
+        Stmt.Assign("z", Expr.Num(99))
+    ])
+    let ip = new Interp()
+    let env = new Env(null)
+    let ok = ip.exec(prog, env)
+    rn.assertEq(ok, false)
+    // x assigned before the error
+    rn.assertEq(env.lookup("x"), 10)
+    // z never reached -> lookup returns default 0
+    rn.assertEq(env.lookup("z"), 0)
+}
+
+fn t_eval_result_arms(mut rn: TestUnit) {
+    let ip = new Interp()
+    let env = new Env(null)
+    // a successful eval yields Ok
+    let r1 = ip.eval(Expr.Add(Expr.Num(20), Expr.Num(22)), env)
+    rn.assertEq(r1 is EvalResult.Ok, true)
+    rn.assertEq((r1 as? EvalResult.Ok)!.v, 42)
+    // a div-by-zero yields DivByZero
+    let r2 = ip.eval(Expr.Div(Expr.Num(5), Expr.Num(0)), env)
+    rn.assertEq(r2 is EvalResult.DivByZero, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-script", "15-stmt script == 42", t_script)
+    let t2 = new TestUnit("interp-divzero", "div-by-zero abort", t_divzero)
+    let t3 = new TestUnit("interp-result-arms", "Result arms", t_eval_result_arms)
+    let set = new UnitSet("layer2/interp_full_mix_scripting_lang", "Full mix scripting lang", [t1, t2, t3])
+    return set.run()
+}

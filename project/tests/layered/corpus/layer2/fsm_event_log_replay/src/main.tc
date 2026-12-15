@@ -1,0 +1,90 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Event-sourcing FSM: an accumulator whose state (an int register) evolves under a
+// stream of variant events. Each applied event is appended to an event LOG. Replaying
+// the log from the initial state into a FRESH machine must reconstruct the exact same
+// state (the event-sourcing invariant). Events: Add(int), Mul(int), Reset().
+// Mix: variant (events w/ int payload), class (Machine w/ state + log array),
+// match-via-is, replay loop, deterministic reconstruction.
+
+type LEvent = variant {
+    Add(n: int),
+    Mul(n: int),
+    Reset()
+}
+
+type Machine = class {
+    let reg: int
+    let log: LEvent[]
+
+    mut fn init() -> void {
+        this.reg = 0
+        this.log = []
+    }
+
+    // Apply mutates state; recording controls whether it is logged (used so that
+    // replay does not double-log).
+    mut fn applyEvent(*ev: LEvent, record: bool) -> void {
+        if ev is LEvent.Add {
+            let a = (ev as? LEvent.Add)!
+            this.reg = this.reg + a.n
+        } else if ev is LEvent.Mul {
+            let m = (ev as? LEvent.Mul)!
+            this.reg = this.reg * m.n
+        } else {
+            this.reg = 0
+        }
+        if record {
+            this.log.push(ev)
+        }
+    }
+
+    mut fn drive(*events: LEvent[]) -> void {
+        foreach ev in events {
+            this.applyEvent(ev, true)
+        }
+    }
+
+    fn logLength() -> uint = this.log.length
+
+    // Replay this machine's log into a fresh machine; return the reconstructed reg.
+    fn *replayInto(mut fresh: Machine) -> int {
+        for let i: uint = 0; i < this.log.length; i += 1 {
+            fresh.applyEvent(this.log[i], false)
+        }
+        return fresh.reg
+    }
+}
+
+fn t_replay(mut rn: TestUnit) {
+    let live = new Machine()
+    let events: LEvent[] = [
+        LEvent.Add(3),     // reg 3
+        LEvent.Mul(4),     // reg 12
+        LEvent.Add(-2),    // reg 10
+        LEvent.Reset(),    // reg 0
+        LEvent.Add(7),     // reg 7
+        LEvent.Mul(6)      // reg 42
+    ]
+    live.drive(events)
+    rn.assertEq(live.reg, 42)
+    rn.assertEq(live.logLength(), 6u)
+
+    // Replay reconstructs the same final state.
+    let fresh = new Machine()
+    let reconstructed = live.replayInto(fresh)
+    rn.assertEq(reconstructed, 42)
+    rn.assertEq(reconstructed, live.reg)
+
+    // Partial replay: a fresh machine driven by only the events AFTER the last Reset
+    // (Add 7, Mul 6) reaches the same value -> demonstrates the Reset checkpoint.
+    let post = new Machine()
+    post.drive([LEvent.Add(7), LEvent.Mul(6)])
+    rn.assertEq(post.reg, 42)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-event-log-replay", "replay an event log to reconstruct state", t_replay)
+    let set = new UnitSet("layer2/fsm_event_log_replay", "event log replay FSM", [t1])
+    return set.run()
+}

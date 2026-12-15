@@ -1,0 +1,91 @@
+// bernoulli.tc — Bernoulli's equation for steady pipe flow (continuity +
+// kinetic + hydrostatic terms) and its Torricelli's-law draining-tank case.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import sqrt, cos, PI
+
+let const rho: f64 = 1000.0   // water density, kg/m^3
+let const g: f64 = 9.81       // gravitational acceleration, m/s^2
+
+type Segment = struct { area: f64, height: f64, velocity: f64, pressure: f64 }
+type TankState = struct { height: f64, time: f64 }
+
+// --- Part A: steady pipe flow, continuity A*v = Q, with elevation change ---
+
+// Cosine-tapered converge/diverge profile: aWide at both ends, aNarrow at
+// the midpoint (a smooth venturi throat).
+fn buildAreas(n: uint, aWide: f64, aNarrow: f64) -> f64[] {
+    let areas: f64[] = []
+    let nf = (n - 1u) as f64
+    foreach i: uint in 0u, n {
+        let frac = 0.5 - 0.5 * cos(2.0 * PI * (i as f64) / nf)
+        areas.push(aWide - (aWide - aNarrow) * frac)
+    }
+    return areas
+}
+
+// Linear elevation ramp from h0 to h1 across n segments.
+fn buildHeights(n: uint, h0: f64, h1: f64) -> f64[] {
+    let heights: f64[] = []
+    let nf = (n - 1u) as f64
+    foreach i: uint in 0u, n {
+        heights.push(h0 + (h1 - h0) * (i as f64) / nf)
+    }
+    return heights
+}
+
+// p = p0 + 1/2*rho*(v0^2 - v^2) + rho*g*(h0 - h), v from continuity A*v=Q.
+fn segmentAt(area: f64, height: f64, Q: f64, v0: f64, h0: f64, p0: f64) -> Segment {
+    let velocity = Q / area
+    let pressure = p0 + 0.5 * rho * (v0 * v0 - velocity * velocity) + rho * g * (h0 - height)
+    return {area, height, velocity, pressure}
+}
+
+fn buildProfile(areas: f64[], heights: f64[], Q: f64, v0: f64, h0: f64, p0: f64) -> Segment[] {
+    let profile: Segment[] = []
+    foreach i: uint in 0u, areas.length {
+        profile.push(segmentAt(areas[i], heights[i], Q, v0, h0, p0))
+    }
+    return profile
+}
+
+// Total mechanical head — conserved along an ideal streamline.
+fn totalHead(s: Segment) -> f64 = s.pressure + 0.5 * rho * s.velocity * s.velocity + rho * g * s.height
+
+// The pure hydrostatic term rho*g*dh, isolated from the kinetic term.
+fn hydrostaticTerm(dh: f64) -> f64 = rho * g * dh
+
+// --- Part B: unsteady drain, Torricelli's law v = sqrt(2*g*h) ---
+
+// Outflow speed at the base of a column of height h (Bernoulli between the
+// free surface, v~0, and the orifice, both open to atmosphere).
+fn torricelliVelocity(h: f64) -> f64 = if h <= 0.0 => 0.0 else sqrt(2.0 * g * h)
+
+// Cross-check target for torricelliVelocity()'s sqrt round-trip.
+fn speedSquaredFromHeight(h: f64) -> f64 = 2.0 * g * h
+
+// RK2 (midpoint) step of dh/dt = -k*sqrt(2*g*h). Overshoot uses a plain
+// Euler estimate FIRST: without it, once the midpoint half-step alone would
+// drain the tank, the midpoint speed collapses to zero and the step stalls
+// (h frozen just above zero forever, never reaching exactly 0).
+fn stepDrain(s: TankState, k: f64, dt: f64) -> TankState {
+    let v0 = torricelliVelocity(s.height)
+    let dhFull = -k * v0 * dt
+    if s.height + dhFull <= 0.0 {
+        return {height: 0.0, time: s.time + dt}
+    }
+    let hMid = s.height + 0.5 * dhFull
+    let vMid = torricelliVelocity(hMid)
+    let hNewRaw = s.height - k * vMid * dt
+    let hNew = if hNewRaw < 0.0 => 0.0 else hNewRaw
+    return {height: hNew, time: s.time + dt}
+}
+
+// Closed form of dh/dt = -k*sqrt(2*g*h): sqrt(h) falls linearly to zero.
+fn analyticHeight(h0: f64, k: f64, t: f64) -> f64 {
+    let c = k * sqrt(2.0 * g)
+    let rootRaw = sqrt(h0) - 0.5 * c * t
+    let root = if rootRaw < 0.0 => 0.0 else rootRaw
+    return root * root
+}
+
+fn drainTime(h0: f64, k: f64) -> f64 = 2.0 * sqrt(h0) / (k * sqrt(2.0 * g))

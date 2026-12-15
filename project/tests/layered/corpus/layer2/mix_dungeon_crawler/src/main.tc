@@ -1,0 +1,160 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// mix_dungeon_crawler — grid map + entities (class) + items (variant) + BFS
+// pathfinding + a monster process. A small dungeon grid (0=floor, 1=wall) is
+// walked from player start to exit via BFS, counting steps. Items on the floor
+// are a variant; we tally loot value. A monster worker process computes its
+// own BFS distance to the player (deterministic). Asserts shortest-path steps,
+// loot count/value, and the monster distance.
+
+type Item = variant {
+    Gold(amount: int),
+    Potion(heal: int),
+    Key()
+}
+
+type Player = class {
+    let x: uint
+    let y: uint
+    let loot: int
+    mut fn init(x: uint, y: uint) {
+        this.x = x
+        this.y = y
+        this.loot = 0
+    }
+    mut fn collect(v: int) -> void { this.loot = this.loot + v }
+}
+
+// 5x5 grid; index = y*5 + x. 1 = wall.
+fn cellAt(grid: uint[], x: uint, y: uint) -> uint = grid[y * 5u + x]
+
+// BFS shortest path on the grid from (sx,sy) to (tx,ty); returns step count or -1.
+fn bfsSteps(grid: uint[], sx: uint, sy: uint, tx: uint, ty: uint) -> int {
+    let dist: int[] = []
+    let i: uint = 0u
+    while i < 25u {
+        dist.push(-1)
+        i = i + 1u
+    }
+    let startIdx = sy * 5u + sx
+    dist[startIdx] = 0
+    let qx: uint[] = []
+    let qy: uint[] = []
+    qx.push(sx)
+    qy.push(sy)
+    let head: uint = 0u
+    while head < qx.length {
+        let cx = qx[head]
+        let cy = qy[head]
+        head = head + 1u
+        let cIdx = cy * 5u + cx
+        if cx == tx && cy == ty {
+            return dist[cIdx]
+        }
+        // four neighbors (manual to avoid 2D patterns)
+        // up
+        if cy > 0u {
+            let nIdx = (cy - 1u) * 5u + cx
+            if grid[nIdx] == 0u && dist[nIdx] == -1 {
+                dist[nIdx] = dist[cIdx] + 1
+                qx.push(cx)
+                qy.push(cy - 1u)
+            }
+        }
+        // down
+        if cy < 4u {
+            let nIdx = (cy + 1u) * 5u + cx
+            if grid[nIdx] == 0u && dist[nIdx] == -1 {
+                dist[nIdx] = dist[cIdx] + 1
+                qx.push(cx)
+                qy.push(cy + 1u)
+            }
+        }
+        // left
+        if cx > 0u {
+            let nIdx = cy * 5u + (cx - 1u)
+            if grid[nIdx] == 0u && dist[nIdx] == -1 {
+                dist[nIdx] = dist[cIdx] + 1
+                qx.push(cx - 1u)
+                qy.push(cy)
+            }
+        }
+        // right
+        if cx < 4u {
+            let nIdx = cy * 5u + (cx + 1u)
+            if grid[nIdx] == 0u && dist[nIdx] == -1 {
+                dist[nIdx] = dist[cIdx] + 1
+                qx.push(cx + 1u)
+                qy.push(cy)
+            }
+        }
+    }
+    return -1
+}
+
+fn lootValue(it: Item) -> int {
+    if it is Item.Gold { return (it as? Item.Gold)!.amount }
+    if it is Item.Potion { return (it as? Item.Potion)!.heal }
+    return 5   // key worth 5
+}
+
+// monster process: BFS distance from monster to player
+fn monsterDist(grid: uint[], mx: uint, my: uint, px: uint, py: uint) -> int {
+    return bfsSteps(grid, mx, my, px, py)
+}
+
+fn t_dungeon(mut rn: TestUnit) {
+    // grid (5x5), . = floor, # = wall:
+    // row0: . . . # .
+    // row1: # # . # .
+    // row2: . . . . .
+    // row3: . # # # .
+    // row4: . . . . E   (player at (0,0), exit at (4,4))
+    let grid: uint[] = [
+        0u,0u,0u,1u,0u,
+        1u,1u,0u,1u,0u,
+        0u,0u,0u,0u,0u,
+        0u,1u,1u,1u,0u,
+        0u,0u,0u,0u,0u
+    ]
+
+    let player = new Player(0u, 0u)
+    rn.assertEq(cellAt(grid, 0u, 0u), 0u)
+    rn.assertEq(cellAt(grid, 3u, 0u), 1u)
+
+    // shortest path (0,0)->(4,4):
+    // (0,0)->(1,0)->(2,0)->(2,1)->(2,2)->(3,2)->(4,2)->(4,3)->(4,4) = 8 steps
+    let steps = bfsSteps(grid, 0u, 0u, 4u, 4u)
+    rn.assertEq(steps, 8)
+
+    // collect items along the way
+    let items: Item[] = []
+    items.push(Item.Gold(50))
+    items.push(Item.Potion(20))
+    items.push(Item.Key())
+    let lootCount = 0u
+    let i: uint = 0u
+    while i < items.length {
+        player.collect(lootValue(items[i]))
+        lootCount = lootCount + 1u
+        i = i + 1u
+    }
+    rn.assertEq(lootCount, 3u)
+    // 50 + 20 + 5 = 75
+    rn.assertEq(player.loot, 75)
+
+    // monster at (4,4) -> player path? player moved to exit; monster at (2,2) to player (0,0)
+    let p = spawn monsterDist(grid, 2u, 2u, 0u, 0u)
+    let (md, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    // (2,2)->(2,1)->(2,0)->(1,0)->(0,0) = 4 steps
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(md, 4)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-dungeon-crawler", "grid+entities+variant items+bfs+monster process", t_dungeon)
+    let set = new UnitSet("layer2/mix_dungeon_crawler", "dungeon crawler kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,142 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Priority scheduler with AGING: each scheduling tick, the scheduler picks the
+// highest-priority READY job (smallest effective priority number), runs it for one
+// quantum, and AGES every other waiting job by decrementing its effective priority
+// (down to a floor of 0). This prevents starvation: a low-priority job that keeps
+// losing eventually ages up enough to win. We run a fixed schedule and assert the
+// run order, proving the starved job DOES eventually run (and exactly when).
+// Mix: class (Aging scheduler), struct (Job), array bookkeeping, deterministic.
+
+type Job = struct {
+    pid: uint,
+    basePrio: uint,   // lower = higher priority
+    remaining: uint   // quanta still needed
+}
+
+fn mkJob(pid: uint, basePrio: uint, remaining: uint) -> Job {
+    let j: Job = {pid: pid, basePrio: basePrio, remaining: remaining}
+    return j
+}
+
+type Aging = class {
+    let pids: uint[]
+    let eff: uint[]        // effective priority (ages down each tick it waits)
+    let remaining: uint[]
+    mut fn init(jobs: Job[]) {
+        this.pids = []
+        this.eff = []
+        this.remaining = []
+        let i: uint = 0u
+        while i < jobs.length {
+            this.pids.push(jobs[i].pid)
+            this.eff.push(jobs[i].basePrio)
+            this.remaining.push(jobs[i].remaining)
+            i = i + 1u
+        }
+    }
+    mut fn anyReady() -> bool {
+        let i: uint = 0u
+        while i < this.remaining.length {
+            if this.remaining[i] > 0u {
+                return true
+            }
+            i = i + 1u
+        }
+        return false
+    }
+    // index of ready job with smallest eff prio (ties -> lowest index = earliest)
+    mut fn pick() -> uint {
+        let best: uint = this.pids.length
+        let i: uint = 0u
+        while i < this.pids.length {
+            if this.remaining[i] > 0u {
+                if best == this.pids.length {
+                    best = i
+                } else {
+                    if this.eff[i] < this.eff[best] {
+                        best = i
+                    }
+                }
+            }
+            i = i + 1u
+        }
+        return best
+    }
+    // run one tick: pick a job, run a quantum, age the others
+    mut fn tick() -> uint {
+        let w = this.pick()
+        this.remaining[w] = this.remaining[w] - 1u
+        // age the waiting ones (decrement eff toward 0); reset winner to base is
+        // not needed for this fixed test — we just age losers.
+        let i: uint = 0u
+        while i < this.eff.length {
+            if i != w {
+                if this.remaining[i] > 0u {
+                    if this.eff[i] > 0u {
+                        this.eff[i] = this.eff[i] - 1u
+                    }
+                }
+            }
+            i = i + 1u
+        }
+        return this.pids[w]
+    }
+    // run to completion, returning the pid run each tick
+    mut fn run() -> uint[] {
+        let order: uint[] = []
+        while this.anyReady() {
+            order.push(this.tick())
+        }
+        return order
+    }
+}
+
+fn t_aging(mut rn: TestUnit) {
+    // pid base remaining
+    // A: high prio (0), needs 2 quanta
+    // B: very low prio (5), needs 2 quanta  -> would starve without aging
+    let jobs: Job[] = [
+        mkJob(1u, 0u, 2u),
+        mkJob(2u, 5u, 2u)
+    ]
+    let s = new Aging(jobs)
+    let order = s.run()
+    // trace (eff shown after each tick):
+    // start eff: A=0 B=5
+    // tick1: pick A(0). A.rem=1. age B: 5->4.            order=[1]
+    // tick2: pick A(0). A.rem=0. age B: 4->3.            order=[1,1]
+    // tick3: only B ready. pick B(3). B.rem=1.           order=[1,1,2]
+    // tick4: only B ready. pick B. B.rem=0.              order=[1,1,2,2]
+    rn.assertEq(order.length, 4u)
+    rn.assertEq(order[0u], 1u)
+    rn.assertEq(order[1u], 1u)
+    rn.assertEq(order[2u], 2u)
+    rn.assertEq(order[3u], 2u)
+}
+
+fn t_aging_overtake(mut rn: TestUnit) {
+    // Demonstrate aging actually OVERTAKES: a long high-prio job vs a starved low one.
+    // A: prio 0, needs 3.  B: prio 2, needs 1.
+    let jobs: Job[] = [
+        mkJob(1u, 0u, 3u),
+        mkJob(2u, 2u, 1u)
+    ]
+    let s = new Aging(jobs)
+    let order = s.run()
+    // start eff: A=0 B=2
+    // tick1: pick A(0). A.rem=2. age B: 2->1.  order=[1]
+    // tick2: A eff=0, B eff=1 -> pick A(0). A.rem=1. age B: 1->0. order=[1,1]
+    // tick3: A eff=0, B eff=0 -> tie, lowest index A. A.rem=0. age B stays 0. order=[1,1,1]
+    // tick4: only B ready. pick B. order=[1,1,1,2]
+    rn.assertEq(order.length, 4u)
+    rn.assertEq(order[3u], 2u)
+    rn.assertEq(order[0u], 1u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-aging-no-starve", "aging lets starved job run", t_aging)
+    let t2 = new TestUnit("sched-aging-overtake", "aging overtake trace", t_aging_overtake)
+    let set = new UnitSet("layer2/sched_aging_priority_boost", "Aging priority boost", [t1, t2])
+    return set.run()
+}

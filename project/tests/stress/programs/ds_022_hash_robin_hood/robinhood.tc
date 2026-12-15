@@ -1,0 +1,230 @@
+// robinhood.tc — string-keyed int-valued hashmap using OPEN ADDRESSING with
+// ROBIN HOOD displacement. Every occupied slot tracks its probe-sequence
+// length (`dist`, PSL): the distance from its ideal (hashed) bucket. On
+// insert, a probing entry that has traveled farther than the entry
+// currently occupying a slot "steals" that slot (the poorer entry displaces
+// the richer one), bounding worst-case probe length. Deletion uses
+// backward-shift (no tombstones): the hole is filled by walking forward and
+// pulling back any entry that still has `dist > 0`, decrementing its PSL,
+// until a natural stopping point (empty slot or an entry already at its
+// ideal bucket) is reached.
+//
+// Backing storage (occupied/keys/values/dist) is preallocated in one shot
+// with `new T[](n)` both at construction and on every resize.
+
+type KeyValueStore = interface {
+    mut fn put(key: string, value: int) -> void
+    mut fn get(key: string) -> int?
+    mut fn remove(key: string) -> bool
+    fn size() -> uint
+}
+
+type RobinHoodMap = class KeyValueStore {
+    let capacity: uint
+    let count: uint
+    let occupied: bool[]
+    let keys: string[]
+    let values: int[]
+    let dist: uint[]
+
+    mut fn init(initialCap: uint) {
+        let c = if initialCap == 0u => 1u else initialCap
+        this.capacity = c
+        this.count = 0u
+        this.occupied = new bool[](c, false)
+        this.keys = new string[](c, "")
+        this.values = new int[](c, 0)
+        this.dist = new uint[](c, 0u)
+        foreach i: uint in 0u, c {
+            this.occupied[i] = false
+            this.dist[i] = 0u
+        }
+    }
+
+    // FNV-1a-style rolling hash over code points.
+    fn hashOf(key: string) -> uint {
+        let h: uint = 2166136261u
+        let n = key.length()
+        foreach i: uint in 0u, n {
+            h = (h ^ key.charCodeAt(i)) * 16777619u
+        }
+        return h
+    }
+
+    // Grows the backing arrays and reinserts every live entry through
+    // `insertRaw`, so the robin-hood invariant is rebuilt from scratch
+    // against the new capacity (old PSLs are meaningless post-resize).
+    mut fn resize() -> void {
+        let oldCap = this.capacity
+        let oldOccupied = this.occupied
+        let oldKeys = this.keys
+        let oldValues = this.values
+
+        let newCap = oldCap * 2u + 1u
+        this.capacity = newCap
+        this.occupied = new bool[](newCap, false)
+        this.keys = new string[](newCap, "")
+        this.values = new int[](newCap, 0)
+        this.dist = new uint[](newCap, 0u)
+        foreach i: uint in 0u, newCap {
+            this.occupied[i] = false
+            this.dist[i] = 0u
+        }
+        this.count = 0u
+
+        foreach i: uint in 0u, oldCap {
+            if oldOccupied[i] {
+                this.insertRaw(oldKeys[i], oldValues[i])
+            }
+        }
+    }
+
+    // Core robin-hood insertion: probes linearly, swapping the carried
+    // entry into any slot whose occupant has a strictly smaller PSL
+    // ("steal from the rich"), and carrying the displaced occupant onward.
+    mut fn insertRaw(key: string, value: int) -> void {
+        let idx = this.hashOf(key) % this.capacity
+        let curKey = key
+        let curVal = value
+        let curDist: uint = 0u
+        while true {
+            if !this.occupied[idx] {
+                this.occupied[idx] = true
+                this.keys[idx] = curKey
+                this.values[idx] = curVal
+                this.dist[idx] = curDist
+                this.count += 1u
+                return
+            }
+            if this.keys[idx] == curKey {
+                this.values[idx] = curVal
+                return
+            }
+            if this.dist[idx] < curDist {
+                let tmpKey = this.keys[idx]
+                let tmpVal = this.values[idx]
+                let tmpDist = this.dist[idx]
+                this.keys[idx] = curKey
+                this.values[idx] = curVal
+                this.dist[idx] = curDist
+                curKey = tmpKey
+                curVal = tmpVal
+                curDist = tmpDist
+            }
+            idx = (idx + 1u) % this.capacity
+            curDist += 1u
+        }
+    }
+
+    mut fn put(key: string, value: int) -> void {
+        // Keep load factor <= 0.7 so probe sequences stay short.
+        if (this.count + 1u) * 10u > this.capacity * 7u {
+            this.resize()
+        }
+        this.insertRaw(key, value)
+    }
+
+    mut fn get(key: string) -> int? {
+        let idx = this.hashOf(key) % this.capacity
+        let probe: uint = 0u
+        while probe < this.capacity {
+            if !this.occupied[idx] {
+                return null
+            }
+            if this.keys[idx] == key {
+                return this.values[idx]
+            }
+            // Robin-hood invariant: along any probe sequence, PSL is
+            // non-decreasing until the key would have been found. A slot
+            // with a smaller PSL than our current probe count proves the
+            // key is absent (it would have displaced this slot already).
+            if this.dist[idx] < probe {
+                return null
+            }
+            idx = (idx + 1u) % this.capacity
+            probe += 1u
+        }
+        return null
+    }
+
+    mut fn remove(key: string) -> bool {
+        let idx = this.hashOf(key) % this.capacity
+        let probe: uint = 0u
+        while probe < this.capacity {
+            if !this.occupied[idx] {
+                return false
+            }
+            if this.keys[idx] == key {
+                let holeIdx = idx
+                let nextIdx = (idx + 1u) % this.capacity
+                while this.occupied[nextIdx] && this.dist[nextIdx] > 0u {
+                    this.keys[holeIdx] = this.keys[nextIdx]
+                    this.values[holeIdx] = this.values[nextIdx]
+                    this.dist[holeIdx] = this.dist[nextIdx] - 1u
+                    holeIdx = nextIdx
+                    nextIdx = (nextIdx + 1u) % this.capacity
+                }
+                this.occupied[holeIdx] = false
+                this.dist[holeIdx] = 0u
+                this.count -= 1u
+                return true
+            }
+            if this.dist[idx] < probe {
+                return false
+            }
+            idx = (idx + 1u) % this.capacity
+            probe += 1u
+        }
+        return false
+    }
+
+    fn size() -> uint = this.count
+
+    fn capacityOf() -> uint = this.capacity
+
+    // Cross-check helper: walks every slot directly (bypassing hashing),
+    // tallying occupied count and value sum -- independent of get/put's
+    // own bookkeeping of `count`.
+    mut fn rawStats() -> (uint, int) {
+        let live = 0u
+        let total = 0
+        foreach i: uint in 0u, this.capacity {
+            if this.occupied[i] {
+                live += 1u
+                total += this.values[i]
+            }
+        }
+        return (live, total)
+    }
+
+    // Every occupied slot's PSL must be strictly less than the table
+    // capacity -- otherwise the probe sequence wrapped all the way around,
+    // which would mean insertion never terminated correctly.
+    fn maxProbeDistance() -> uint {
+        let m: uint = 0u
+        foreach i: uint in 0u, this.capacity {
+            if this.occupied[i] && this.dist[i] > m {
+                m = this.dist[i]
+            }
+        }
+        return m
+    }
+
+    // Structural invariant: for every occupied slot, its stored PSL must
+    // equal the actual forward-wrapping distance from its key's home
+    // bucket to its physical slot. Robin-hood insertion and backward-shift
+    // deletion both promise to keep this true; this recomputes it from
+    // scratch, independent of the `dist` bookkeeping used to compute it.
+    fn verifyLayout() -> bool {
+        foreach i: uint in 0u, this.capacity {
+            if this.occupied[i] {
+                let home = this.hashOf(this.keys[i]) % this.capacity
+                let expectedDist = (i + this.capacity - home) % this.capacity
+                if expectedDist != this.dist[i] {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+}

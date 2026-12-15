@@ -1,0 +1,153 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+
+// mix_rpg_combat — characters (class) + abilities (variant) + turn order (heap by
+// speed) + damage closures + AI process. Two characters trade blows in a fully
+// deterministic order (turn order decided by a speed heap). Abilities are a
+// variant; a damage closure resolves an ability into a number. An AI worker
+// process picks the strongest ability index (deterministic). Asserts final HP.
+
+type Ability = variant {
+    Slash(base: int),
+    Fireball(base: int, bonus: int),
+    Heal(amount: int)
+}
+
+type Character = class {
+    let name: string
+    let hp: int
+    let speed: int
+    mut fn init(name: string, hp: int, speed: int) {
+        this.name = name
+        this.hp = hp
+        this.speed = speed
+    }
+    mut fn takeDamage(d: int) -> void { this.hp = this.hp - d }
+    mut fn heal(a: int) -> void { this.hp = this.hp + a }
+    fn isAlive() -> bool = this.hp > 0
+}
+
+// max-heap on speed: pop returns highest-speed first
+type SpeedHeap = class {
+    let data: Character[]
+    mut fn init() {
+        this.data = []
+    }
+    mut fn push(*c: Character) -> void {
+        this.data.push(c)
+        let i = this.data.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            if this.data[i].speed > this.data[parent].speed {
+                let tmp = this.data[i]
+                this.data[i] = this.data[parent]
+                this.data[parent] = tmp
+                i = parent
+            } else {
+                break
+            }
+        }
+    }
+    mut fn *pop() -> Character {
+        let top = this.data[0u]
+        let last = this.data.length - 1u
+        this.data[0u] = this.data[last]
+        this.data.resize(last)
+        let n = this.data.length
+        let i: uint = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let biggest = i
+            if l < n {
+                if this.data[l].speed > this.data[biggest].speed { biggest = l }
+            }
+            if r < n {
+                if this.data[r].speed > this.data[biggest].speed { biggest = r }
+            }
+            if biggest == i { break }
+            let tmp = this.data[i]
+            this.data[i] = this.data[biggest]
+            this.data[biggest] = tmp
+            i = biggest
+        }
+        return top
+    }
+    fn size() -> uint = this.data.length
+}
+
+// damage closure resolves an ability to a damage number
+fn damageOf(a: Ability) -> int {
+    if a is Ability.Slash {
+        return (a as? Ability.Slash)!.base
+    }
+    if a is Ability.Fireball {
+        let f = (a as? Ability.Fireball)!
+        return f.base + f.bonus
+    }
+    return 0   // heal does no damage
+}
+
+// AI process: returns index of the strongest ability among 3 damage values
+fn aiPick(d0: int, d1: int, d2: int) -> uint {
+    let best = 0u
+    let bestVal = d0
+    if d1 > bestVal {
+        best = 1u
+        bestVal = d1
+    }
+    if d2 > bestVal {
+        best = 2u
+        bestVal = d2
+    }
+    return best
+}
+
+fn t_combat(mut rn: TestUnit) {
+    let hero = new Character("hero", 100, 12)
+    let foe = new Character("foe", 80, 8)
+
+    // turn order via heap: hero (speed 12) before foe (speed 8)
+    let heap = new SpeedHeap()
+    heap.push(foe)
+    heap.push(hero)
+    let first = heap.pop()
+    let second = heap.pop()
+    rn.assertEq(first.name, "hero")
+    rn.assertEq(second.name, "foe")
+
+    // hero abilities
+    let slash: Ability = Ability.Slash(15)
+    let fireball: Ability = Ability.Fireball(20, 7)  // 27
+    let heal: Ability = Ability.Heal(10)
+    rn.assertEq(damageOf(slash), 15)
+    rn.assertEq(damageOf(fireball), 27)
+    rn.assertEq(damageOf(heal), 0)
+
+    // AI process picks strongest: fireball at index 1 (27)
+    let p = spawn aiPick(damageOf(slash), damageOf(fireball), damageOf(heal))
+    let (pick, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(pick, 1u)
+
+    // deterministic combat: hero fireballs foe (27), foe slashes hero (15),
+    // hero fireballs again (27), foe slashes again (15)
+    foe.takeDamage(27)   // foe: 80 -> 53
+    hero.takeDamage(15)  // hero: 100 -> 85
+    foe.takeDamage(27)   // foe: 53 -> 26
+    hero.takeDamage(15)  // hero: 85 -> 70
+    // hero heals once
+    hero.heal(10)        // hero: 70 -> 80
+
+    rn.assertEq(hero.hp, 80)
+    rn.assertEq(foe.hp, 26)
+    rn.assertEq(hero.isAlive(), true)
+    rn.assertEq(foe.isAlive(), true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-rpg-combat", "chars+variant abilities+speed heap+closures+ai process", t_combat)
+    let set = new UnitSet("layer2/mix_rpg_combat", "rpg combat kitchen sink", [t1])
+    return set.run()
+}

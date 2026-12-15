@@ -1,0 +1,111 @@
+// ballistic.tc — ballistic-pendulum physics: perfectly inelastic embed,
+// closed-form swing height/angle from energy conservation, and a
+// symplectic (velocity-Verlet) integrator for the FULL nonlinear pendulum
+// theta'' = -(g/L) sin(theta) — no small-angle approximation anywhere.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+
+from std.math import PI, sin, cos, sqrt, atan2
+
+type Projectile = struct {
+    mass: f64,
+    speed: f64
+}
+
+type Pendulum = struct {
+    mass: f64,
+    armLen: f64
+}
+
+type Impact = struct {
+    comboMass: f64,
+    v0: f64,
+    keBefore: f64,
+    keAfter: f64
+}
+
+type State = struct {
+    theta: f64,
+    omega: f64,
+    t: f64
+}
+
+type SimResult = struct {
+    last: State,
+    maxTheta: f64,
+    minTheta: f64,
+    maxEnergyDrift: f64,
+    e0: f64
+}
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn clamp1(x: f64) -> f64 = if x > 1.0 => 1.0 else if x < 0.0 - 1.0 => 0.0 - 1.0 else x
+
+// acos via atan2+sqrt — std.math's public surface has no acos directly.
+fn acosOf(x: f64) -> f64 {
+    let c = clamp1(x)
+    let s = sqrt(1.0 - c * c)
+    return atan2(s, c)
+}
+
+// Perfectly inelastic embed: momentum conservation gives the shared
+// post-impact speed. Kinetic energy is NOT conserved — some is lost to
+// deformation/heat as the bullet buries itself in the bob.
+fn embed(proj: Projectile, pend: Pendulum) -> Impact {
+    let comboMass = proj.mass + pend.mass
+    let v0 = proj.mass * proj.speed / comboMass
+    let keBefore = 0.5 * proj.mass * proj.speed * proj.speed
+    let keAfter = 0.5 * comboMass * v0 * v0
+    return {comboMass, v0, keBefore, keAfter}
+}
+
+// Energy conservation on the (now conservative) swing: 1/2 v0^2 = g h
+fn swingHeight(v0: f64, g: f64) -> f64 = v0 * v0 / (2.0 * g)
+
+// h = L (1 - cos theta)  =>  theta = acos(1 - h/L). Exact for any
+// amplitude — no small-angle assumption, unlike a linearized period.
+fn swingAngle(h: f64, armLen: f64) -> f64 = acosOf(1.0 - h / armLen)
+
+fn heightFromAngle(theta: f64, armLen: f64) -> f64 = armLen * (1.0 - cos(theta))
+
+// Inverting the classic ballistic-pendulum formula: v = (M+m)/m * sqrt(2gh)
+fn muzzleVelocity(comboMass: f64, projMass: f64, h: f64, g: f64) -> f64 = (comboMass / projMass) * sqrt(2.0 * g * h)
+
+fn accel(theta: f64, g: f64, armLen: f64) -> f64 = 0.0 - (g / armLen) * sin(theta)
+
+// Specific (per-unit-mass) mechanical energy — mass cancels out of the
+// pendulum ODE, so this is conserved regardless of the swinging mass.
+fn energyOf(s: State, g: f64, armLen: f64) -> f64 {
+    let v = armLen * s.omega
+    return 0.5 * v * v + g * armLen * (1.0 - cos(s.theta))
+}
+
+// One velocity-Verlet step of the full nonlinear pendulum (2nd order,
+// symplectic — bounded long-term energy drift, unlike forward Euler).
+fn verletStep(s: State, g: f64, armLen: f64, dt: f64) -> State {
+    let a1 = accel(s.theta, g, armLen)
+    let thetaNew = s.theta + s.omega * dt + 0.5 * a1 * dt * dt
+    let a2 = accel(thetaNew, g, armLen)
+    let omegaNew = s.omega + 0.5 * (a1 + a2) * dt
+    return {theta: thetaNew, omega: omegaNew, t: s.t + dt}
+}
+
+fn linearPeriod(g: f64, armLen: f64) -> f64 = 2.0 * PI * sqrt(armLen / g)
+
+// Release at (theta0, omega0) and integrate `steps` steps of size dt,
+// tracking the swing extremes and the worst energy drift along the way.
+fn simulate(g: f64, armLen: f64, theta0: f64, omega0: f64, dt: f64, steps: uint) -> SimResult {
+    let s: State = {theta: theta0, omega: omega0, t: 0.0}
+    let e0 = energyOf(s, g, armLen)
+    let maxTheta = s.theta
+    let minTheta = s.theta
+    let maxDrift = 0.0
+    foreach i: uint in 0u, steps {
+        s = verletStep(s, g, armLen, dt)
+        if s.theta > maxTheta { maxTheta = s.theta }
+        if s.theta < minTheta { minTheta = s.theta }
+        let drift = fabs(energyOf(s, g, armLen) - e0)
+        if drift > maxDrift { maxDrift = drift }
+    }
+    return {last: s, maxTheta: maxTheta, minTheta: minTheta, maxEnergyDrift: maxDrift, e0: e0}
+}

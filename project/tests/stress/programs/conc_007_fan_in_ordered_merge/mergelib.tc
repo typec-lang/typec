@@ -1,0 +1,124 @@
+from std.concurrent.primitives import ChannelStatus
+
+// One ordered element in a producer's strictly increasing key stream.
+type Event = struct {
+    source: uint,
+    seq: uint,
+    key: uint
+}
+
+// Handed back through await(): events sent, non-Ok sends, start-gate status.
+type WorkerResult = struct {
+    sent: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Handed back by the merge: the merged ordered stream, its length, and
+// whether every input channel was actually observed to close.
+type MergeResult = struct {
+    merged: Event[],
+    count: uint,
+    closedAll: bool
+}
+
+// Producer for residue class `id` out of `numWorkers` (0-based): emits
+// `count` strictly increasing keys id, id+numWorkers, id+2*numWorkers, ...
+// over `out`, after waiting for a start signal on `ctrl`. Closes `out` when
+// done, then pings `done` so the fan-in side sees completion regardless of
+// which producer finishes first.
+fn produceResidue(id: uint, numWorkers: uint, count: uint, out: sender<Event>, ctrl: receiver<bool>, done: sender<bool>) -> WorkerResult {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let sendFailures: uint = 0u
+    foreach i: uint in 0u, count {
+        let key: uint = id + i * numWorkers
+        let st: ChannelStatus = out.send({source: id, seq: i, key: key})
+        if st != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+    }
+    out.close()
+    done.send(true)
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {sent: count, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}
+
+// Deterministic three-way ordered fan-in merge. r0/r1/r2 each deliver a
+// strictly increasing key sequence, terminated by the channel closing. At
+// every step this holds at most one unconsumed "head" per still-open
+// channel, advances whichever held head carries the smallest key, and
+// refills that slot with a blocking recv -- so the output order depends
+// only on the key values sent, never on which channel becomes ready first.
+fn mergeOrdered3(r0: receiver<Event>, r1: receiver<Event>, r2: receiver<Event>) -> MergeResult {
+    let merged: Event[] = []
+
+    let has0: bool = false
+    let has1: bool = false
+    let has2: bool = false
+    let head0: Event = {source: 0u, seq: 0u, key: 0u}
+    let head1: Event = {source: 0u, seq: 0u, key: 0u}
+    let head2: Event = {source: 0u, seq: 0u, key: 0u}
+
+    let (v0, s0) = r0.recv()
+    if s0 == ChannelStatus.Ok {
+        has0 = true
+        head0 = v0
+    }
+    let (v1, s1) = r1.recv()
+    if s1 == ChannelStatus.Ok {
+        has1 = true
+        head1 = v1
+    }
+    let (v2, s2) = r2.recv()
+    if s2 == ChannelStatus.Ok {
+        has2 = true
+        head2 = v2
+    }
+
+    while has0 || has1 || has2 {
+        let pick: uint = 3u
+        let bestKey: uint = 0u
+        if has0 {
+            pick = 0u
+            bestKey = head0.key
+        }
+        if has1 && (pick == 3u || head1.key < bestKey) {
+            pick = 1u
+            bestKey = head1.key
+        }
+        if has2 && (pick == 3u || head2.key < bestKey) {
+            pick = 2u
+            bestKey = head2.key
+        }
+
+        if pick == 0u {
+            merged.push(head0)
+            let (nv, ns) = r0.recv()
+            if ns == ChannelStatus.Ok {
+                head0 = nv
+            } else {
+                has0 = false
+            }
+        } else if pick == 1u {
+            merged.push(head1)
+            let (nv, ns) = r1.recv()
+            if ns == ChannelStatus.Ok {
+                head1 = nv
+            } else {
+                has1 = false
+            }
+        } else {
+            merged.push(head2)
+            let (nv, ns) = r2.recv()
+            if ns == ChannelStatus.Ok {
+                head2 = nv
+            } else {
+                has2 = false
+            }
+        }
+    }
+
+    return {merged: merged, count: merged.length, closedAll: !has0 && !has1 && !has2}
+}

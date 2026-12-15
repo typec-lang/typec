@@ -1,0 +1,144 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Grid game: a 4x4 board of integer tile values. The AI considers a fixed set of
+// candidate "capture column" moves; each move's score = sum of the chosen column's
+// tiles plus a positional bonus. Each candidate is evaluated in its OWN spawned
+// process returning a FLAT scalar score. The main awaits each (order-independent
+// max reduction) and picks the highest-scoring move. Mix: processes/channels-free
+// spawn+await, struct (Move), class (Game), arrays, deterministic scoring.
+
+// flat board scoring fn run inside a worker process.
+// score = (sum of column `col` over all rows) + bonus*col
+fn evalColumn(board: int[], rows: int, cols: int, col: int, bonus: int) -> int {
+    let s: int = 0
+    for let r: int = 0; r < rows; r += 1 {
+        s = s + board[(r * cols + col) as uint]
+    }
+    return s + bonus * col
+}
+
+type Move = struct {
+    col: int,
+    score: int
+}
+
+type Game = class {
+    let board: int[]
+    let rows: int
+    let cols: int
+    mut fn init(rows: int, cols: int) {
+        this.rows = rows
+        this.cols = cols
+        this.board = []
+        let total = (rows * cols) as uint
+        for let i: uint = 0; i < total; i += 1 { this.board.push(0) }
+    }
+    mut fn set(r: int, c: int, v: int) -> void {
+        this.board[(r * this.cols + c) as uint] = v
+    }
+    // pick the best column among candidates by evaluating each in a worker process.
+    fn *bestMoveParallel(candidates: int[], bonus: int) -> Move {
+        // spawn one process per candidate (fixed small set)
+        let c0 = candidates[0u]
+        let c1 = candidates[1u]
+        let c2 = candidates[2u]
+        let p0 = spawn evalColumn(this.board, this.rows, this.cols, c0, bonus)
+        let p1 = spawn evalColumn(this.board, this.rows, this.cols, c1, bonus)
+        let p2 = spawn evalColumn(this.board, this.rows, this.cols, c2, bonus)
+
+        let bestCol = c0
+        let bestScore = -1000000
+
+        let (s0, st0) = p0.await()
+        if st0 == ProcessStatus.Ok && s0 > bestScore {
+            bestScore = s0
+            bestCol = c0
+        }
+        let (s1, st1) = p1.await()
+        if st1 == ProcessStatus.Ok && s1 > bestScore {
+            bestScore = s1
+            bestCol = c1
+        }
+        let (s2, st2) = p2.await()
+        if st2 == ProcessStatus.Ok && s2 > bestScore {
+            bestScore = s2
+            bestCol = c2
+        }
+        return {col: bestCol, score: bestScore}
+    }
+    // sequential reference (no processes) for cross-check
+    fn bestMoveSequential(candidates: int[], bonus: int) -> Move {
+        let bestCol = candidates[0u]
+        let bestScore = -1000000
+        for let i: uint = 0; i < candidates.length; i += 1 {
+            let col = candidates[i]
+            let sc = evalColumn(this.board, this.rows, this.cols, col, bonus)
+            if sc > bestScore {
+                bestScore = sc
+                bestCol = col
+            }
+        }
+        return {col: bestCol, score: bestScore}
+    }
+}
+
+fn buildGame() -> Game {
+    let g = new Game(4, 4)
+    // fill board so column sums are distinct and hand-computable:
+    // we set each cell (r,c) = c+1 -> column c sums to 4*(c+1)
+    for let r: int = 0; r < 4; r += 1 {
+        for let c: int = 0; c < 4; c += 1 {
+            g.set(r, c, c + 1)
+        }
+    }
+    // bump column 2 with extra value so it's clearly the winner with bonus 0:
+    // add 10 to (0,2)
+    g.set(0, 2, 13)   // was 3, now 13 -> column 2 sum = 3+3+3 + 13 = 22
+    return g
+}
+
+fn t_parallel_pick(mut rn: TestUnit) {
+    let g = buildGame()
+    // candidates: columns 0, 1, 2 ; bonus 0
+    // col0 sum = 4*1 = 4
+    // col1 sum = 4*2 = 8
+    // col2 sum = 3+13 = ... rows: (0,2)=13,(1,2)=3,(2,2)=3,(3,2)=3 -> 22
+    // best = col 2 with score 22
+    let candidates: int[] = [0, 1, 2]
+    let mv = g.bestMoveParallel(candidates, 0)
+    rn.assertEq(mv.col, 2)
+    rn.assertEq(mv.score, 22)
+}
+
+fn t_parallel_matches_sequential(mut rn: TestUnit) {
+    let g = buildGame()
+    let candidates: int[] = [0, 1, 2]
+    let par = g.bestMoveParallel(candidates, 0)
+    let seq = g.bestMoveSequential(candidates, 0)
+    rn.assertEq(par.col, seq.col)
+    rn.assertEq(par.score, seq.score)
+}
+
+fn t_bonus_changes_pick(mut rn: TestUnit) {
+    let g = new Game(4, 4)
+    // uniform board: every cell = 1 -> every column sum = 4.
+    for let r: int = 0; r < 4; r += 1 {
+        for let c: int = 0; c < 4; c += 1 {
+            g.set(r, c, 1)
+        }
+    }
+    // bonus 5: score(col) = 4 + 5*col. Among cols 0,1,3 the max is col 3 (4+15=19).
+    let candidates: int[] = [0, 1, 3]
+    let mv = g.bestMoveParallel(candidates, 5)
+    rn.assertEq(mv.col, 3)
+    rn.assertEq(mv.score, 19)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parallel", "parallel best move", t_parallel_pick)
+    let t2 = new TestUnit("match", "parallel == sequential", t_parallel_matches_sequential)
+    let t3 = new TestUnit("bonus", "bonus shifts the pick", t_bonus_changes_pick)
+    let set = new UnitSet("layer2/game_grid_game_processes_eval", "Grid game parallel eval", [t1, t2, t3])
+    return set.run()
+}

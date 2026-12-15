@@ -1,0 +1,104 @@
+// mylib.tc — a capacity-bounded stack: BoundedStack<T> refuses to grow past
+// a fixed capacity fixed at construction time (push() returns false instead
+// of appending once full, rather than silently reallocating). Around it sit
+// plain generic helper functions (fillBounded / drainBounded /
+// boundedFromArray) and a pair of union-constrained numeric aggregators
+// (sumBounded / maxBounded, T: int | f64) that cannot apply raw operators to
+// T directly and so route through per-type overloaded helpers (addNum /
+// gtNum), each monomorphization dispatching to its matching overload.
+
+fn addNum(a: int, b: int) -> int = a + b
+fn addNum(a: f64, b: f64) -> f64 = a + b
+
+fn gtNum(a: int, b: int) -> bool = a > b
+fn gtNum(a: f64, b: f64) -> bool = a > b
+
+// A stack that never exceeds `capacity` elements.
+type BoundedStack<T> = class {
+    let items: T[]
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.items = []
+        this.capacity = capacity
+    }
+
+    fn isFull() -> bool = this.items.length >= this.capacity
+    fn isEmpty() -> bool = this.items.length == 0u
+    fn size() -> uint = this.items.length
+    fn remaining() -> uint = this.capacity - this.items.length
+
+    // Refuses to push once full; returns whether the push actually happened.
+    // (Capacity check inlined rather than routed through this.isFull() —
+    // see tests/stress/repros/generic-class-self-call-unresolved: a
+    // this.method() call from one method of a generic class into a sibling
+    // method of the same class fails codegen with TCE900.)
+    mut fn push(*v: T) -> bool {
+        if this.items.length >= this.capacity {
+            return false
+        }
+        this.items.push(v)
+        return true
+    }
+
+    mut fn *pop() -> T = this.items.pop()
+    fn *peek() -> T = this.items[this.items.length - 1u]
+
+    // Non-destructive copy of current contents, bottom-to-top order.
+    fn *snapshot() -> T[] = this.items.slice(0u, this.items.length)
+}
+
+// Pushes as many elements of `arr` as fit; stops accepting once full.
+// Returns the number actually pushed.
+fn fillBounded<T>(mut stack: BoundedStack<T>, *arr: T[]) -> uint {
+    let pushed: uint = 0u
+    foreach v in arr {
+        if stack.push(v) {
+            pushed = pushed + 1u
+        }
+    }
+    return pushed
+}
+
+// Builds a fresh bounded stack and fills it from `arr` in one step.
+fn boundedFromArray<T>(capacity: uint, *arr: T[]) -> BoundedStack<T> {
+    let s = new BoundedStack<T>(capacity)
+    fillBounded<T>(s, arr)
+    return s
+}
+
+// Pops every remaining element into an array (LIFO order: last pushed
+// comes out first). Leaves the stack empty.
+fn drainBounded<T>(mut *stack: BoundedStack<T>) -> T[] {
+    let out: T[] = []
+    while !stack.isEmpty() {
+        out.push(stack.pop())
+    }
+    return out
+}
+
+// Union-constrained: sums the stack's contents without draining it.
+fn sumBounded<T: int | f64>(*stack: BoundedStack<T>) -> T {
+    let snap = stack.snapshot()
+    let acc: T = snap[0u]
+    let i: uint = 1u
+    while i < snap.length {
+        acc = addNum(acc, snap[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// Union-constrained: largest element currently on the stack.
+fn maxBounded<T: int | f64>(*stack: BoundedStack<T>) -> T {
+    let snap = stack.snapshot()
+    let best: T = snap[0u]
+    let i: uint = 1u
+    while i < snap.length {
+        if gtNum(snap[i], best) {
+            best = snap[i]
+        }
+        i = i + 1u
+    }
+    return best
+}

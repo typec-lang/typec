@@ -1,0 +1,195 @@
+// segments.tc — route segment system for oop_065_route_segments.
+//
+// A Route is a Segment[] built from three nominally distinct classes. Three
+// impl bundles are the reusable mixins:
+//   SpeedTiming  — speed-derived duration (lengthKm / speedKmh * 60)
+//   DistanceCost — distance-rated cost (lengthKm * ratePerKm)
+//   StopPenalty  — extra minutes added per stop
+// RoadSegment composes ALL THREE — its own durationMin() calls into TWO
+// different bundles in one authored method (SpeedTiming.durationFromSpeed()
+// + StopPenalty.stopDelay()). RailSegment reuses the SAME pair RoadSegment
+// uses for timing+cost (SpeedTiming + DistanceCost) verbatim, as a fully
+// unrelated nominal class, and adds a flat surcharge on top. WalkSegment
+// composes only SpeedTiming and is always free. All three implement the
+// structural Segment interface, so every route-level helper below dispatches
+// purely through the interface, never the concrete class.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+let const RAIL_SURCHARGE: int = 5
+
+type Segment = interface {
+    fn distanceKm() -> f64
+    mut fn durationMin() -> f64
+    mut fn costUnits() -> int
+    fn label() -> string
+}
+
+// Shared by RoadSegment and RailSegment (their timing formula is identical).
+type SpeedTiming = impl (lengthKm: f64, speedKmh: f64) {
+    fn durationFromSpeed() -> f64 = this.lengthKm / this.speedKmh * 60.0
+}
+
+// Shared by RoadSegment and RailSegment (their cost formula is identical).
+type DistanceCost = impl (lengthKm: f64, ratePerKm: f64) {
+    mut fn costFromDistance() -> int = (this.lengthKm * this.ratePerKm) as int
+}
+
+// RoadSegment-only: extra minutes lost to intersections/stop signs.
+type StopPenalty = impl (stops: uint, stopPenaltyMin: f64) {
+    mut fn stopDelay() -> f64 = (this.stops as f64) * this.stopPenaltyMin
+}
+
+// The running numbers kept for RoadSegment as a whole: main creates one and hands it to every RoadSegment.
+type RoadSegmentStats = class {
+    let count: uint = 0u
+}
+
+// SpeedTiming + DistanceCost + StopPenalty.
+type RoadSegment = class Segment {
+    let name: string
+    let lengthKm: f64
+    let speedKmh: f64
+    let ratePerKm: f64
+    let stops: uint
+    let stopPenaltyMin: f64
+
+    impl SpeedTiming(lengthKm, speedKmh)
+    impl DistanceCost(lengthKm, ratePerKm)
+    impl StopPenalty(stops, stopPenaltyMin)
+
+    mut fn init(mut roadSegmentStats: RoadSegmentStats, name: string, lengthKm: f64, speedKmh: f64, ratePerKm: f64, stops: uint, stopPenaltyMin: f64) {
+        this.name = name
+        this.lengthKm = lengthKm
+        this.speedKmh = speedKmh
+        this.ratePerKm = ratePerKm
+        this.stops = stops
+        this.stopPenaltyMin = stopPenaltyMin
+        roadSegmentStats.count = roadSegmentStats.count + 1u
+    }
+
+    fn distanceKm() -> f64 = this.lengthKm
+
+    // Composes TWO different mixins in one authored method.
+    mut fn durationMin() -> f64 {
+        return this.durationFromSpeed() + this.stopDelay()
+    }
+
+    mut fn costUnits() -> int = this.costFromDistance()
+
+    fn label() -> string = "road:" + this.name
+}
+
+// The running numbers kept for RailSegment as a whole: main creates one and hands it to every RailSegment.
+type RailSegmentStats = class {
+    let count: uint = 0u
+}
+
+// SpeedTiming + DistanceCost — the SAME pair RoadSegment uses, on a fully
+// distinct nominal class, plus a flat surcharge that is class-authored.
+type RailSegment = class Segment {
+    let name: string
+    let lengthKm: f64
+    let speedKmh: f64
+    let ratePerKm: f64
+
+    impl SpeedTiming(lengthKm, speedKmh)
+    impl DistanceCost(lengthKm, ratePerKm)
+
+    mut fn init(mut railSegmentStats: RailSegmentStats, name: string, lengthKm: f64, speedKmh: f64, ratePerKm: f64) {
+        this.name = name
+        this.lengthKm = lengthKm
+        this.speedKmh = speedKmh
+        this.ratePerKm = ratePerKm
+        railSegmentStats.count = railSegmentStats.count + 1u
+    }
+
+    fn distanceKm() -> f64 = this.lengthKm
+    mut fn durationMin() -> f64 = this.durationFromSpeed()
+    mut fn costUnits() -> int = this.costFromDistance() + RAIL_SURCHARGE
+    fn label() -> string = "rail:" + this.name
+}
+
+// The running numbers kept for WalkSegment as a whole: main creates one and hands it to every WalkSegment.
+type WalkSegmentStats = class {
+    let count: uint = 0u
+}
+
+// SpeedTiming only — no cost engine at all, always free.
+type WalkSegment = class Segment {
+    let name: string
+    let lengthKm: f64
+    let speedKmh: f64
+
+    impl SpeedTiming(lengthKm, speedKmh)
+
+    mut fn init(mut walkSegmentStats: WalkSegmentStats, name: string, lengthKm: f64, speedKmh: f64) {
+        this.name = name
+        this.lengthKm = lengthKm
+        this.speedKmh = speedKmh
+        walkSegmentStats.count = walkSegmentStats.count + 1u
+    }
+
+    fn distanceKm() -> f64 = this.lengthKm
+    mut fn durationMin() -> f64 = this.durationFromSpeed()
+    fn costUnits() -> int = 0
+    fn label() -> string = "walk:" + this.name
+}
+
+// -- library helpers operating purely through the Segment interface --
+
+fn totalDistance(segs: Segment[]) -> f64 {
+    let sum = 0.0
+    foreach s in segs {
+        sum = sum + s.distanceKm()
+    }
+    return sum
+}
+
+fn totalDuration(mut segs: Segment[]) -> f64 {
+    let sum = 0.0
+    foreach s in segs {
+        sum = sum + s.durationMin()
+    }
+    return sum
+}
+
+fn totalCost(mut segs: Segment[]) -> int {
+    let sum = 0
+    foreach s in segs {
+        sum = sum + s.costUnits()
+    }
+    return sum
+}
+
+fn describeRoute(segs: Segment[]) -> string {
+    let s = ""
+    foreach idx, seg in segs {
+        if idx > 0u {
+            s = s + " -> "
+        }
+        s = s + seg.label()
+    }
+    return s
+}
+
+fn longestSegment(*segs: Segment[]) -> Segment? {
+    if segs.length == 0u {
+        return null
+    }
+    let best = segs[0u]
+    let bestLen = best.distanceKm()
+    foreach idx, seg in segs {
+        if idx == 0u {
+            continue
+        }
+        let len = seg.distanceKm()
+        if len > bestLen {
+            best = seg
+            bestLen = len
+        }
+    }
+    return best
+}

@@ -1,0 +1,101 @@
+//@exit 42
+// Features: classes, interfaces (Observer dispatched through a
+// Subscribable's internal Observer[] list, through a directly-typed
+// `Observer` handle variable, and through a free function taking
+// Observer[]), per-class stats objects (subjectStats.instances/totalEvents
+// shared across TWO subject instances, thresholdObserverStats.instances
+// independent), and two impl bundles (Subscribable on Subject, Tally on
+// CounterObserver). Every check recomputes its expectation from the same
+// input data (sumInts / expectedTriggerCount) rather than hard-coding a
+// second copy of the arithmetic.
+from observers import Observer, Subject, CounterObserver, ThresholdObserver, LoggerObserver, sumInts, expectedTriggerCount, approxEq, broadcast, SubjectStats, ThresholdObserverStats
+
+fn main() -> int {
+    let subjectStats = new SubjectStats()
+    let thresholdObserverStats = new ThresholdObserverStats()
+    let const EPS: f64 = 0.0000001
+    let const THRESHOLD: int = 15
+
+    let s1 = new Subject(subjectStats)
+    let s2 = new Subject(subjectStats)
+    if subjectStats.instances != 2u { return 1 }
+
+    let counter = new CounterObserver("counter")
+    let thresh = new ThresholdObserver(thresholdObserverStats, "thresh", THRESHOLD)
+    let logger = new LoggerObserver("logger")
+
+    s1.subscribe(counter)
+    s1.subscribe(thresh)
+    s1.subscribe(logger)
+    if s1.observerCount() != 3u { return 2 }
+
+    let deltas: int[] = [10, -3, 20, 50, -7, 5]
+    let kinds: string[] = ["deposit", "withdraw", "deposit", "spike", "withdraw", "deposit"]
+    let firstFour = deltas.slice(0u, 4u)
+
+    foreach i: uint in 0u, 4u {
+        s1.emit(kinds[i], deltas[i])
+    }
+
+    if thresh.processed != 4u { return 3 }
+    let expectedTrig = expectedTriggerCount(firstFour, THRESHOLD)
+    if thresh.triggered != expectedTrig { return 4 }
+    if counter.count != 4u { return 5 }
+    let expectedSum4 = sumInts(firstFour)
+    if counter.sum != expectedSum4 { return 6 }
+    if s1.currentValue() != expectedSum4 { return 7 }
+
+    // Unsubscribe mid-stream: `thresh` must stop hearing events entirely.
+    let removed = s1.unsubscribe("thresh")
+    if !removed { return 8 }
+    if s1.observerCount() != 2u { return 9 }
+
+    foreach i: uint in 4u, 6u {
+        s1.emit(kinds[i], deltas[i])
+    }
+
+    if thresh.processed != 4u { return 10 }          // frozen post-unsubscribe
+    if thresh.triggered != expectedTrig { return 11 } // frozen post-unsubscribe
+    if counter.count != 6u { return 12 }
+    let expectedSumAll = sumInts(deltas)
+    if counter.sum != expectedSumAll { return 13 }
+    if s1.currentValue() != expectedSumAll { return 14 }
+    if subjectStats.totalEvents != 6u { return 15 }
+
+    // A second, independent Subject shares the event counter.
+    let logger2 = new LoggerObserver("logger2")
+    s2.subscribe(logger2)
+    s2.emit("init", 99)
+    if subjectStats.totalEvents != 7u { return 16 }
+    if s2.currentValue() != 99 { return 17 }
+
+    if !logger.logText().contains("deposit:10") { return 18 }
+    if !logger.logText().contains("spike:50") { return 19 }
+    if !logger2.logText().contains("init:99") { return 20 }
+
+    // Direct interface-typed variable dispatch (no Subject involved).
+    let directCounter = new CounterObserver("direct")
+    let handle: Observer = directCounter
+    handle.onEvent("manual", 7)
+    handle.onEvent("manual", -2)
+    let manualDeltas: int[] = [7, -2]
+    if directCounter.count != 2u { return 21 }
+    if directCounter.sum != sumInts(manualDeltas) { return 22 }
+    let expectedAvg = (sumInts(manualDeltas) as f64) / 2.0
+    if !approxEq(directCounter.average(), expectedAvg, EPS) { return 23 }
+
+    // Free-function dispatch over an Observer[] gathered outside any Subject.
+    let extra = new CounterObserver("extra")
+    let obsArr: Observer[] = [counter, extra]
+    let countBefore = counter.count
+    broadcast(obsArr, "batch", 3)
+    if counter.count != countBefore + 1u { return 24 }
+    if counter.sum != expectedSumAll + 3 { return 25 }
+    if extra.count != 1u { return 26 }
+    if extra.sum != 3 { return 27 }
+
+    // Per-class stats object stays independent of Subject's.
+    if thresholdObserverStats.instances != 1u { return 28 }
+
+    return 42
+}

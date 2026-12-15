@@ -1,0 +1,65 @@
+//@exit 42
+// Features: variants w/ payload ctors (Message, ConnState), match statement
+// (nested, mutating class state), match expression (stateName), is-checks,
+// as! narrowing, classes, sibling import.
+// Theme: SYN/SYN-ACK/ACK handshake FSM. Drives handshake + ordered data
+// transfer (one rejected out-of-order frame) + teardown, checked against
+// sequence-number arithmetic and a byte-count cross-checked by independent
+// replay, plus two protocol-violation paths that must not corrupt state.
+from protocol import Message, ConnState, Connection, stateName, auditBytes
+
+fn main() -> int {
+    let conn = new Connection(1000u)
+    if stateName(conn.state) != "CLOSED" { return 1 }
+
+    let r1 = conn.step(Message.Syn(500u))
+    if !(r1 is Message.SynAck) { return 2 }
+    let sa = (r1 as? Message.SynAck)!
+    if sa.seq != 1000u || sa.ack != 501u { return 3 }
+    if stateName(conn.state) != "SYN_RCVD" { return 4 }
+
+    let r2 = conn.step(Message.Ack(1001u))
+    let a2 = (r2 as? Message.Ack)!
+    if a2.ack != 501u { return 5 }
+    if !conn.isEstablished() { return 6 }
+
+    let r3 = conn.step(Message.Data(501u, "alpha"))
+    if (r3 as? Message.Ack)!.ack != 502u { return 7 }
+    let r4 = conn.step(Message.Data(502u, "beta"))
+    if (r4 as? Message.Ack)!.ack != 503u { return 8 }
+
+    // seq 999 != expected 503 -> rejected, must not advance state
+    let rBad = conn.step(Message.Data(999u, "bad"))
+    if !(rBad is Message.Rst) { return 9 }
+    if (rBad as? Message.Rst)!.code != 4u { return 10 }
+    if !conn.isEstablished() { return 11 }
+
+    let r5 = conn.step(Message.Data(503u, "gamma"))
+    if (r5 as? Message.Ack)!.ack != 504u { return 12 }
+
+    let r6 = conn.step(Message.Fin(504u))
+    if !(r6 is Message.Ack) { return 13 }
+    if (r6 as? Message.Ack)!.ack != 505u { return 14 }
+    if !conn.isDone() { return 15 }
+    if stateName(conn.state) != "DONE" { return 16 }
+
+    let done = (conn.state as? ConnState.Done)!
+    if done.totalBytes != 14u { return 17 }             // 5+4+5, "bad" excluded
+    if auditBytes(conn.history) != done.totalBytes { return 18 }
+
+    // violation 1: first frame isn't a Syn
+    let stray = new Connection(2000u)
+    let rStray = stray.step(Message.Data(1u, "x"))
+    if (rStray as? Message.Rst)!.code != 1u { return 19 }
+    if stateName(stray.state) != "CLOSED" { return 20 }
+
+    // violation 2: bad ack drops the handshake back to Closed
+    let flaky = new Connection(3000u)
+    flaky.step(Message.Syn(10u))
+    let rWrong = flaky.step(Message.Ack(9999u))
+    if (rWrong as? Message.Rst)!.code != 2u { return 21 }
+    if flaky.isEstablished() { return 22 }
+    if stateName(flaky.state) != "CLOSED" { return 23 }
+
+    return 42
+}

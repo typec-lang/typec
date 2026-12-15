@@ -1,0 +1,131 @@
+//@exit 42
+// phys_060_compton_shift — Compton scattering: a photon striking a
+// stationary free electron loses energy (gains wavelength) by an amount
+// that depends ONLY on the scattering angle, never on the incident
+// photon's energy — the hallmark that distinguishes Compton (quantum,
+// particle-like) scattering from classical Thomson scattering. Every
+// scattered-photon energy here is found independently by a bisection
+// root-find on the exact relativistic energy-momentum conservation
+// constraint (a genuine simulation loop, not a lookup of the textbook
+// formula), then cross-checked against the closed form.
+// Features: structural structs of floats, struct-returning fns, simulation
+// loops (bisection root-find + multi-scatter chain), sibling import, array
+// of structs / f64 arrays.
+// Invariants checked (algebraic/structural, not magic constants):
+//   - forward scattering (theta=0) leaves the photon exactly unchanged
+//   - backscatter (theta=pi) gives the maximal shift, 2 * comptonWavelength
+//   - the closed-form shift is strictly monotonically increasing in theta
+//   - simulated (bisection) and closed-form shifts agree at every angle
+//   - the shift at a FIXED angle is the same for a soft (near-classical)
+//     photon and a hard (ultra-relativistic) photon of wildly different
+//     energy — the angle-only law
+//   - a harder photon loses a LARGER FRACTION of its energy per scatter
+//     than a softer one, at the same angle
+//   - a multi-scatter chain conserves total energy exactly (telescoping
+//     sum of per-step losses)
+//   - the chain's total wavelength shift equals the sum of the individual
+//     closed-form per-angle shifts, regardless of the energy threaded
+//     through the intermediate steps
+//   - along an all-positive-angle chain, energy strictly decreases and
+//     wavelength strictly increases at every single step
+from compton import Photon, ScatterOutcome, ChainResult, makePhoton, scatterOnce, comptonShiftClosedForm, comptonWavelengthConst, simulateChain, sumF, restEnergy
+from std.math import absF, PI
+
+fn main() -> int {
+    let const iterations: uint = 60u
+    let const lamC = comptonWavelengthConst()
+    let const mc2 = restEnergy()
+    let const tol = lamC * 1e-6
+
+    // A soft (visible-light-scale, E << mc2) photon and a hard
+    // (gamma-scale, E >> mc2) photon, expressed as multiples of the
+    // Compton wavelength so the physical regime is explicit.
+    let const soft: Photon = makePhoton(200000.0 * lamC)
+    let const hard: Photon = makePhoton(0.2 * lamC)
+
+    // --- check 1: forward scattering changes nothing ---
+    let const fwd: ScatterOutcome = scatterOnce(soft, 0.0, iterations)
+    if absF(fwd.wavelengthOut - soft.wavelength) > tol { return 1 }
+    if absF(fwd.electronKE) > soft.energy * 1e-6 { return 1 }
+
+    // --- check 2: backscatter closed-form value is exactly 2*lamC ---
+    if absF(comptonShiftClosedForm(PI) - 2.0 * lamC) > tol { return 2 }
+
+    // --- check 3: simulated backscatter shift matches the closed form ---
+    let const back: ScatterOutcome = scatterOnce(soft, PI, iterations)
+    if absF((back.wavelengthOut - soft.wavelength) - comptonShiftClosedForm(PI)) > tol { return 3 }
+
+    // --- check 4: the closed-form shift is strictly increasing in theta ---
+    let const thetas5: f64[] = [0.0, PI / 4.0, PI / 2.0, 3.0 * PI / 4.0, PI]
+    let const s0c = comptonShiftClosedForm(thetas5[0u])
+    let const s1c = comptonShiftClosedForm(thetas5[1u])
+    let const s2c = comptonShiftClosedForm(thetas5[2u])
+    let const s3c = comptonShiftClosedForm(thetas5[3u])
+    let const s4c = comptonShiftClosedForm(thetas5[4u])
+    if s0c >= s1c || s1c >= s2c || s2c >= s3c || s3c >= s4c { return 4 }
+
+    // --- checks 5-9: simulate at theta = pi/2 for both photons ---
+    let const softOut90: ScatterOutcome = scatterOnce(soft, PI / 2.0, iterations)
+    let const hardOut90: ScatterOutcome = scatterOnce(hard, PI / 2.0, iterations)
+    let const closed90 = comptonShiftClosedForm(PI / 2.0)
+
+    // check 5: soft photon's simulated shift matches the closed form
+    if absF((softOut90.wavelengthOut - soft.wavelength) - closed90) > tol { return 5 }
+
+    // check 6: hard photon's simulated shift matches the closed form
+    if absF((hardOut90.wavelengthOut - hard.wavelength) - closed90) > tol { return 6 }
+
+    // check 7: angle-only law — soft and hard photons shift by the same
+    // amount at the same angle, despite wildly different energies
+    let const softShift90 = softOut90.wavelengthOut - soft.wavelength
+    let const hardShift90 = hardOut90.wavelengthOut - hard.wavelength
+    if absF(softShift90 - hardShift90) > tol { return 7 }
+
+    // check 8: the hard (higher-energy) photon loses a strictly larger
+    // FRACTION of its energy than the soft photon, at the same angle
+    let const softFrac = softOut90.electronKE / soft.energy
+    let const hardFrac = hardOut90.electronKE / hard.energy
+    if hardFrac <= softFrac { return 8 }
+
+    // check 9: the bisection converged — on-shell residual near zero,
+    // scaled to each photon's own energy budget
+    if absF(softOut90.residual) > 1e-6 * soft.energy * mc2 { return 9 }
+    if absF(hardOut90.residual) > 1e-6 * hard.energy * mc2 { return 9 }
+
+    // --- checks 10-11: a multi-scatter chain ---
+    let const chainStart: Photon = makePhoton(5.0 * lamC)
+    let const thetasChain: f64[] = [PI / 6.0, PI / 3.0, PI / 2.0, 0.0, 2.0 * PI / 3.0]
+    let const chain: ChainResult = simulateChain(chainStart, thetasChain, iterations)
+
+    // check 10: total energy is conserved across the whole chain
+    if absF(chainStart.energy - (chain.finalEnergy + chain.totalElectronKE)) > chainStart.energy * 1e-6 { return 10 }
+
+    // check 11: cumulative wavelength shift equals the sum of the
+    // individual closed-form per-angle shifts (angle-only law, chained)
+    let closedShiftsChain: f64[] = []
+    foreach i: uint in 0u, thetasChain.length {
+        closedShiftsChain.push(comptonShiftClosedForm(thetasChain[i]))
+    }
+    let const sumClosed = sumF(closedShiftsChain)
+    if absF(sumClosed - chain.totalShift) > lamC * 1e-5 { return 11 }
+
+    // --- check 12: strict monotonicity along an all-positive-angle chain ---
+    let const thetasPos: f64[] = [PI / 6.0, PI / 3.0, PI / 2.0, 2.0 * PI / 3.0, 5.0 * PI / 6.0]
+    let curEnergy = chainStart.energy
+    let curWavelength = chainStart.wavelength
+    foreach i: uint in 0u, thetasPos.length {
+        let current: Photon = {wavelength: curWavelength, energy: curEnergy}
+        let outcome: ScatterOutcome = scatterOnce(current, thetasPos[i], iterations)
+        if outcome.energyOut >= curEnergy { return 12 }
+        if outcome.wavelengthOut <= curWavelength { return 12 }
+        curEnergy = outcome.energyOut
+        curWavelength = outcome.wavelengthOut
+    }
+
+    // --- check 13: forward scattering unchanged, at the chain's energy scale ---
+    let const fwd2: ScatterOutcome = scatterOnce(chainStart, 0.0, iterations)
+    if absF(fwd2.wavelengthOut - chainStart.wavelength) > tol { return 13 }
+    if absF(fwd2.electronKE) > chainStart.energy * 1e-6 { return 13 }
+
+    return 42
+}

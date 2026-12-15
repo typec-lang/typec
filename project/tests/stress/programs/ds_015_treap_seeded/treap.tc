@@ -1,0 +1,193 @@
+// treap.tc — a randomized treap: a BST keyed by `key`, simultaneously kept
+// max-heap ordered on a `priority` so the shape stays balanced in
+// expectation without any external balancing bookkeeping (no color bits,
+// no rotation counts). Priorities come from a fixed-seed xorshift64 PRNG
+// carried inside the tree itself, so every run with the same seed produces
+// the exact same shape — deterministic, no wall-clock, no unseeded entropy.
+
+type Container = interface {
+    mut fn find(key: int) -> int?
+}
+
+type Node = class {
+    let key: int
+    let value: int
+    let priority: uint
+    let left: Node?
+    let right: Node?
+
+    mut fn init(key: int, value: int, priority: uint) {
+        this.key = key
+        this.value = value
+        this.priority = priority
+        this.left = null
+        this.right = null
+    }
+}
+
+// Deterministic xorshift64 PRNG — same seed always yields the same
+// priority stream, so the whole tree shape is reproducible.
+type Rng = class {
+    let state: uint
+
+    mut fn init(seed: uint) {
+        this.state = seed
+    }
+
+    mut fn next() -> uint {
+        let x = this.state
+        x = x ^ (x << 13u)
+        x = x ^ (x >> 7u)
+        x = x ^ (x << 17u)
+        this.state = x
+        return x
+    }
+}
+
+local fn rotateRight(mut *node: Node) -> Node {
+    let newRoot = node.left!
+    node.left = newRoot.right
+    newRoot.right = node
+    return newRoot
+}
+
+local fn rotateLeft(mut *node: Node) -> Node {
+    let newRoot = node.right!
+    node.right = newRoot.left
+    newRoot.left = node
+    return newRoot
+}
+
+// Recursive BST insert followed by rotate-up-to-restore-heap-order — the
+// standard randomized-treap insert. Re-inserting an existing key updates
+// the value in place and leaves priority (and thus shape) untouched.
+local fn insertNode(mut *node: Node?, key: int, value: int, priority: uint) -> Node {
+    if node == null {
+        return new Node(key, value, priority)
+    }
+    let n = node!
+    if key < n.key {
+        n.left = insertNode(n.left, key, value, priority)
+        if n.left!.priority > n.priority {
+            n = rotateRight(n)
+        }
+    } else if key > n.key {
+        n.right = insertNode(n.right, key, value, priority)
+        if n.right!.priority > n.priority {
+            n = rotateLeft(n)
+        }
+    } else {
+        n.value = value
+    }
+    return n
+}
+
+local fn findNode(node: Node?, key: int) -> int? {
+    if node == null { return null }
+    let n = node!
+    if key == n.key { return n.value }
+    if key < n.key { return findNode(n.left, key) }
+    return findNode(n.right, key)
+}
+
+// Classic treap delete: while the target has two children, rotate the
+// higher-priority child up (keeping heap order) and recurse into the
+// target's new position; base cases splice out a leaf or single-child node.
+local fn deleteNode(mut *node: Node?, key: int) -> Node? {
+    if node == null { return null }
+    let n = node!
+    if key < n.key {
+        n.left = deleteNode(n.left, key)
+        return n
+    }
+    if key > n.key {
+        n.right = deleteNode(n.right, key)
+        return n
+    }
+    if n.left == null { return n.right }
+    if n.right == null { return n.left }
+    if n.left!.priority > n.right!.priority {
+        let promoted = rotateRight(n)
+        promoted.right = deleteNode(promoted.right, key)
+        return promoted
+    } else {
+        let promoted = rotateLeft(n)
+        promoted.left = deleteNode(promoted.left, key)
+        return promoted
+    }
+}
+
+local fn subtreeSize(node: Node?) -> uint {
+    if node == null { return 0u }
+    let n = node!
+    return 1u + subtreeSize(n.left) + subtreeSize(n.right)
+}
+
+// Walks the tree once, checking BOTH defining invariants from the shape
+// alone: BST order (each key strictly within the lo/hi bounds inherited
+// from ancestors) and heap order (no child outranks its parent's priority).
+local fn checkInvariants(node: Node?, hasLo: bool, lo: int, hasHi: bool, hi: int) -> bool {
+    if node == null { return true }
+    let n = node!
+    if hasLo && n.key <= lo { return false }
+    if hasHi && n.key >= hi { return false }
+    if n.left != null && n.left!.priority > n.priority { return false }
+    if n.right != null && n.right!.priority > n.priority { return false }
+    if !checkInvariants(n.left, hasLo, lo, true, n.key) { return false }
+    if !checkInvariants(n.right, true, n.key, hasHi, hi) { return false }
+    return true
+}
+
+local fn fillInorder(node: Node?, mut out: int[], idx: uint) -> uint {
+    if node == null { return idx }
+    let n = node!
+    let mid = fillInorder(n.left, out, idx)
+    out[mid] = n.key
+    return fillInorder(n.right, out, mid + 1u)
+}
+
+type Treap = class Container {
+    let root: Node?
+    let count: uint
+    let rng: Rng
+
+    mut fn init(seed: uint) {
+        this.root = null
+        this.count = 0u
+        this.rng = new Rng(seed)
+    }
+
+    fn size() -> uint = this.count
+
+    mut fn find(key: int) -> int? = findNode(this.root, key)
+
+    mut fn insert(key: int, value: int) -> void {
+        let already = findNode(this.root, key) != null
+        let priority = this.rng.next()
+        this.root = insertNode(this.root, key, value, priority)
+        if !already { this.count = this.count + 1u }
+    }
+
+    // Returns false (no-op) if the key isn't present.
+    mut fn delete(key: int) -> bool {
+        if findNode(this.root, key) == null { return false }
+        this.root = deleteNode(this.root, key)
+        this.count = this.count - 1u
+        return true
+    }
+
+    // Recomputes the node count from the shape and cross-checks both
+    // structural invariants — catches a rotation dropping/duplicating a
+    // node or breaking BST/heap order, independent of which keys exist.
+    mut fn validInvariants() -> bool {
+        if !checkInvariants(this.root, false, 0, false, 0) { return false }
+        return subtreeSize(this.root) == this.count
+    }
+
+    // Exact-size preallocation, filled by a recursive in-order walk.
+    fn inorderKeys() -> int[] {
+        let out = new int[](this.count, 0)
+        fillInorder(this.root, out, 0u)
+        return out
+    }
+}

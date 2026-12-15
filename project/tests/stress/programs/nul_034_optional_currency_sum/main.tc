@@ -1,0 +1,183 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` nullish coalescing,
+// `!` denull, `?.` optional chains (including a 2-hop chain through a
+// nullable struct field reached through a nullable array slot), and
+// explicit null checks handling BOTH branches -- over a multi-currency
+// ledger where amounts, FX rates, and settlement status can each be
+// genuinely unknown rather than zero/false.
+
+from ledgerlib import Owner, Account, Entry, lineTotal, convertToBase,
+    sumKnown, bucketTotal, pendingTotal, describeStatus, withinCreditLimit,
+    vipDiscount, effectiveRate, rateOrDefault, ownerNameOrDefault
+
+fn main() -> int {
+    // ---- accounts: an FX desk with three very different data shapes -------
+    let accA: Account = {name: "Alpha", rate: 1.0, creditLimit: 500, owner: {name: "Alice", vip: true}}
+    let accB: Account = {name: "Beta", rate: 2.5, creditLimit: null, owner: {name: "Bob", vip: false}}
+    let accC: Account = {name: "Gamma", rate: null, creditLimit: 100, owner: null}
+    let accD: Account = {name: "Delta", rate: 1.0, creditLimit: 10, owner: null}
+
+    // ---- entries for Alpha: a mix of known amounts, a missing amount, and
+    // all three settlement statuses -----------------------------------------
+    let e1: Entry = {id: 1u, amount: 10.0, quantity: null, cleared: true}
+    let e2: Entry = {id: 2u, amount: null, quantity: 3, cleared: true}
+    let e3: Entry = {id: 3u, amount: 5.0, quantity: 2, cleared: false}
+    let e4: Entry = {id: 4u, amount: 20.0, quantity: null, cleared: null}
+    let e5: Entry = {id: 5u, amount: 7.5, quantity: 1, cleared: true}
+    let entriesA: Entry[] = [e1, e2, e3, e4, e5]
+
+    if lineTotal(e1) == null {
+        return 1
+    } else {
+        if lineTotal(e1)! != 10.0 { return 1 }
+    }
+    if lineTotal(e2) == null {
+        // amount missing -> whole line is unknown, quantity is irrelevant
+    } else {
+        return 2
+    }
+    if convertToBase(e3, accA) == null {
+        return 3
+    } else {
+        if convertToBase(e3, accA)! != 10.0 { return 3 }
+    }
+
+    let (owedA, knownA, missingA) = sumKnown(entriesA, accA)
+    if knownA != 4u { return 4 }
+    if missingA != 1u { return 5 }
+    if owedA != 47.5 { return 6 }
+
+    let clearedA = bucketTotal(entriesA, accA, true)
+    let reversedA = bucketTotal(entriesA, accA, false)
+    let pendingA = pendingTotal(entriesA, accA)
+    if clearedA == null { return 7 } else { if clearedA! != 17.5 { return 7 } }
+    if reversedA == null { return 8 } else { if reversedA! != 10.0 { return 8 } }
+    if pendingA == null { return 9 } else { if pendingA! != 20.0 { return 9 } }
+    // structural invariant: every known line lands in exactly one bucket
+    if absDiff(clearedA! + reversedA! + pendingA!, owedA) > 1e-9 { return 10 }
+
+    if describeStatus(e1.cleared) != "cleared" { return 11 }
+    if describeStatus(e3.cleared) != "reversed" { return 12 }
+    if describeStatus(e4.cleared) != "pending" { return 13 }
+
+    let limitA = withinCreditLimit(accA, owedA)
+    if limitA == null {
+        return 14
+    } else {
+        if !limitA! { return 14 }
+    }
+    if vipDiscount(accA) != 0.9 { return 15 }
+    let rateA = effectiveRate(accA)
+    if rateA == null { return 16 } else { if rateA! != 0.9 { return 16 } }
+
+    // ---- entries for Beta: reversed line has an unknown amount, so its
+    // bucket total is itself unknown (null), not zero -----------------------
+    let f1: Entry = {id: 6u, amount: 4.0, quantity: 2, cleared: true}
+    let f2: Entry = {id: 7u, amount: null, quantity: null, cleared: false}
+    let f3: Entry = {id: 8u, amount: 1.0, quantity: 10, cleared: null}
+    let entriesB: Entry[] = [f1, f2, f3]
+
+    let (owedB, knownB, missingB) = sumKnown(entriesB, accB)
+    if knownB != 2u { return 17 }
+    if missingB != 1u { return 18 }
+    if owedB != 45.0 { return 19 }
+
+    let clearedB = bucketTotal(entriesB, accB, true)
+    let reversedB = bucketTotal(entriesB, accB, false)
+    let pendingB = pendingTotal(entriesB, accB)
+    if clearedB == null { return 20 } else { if clearedB! != 20.0 { return 20 } }
+    if reversedB == null {
+        // every "reversed" line had an unknown amount -> bucket is undefined
+    } else {
+        return 21
+    }
+    if pendingB == null { return 22 } else { if pendingB! != 25.0 { return 22 } }
+    if absDiff(clearedB! + (reversedB ?? 0.0) + pendingB!, owedB) > 1e-9 { return 23 }
+
+    let limitB = withinCreditLimit(accB, owedB)
+    if limitB == null {
+        // Beta has no credit limit configured -> status is not applicable
+    } else {
+        return 24
+    }
+    if vipDiscount(accB) != 1.0 { return 25 }
+    let rateB = effectiveRate(accB)
+    if rateB == null { return 26 } else { if rateB! != 2.5 { return 26 } }
+
+    // ---- Gamma has no FX rate at all: every conversion is unknown even
+    // though the entries themselves are the (reused) Alpha entries ---------
+    let (owedC, knownC, missingC) = sumKnown(entriesA, accC)
+    if knownC != 0u { return 27 }
+    if missingC != 5u { return 28 }
+    if owedC != 0.0 { return 29 }
+    if bucketTotal(entriesA, accC, true) != null { return 30 }
+    if pendingTotal(entriesA, accC) != null { return 31 }
+
+    let limitC = withinCreditLimit(accC, owedC)
+    if limitC == null { return 32 } else { if !limitC! { return 32 } }
+    if effectiveRate(accC) != null { return 33 }
+    if vipDiscount(accC) != 1.0 { return 34 }
+
+    // ---- Delta: same debt as Alpha but a much smaller limit -> definite no
+    let limitD = withinCreditLimit(accD, owedA)
+    if limitD == null { return 35 } else { if limitD! { return 35 } }
+
+    // ---- `?.` chains through a sparse Account?[] rack ----------------------
+    let accounts: Account?[] = [accA, null, accB, accC]
+    if rateOrDefault(accounts, 0u, -1.0) != 1.0 { return 36 }
+    if rateOrDefault(accounts, 1u, -1.0) != -1.0 { return 37 }
+    if rateOrDefault(accounts, 2u, -1.0) != 2.5 { return 38 }
+    // slot present but the field itself is null -> same fallback path
+    if rateOrDefault(accounts, 3u, -1.0) != -1.0 { return 39 }
+
+    if ownerNameOrDefault(accounts, 0u) != "Alice" { return 40 }
+    if ownerNameOrDefault(accounts, 1u) != "unknown" { return 41 }
+    if ownerNameOrDefault(accounts, 2u) != "Bob" { return 42 }
+    if ownerNameOrDefault(accounts, 3u) != "unknown" { return 43 }
+
+    // ---- standalone nullable-primitive checks, both branches every time --
+    let bonusPoints: int? = 15
+    let missingPoints: int? = null
+    if (bonusPoints ?? 0) != 15 { return 44 }
+    if (missingPoints ?? 0) != 0 { return 45 }
+    if bonusPoints == null {
+        return 46
+    } else {
+        if bonusPoints! != 15 { return 46 }
+    }
+    if missingPoints == null {
+        // expected: no bonus on file
+    } else {
+        return 47
+    }
+
+    let sampleRate: f64? = 3.5
+    let noRate: f64? = null
+    if sampleRate == null {
+        return 48
+    } else {
+        if sampleRate! != 3.5 { return 48 }
+    }
+    if noRate == null {
+        // expected
+    } else {
+        return 49
+    }
+
+    let flagged: bool? = true
+    let unset: bool? = null
+    if flagged == null {
+        return 50
+    } else {
+        if !flagged! { return 50 }
+    }
+    if unset == null {
+        // expected
+    } else {
+        return 51
+    }
+
+    return 42
+}
+
+fn absDiff(a: f64, b: f64) -> f64 = if a > b => a - b else b - a

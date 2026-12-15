@@ -1,0 +1,378 @@
+/**
+ * std.supervisor — Erlang-OTP-style supervision over the death-notification
+ * primitive. A child's death is a value: `p.notify(tx)` delivers one `Exit` on
+ * a channel the supervisor owns when the child ends.
+ *
+ * `std.supervisor` is a *pure Type-C* layer — no new FFI. It turns notify into
+ * restart strategies (OneForOne / OneForAll / RestForOne) and restart policies
+ * (Permanent / Transient / Temporary), with a restart-intensity limit
+ * (`maxRestarts` within `withinSecs`) windowed against the monotonic clock.
+ *
+ *     from supervisor import RestartStrategy, RestartPolicy, ChildSpec, Supervisor, superviseAll
+ *
+ * Mechanism: `start()` spawns `superviseLoop(...)`, which IS the supervisor
+ * process. That loop opens one Exit channel, starts every child (calling
+ * `spec.start()` — a thunk that performs the actual `spawn` and returns the
+ * handle) and registers each with `notify`, then blocks on the channel. Each
+ * Exit is mapped back to a child by pid, the strategy decides which children to
+ * (re)start, and the policy decides whether a given child should be restarted.
+ */
+from std.time import Instant, time
+from std.common import Option
+from std.concurrent.primitives import ChannelStatus, Exit, exitOf
+
+// --- Strategy / policy enums ---
+
+type RestartStrategy = enum {
+    OneForOne,        // restart only the crashed child
+    OneForAll,        // crash one -> kill + restart all children
+    RestForOne        // restart the crashed child and those started after it
+}
+
+type RestartPolicy = enum {
+    Permanent,        // always restart
+    Transient,        // restart only on abnormal exit (exitStatus != 0)
+    Temporary         // never restart
+}
+
+// --- ChildSpec ---
+//
+// CRITICAL Type-C capability finding: a struct CAN hold a field of FUNCTION
+// type (`start: fn() -> process<void>`). This type-checks cleanly. The thunk is
+// a top-level fn the user writes (e.g. `fn startW() -> process<void> { return
+// spawn worker() }`) — `spawn` needs a call expression, so the thunk wraps it.
+type ChildSpec = struct {
+    name: string,
+    start: fn() -> process<void>,
+    policy: RestartPolicy
+}
+
+// --- Live child bookkeeping carried into the supervisor loop ---
+//
+// Per child, in start order (index `i` is "child slot i", which is what
+// RestForOne needs): its spec (to restart it), its live handle (to kill it) and
+// the pid of its current incarnation (to map an incoming Exit back to the slot).
+local type ChildState = class {
+    let specs: ChildSpec[]
+    let handles: process<void>[]
+    let pids: uint[]
+    // Restart-intensity window: timestamps (monotonic nanos) of recent restarts.
+    let restartTimes: uint[]
+
+    mut fn init(*specs: ChildSpec[]) {
+        this.specs = specs
+        this.handles = []
+        this.pids = []
+        this.restartTimes = []
+    }
+}
+
+// Start a single child slot: call its thunk, register its death on `exitChan`,
+// and return the new handle. Registration reserves a slot on the channel.
+local fn startChild(spec: ChildSpec, exitChan: channel<uint>) -> process<void> {
+    let const startThunk: fn() -> process<void> = spec.start
+    let h: process<void> = startThunk()
+    let _: uint = h.notify(exitChan)
+    return h
+}
+
+// Find the child slot whose current pid matches `pid`. Returns the index, or
+// None when `pid` names no tracked child (a stale Exit from a prior incarnation).
+local fn slotForPid(state: ChildState, pid: uint) -> Option<uint> {
+    let n: uint = state.pids.length
+    foreach i in 0u, n {
+        if state.pids[i] == pid {
+            return Option.Some(i)
+        }
+    }
+    return Option.None()
+}
+
+// Is `pid` in the list of pids we killed and are draining acknowledgements for?
+local fn pidInList(pids: uint[], pid: uint) -> bool {
+    let n: uint = pids.length
+    foreach i in 0u, n {
+        if pids[i] == pid {
+            return true
+        }
+    }
+    return false
+}
+
+// Is slot `i` already in the restart target list?
+local fn slotInList(slots: uint[], i: uint) -> bool {
+    let n: uint = slots.length
+    foreach k in 0u, n {
+        if slots[k] == i {
+            return true
+        }
+    }
+    return false
+}
+
+// Decide whether a child with `policy` should be restarted given how it exited.
+// exitStatus == 0u is a normal exit; anything else is abnormal.
+local fn shouldRestart(policy: RestartPolicy, exitStatus: uint) -> bool {
+    let abnormal: bool = exitStatus != 0u
+    return match policy {
+        RestartPolicy.Permanent => true,
+        RestartPolicy.Transient => abnormal,
+        RestartPolicy.Temporary => false
+    }
+}
+
+// Restart-intensity check. Records "now" as a restart event and returns true if
+// the number of restarts within the last `withinSecs` seconds is still at or
+// below `maxRestarts`. If it exceeds the budget, the supervisor must give up.
+local fn withinRestartBudget(mut state: ChildState, maxRestarts: uint, withinSecs: uint) -> bool {
+    let now: Instant = time.monotonic()
+    let nowNanos: uint = now.nanos
+    let windowNanos: uint = withinSecs * 1000000000u
+
+    // Keep only restart timestamps inside the window, then add this one.
+    let kept: uint[] = []
+    let total: uint = state.restartTimes.length
+    foreach i in 0u, total {
+        let t: uint = state.restartTimes[i]
+        // Guard the subtraction against underflow on the monotonic clock.
+        if nowNanos >= t {
+            if (nowNanos - t) <= windowNanos {
+                kept.push(t)
+            }
+        }
+    }
+    kept.push(nowNanos)
+    state.restartTimes = kept
+
+    // maxRestarts is the number of restarts tolerated within the window. One
+    // more than that means we've blown the budget.
+    return kept.length <= (maxRestarts + 1u)
+}
+
+// (Re)start the child at slot `i`: run its thunk, register it, store handle+pid.
+local fn respawnSlot(mut state: ChildState, i: uint, exitChan: channel<uint>) -> void {
+    let spec: ChildSpec = state.specs[i]
+    let h: process<void> = startChild(spec, exitChan)
+    state.handles[i] = h
+    state.pids[i] = h.pid()
+}
+
+// Restart the slots in `targets`. `crashed` is already dead (its Exit was
+// received), so it is only respawned. Every other target is live: kill it, then
+// drain exactly one acknowledgement Exit per kill before respawning, so each
+// freed reservation is available to re-register into and the channel stays
+// bounded to the child count. A non-target crash seen while draining is folded
+// into the targets; a stale Exit (unknown pid) is discarded.
+local fn restartSet(
+    mut state: ChildState,
+    mut targets: uint[],
+    crashed: uint,
+    exitChan: channel<uint>
+) -> void {
+    let killedPids: uint[] = []
+    let n: uint = targets.length
+    foreach ti in 0u, n {
+        let slot: uint = targets[ti]
+        if slot != crashed {
+            state.handles[slot].kill(1u)
+            killedPids.push(state.pids[slot])
+        }
+    }
+
+    let pending: uint = killedPids.length
+    while pending > 0u {
+        let (v, st) = exitChan.recv()
+        if st != ChannelStatus.Ok {
+            pending = 0u
+        } else {
+            let e: Exit = exitOf(v)
+            if pidInList(killedPids, e.pid) {
+                pending = pending - 1u
+            } else {
+                let s: Option<uint> = slotForPid(state, e.pid)
+                match s {
+                    Option.Some(i) {
+                        if !slotInList(targets, i) {
+                            targets.push(i)
+                        }
+                    }
+                    Option.None() {
+                    }
+                }
+            }
+        }
+    }
+
+    let m: uint = targets.length
+    foreach ti in 0u, m {
+        respawnSlot(state, targets[ti], exitChan)
+    }
+}
+
+// Build the target slot list for the strategy, then restart them.
+local fn applyStrategy(
+    mut state: ChildState,
+    strategy: RestartStrategy,
+    crashed: uint,
+    exitChan: channel<uint>
+) -> void {
+    let n: uint = state.specs.length
+    let targets: uint[] = []
+    match strategy {
+        RestartStrategy.OneForOne {
+            targets.push(crashed)
+        }
+        RestartStrategy.OneForAll {
+            foreach i in 0u, n {
+                targets.push(i)
+            }
+        }
+        RestartStrategy.RestForOne {
+            foreach i in crashed, n {
+                targets.push(i)
+            }
+        }
+    }
+    restartSet(state, targets, crashed, exitChan)
+}
+
+// --- The supervisor loop: this IS the supervisor process ---
+//
+// Top-level so `spawn` can call it. It receives the children specs + config and
+// runs forever until the restart budget is exceeded (then it stops, letting its
+// own exit propagate to whoever supervises it).
+fn superviseLoop(
+    specs: ChildSpec[],
+    strategy: RestartStrategy,
+    maxRestarts: uint,
+    withinSecs: uint,
+    ctrlChan: channel<uint>
+) -> void {
+    let state: ChildState = new ChildState(specs)
+
+    // One reserved slot per live child; a coordinated restart drains its kills
+    // before re-registering, so occupancy never exceeds the child count.
+    let count: uint = specs.length
+    let cap: uint = if count == 0u => 1u else count
+    let exitChan = channel<uint>(cap)
+
+    // Start every child in declaration order, recording handle and pid.
+    foreach i in 0u, count {
+        let spec: ChildSpec = specs[i]
+        let h: process<void> = startChild(spec, exitChan)
+        state.handles.push(h)
+        state.pids.push(h.pid())
+    }
+
+    // Supervision loop: block until either a child Exit arrives or shutdown is
+    // requested. A control message kills every live child in reverse start order
+    // and stops the loop.
+    let running: bool = true
+    while running {
+        select {
+            v << exitChan {
+                let e: Exit = exitOf(v)
+                let slot: Option<uint> = slotForPid(state, e.pid)
+                match slot {
+                    Option.Some(i) {
+                        let spec: ChildSpec = state.specs[i]
+                        let xs: uint = if e.crashed => e.code else 0u
+                        if shouldRestart(spec.policy, xs) {
+                            if withinRestartBudget(state, maxRestarts, withinSecs) {
+                                applyStrategy(state, strategy, i, exitChan)
+                            } else {
+                                // Restart intensity exceeded — give up.
+                                running = false
+                            }
+                        }
+                        // Temporary / normal-exit Transient children are not
+                        // restarted; no further Exit names the dead pid.
+                    }
+                    Option.None() {
+                        // A stale Exit from a killed prior incarnation — ignore.
+                    }
+                }
+            }
+            c << ctrlChan {
+                let k: uint = state.handles.length
+                while k > 0u {
+                    k = k - 1u
+                    state.handles[k].kill(1u)
+                }
+                running = false
+            }
+        }
+    }
+}
+
+// --- Supervisor handle ---
+
+type Supervisor = class {
+    let children: ChildSpec[]
+    let strategy: RestartStrategy
+    let maxRestarts: uint
+    let withinSecs: uint
+    // The running supervisor loop, and the control channel start() opened to it.
+    let loopProc: Option<process<void>>
+    let ctrl: Option<channel<uint>>
+
+    mut fn init(strategy: RestartStrategy, maxRestarts: uint, withinSecs: uint) {
+        this.children = []
+        this.strategy = strategy
+        this.maxRestarts = maxRestarts
+        this.withinSecs = withinSecs
+        this.loopProc = Option.None()
+        this.ctrl = Option.None()
+    }
+
+    // Register a child spec. Children are (re)started in registration order,
+    // which is the order RestForOne depends on.
+    mut fn addChild(mut *spec: ChildSpec) -> void {
+        this.children.push(spec)
+    }
+
+    // Spawn the supervisor loop as its own process and return the handle. The
+    // loop owns all children for its lifetime. A buffered control channel lets
+    // shutdown() reach it without blocking, even after the loop has exited.
+    mut fn *start() -> process<void> {
+        let ctrlChan = channel<uint>(1u)
+        let p: process<void> = spawn superviseLoop(
+            this.children,
+            this.strategy,
+            this.maxRestarts,
+            this.withinSecs,
+            ctrlChan
+        )
+        this.loopProc = Option.Some(p)
+        this.ctrl = Option.Some(ctrlChan)
+        return p
+    }
+
+    // Orderly shutdown: ask the loop to kill its children in reverse start order
+    // and stop. Sending — not killing the loop — is what carries the request,
+    // because a child's death no longer cascades from the loop's own death.
+    mut fn shutdown() -> void {
+        match this.ctrl {
+            Option.Some(ch) {
+                let _: ChannelStatus = ch.send(1u)
+            }
+            Option.None() {
+                // Never started — nothing to do.
+            }
+        }
+    }
+}
+
+// --- Convenience ---
+
+// Supervise a flat set of workers with one strategy and a sensible default
+// restart-intensity budget. Returns a started Supervisor.
+fn superviseAll(strategy: RestartStrategy, *specs: ChildSpec[]) -> Supervisor {
+    let sup: Supervisor = new Supervisor(strategy, 3u, 5u)
+    let n: uint = specs.length
+    foreach i in 0u, n {
+        sup.addChild(specs[i])
+    }
+    let _: process<void> = sup.start()
+    return sup
+}

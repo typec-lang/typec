@@ -1,0 +1,86 @@
+// mystats.tc — streaming mean/variance library. `Stats` accumulates a
+// running mean + sum-of-squared-deviations (M2) via Welford's one-pass
+// algorithm; `merge` recombines two independently-streamed accumulators via
+// Chan's parallel formula (checked against single-stream results in main.tc).
+
+from std.math import sqrt
+
+type Stats = struct {
+    count: uint,
+    mean: f64,
+    m2: f64
+}
+
+fn newStats() -> Stats = {count: 0u, mean: 0.0, m2: 0.0}
+
+// Feed one sample into the running accumulator (mutates in place).
+fn observe(mut s: Stats, x: f64) -> void {
+    s.count = s.count + 1u
+    let n: f64 = s.count as f64
+    let delta: f64 = x - s.mean
+    s.mean = s.mean + delta / n
+    let delta2: f64 = x - s.mean
+    s.m2 = s.m2 + delta * delta2
+}
+
+// Bessel-corrected sample variance (n-1 denominator).
+fn sampleVariance(s: Stats) -> f64 = if s.count > 1u => s.m2 / ((s.count - 1u) as f64) else 0.0
+
+// Population variance (n denominator).
+fn populationVariance(s: Stats) -> f64 = if s.count > 0u => s.m2 / (s.count as f64) else 0.0
+
+fn stddevPop(s: Stats) -> f64 = sqrt(populationVariance(s))
+
+// Chan/Welford parallel combination — merging two chunk-accumulators must
+// equal streaming the concatenation of both chunks through one.
+fn merge(a: Stats, b: Stats) -> Stats {
+    let total: uint = a.count + b.count
+    if total == 0u {
+        return newStats()
+    }
+    let delta: f64 = b.mean - a.mean
+    let combinedMean: f64 = a.mean + delta * (b.count as f64) / (total as f64)
+    let cross: f64 = delta * delta * (a.count as f64) * (b.count as f64) / (total as f64)
+    let combinedM2: f64 = a.m2 + b.m2 + cross
+    return {count: total, mean: combinedMean, m2: combinedM2}
+}
+
+// Two-pass batch mean/variance, computed independently of `observe`, for
+// cross-checking the one-pass streaming result.
+fn batchMean(xs: f64[]) -> f64 {
+    let total: f64 = 0.0
+    foreach x in xs {
+        total = total + x
+    }
+    return total / (xs.length as f64)
+}
+
+fn batchPopulationVariance(xs: f64[], mean: f64) -> f64 {
+    let total: f64 = 0.0
+    foreach x in xs {
+        let d: f64 = x - mean
+        total = total + d * d
+    }
+    return total / (xs.length as f64)
+}
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = a - b
+    let ad: f64 = if d < 0.0 => -d else d
+    return ad <= eps
+}
+
+// Lightweight f32 streaming mean, mirroring `observe` at reduced precision.
+type StatsF32 = struct {
+    count: uint,
+    mean: f32
+}
+
+fn newStatsF32() -> StatsF32 = {count: 0u, mean: 0.0f}
+
+fn observeF32(mut s: StatsF32, x: f32) -> void {
+    s.count = s.count + 1u
+    let n: f32 = s.count as f32
+    let delta: f32 = x - s.mean
+    s.mean = s.mean + delta / n
+}

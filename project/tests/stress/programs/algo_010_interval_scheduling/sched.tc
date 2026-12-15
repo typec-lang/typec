@@ -1,0 +1,216 @@
+// sched — interval scheduling toolkit under the CLOSED-interval convention
+// (touching endpoints, a.finish == b.start, count as a conflict). Provides
+// greedy earliest-finish-time activity selection, the interval-stabbing
+// duality (min points to touch every interval == max disjoint subset size),
+// a weighted-interval-scheduling DP, interval merge + coverage measure, and
+// brute-force verifiers.
+// Features: arrays, while/break/continue, nested loops, uint indexing.
+
+type Interval = struct { start: uint, finish: uint, weight: uint }
+
+fn copy_all(*intervals: Interval[]) -> Interval[] {
+    let out: Interval[] = []
+    let i = 0u
+    while i < intervals.length {
+        out.push(intervals[i])
+        i = i + 1u
+    }
+    return out
+}
+
+// Insertion sort ascending by start (byStart) or finish (!byStart).
+fn sort_intervals(mut items: Interval[], byStart: bool) -> void {
+    let i = 1u
+    while i < items.length {
+        let key = items[i]
+        let keyVal = if byStart => key.start else key.finish
+        let j = i
+        while j > 0u {
+            let prev = items[j - 1u]
+            let prevVal = if byStart => prev.start else prev.finish
+            if prevVal <= keyVal {
+                break
+            }
+            items[j] = prev
+            j = j - 1u
+        }
+        items[j] = key
+        i = i + 1u
+    }
+}
+
+fn overlaps(a: Interval, b: Interval) -> bool = a.start <= b.finish && b.start <= a.finish
+
+// Greedy earliest-finish-time selection: the maximum pairwise
+// non-conflicting subset (classical exchange-argument optimality).
+fn select_max_activities(*intervals: Interval[]) -> Interval[] {
+    let items = copy_all(intervals)
+    sort_intervals(items, false)
+    let chosen: Interval[] = []
+    let lastFinish = 0u
+    let started = false
+    let k = 0u
+    while k < items.length {
+        let it = items[k]
+        if started && it.start <= lastFinish {
+            k = k + 1u
+            continue
+        }
+        chosen.push(it)
+        lastFinish = it.finish
+        started = true
+        k = k + 1u
+    }
+    return chosen
+}
+
+// Minimum number of points touching every interval. Structurally the same
+// sweep as select_max_activities, so the two counts always agree.
+fn min_points_to_stab(intervals: Interval[]) -> uint {
+    let items = copy_all(intervals)
+    sort_intervals(items, false)
+    let count = 0u
+    let covered = 0u
+    let any = false
+    let k = 0u
+    while k < items.length {
+        let it = items[k]
+        if any && it.start <= covered {
+            k = k + 1u
+            continue
+        }
+        count = count + 1u
+        covered = it.finish
+        any = true
+        k = k + 1u
+    }
+    return count
+}
+
+// Weighted interval scheduling DP (finish-sorted, linear predecessor scan).
+// dp[i] = best achievable weight using only the first i sorted intervals.
+fn weighted_max(intervals: Interval[]) -> uint {
+    let items = copy_all(intervals)
+    sort_intervals(items, false)
+    let dp: uint[] = [0u]
+    let idx = 0u
+    while idx < items.length {
+        let it = items[idx]
+        let take = it.weight
+        let j = idx
+        while j > 0u {
+            j = j - 1u
+            if items[j].finish < it.start {
+                take = take + dp[j + 1u]
+                break
+            }
+        }
+        let skip = dp[idx]
+        dp.push(if take > skip => take else skip)
+        idx = idx + 1u
+    }
+    return dp[items.length]
+}
+
+// Merge overlapping/touching intervals via a start-sorted sweep.
+fn merge_intervals(intervals: Interval[]) -> Interval[] {
+    let items = copy_all(intervals)
+    sort_intervals(items, true)
+    let merged: Interval[] = []
+    let k = 0u
+    while k < items.length {
+        let it = items[k]
+        if merged.length > 0u && it.start <= merged[merged.length - 1u].finish {
+            let top = merged[merged.length - 1u]
+            let hi = if it.finish > top.finish => it.finish else top.finish
+            merged[merged.length - 1u] = {start: top.start, finish: hi, weight: 0u}
+            k = k + 1u
+            continue
+        }
+        merged.push({start: it.start, finish: it.finish, weight: 0u})
+        k = k + 1u
+    }
+    return merged
+}
+
+fn total_length(intervals: Interval[]) -> uint {
+    let sum = 0u
+    let i = 0u
+    while i < intervals.length {
+        sum = sum + (intervals[i].finish - intervals[i].start)
+        i = i + 1u
+    }
+    return sum
+}
+
+fn no_overlaps(items: Interval[]) -> bool {
+    let i = 1u
+    while i < items.length {
+        if items[i].start <= items[i - 1u].finish {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// Independent per-unit sweep over [0, limit): ground truth for
+// total_length(merge_intervals(...)) that never double-counts overlaps.
+fn count_covered_units(intervals: Interval[], limit: uint) -> uint {
+    let count = 0u
+    let t = 0u
+    while t < limit {
+        let hit = false
+        let i = 0u
+        while i < intervals.length {
+            if intervals[i].start <= t && t < intervals[i].finish {
+                hit = true
+                break
+            }
+            i = i + 1u
+        }
+        if hit {
+            count = count + 1u
+        }
+        t = t + 1u
+    }
+    return count
+}
+
+// Exhaustive check over all 2^n subsets: best weight of a pairwise
+// non-conflicting subset. Only ever called on small n.
+fn brute_weighted_max(intervals: Interval[]) -> uint {
+    let n = intervals.length
+    let best = 0u
+    let mask = 0u
+    let total = 1u << n
+    while mask < total {
+        let w = 0u
+        let ok = true
+        let i = 0u
+        while i < n {
+            if ((mask >> i) & 1u) == 0u {
+                i = i + 1u
+                continue
+            }
+            let j = i + 1u
+            while j < n {
+                if ((mask >> j) & 1u) != 0u && overlaps(intervals[i], intervals[j]) {
+                    ok = false
+                    break
+                }
+                j = j + 1u
+            }
+            if !ok {
+                break
+            }
+            w = w + intervals[i].weight
+            i = i + 1u
+        }
+        if ok && w > best {
+            best = w
+        }
+        mask = mask + 1u
+    }
+    return best
+}

@@ -1,0 +1,77 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, ?? defaulting, ! denull,
+// ?. optional-chain access, explicit null checks with BOTH branches
+// handled. Domain: a CLI flag parser/resolver — tokenize argv strings,
+// parse typed nullable values, layer defaults with `??`, validate.
+
+from cliflags import Config, tokenize, hasFlag, rawValue, flagValueLen,
+    parseIntFlag, parseF64Flag, parseBoolFlag, resolveConfig, configsEqual,
+    validateConfig, resolveRemote, describeRemote
+
+fn main() -> int {
+    let argsFull: string[] = ["--limit=20", "--retries=3", "--tag=prod", "--verbose",
+        "--factor=1.5", "--host=api.example.com", "--port=8443", "--user=admin",
+        "--token=sekret", "positional"]
+    let argsPartialRemote: string[] = ["--host=db.local", "--limit=5"]
+    let argsEmptyHost: string[] = ["--host=", "--user=", "--port=1"]
+    let argsNegLimit: string[] = ["--limit=-7", "--retries=1", "--tag=x", "--factor=2.0"]
+    let argsRetriesExceed: string[] = ["--limit=3", "--retries=10", "--tag=y", "--factor=1.0"]
+    let argsEmptyTag: string[] = ["--limit=1", "--retries=0", "--tag=", "--factor=1.0"]
+    let tf = tokenize(argsFull)
+    let mt = tokenize([])
+
+    if tf.length != 9u || !hasFlag(tf, "verbose") || hasFlag(tf, "nope") { return 1 }
+
+    // rawValue: null check on BOTH branches.
+    let tagRaw = rawValue(tf, "tag")
+    if tagRaw == null { return 2 } else { if tagRaw! != "prod" { return 2 } }
+    if rawValue(tf, "nope") != null { return 2 }
+
+    // 2-hop ?. chain: null for two different reasons — absent key vs. a
+    // presence-only flag whose value itself is null.
+    if (flagValueLen(tf, "tag") ?? 0u) != 4u || flagValueLen(tf, "nope") != null || flagValueLen(tf, "verbose") != null { return 3 }
+
+    // int?: valid, malformed, and negative parses.
+    if (parseIntFlag(tf, "limit") ?? -1) != 20 || parseIntFlag(tokenize(["--limit=abc"]), "limit") != null || (parseIntFlag(tokenize(argsNegLimit), "limit") ?? 0) != -7 { return 4 }
+
+    // f64?: valid and malformed (two decimal points).
+    if (parseF64Flag(tf, "factor") ?? 0.0) != 1.5 || parseF64Flag(tokenize(["--factor=1.2.3"]), "factor") != null { return 5 }
+
+    // bool?: presence-only, null check on BOTH branches.
+    let presenceBool = parseBoolFlag(tf, "verbose")
+    if presenceBool == null { return 6 } else { if !presenceBool! { return 6 } }
+    let explicitFalse = parseBoolFlag(tokenize(["--verbose=false"]), "verbose")
+    if explicitFalse == null || explicitFalse! || parseBoolFlag(tokenize(["--verbose=maybe"]), "verbose") != null || parseBoolFlag(tf, "nope") != null { return 7 }
+
+    // resolveConfig: fully-specified flags override BOTH default sets
+    // identically; no flags at all reproduces the defaults exactly.
+    let defaultsLo: Config = {limit: 1, retries: 0, tag: "default", verbose: false, factor: 1.0}
+    let defaultsHi: Config = {limit: 999, retries: 50, tag: "fallback", verbose: true, factor: 9.9}
+    if configsEqual(defaultsLo, defaultsHi) || !configsEqual(resolveConfig(tf, defaultsLo), resolveConfig(tf, defaultsHi)) { return 8 }
+    if !configsEqual(resolveConfig(mt, defaultsLo), defaultsLo) || !configsEqual(resolveConfig(mt, defaultsHi), defaultsHi) { return 9 }
+
+    // validateConfig: one valid config, two distinct violated rules.
+    if validateConfig(resolveConfig(tf, defaultsLo)) != null || validateConfig(resolveConfig(tokenize(argsNegLimit), defaultsLo)) == null || validateConfig(resolveConfig(tokenize(argsRetriesExceed), defaultsLo)) == null { return 10 }
+    // "" is present-but-empty, NOT absent: ?? must not fall back to the
+    // default tag, yet validation must still catch the empty tag.
+    let emptyTagCfg = resolveConfig(tokenize(argsEmptyTag), defaultsLo)
+    if emptyTagCfg.tag != "" || validateConfig(emptyTagCfg) != "tag cannot be empty" { return 11 }
+
+    // resolveRemote/describeRemote: optional-struct ?. chains.
+    if resolveRemote(mt) != null || describeRemote(resolveRemote(mt)) != "local" { return 12 }
+    let remoteFull = resolveRemote(tf)
+    if (remoteFull?.port ?? -1) != 8443 || (remoteFull?.token ?? "none") != "sekret" || describeRemote(remoteFull) != "api.example.com:8443@admin" { return 13 }
+    let remotePartial = resolveRemote(tokenize(argsPartialRemote))
+    if (remotePartial?.port ?? -1) != -1 || (remotePartial?.token ?? "none") != "none" || describeRemote(remotePartial) != "db.local" { return 14 }
+
+    // An explicitly empty --host= is still PRESENT — distinct from absent.
+    let remoteEmpty = resolveRemote(tokenize(argsEmptyHost))
+    if remoteEmpty == null {
+        return 15
+    } else {
+        let re = remoteEmpty!
+        if re.host != "" || (re.user ?? "missing") != "" { return 15 }
+    }
+
+    return 42
+}

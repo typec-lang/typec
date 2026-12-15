@@ -1,0 +1,113 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Deterministic transform Player A applies to the ball's value each hit.
+fn transformA(v: uint) -> uint = (v * 3u + 1u) % 1000003u
+
+// Deterministic transform Player B applies to the ball's value each hit.
+fn transformB(v: uint) -> uint = (v * 5u + 7u) % 1000003u
+
+// One ping-pong ball: a running value and the hop count it has traveled.
+type Ball = struct {
+    value: uint,
+    hop: uint
+}
+
+// What each player reports back through await(): how many times it
+// touched the ball, the value the ball held the last time it touched it,
+// the running sum of every value it produced, how many channel ops on its
+// side reported a non-Ok status, and whether it observed the stop signal.
+type PlayerResult = struct {
+    hits: uint,
+    finalValue: uint,
+    checksum: uint,
+    opFailures: uint,
+    gotStop: bool
+}
+
+// Purely sequential oracle: replay `rounds` full ping-pong exchanges
+// (A touches the ball, then B touches the ball) starting from `seed`, with
+// no concurrency at all. Returns the final value together with the running
+// sums each side would have accumulated -- what main checks the two
+// spawned players' awaited results against.
+fn foldOracle(seed: uint, rounds: uint) -> (uint, uint, uint) {
+    let value: uint = seed
+    let sumA: uint = 0u
+    let sumB: uint = 0u
+    foreach r: uint in 0u, rounds {
+        value = transformA(value)
+        sumA = sumA + value
+        value = transformB(value)
+        sumB = sumB + value
+    }
+    return (value, sumA, sumB)
+}
+
+// Player A: initiates the rally. Sends `rounds` balls, each transformed by
+// transformA, over `outAB`, and blocks on `inBA` for B's bounce-back after
+// every send -- classic lockstep ping-pong, no select needed on this side
+// since there is exactly one thing A can be waiting for at any moment.
+// After the last bounce is received, A signals B to stop over `ctrlOut`.
+fn playerA(seed: uint, rounds: uint, outAB: sender<Ball>, inBA: receiver<Ball>, ctrlOut: sender<bool>) -> PlayerResult {
+    let value: uint = seed
+    let hits: uint = 0u
+    let checksum: uint = 0u
+    let opFailures: uint = 0u
+
+    foreach r: uint in 0u, rounds {
+        value = transformA(value)
+        hits = hits + 1u
+        checksum = checksum + value
+
+        let sendStatus: ChannelStatus = outAB.send({value: value, hop: hits})
+        if sendStatus != ChannelStatus.Ok {
+            opFailures = opFailures + 1u
+        }
+
+        let (bounced, recvStatus) = inBA.recv()
+        if recvStatus != ChannelStatus.Ok {
+            opFailures = opFailures + 1u
+        }
+        if recvStatus != ChannelStatus.Ok { throw "status not Ok" }
+        value = bounced.value
+    }
+
+    let ctrlStatus: ChannelStatus = ctrlOut.send(true)
+
+    return {hits: hits, finalValue: value, checksum: checksum, opFailures: opFailures, gotStop: ctrlStatus == ChannelStatus.Ok}
+}
+
+// Player B: the responder. Every iteration it selects between the next
+// incoming ball on `inAB` and the stop signal on `ctrlIn`. Because A only
+// ever sends the stop signal strictly after it has sent every ball and
+// received every bounce, `inAB` is always the ready arm for exactly
+// `rounds` iterations and `ctrlIn` is only ever ready on the iteration
+// after the last ball -- the two arms are never simultaneously ready, so
+// which one select picks is fully determined by the protocol, not by
+// scheduling.
+fn playerB(rounds: uint, inAB: receiver<Ball>, outBA: sender<Ball>, ctrlIn: receiver<bool>) -> PlayerResult {
+    let hits: uint = 0u
+    let value: uint = 0u
+    let checksum: uint = 0u
+    let opFailures: uint = 0u
+    let stopped: bool = false
+
+    while !stopped {
+        select {
+            b << inAB {
+                let nv: uint = transformB(b.value)
+                hits = hits + 1u
+                checksum = checksum + nv
+                value = nv
+                let sendStatus: ChannelStatus = outBA.send({value: nv, hop: b.hop})
+                if sendStatus != ChannelStatus.Ok {
+                    opFailures = opFailures + 1u
+                }
+            }
+            s << ctrlIn {
+                stopped = s
+            }
+        }
+    }
+
+    return {hits: hits, finalValue: value, checksum: checksum, opFailures: opFailures, gotStop: stopped}
+}

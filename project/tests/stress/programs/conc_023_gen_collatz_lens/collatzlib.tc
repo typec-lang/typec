@@ -1,0 +1,89 @@
+// Collatz "lens" library: one deterministic step function, a stopping-time
+// (steps-to-one) lens, a purely-sequential multi-generation oracle, and a
+// shard worker that advances a population one generation and streams every
+// stepped value back over a channel while returning a summary lens.
+
+// What a shard worker hands back through await(): how many values it
+// advanced, the sum-lens and odd-lens over the resulting values, and the
+// largest value it produced this generation.
+type ShardReport = struct {
+    shardIdx: uint,
+    count: uint,
+    sumLens: uint,
+    oddLens: uint,
+    maxVal: uint
+}
+
+// One Collatz step. 1 is treated as the absorbing fixed point that the
+// "steps to one" lens counts up to.
+fn collatzStep(n: uint) -> uint {
+    if n == 1u {
+        return 1u
+    }
+    if n % 2u == 0u {
+        return n / 2u
+    }
+    return 3u * n + 1u
+}
+
+// Stopping-time lens: number of collatzStep applications until reaching 1.
+fn stepsToOne(nIn: uint) -> uint {
+    let n = nIn
+    let steps: uint = 0u
+    while n != 1u {
+        n = collatzStep(n)
+        steps = steps + 1u
+    }
+    return steps
+}
+
+// Independent sequential oracle: evolves the whole population `generations`
+// steps forward, then reports the sum-lens, odd-lens and max-lens over the
+// final population -- the same three lenses the parallel path in main.tc
+// accumulates from shard reports, so the two routes must agree.
+fn evolveSerial(start: uint[], generations: uint) -> (uint, uint, uint) {
+    let population: uint[] = [...start]
+    foreach g: uint in 0u, generations {
+        let next: uint[] = []
+        foreach v in population {
+            next.push(collatzStep(v))
+        }
+        population = next
+    }
+
+    let sum: uint = 0u
+    let oddCount: uint = 0u
+    let maxVal: uint = 0u
+    foreach v in population {
+        sum = sum + v
+        if v % 2u == 1u {
+            oddCount = oddCount + 1u
+        }
+        if v > maxVal {
+            maxVal = v
+        }
+    }
+    return (sum, oddCount, maxVal)
+}
+
+// One generation for one shard: steps every value in `values`, streams each
+// result over `out` (status checked implicitly by the caller's post-drain
+// probe), and returns a summary lens so main.tc can cross-check the
+// channel-merged totals against the awaited totals.
+fn shardWorker(shardIdx: uint, values: uint[], out: sender<uint>) -> ShardReport {
+    let sum: uint = 0u
+    let oddCount: uint = 0u
+    let maxVal: uint = 0u
+    foreach v in values {
+        let nv = collatzStep(v)
+        out.send(nv)
+        sum = sum + nv
+        if nv % 2u == 1u {
+            oddCount = oddCount + 1u
+        }
+        if nv > maxVal {
+            maxVal = nv
+        }
+    }
+    return {shardIdx: shardIdx, count: values.length, sumLens: sum, oddLens: oddCount, maxVal: maxVal}
+}

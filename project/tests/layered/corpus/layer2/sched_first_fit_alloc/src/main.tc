@@ -1,0 +1,97 @@
+from std.testing.test import TestUnit, UnitSet
+
+// First-fit memory allocator over a free-list of holes. Each alloc scans holes in
+// order and uses the FIRST hole that fits, splitting it. free() returns a block to
+// the list (no coalescing here). Returns Result on failure. Assert allocated
+// offsets. Mix: struct (Hole), class (Allocator), variant (AllocResult), generic-free.
+
+type Hole = struct {
+    offset: uint,
+    size: uint
+}
+
+fn mkHole(offset: uint, size: uint) -> Hole {
+    let h: Hole = {offset: offset, size: size}
+    return h
+}
+
+type AllocResult = variant {
+    Allocated(offset: uint),
+    OutOfMemory()
+}
+
+type FirstFitAllocator = class {
+    let holes: Hole[]
+    mut fn init(total: uint) {
+        this.holes = []
+        this.holes.push(mkHole(0u, total))
+    }
+    mut fn alloc(size: uint) -> AllocResult {
+        let i: uint = 0u
+        while i < this.holes.length {
+            let h = this.holes[i]
+            if h.size >= size {
+                let off = h.offset
+                if h.size == size {
+                    this.holes.remove(i)
+                } else {
+                    this.holes[i] = mkHole(h.offset + size, h.size - size)
+                }
+                return AllocResult.Allocated(off)
+            }
+            i += 1u
+        }
+        return AllocResult.OutOfMemory()
+    }
+    mut fn freeBlock(offset: uint, size: uint) -> void {
+        // insert keeping offset order (no coalesce)
+        let i: uint = 0u
+        let placed = false
+        while i < this.holes.length {
+            if offset < this.holes[i].offset {
+                this.holes.insert(i, mkHole(offset, size))
+                placed = true
+                i = this.holes.length
+            } else {
+                i += 1u
+            }
+        }
+        if placed == false {
+            this.holes.push(mkHole(offset, size))
+        }
+    }
+    fn holeCount() -> uint = this.holes.length
+}
+
+fn offsetOf(r: AllocResult) -> int {
+    if r is AllocResult.Allocated {
+        let a = (r as? AllocResult.Allocated)!
+        return a.offset as int
+    }
+    return -1
+}
+
+fn t_firstfit(mut rn: TestUnit) {
+    let a = new FirstFitAllocator(100u)
+    let r1 = a.alloc(10u)   // off 0, hole -> [10,90]
+    let r2 = a.alloc(20u)   // off 10, hole -> [30,70]
+    let r3 = a.alloc(5u)    // off 30, hole -> [35,65]
+    rn.assertEq(offsetOf(r1), 0)
+    rn.assertEq(offsetOf(r2), 10)
+    rn.assertEq(offsetOf(r3), 30)
+    // free the 20-byte block at 10; now holes: [10,20] and [35,65]
+    a.freeBlock(10u, 20u)
+    rn.assertEq(a.holeCount(), 2u)
+    // next alloc 15 -> first-fit picks hole at offset 10 (size20 >= 15)
+    let r4 = a.alloc(15u)
+    rn.assertEq(offsetOf(r4), 10)
+    // alloc bigger than any hole -> OOM (largest remaining hole now 65)
+    let r5 = a.alloc(200u)
+    rn.assertEq(r5 is AllocResult.OutOfMemory, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-first-fit-alloc", "first-fit offsets", t_firstfit)
+    let set = new UnitSet("layer2/sched_first_fit_alloc", "First-fit allocator", [t1])
+    return set.run()
+}

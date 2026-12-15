@@ -1,0 +1,120 @@
+//@exit 42
+// phys_038_angular_momentum_conserve — angular momentum conservation in
+// three physically distinct settings that all reduce to the same law:
+// (1) a body orbiting a central attractor under an inverse-square force
+//     (torque-free because the force is always radial),
+// (2) a "figure skater" rigid rotor whose moment of inertia changes while
+//     spinning (I*omega stays fixed, so omega must change),
+// (3) a perfectly inelastic rotational collision where two spinning disks
+//     lock onto a common axle (angular momentum survives; kinetic energy
+//     does not).
+// Invariants checked: exact L conservation under the orbital integrator,
+// genuine (non-degenerate) eccentric motion, per-body L conservation in a
+// non-interacting flock, the skater identity I0*w0 == I1*w1 both ways
+// (tuck and untuck round-trip), KE going UP when a skater tucks in (work is
+// done, not free), KE going DOWN in an inelastic disk merger unless the
+// two disks already share a spin rate, and merge-order independence of the
+// final state (angular momentum addition doesn't care about grouping).
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from spin import Body2D, Disk, Orbit
+from spin import makeBody, radius, angularMomentum, totalAngularMomentum, kineticEnergy
+from spin import orbitRun, simulateAll, spinL, spinKE, retuck, mergeDisks, fabs
+
+fn main() -> int {
+    let const mu = 1.0
+    let const eps = 1e-9
+
+    // --- Part 1: single body, eccentric orbit around a central mass ---
+    // Purely tangential velocity at r = 1 with speed below the circular
+    // speed sqrt(mu/r) = 1.0, so this point is the orbit's apoapsis and the
+    // body must swing in closer (a real, non-circular ellipse) before the
+    // integrator's exact radial-force symmetry brings it back out.
+    let start = makeBody(1.0, 1.0, 0.0, 0.0, 0.7)
+    let l0 = angularMomentum(start)
+    let orbit: Orbit = orbitRun(start, 0.001, mu, 3000u)
+
+    // check 1: angular momentum about the attractor is conserved to
+    // floating-point rounding, across three thousand integration steps.
+    if fabs(orbit.lFinal - l0) > eps { return 1 }
+
+    // check 2: the orbit is genuinely eccentric — the body dips well
+    // inside its starting radius, not just numerical noise.
+    if orbit.maxR - orbit.minR < 0.1 { return 2 }
+    if orbit.minR >= 1.0 { return 2 }
+
+    // --- Part 2: a flock of mutually non-interacting bodies sharing one
+    // central attractor — each body's own angular momentum is separately
+    // conserved, so the sum must be too. ---
+    let flock: Body2D[] = [
+        makeBody(1.0, 1.0, 0.0, 0.0, 0.9),
+        makeBody(2.0, 0.0, 1.5, 0.0 - 0.5, 0.0),
+        makeBody(0.5, 0.0 - 1.2, 0.3, 0.1, 0.0 - 0.6)
+    ]
+    let lIndividual: f64[] = []
+    foreach b in flock { lIndividual.push(angularMomentum(b)) }
+    let lFlockBefore = totalAngularMomentum(flock)
+
+    let flockAfter = simulateAll(flock, 0.001, mu, 2000u)
+    let lFlockAfter = totalAngularMomentum(flockAfter)
+
+    // check 3: the flock's total angular momentum is conserved.
+    if fabs(lFlockAfter - lFlockBefore) > eps { return 3 }
+
+    // check 4: each individual body's angular momentum is ALSO conserved
+    // (the flock members never interact — only the central force acts).
+    foreach i: uint in 0u, flockAfter.length {
+        if fabs(angularMomentum(flockAfter[i]) - lIndividual[i]) > eps { return 4 }
+    }
+
+    // --- Part 3: figure-skater effect — I*omega fixed as I changes ---
+    let d0: Disk = {inertia: 4.0, omega: 1.5}
+    let tucked = retuck(d0, 1.0)
+
+    // check 5: angular momentum survives the retuck exactly.
+    if fabs(spinL(tucked) - spinL(d0)) > eps { return 5 }
+    // check 6: pulling the mass inward (smaller I) must spin the rotor up.
+    if tucked.omega <= d0.omega { return 6 }
+    // check 7: spinning up costs kinetic energy — it must have gone UP,
+    // since KE = L^2 / (2*I) and I shrank while L held fixed. That energy
+    // came from the work done pulling the arms in; it isn't free.
+    if spinKE(tucked) <= spinKE(d0) { return 7 }
+
+    // check 8: untucking back to the original inertia is a round trip —
+    // conservation means the original spin rate reappears exactly.
+    let untucked = retuck(tucked, d0.inertia)
+    if fabs(untucked.omega - d0.omega) > eps { return 8 }
+
+    // --- Part 4: perfectly inelastic rotational collision ---
+    let a: Disk = {inertia: 2.0, omega: 3.0}
+    let b: Disk = {inertia: 5.0, omega: 0.0 - 1.0}
+    let merged = mergeDisks(a, b)
+
+    // check 9: the merged disk's angular momentum equals the sum of the
+    // two disks' angular momenta before they locked together.
+    if fabs(spinL(merged) - (spinL(a) + spinL(b))) > eps { return 9 }
+    // check 10: since a and b were spinning at different rates, locking
+    // them together must dissipate kinetic energy (relative sliding).
+    if spinKE(merged) >= spinKE(a) + spinKE(b) { return 10 }
+
+    // check 11: when the two disks already share a spin rate, merging
+    // them changes nothing physically — no dissipation at all.
+    let c: Disk = {inertia: 3.0, omega: 2.0}
+    let e: Disk = {inertia: 1.5, omega: 2.0}
+    let mergedSame = mergeDisks(c, e)
+    if fabs(mergedSame.omega - 2.0) > eps { return 11 }
+    if fabs(spinKE(mergedSame) - (spinKE(c) + spinKE(e))) > eps { return 11 }
+
+    // check 12: chain-merging three disks gives the same final rotor
+    // regardless of grouping — angular momentum addition is associative,
+    // so (p merge q) merge r must match p merge (q merge r).
+    let p: Disk = {inertia: 1.0, omega: 4.0}
+    let q: Disk = {inertia: 2.0, omega: 0.0 - 2.0}
+    let r: Disk = {inertia: 3.0, omega: 1.0}
+    let orderA = mergeDisks(mergeDisks(p, q), r)
+    let orderB = mergeDisks(p, mergeDisks(q, r))
+    if fabs(orderA.omega - orderB.omega) > eps { return 12 }
+    let lTotal = spinL(p) + spinL(q) + spinL(r)
+    if fabs(spinL(orderA) - lTotal) > eps { return 12 }
+
+    return 42
+}

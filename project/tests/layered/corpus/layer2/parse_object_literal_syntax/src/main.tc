@@ -1,0 +1,164 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Parse object-literal syntax "{a:1, b:2}" (and nested "{a:1, b:{c:3, d:4}}") into a
+// Value variant tree (Num | Obj). An Obj carries parallel key (string[]) and value
+// (Value[]) arrays. Recursive descent handles nesting, commas and colons. We then
+// recursively sum all numeric leaves and look up a top-level field by key.
+// Mix: variant (Value tree), class (Parser), recursion (parse + sum), is/as!,
+// string keys, deterministic hand-derived sums.
+
+type Value = variant {
+    Num(v: int),
+    Obj(keys: string[], vals: Value[])
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+fn isAlpha(c: uint) -> bool = (c >= 97u && c <= 122u) || (c >= 65u && c <= 90u)
+
+type Parser = class {
+    let src: string
+    let pos: uint
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+    }
+    mut fn skip() -> void {
+        let n = this.src.length()
+        while this.pos < n && this.src.charCodeAt(this.pos) == 32u {
+            this.pos = this.pos + 1u
+        }
+    }
+    mut fn parseKey() -> string {
+        this.skip()
+        let start = this.pos
+        let n = this.src.length()
+        while this.pos < n && isAlpha(this.src.charCodeAt(this.pos)) {
+            this.pos = this.pos + 1u
+        }
+        return this.src.substring(start, this.pos)
+    }
+    mut fn parseValue() -> Value {
+        this.skip()
+        let c = this.src.charCodeAt(this.pos)
+        if c == 123u {  // '{'
+            return this.parseObj()
+        }
+        // number (multi-digit)
+        let n = this.src.length()
+        let v = 0
+        while this.pos < n && isDigit(this.src.charCodeAt(this.pos)) {
+            v = v * 10 + ((this.src.charCodeAt(this.pos) - 48u) as int)
+            this.pos = this.pos + 1u
+        }
+        return Value.Num(v)
+    }
+    mut fn parseObj() -> Value {
+        this.pos = this.pos + 1u  // consume '{'
+        let keys: string[] = []
+        let vals: Value[] = []
+        let n = this.src.length()
+        let done = false
+        while !done {
+            this.skip()
+            if this.pos >= n {
+                done = true
+            } else if this.src.charCodeAt(this.pos) == 125u {  // '}'
+                this.pos = this.pos + 1u
+                done = true
+            } else if this.src.charCodeAt(this.pos) == 44u {  // ','
+                this.pos = this.pos + 1u
+            } else {
+                let k = this.parseKey()
+                this.skip()
+                if this.src.charCodeAt(this.pos) == 58u {  // ':'
+                    this.pos = this.pos + 1u
+                }
+                keys.push(k)
+                vals.push(this.parseValue())
+            }
+        }
+        return Value.Obj(keys, vals)
+    }
+}
+
+fn sumLeaves(v: Value) -> int {
+    if v is Value.Num {
+        let vn = (v as? Value.Num)!
+        return vn.v
+    }
+    let vo = (v as? Value.Obj)!
+    let total = 0
+    let i = 0u
+    while i < vo.vals.length {
+        total = total + sumLeaves(vo.vals[i])
+        i = i + 1u
+    }
+    return total
+}
+
+// look up a top-level numeric field by key; returns -1 if absent or non-numeric
+fn lookupNum(v: Value, key: string) -> int {
+    if v is Value.Obj {
+        let vo = (v as? Value.Obj)!
+        let i = 0u
+        while i < vo.keys.length {
+            if vo.keys[i] == key {
+                let leaf = vo.vals[i]
+                if leaf is Value.Num {
+                    let ln = (leaf as? Value.Num)!
+                    return ln.v
+                }
+                return -1
+            }
+            i = i + 1u
+        }
+    }
+    return -1
+}
+
+fn fieldCount(v: Value) -> uint {
+    if v is Value.Obj {
+        let vo = (v as? Value.Obj)!
+        return vo.keys.length
+    }
+    return 0u
+}
+
+fn t_object_lit(mut rn: TestUnit) {
+    // {a:1, b:2} => sum 3, two fields, a==1, b==2
+    let p1 = new Parser("{a:1, b:2}")
+    let v1 = p1.parseValue()
+    rn.assertEq<bool>(v1 is Value.Obj, true)
+    rn.assertEq<int>(sumLeaves(v1), 3)
+    rn.assertEq<uint>(fieldCount(v1), 2u)
+    rn.assertEq<int>(lookupNum(v1, "a"), 1)
+    rn.assertEq<int>(lookupNum(v1, "b"), 2)
+    rn.assertEq<int>(lookupNum(v1, "z"), -1)
+
+    // nested: {a:1, b:{c:3, d:4}} => total sum 8, top-level 2 fields, b is non-numeric
+    let p2 = new Parser("{a:1, b:{c:3, d:4}}")
+    let v2 = p2.parseValue()
+    rn.assertEq<int>(sumLeaves(v2), 8)
+    rn.assertEq<uint>(fieldCount(v2), 2u)
+    rn.assertEq<int>(lookupNum(v2, "a"), 1)
+    rn.assertEq<int>(lookupNum(v2, "b"), -1)
+
+    // multi-digit values: {x:10, y:20, z:30} => sum 60, 3 fields
+    let p3 = new Parser("{x:10, y:20, z:30}")
+    let v3 = p3.parseValue()
+    rn.assertEq<int>(sumLeaves(v3), 60)
+    rn.assertEq<uint>(fieldCount(v3), 3u)
+    rn.assertEq<int>(lookupNum(v3, "y"), 20)
+
+    // empty object => sum 0, 0 fields
+    let p4 = new Parser("{}")
+    let v4 = p4.parseValue()
+    rn.assertEq<int>(sumLeaves(v4), 0)
+    rn.assertEq<uint>(fieldCount(v4), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_object_literal_syntax", "parse {k:v} literal tree + field sum", t_object_lit)
+    let set = new UnitSet("layer2/parse_object_literal_syntax", "object literal syntax", [t1])
+    return set.run()
+}

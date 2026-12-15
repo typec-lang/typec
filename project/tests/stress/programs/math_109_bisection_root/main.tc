@@ -1,0 +1,114 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants
+// Theme: bisection_root -- interval-halving root finding, checked against
+// invariants that follow from the ALGORITHM ITSELF (geometric halving of
+// the bracket width, the bracket's sign never breaking, Vieta's formulas
+// on a polynomial built from known roots, the exact integer sqrt bracket)
+// rather than any hardcoded expected numeric answer.
+from bisect import bisect_track, bisect_tol, bisect32, bisect_poly_tol, cubic_from_roots, find_brackets, poly_eval, bisect_isqrt, sign64, absF64, absF32, Bracket
+
+fn main() -> int {
+    let const iters: uint = 44u
+
+    // --- 1. sqrt(2) via bisect_track over [1.0, 2.0] -----------------------
+    let f = fn(x: f64) -> f64 = x * x - 2.0
+    let widths: f64[] = []
+    let (root, finalLo, finalHi) = bisect_track(f, 1.0, 2.0, iters, widths)
+
+    // every one of the `iters` halvings must have appended exactly one width
+    if widths.length != iters { return 1 }
+
+    // first halving must be exactly half the original bracket
+    if widths[0u] != (2.0 - 1.0) / 2.0 { return 2 }
+
+    // pure geometric halving: width[i] is EXACTLY half of width[i-1]
+    // (division by 2 is exact in IEEE754 -- no tolerance needed here)
+    foreach i: uint in 1u, widths.length {
+        if widths[i] != widths[i - 1u] / 2.0 { return 3 }
+    }
+
+    // the bracket-sign invariant must survive all `iters` halvings: the
+    // final endpoints still straddle (or touch) the root
+    let slo = sign64(f(finalLo))
+    let shi = sign64(f(finalHi))
+    if slo == shi && slo != 0 && shi != 0 { return 4 }
+
+    // genuine convergence: |f(root)| shrank relative to the starting bracket,
+    // and is small in absolute terms
+    if absF64(f(root)) >= absF64(f(1.0)) { return 5 }
+    if absF64(f(root)) > 1e-9 { return 6 }
+
+    // --- 2. cube root of 8 via bisect_track over [0.0, 3.0] ----------------
+    let g = fn(x: f64) -> f64 = x * x * x - 8.0
+    let widths2: f64[] = []
+    let (root2, finalLo2, finalHi2) = bisect_track(g, 0.0, 3.0, iters, widths2)
+
+    if widths2.length != iters { return 7 }
+    if widths2[0u] != (3.0 - 0.0) / 2.0 { return 8 }
+    foreach i: uint in 1u, widths2.length {
+        if widths2[i] != widths2[i - 1u] / 2.0 { return 9 }
+    }
+    let slo2 = sign64(g(finalLo2))
+    let shi2 = sign64(g(finalHi2))
+    if slo2 == shi2 && slo2 != 0 && shi2 != 0 { return 10 }
+    if absF64(g(root2)) > 1e-6 { return 11 }
+
+    // --- 3. a cubic built from KNOWN roots via Vieta expansion -------------
+    // coeffs = (x - r1)(x - r2)(x - r3); bisection must independently
+    // rediscover brackets whose sum/product match r1+r2+r3 / r1*r2*r3.
+    let const r1 = -3.0
+    let const r2 = 1.0
+    let const r3 = 4.0
+    // (197, not a round number, so the grid samples never land exactly on
+    // an integer root -- keeps the strict sign-change scan unambiguous)
+    let coeffs = cubic_from_roots(r1, r2, r3)
+    let brackets: Bracket[] = find_brackets(coeffs, -5.0, 5.0, 197u)
+    if brackets.length != 3u { return 12 }
+
+    let sumRoots = 0.0
+    let prodRoots = 1.0
+    foreach b in brackets {
+        let (root3, steps3) = bisect_poly_tol(coeffs, b.lo, b.hi, 1e-10, 60u)
+        if absF64(poly_eval(coeffs, root3)) > 1e-6 { return 13 }
+        let steps3Int: int = steps3 as int
+        if steps3Int < 0 || steps3Int > 60 { return 14 }
+        sumRoots = sumRoots + root3
+        prodRoots = prodRoots * root3
+    }
+    // Vieta identities, derived from the SAME r1,r2,r3 used to build the
+    // polynomial -- an algebraic identity, never a hardcoded expected root.
+    if absF64(sumRoots - (r1 + r2 + r3)) > 1e-6 { return 15 }
+    if absF64(prodRoots - r1 * r2 * r3) > 1e-6 { return 16 }
+
+    // --- 4. f32 bisection, cross-checked against the f64 solve of #1 ------
+    let f32fn = fn(x: f32) -> f32 = x * x - 2.0f
+    let root32 = bisect32(f32fn, 1.0f, 2.0f, 24u)
+    if absF32(f32fn(root32)) > 1e-3f { return 17 }
+    if absF64((root32 as f64) - root) > 1e-3 { return 18 }
+
+    // --- 5. integer bisection: floor(sqrt(n)) for n in [1, 200) -----------
+    // bracket invariant r*r <= n < (r+1)*(r+1), verified BOTH in unsigned
+    // form and again after explicit int/uint mixing (signed re-derivation).
+    foreach n: uint in 1u, 200u {
+        let r = bisect_isqrt(n, n)
+        if r * r > n { return 19 }
+        if (r + 1u) * (r + 1u) <= n { return 20 }
+
+        let nInt: int = n as int
+        let rInt: int = r as int
+        if nInt - rInt * rInt < 0 { return 21 }
+        if nInt - (rInt + 1) * (rInt + 1) >= 0 { return 22 }
+    }
+
+    // --- 6. tolerance-driven bisection with a general higher-order lambda,
+    // reusing check #1's target function `f` -- must agree with the
+    // fixed-iteration bisect_track root above, computed via a wholly
+    // different stopping rule.
+    let (rootTol, stepsTol) = bisect_tol(f, 1.0, 2.0, 1e-12, 60u)
+    if absF64(rootTol - root) > 1e-6 { return 23 }
+    let stepsTolInt: int = stepsTol as int
+    if stepsTolInt <= 0 || stepsTolInt >= 60 { return 24 }
+
+    return 42
+}

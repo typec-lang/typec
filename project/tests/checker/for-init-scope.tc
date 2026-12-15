@@ -1,0 +1,76 @@
+// Inline: a `for` init binds in the LOOP's scope, not the enclosing block.
+//
+// Two sequential loops each declaring `i` is ordinary code, and typec rejected it with
+// `TCE02001 duplicate variable 'i'` — the init was checked against the enclosing scope, so the
+// second declaration collided with the first. The reference accepts it (verified by running
+// it). `foreach` already created its own scope; `for` was the odd one out.
+//
+// Found in the stress corpus (ds_104_perfect_hash_tiny), which had been failing with no
+// ledger entry at all — the corpus had 26 failures against 7 filed bugs.
+//
+// The must-stay-clean half matters as much: narrowing a scope is exactly how you stop
+// catching real duplicates, so the genuine collisions below still have to fire.
+from std.math import exp
+
+fn sequential(n: uint) -> uint {
+    for let i: uint = 0u; i < n; i = i + 1u { }
+    for let i: uint = 0u; i < n; i = i + 1u { }      // a separate scope — not a duplicate
+    return 0u
+}
+
+fn nested(n: uint) -> uint {
+    for let i: uint = 0u; i < n; i = i + 1u {
+        for let j: uint = 0u; j < n; j = j + 1u { }
+    }
+    return 0u
+}
+
+// the loop variable must NOT leak past the loop
+fn doesNotEscape(n: uint) -> uint {
+    for let k: uint = 0u; k < n; k = k + 1u { }
+    /// @Error(TCE001)
+    return k
+}
+
+// a genuine duplicate in one block still fires
+fn realDuplicate() -> int {
+    let x: int = 1
+    /// @Error(TCE02001)
+    let x: int = 2
+    return x
+}
+
+// shadowing the loop variable INSIDE the body is a nested scope, so it is legal
+fn shadowInBody(n: uint) -> uint {
+    for let i: uint = 0u; i < n; i = i + 1u {
+        let i: uint = 99u
+    }
+    return 0u
+}
+
+// two loops in DIFFERENT functions never interacted, but pin it anyway
+fn otherFunction(n: uint) -> uint {
+    for let i: uint = 0u; i < n; i = i + 1u { }
+    return 0u
+}
+
+// ---- same file, second finding: cross-MODULE names are not overload collisions ----
+//
+// `from std.math import exp` plus a local `fn absF(...)` reported
+// `TCE05001 duplicate function overload` — the overload set is built from EVERY module in a
+// multi-module build, so a program's own function collided with a stdlib one it had not even
+// imported. The reference accepts it. Two passes had to be fixed (a decl scan and a
+// symbol-table scan); both now require the two declarations to share a src_path.
+// (stress corpus: phys_026_half_life_ladder, also unfiled until this triage.) The import stands
+// at the top of the file, where imports go.
+
+fn absF(x: f64) -> f64 = if x < 0.0 => -x else x
+
+// a genuine same-module duplicate still fires
+fn dupA(x: int) -> int = x
+/// @Error(TCE05001)
+fn dupA(x: int) -> int = x
+
+// differing signatures are a legal overload, not a duplicate
+fn overloaded(x: int) -> int = x
+fn overloaded(x: f64) -> f64 = x

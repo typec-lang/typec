@@ -1,0 +1,160 @@
+//@exit 42
+// ffi_010_file_copy_verify — copy a deterministically generated file with
+// std.fs, verify the copy is byte-identical, and confirm the verifier can
+// actually DETECT divergence (not just rubber-stamp everything) against a
+// deliberately tampered fixture. Cross-checks std.fs.fs.stat() against the
+// in-memory byte length and sanity-checks std.os (cwd) and std.time
+// (monotonic non-decreasing) around the work. Cleans up unconditionally.
+//
+// Features: std.fs.fs (exists/isFile/stat/remove), std.fs (readBytes/
+// writeBytes via the library), std.os (os.cwd), std.time (time.monotonic),
+// Result/Status pattern matching, sibling library import, deterministic
+// content generation (fixed-seed LCG, no wall clock, no unseeded
+// randomness).
+
+from filecopy import genContent, checksum, copyFile, verifyCopy, tamperFirstByte
+from std.common import Result, Status
+from std.fs.fs import fs, writeBytes
+from std.os import os
+from std.time import time
+
+fn main() -> int {
+    let srcPath = "./ffi010_src.bin"
+    let dstPath = "./ffi010_dst.bin"
+    let tamperPath = "./ffi010_tamper.bin"
+    let failCode = 0
+
+    // 1. Clean slate: nothing this program creates may pre-exist.
+    if fs.exists(srcPath) || fs.exists(dstPath) || fs.exists(tamperPath) {
+        failCode = 1
+    }
+
+    // 2. std.os sanity up front: cwd must resolve to something stable before
+    // the relative paths above are used against it.
+    if failCode == 0 {
+        let cwd1 = os.cwd()
+        let cwd2 = os.cwd()
+        if cwd1.length() == 0u || cwd1 != cwd2 {
+            failCode = 2
+        }
+    }
+
+    // Deterministic source content (fixed-seed LCG generator).
+    let content = genContent(1234567u, 40u)
+    let bytes = content.bytes()
+
+    // 3. Write the source file and confirm it landed with the right size.
+    if failCode == 0 {
+        let writeStatus = writeBytes(srcPath, bytes)
+        if writeStatus is Status.Failed {
+            failCode = 3
+        }
+        if failCode == 0 {
+            let sizeOk = match fs.stat(srcPath) {
+                Result.Ok(info) => info.size == bytes.length,
+                Result.Err(_) => false
+            }
+            if !fs.exists(srcPath) || !fs.isFile(srcPath) || !sizeOk {
+                failCode = 3
+            }
+        }
+    }
+
+    // 4. Determinism sanity: checksum is a pure function of its bytes — two
+    // independent computations over the same array must agree.
+    if failCode == 0 && checksum(bytes) != checksum(bytes) {
+        failCode = 4
+    }
+
+    // 5. Copy under a monotonic bracket: elapsed time must never go
+    // backwards, and the byte count copied must equal the source length.
+    let tBefore = time.monotonic()
+    let copiedBytes: uint = 0u
+    if failCode == 0 {
+        match copyFile(srcPath, dstPath) {
+            Result.Ok(n) { copiedBytes = n }
+            Result.Err(_) { failCode = 5 }
+        }
+        if failCode == 0 && copiedBytes != bytes.length {
+            failCode = 5
+        }
+    }
+    let tAfter = time.monotonic()
+    if failCode == 0 && tAfter.nanos < tBefore.nanos {
+        failCode = 6
+    }
+
+    // 6. The real check: source and destination must be byte-identical, and
+    // fs.stat must independently agree on their sizes.
+    if failCode == 0 {
+        let verified = match verifyCopy(srcPath, dstPath) {
+            Result.Ok(ok) => ok,
+            Result.Err(_) => false
+        }
+        let statOk = match fs.stat(dstPath) {
+            Result.Ok(info) => info.size == bytes.length && !info.isDir,
+            Result.Err(_) => false
+        }
+        if !verified || !statOk {
+            failCode = 7
+        }
+    }
+
+    // 7. Negative-path sanity: verifyCopy() must be able to DETECT a
+    // mismatch, not just always report success. A tampered fixture must
+    // fail it.
+    if failCode == 0 {
+        let tampered = tamperFirstByte(bytes)
+        if checksum(tampered) == checksum(bytes) {
+            // tamperFirstByte() failed to actually change anything.
+            failCode = 8
+        }
+        else {
+            let writeStatus2 = writeBytes(tamperPath, tampered)
+            if writeStatus2 is Status.Failed {
+                failCode = 8
+            }
+            else {
+                let tamperVerified = match verifyCopy(srcPath, tamperPath) {
+                    Result.Ok(ok) => ok,
+                    Result.Err(_) => true
+                }
+                if tamperVerified {
+                    failCode = 9
+                }
+            }
+        }
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above. ----
+    let cleanupOk = true
+    if fs.exists(srcPath) {
+        match fs.remove(srcPath) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(dstPath) {
+        match fs.remove(dstPath) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if fs.exists(tamperPath) {
+        match fs.remove(tamperPath) {
+            Status.Done() { }
+            Status.Failed(_) { cleanupOk = false }
+        }
+    }
+    if failCode == 0 && !cleanupOk {
+        failCode = 10
+    }
+    if failCode == 0 && (fs.exists(srcPath) || fs.exists(dstPath) || fs.exists(tamperPath)) {
+        failCode = 11
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

@@ -1,0 +1,143 @@
+//@exit 42
+// Features: a two-type-param generic function called with an EXPLICIT
+// instantiation (partitionResults<int, string>), a plain generic function
+// called with INFERRED instantiation and again with an explicit one
+// (partitionBy), a union-constrained generic function (signLabel<T: int |
+// uint>) driven by caller-supplied closures rather than raw operators on T,
+// and a generic class (Tally<T>) built once with an explicit type argument
+// (Tally<int>) and once with the argument inferred from the constructor's
+// value (Tally(string)). Domain: validate a batch of raw sensor readings
+// into Result<int, string> (Ok = normalized reading, Err = rejection
+// reason), partition oks/errs, partition each group again, and cross-check
+// every count and sum against an independently computed oracle -- no magic
+// constants, only algebraic/structural invariants.
+from results import partitionResults, partitionBy, signLabel, Tally
+from std.common import Result
+
+// A reading is rejected if it's negative, or if it's a nonzero multiple of
+// 13 (simulating a known-faulty sensor bucket). Otherwise it's doubled and
+// accepted.
+fn validateReading(idx: uint, raw: int) -> Result<int, string> {
+    if raw < 0 {
+        return Result.Err("reading #" + idx + " negative: " + raw)
+    }
+    if raw != 0 && raw % 13 == 0 {
+        return Result.Err("reading #" + idx + " faulty-bucket: " + raw)
+    }
+    return Result.Ok(raw * 2)
+}
+
+// Independent oracle for validity -- never called by validateReading, so
+// main's checks below are a genuine cross-check, not a tautology.
+local fn isValidRaw(raw: int) -> bool {
+    if raw < 0 { return false }
+    if raw != 0 && raw % 13 == 0 { return false }
+    return true
+}
+
+fn main() -> int {
+    let readings: int[] = [15, -3, 42, 7, -1, 100, 0, 55, -20, 8, 91, -50, 33, 4, 78, -8, 26, 12]
+
+    let results: Result<int, string>[] = []
+    foreach idx, raw in readings {
+        results.push(validateReading(idx, raw))
+    }
+
+    // ---- generic fn, two type params, EXPLICIT instantiation ----
+    let (oks, errs) = partitionResults<int, string>(results)
+
+    if oks.length + errs.length != readings.length { return 1 }
+
+    let expectedOkCount: uint = 0u
+    foreach raw in readings {
+        if isValidRaw(raw) { expectedOkCount = expectedOkCount + 1u }
+    }
+    if oks.length != expectedOkCount { return 2 }
+    if errs.length != readings.length - expectedOkCount { return 3 }
+
+    // Sum invariant: every Ok payload is exactly 2x its (valid) raw input.
+    let expectedOkSum: int = 0
+    foreach raw in readings {
+        if isValidRaw(raw) { expectedOkSum = expectedOkSum + raw * 2 }
+    }
+    let actualOkSum: int = 0
+    foreach v in oks { actualOkSum = actualOkSum + v }
+    if actualOkSum != expectedOkSum { return 4 }
+
+    // ---- generic fn, single type param, INFERRED instantiation (T = int) ----
+    let (big, small) = partitionBy(oks, fn(v: int) -> bool = v > 100)
+    if big.length + small.length != oks.length { return 5 }
+    foreach v in big {
+        if v <= 100 { return 6 }
+    }
+    foreach v in small {
+        if v > 100 { return 7 }
+    }
+    let splitSum: int = 0
+    foreach v in big { splitSum = splitSum + v }
+    foreach v in small { splitSum = splitSum + v }
+    if splitSum != actualOkSum { return 8 }
+
+    // ---- same generic fn, EXPLICIT instantiation (T = string) ----
+    let (bucketErrs, negErrs) = partitionBy<string>(errs, fn(e: string) -> bool = e.contains("faulty-bucket"))
+    if bucketErrs.length + negErrs.length != errs.length { return 9 }
+    foreach e in bucketErrs {
+        if !e.contains("faulty-bucket") { return 10 }
+    }
+    foreach e in negErrs {
+        if e.contains("faulty-bucket") { return 11 }
+    }
+    let expectedBucketCount: uint = 0u
+    foreach raw in readings {
+        if raw >= 0 && raw != 0 && raw % 13 == 0 { expectedBucketCount = expectedBucketCount + 1u }
+    }
+    if bucketErrs.length != expectedBucketCount { return 12 }
+
+    // ---- union-constrained generic fn: EXPLICIT then INFERRED ----
+    let negLabel = signLabel<int>(-7, fn(v: int) -> bool = v < 0)
+    if negLabel != "negative" { return 13 }
+    let posLabel = signLabel(9, fn(v: int) -> bool = v < 0)     // inferred T = int
+    if posLabel != "nonnegative" { return 14 }
+    let uLabel = signLabel(3u, fn(v: uint) -> bool = false)     // inferred T = uint
+    if uLabel != "nonnegative" { return 15 }
+
+    // Recount negatives via signLabel and cross-check against a plain loop
+    // that never touches signLabel.
+    let signNegCount: uint = 0u
+    foreach raw in readings {
+        if signLabel(raw, fn(v: int) -> bool = v < 0) == "negative" {
+            signNegCount = signNegCount + 1u
+        }
+    }
+    let plainNegCount: uint = 0u
+    foreach raw in readings {
+        if raw < 0 { plainNegCount = plainNegCount + 1u }
+    }
+    if signNegCount != plainNegCount { return 16 }
+
+    // ---- generic class, EXPLICIT instantiation (T = int) ----
+    if oks.length < 2u { return 17 }
+    let okTally = new Tally<int>(oks[0u])
+    let j: uint = 1u
+    while j < oks.length {
+        okTally.add(oks[j])
+        j = j + 1u
+    }
+    if okTally.size() != oks.length { return 18 }
+    if okTally.at(0u) != oks[0u] { return 19 }
+    if okTally.at(okTally.size() - 1u) != oks[oks.length - 1u] { return 20 }
+
+    // ---- generic class, INFERRED instantiation (T = string) ----
+    if errs.length < 2u { return 21 }
+    let errTally = new Tally(errs[0u])
+    let k: uint = 1u
+    while k < errs.length {
+        errTally.add(errs[k])
+        k = k + 1u
+    }
+    if errTally.size() != errs.length { return 22 }
+    if errTally.at(0u) != errs[0u] { return 23 }
+    if errTally.at(errTally.size() - 1u) != errs[errs.length - 1u] { return 24 }
+
+    return 42
+}

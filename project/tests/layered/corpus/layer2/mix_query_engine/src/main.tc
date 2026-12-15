@@ -1,0 +1,124 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_query_engine — table (generic) + WHERE/ORDER (closures) + result variant +
+// parallel scan process. A generic Table<T> holds rows. A query applies a WHERE
+// closure predicate, an ORDER closure comparator, and reduces with a closure. A
+// parallel scan worker process computes a COUNT(*) over a row-value slice
+// (order-independent). Asserts filtered count, ordered first row, aggregate sum,
+// and the parallel count.
+
+type Row = struct {
+    id: uint,
+    age: int,
+    salary: int
+}
+
+type Table<T> = class {
+    let rows: T[]
+    mut fn init() {
+        this.rows = []
+    }
+    mut fn insert(*r: T) -> void {
+        this.rows.push(r)
+    }
+    fn count() -> uint = this.rows.length
+    // WHERE: keep rows matching predicate
+    fn *where(pred: fn(const T) -> bool) -> T[] {
+        let out: T[] = []
+        let i: uint = 0u
+        while i < this.rows.length {
+            if pred(this.rows[i]) {
+                out.push(this.rows[i])
+            }
+            i = i + 1u
+        }
+        return out
+    }
+}
+
+// ORDER BY closure comparator: selection sort ascending by key
+fn orderBy(*rows: Row[], key: fn(const Row) -> int) -> Row[] {
+    let out: Row[] = []
+    let i: uint = 0u
+    while i < rows.length {
+        out.push(rows[i])
+        i = i + 1u
+    }
+    let n = out.length
+    i = 0u
+    while i < n {
+        let minIdx = i
+        let j = i + 1u
+        while j < n {
+            if key(out[j]) < key(out[minIdx]) {
+                minIdx = j
+            }
+            j = j + 1u
+        }
+        let tmp = out[i]
+        out[i] = out[minIdx]
+        out[minIdx] = tmp
+        i = i + 1u
+    }
+    return out
+}
+
+type QueryResult = variant {
+    Rows(data: Row[]),
+    Scalar(v: int)
+}
+
+// parallel scan worker: COUNT of values > threshold across a slice
+fn scanCount(ch: channel<uint>, v0: int, v1: int, v2: int, v3: int, threshold: int) -> void {
+    let c: uint = 0u
+    if v0 > threshold { c = c + 1u }
+    if v1 > threshold { c = c + 1u }
+    if v2 > threshold { c = c + 1u }
+    if v3 > threshold { c = c + 1u }
+    ch.send(c)
+}
+
+fn t_query(mut rn: TestUnit) {
+    let table = new Table<Row>()
+    table.insert({id: 1u, age: 30, salary: 5000})
+    table.insert({id: 2u, age: 25, salary: 4000})
+    table.insert({id: 3u, age: 40, salary: 7000})
+    table.insert({id: 4u, age: 35, salary: 6000})
+
+    rn.assertEq(table.count(), 4u)
+
+    // WHERE salary >= 5000
+    let highPaid = table.where(fn(r: const Row) -> bool { return r.salary >= 5000 })
+    rn.assertEq(highPaid.length, 3u)   // ids 1,3,4
+
+    // ORDER BY age ascending of the filtered set; first should be id 1 (age 30)
+    let ordered = orderBy(highPaid, fn(r: const Row) -> int { return r.age })
+    rn.assertEq(ordered[0u].id, 1u)   // age 30
+    rn.assertEq(ordered[1u].id, 4u)   // age 35
+    rn.assertEq(ordered[2u].id, 3u)   // age 40
+
+    // aggregate SUM(salary) of filtered set: 5000 + 7000 + 6000 = 18000
+    let total = 0
+    let i: uint = 0u
+    while i < highPaid.length {
+        total = total + highPaid[i].salary
+        i = i + 1u
+    }
+    let agg: QueryResult = QueryResult.Scalar(total)
+    rn.assertEq((agg as? QueryResult.Scalar)!.v, 18000)
+
+    // parallel scan: COUNT salary > 4500 over all four = ids 1,3,4 = 3
+    let ch = channel<uint>(2)
+    spawn scanCount(ch, table.rows[0u].salary, table.rows[1u].salary, table.rows[2u].salary, table.rows[3u].salary, 4500)
+    let (cnt, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(cnt, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-query-engine", "generic table+where/order closures+variant result+scan process", t_query)
+    let set = new UnitSet("layer2/mix_query_engine", "query engine kitchen sink", [t1])
+    return set.run()
+}

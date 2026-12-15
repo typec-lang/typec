@@ -1,0 +1,135 @@
+//@exit 42
+// Features: classes (MathService, EchoService, ServiceRegistry),
+// interfaces (structural `Service`, dispatched through an interface-typed
+// variable, an interface-typed parameter, and a Service[] array),
+// attrs (per-class instance counters + a shared registry of
+// dispatch/failure counters), and an impl bundle (Metrics) mixed into both
+// concrete services with matching field names.
+from contracts import Request, Service, ServiceRegistry, MathService, EchoService, ServiceRegistryStats, MathServiceStats, EchoServiceStats
+from contracts import isValidMathOp, isValidEchoOp, oracleValue
+from contracts import sumSuccessValues, dispatchRoundRobin
+
+fn main() -> int {
+    let serviceRegistryStats = new ServiceRegistryStats()
+    let mathServiceStats = new MathServiceStats()
+    let echoServiceStats = new EchoServiceStats()
+    let ms1 = new MathService(serviceRegistryStats, mathServiceStats)
+    let ms2 = new MathService(serviceRegistryStats, mathServiceStats)
+    let echo1 = new EchoService(serviceRegistryStats, echoServiceStats)
+
+    // check 1 — per-class instance counters are independent
+    if mathServiceStats.instanceCount != 2u || echoServiceStats.instanceCount != 1u {
+        return 1
+    }
+
+    // check 2 — pure interface method dispatches by concrete type, both
+    // directly and through an interface-typed variable
+    let svcVar: Service = echo1
+    if ms1.name() != "math" || echo1.name() != "echo" || svcVar.name() != "echo" {
+        return 2
+    }
+
+    // check 3 — MathService.handle via an interface-typed parameter
+    // (sumSuccessValues(svc: Service, ...)); cross-checked against an
+    // independently computed oracle, not against handle()'s own formulas.
+    let reqsA: Request[] = [
+        {id: 1u, op: "add", a: 3, b: 4},
+        {id: 2u, op: "sub", a: 10, b: 3},
+        {id: 3u, op: "mul", a: 6, b: 7},
+        {id: 4u, op: "div", a: 20, b: 4},
+        {id: 5u, op: "div", a: 1, b: 0},
+        {id: 6u, op: "mod", a: 1, b: 1}
+    ]
+    let expectedFailsA = 0u
+    foreach req in reqsA {
+        if !isValidMathOp(req) { expectedFailsA = expectedFailsA + 1u }
+    }
+    let expectedSumA = (3 + 4) + (10 - 3) + (6 * 7) + (20 / 4)
+    let sumA = sumSuccessValues(ms1, reqsA)
+    if sumA != expectedSumA || ms1.callCount() != reqsA.length || ms1.failureCount() != expectedFailsA {
+        return 3
+    }
+
+    // check 4 — a second MathService instance keeps fully independent
+    // metrics (its own `calls`/`failures`, distinct from ms1's)
+    let reqsB: Request[] = [
+        {id: 7u, op: "add", a: 1, b: 1},
+        {id: 8u, op: "div", a: 9, b: 0},
+        {id: 9u, op: "sub", a: 5, b: 2}
+    ]
+    let expectedFailsB = 0u
+    foreach req in reqsB {
+        if !isValidMathOp(req) { expectedFailsB = expectedFailsB + 1u }
+        ms2.handle(req)
+    }
+    if ms1.callCount() != reqsA.length || ms1.failureCount() != expectedFailsA {
+        return 4
+    }
+    if ms2.callCount() != reqsB.length || ms2.failureCount() != expectedFailsB {
+        return 4
+    }
+
+    // check 5 — EchoService dispatched entirely through the interface-typed
+    // `svcVar`, cross-checked against the independent oracle
+    let echoReqs: Request[] = [
+        {id: 10u, op: "echo", a: 99, b: 0},
+        {id: 0u, op: "echo", a: 5, b: 0},
+        {id: 11u, op: "ping", a: 1, b: 0}
+    ]
+    foreach req in echoReqs {
+        let resp = svcVar.handle(req)
+        let expectedOk = isValidEchoOp(req)
+        if resp.ok != expectedOk {
+            return 5
+        }
+        if resp.ok && resp.value != req.a {
+            return 5
+        }
+        if !resp.ok {
+            let expectedErr = if req.op != "echo" => "unknown_op" else "invalid_id"
+            if resp.err != expectedErr {
+                return 5
+            }
+        }
+    }
+
+    // check 6 — round-robin dispatch across a mixed Service[] array
+    // (MathService, MathService, EchoService), cross-checked against the
+    // oracle applied per routed-to service kind
+    let services: Service[] = [ms1, ms2, echo1]
+    let batchReqs: Request[] = [
+        {id: 20u, op: "add", a: 1, b: 1},
+        {id: 21u, op: "echo", a: 5, b: 0},
+        {id: 22u, op: "echo", a: 8, b: 0},
+        {id: 23u, op: "mul", a: 3, b: 3},
+        {id: 24u, op: "sub", a: 5, b: 2},
+        {id: 25u, op: "echo", a: 0, b: 0}
+    ]
+    let (batchSum, batchFails) = dispatchRoundRobin(services, batchReqs)
+
+    let expectedBatchSum = 0
+    let expectedBatchFails = 0u
+    foreach i, req in batchReqs {
+        let idx = i % services.length
+        let isEcho = idx == 2u
+        let valid = if isEcho => isValidEchoOp(req) else isValidMathOp(req)
+        if valid {
+            expectedBatchSum = expectedBatchSum + oracleValue(req, isEcho)
+        } else {
+            expectedBatchFails = expectedBatchFails + 1u
+        }
+    }
+    if batchSum != expectedBatchSum || batchFails != expectedBatchFails {
+        return 6
+    }
+
+    // check 7 — structural invariant: the shared registry's totals
+    // equal the sum of every individual instance's own Metrics counters
+    let totalCalls = ms1.callCount() + ms2.callCount() + echo1.callCount()
+    let totalFails = ms1.failureCount() + ms2.failureCount() + echo1.failureCount()
+    if serviceRegistryStats.totalDispatches != totalCalls || serviceRegistryStats.totalFailures != totalFails {
+        return 7
+    }
+
+    return 42
+}

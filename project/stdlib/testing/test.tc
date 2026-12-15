@@ -1,0 +1,423 @@
+from std.core import Equatable, ToString
+from std.io import print, println, flush
+
+// ANSI escape helpers
+let local const RESET:    string = "\u{001B}[0m"
+let local const BOLD:     string = "\u{001B}[1m"
+let local const DIM:      string = "\u{001B}[2m"
+
+// Foreground colours
+let local const FG_GREEN: string = "\u{001B}[32m"
+let local const FG_RED:   string = "\u{001B}[31m"
+let local const FG_CYAN:  string = "\u{001B}[36m"
+let local const FG_WHITE: string = "\u{001B}[37m"
+let local const FG_GRAY:  string = "\u{001B}[90m"
+
+// Background colours (used for the progress bar blocks)
+let local const BG_GREEN: string = "\u{001B}[42m"
+let local const BG_RED:   string = "\u{001B}[41m"
+
+// One progress-bar block rendered as a coloured cell
+let local const BLOCK: string = " "
+
+/**
+ * The result of a single assertion: either it passed (`Ok`) or it failed
+ * carrying a human-readable message.
+ */
+type AssertionResult = variant {
+    Ok(),
+    Failed(message: string)
+}
+
+/**
+ * The lifecycle state of a `TestUnit`.
+ */
+type UnitState = enum {
+    Passed,
+    Failed,
+    NotProcessed
+}
+
+/**
+ * Swappable output sink for a test run. The default `ConsoleReporter`
+ * streams a coloured progress bar while tests run, then prints a failure
+ * report at the end. Supply a custom reporter for TAP / JUnit-XML / silent
+ * output without touching `UnitSet`.
+ */
+type Reporter = interface {
+    mut fn onSuiteStart(name: string) -> void
+    mut fn onUnitResult(name: string, passed: uint, failed: uint, failures: string[]) -> void
+    mut fn onSuiteEnd(name: string, passedUnits: uint, failedUnits: uint,
+                  passedAsserts: uint, failedAsserts: uint) -> void
+}
+
+/**
+ * Default reporter.
+ *
+ * While the suite runs, each completed unit appends one coloured block to
+ * a progress bar on the same line:
+ *   green background  = all assertions passed
+ *   red background    = at least one assertion failed
+ *
+ * After all units finish a full failure report is printed (failures only).
+ * Passing units are intentionally omitted from the report to keep signal-to-
+ * noise high.
+ */
+type ConsoleReporter = class Reporter {
+    // Failure lines accumulated across onUnitResult calls, flushed in onSuiteEnd.
+    let pendingFailures: string[]
+
+    mut fn init() {
+        this.pendingFailures = []
+    }
+
+    mut fn onSuiteStart(name: string) -> void {
+        println("")
+        println(BOLD + FG_CYAN + " RUN " + RESET + " " + name)
+        print("  ")   // indent the progress bar
+        flush()
+    }
+
+    mut fn onUnitResult(name: string, passed: uint, failed: uint, failures: string[]) -> void {
+        // Append one coloured block to the in-progress bar
+        if failed != 0u {
+            print(BG_RED + FG_WHITE + BLOCK + RESET)
+        } else {
+            print(BG_GREEN + FG_WHITE + BLOCK + RESET)
+        }
+        flush()
+
+        // Collect failures for the end-of-suite report
+        if failed != 0u {
+            this.pendingFailures.push(FG_RED + BOLD + "  FAIL " + RESET + " " + name)
+            let i: uint = 0u
+            while i < failures.length {
+                this.pendingFailures.push(FG_GRAY + "    " + failures[i] + RESET)
+                i += 1u
+            }
+        }
+    }
+
+    mut fn onSuiteEnd(name: string, passedUnits: uint, failedUnits: uint,
+                  passedAsserts: uint, failedAsserts: uint) -> void {
+        // End the progress-bar line
+        println("")
+        println("")
+
+        // Failure details (only printed when there are failures)
+        if failedUnits != 0u {
+            let i: uint = 0u
+            while i < this.pendingFailures.length {
+                println(this.pendingFailures[i])
+                i += 1u
+            }
+            println("")
+        }
+
+        // Summary table
+        let totalUnits: uint = passedUnits + failedUnits
+        let totalAsserts: uint = passedAsserts + failedAsserts
+
+        if failedUnits != 0u {
+            println(DIM + " Test Files " + RESET + "  " +
+                    FG_GREEN + passedUnits + " passed" + RESET + " | " +
+                    FG_RED   + failedUnits + " failed" + RESET +
+                    DIM + " (" + totalUnits + ")" + RESET)
+        } else {
+            println(DIM + " Test Files " + RESET + "  " +
+                    FG_GREEN + passedUnits + " passed" + RESET +
+                    DIM + " (" + totalUnits + ")" + RESET)
+        }
+
+        if failedAsserts != 0u {
+            println(DIM + " Assertions " + RESET + "  " +
+                    FG_GREEN + passedAsserts + " passed" + RESET + " | " +
+                    FG_RED   + failedAsserts + " failed" + RESET +
+                    DIM + " (" + totalAsserts + ")" + RESET)
+        } else {
+            println(DIM + " Assertions " + RESET + "  " +
+                    FG_GREEN + passedAsserts + " passed" + RESET +
+                    DIM + " (" + totalAsserts + ")" + RESET)
+        }
+
+        println("")
+
+        if failedUnits != 0u {
+            println(BG_RED + FG_WHITE + BOLD + " FAIL " + RESET + " " + name)
+        } else {
+            println(BG_GREEN + FG_WHITE + BOLD + " PASS " + RESET + " " + name)
+        }
+
+        println("")
+    }
+}
+
+/**
+ * A single named test. `runner` is the test body; it receives the unit so it
+ * can record assertions against it. Assertion results accumulate in `results`.
+ */
+type TestUnit = class {
+    let const name: string
+    let const description: string
+    let const runner: fn (mut TestUnit) -> void
+    let results: AssertionResult[]
+    let state: UnitState
+
+    mut fn init(name: string, description: string, *runner: fn (mut TestUnit) -> void) {
+        this.name = name
+        this.description = description
+        this.runner = runner
+        this.results = []
+        this.state = UnitState.NotProcessed
+    }
+
+    mut fn run() -> void {
+        this.runner(this)
+    }
+
+    mut fn check() -> bool {
+        let failed = false
+
+        let i: uint = 0u
+        while i < this.results.length {
+            if this.results[i] is AssertionResult.Failed {
+                failed = true
+            }
+            i += 1u
+        }
+
+        if failed {
+            this.state = UnitState.Failed
+        } else {
+            this.state = UnitState.Passed
+        }
+
+        return failed
+    }
+
+    mut fn getState() -> UnitState {
+        return this.state
+    }
+
+    mut fn countFailedAssertions() -> uint {
+        let failedCount: uint = 0u
+        let i: uint = 0u
+        while i < this.results.length {
+            if this.results[i] is AssertionResult.Failed {
+                failedCount += 1u
+            }
+            i += 1u
+        }
+        return failedCount
+    }
+
+    mut fn countPassedAssertions() -> uint {
+        return this.results.length - this.countFailedAssertions()
+    }
+
+    /**
+     * Collect the messages of all failed assertions (in order) for reporting.
+     */
+    fn collectFailures() -> string[] {
+        let failures: string[] = []
+        let i: uint = 0u
+        while i < this.results.length {
+            if this.results[i] is AssertionResult.Failed {
+                let failedResult = (this.results[i] as? AssertionResult.Failed)!
+                failures.push("Assertion " + i + ": " + failedResult.message)
+            }
+            i += 1u
+        }
+        return failures
+    }
+
+    mut fn pushResult(*result: AssertionResult) -> void {
+        this.results.push(result)
+    }
+
+    mut fn assertEq<T || (string + T) -> string>(actual: T, expected: T) -> void {
+        if actual == expected {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected " + expected + " but got " + actual))
+        }
+    }
+
+    mut fn assertNeq<T || (string + T) -> string>(actual: T, expected: T) -> void {
+        if actual == expected {
+            this.pushResult(AssertionResult.Failed("Expected " + expected + " to be != to " + actual))
+        } else {
+            this.pushResult(AssertionResult.Ok())
+        }
+    }
+
+    mut fn assertTrue(cond: bool) -> void {
+        if cond {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected condition to be true but got false"))
+        }
+    }
+
+    mut fn assertFalse(cond: bool) -> void {
+        if cond == false {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected condition to be false but got true"))
+        }
+    }
+
+    mut fn assertF64EqPre(actual: f64, expected: f64, precision: f64) -> void {
+        let d: f64 = actual - expected
+        let ad: f64 = if d < 0.0 => 0.0 - d else d
+        if ad < precision {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected " + expected + " but got " + actual + " with a precision of " + precision))
+        }
+    }
+
+    mut fn assertF32EqPre(actual: f32, expected: f32, precision: f32) -> void {
+        let d: f32 = actual - expected
+        let ad: f32 = if d < 0.0f => 0.0f - d else d
+        if ad < precision {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected " + expected + " but got " + actual + " with a precision of " + precision))
+        }
+    }
+
+    mut fn assertNull<T>(actual: T?) -> void {
+        if actual == null {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected null but got non-null"))
+        }
+    }
+
+    mut fn assertNotNull<T>(actual: T?) -> void {
+        if actual != null {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected non-null but got null"))
+        }
+    }
+
+    mut fn assertEqObj<T: Equatable<T> & ToString>(actual: const T, expected: const T) -> void {
+        if actual.eq(expected) {
+            this.pushResult(AssertionResult.Ok())
+        } else {
+            this.pushResult(AssertionResult.Failed("Expected " + expected.toString() + " but got " + actual.toString()))
+        }
+    }
+
+    /**
+     * STDLIB-TODO: `assertThrows` is NOT implementable in pure Type-C — the
+     * language has no try/catch to capture a `throw`. A runtime guarded-call
+     * primitive is required. Until then this records a failure so
+     * the gap is visible rather than silently passing.
+     */
+    mut fn assertThrows(f: fn () -> void) -> void {
+        this.pushResult(AssertionResult.Failed("assertThrows not supported (Type-C has no try/catch to capture a throw)"))
+    }
+
+    mut fn assertReachable() -> void {
+        this.pushResult(AssertionResult.Ok())
+    }
+
+    mut fn assertUnreachable() -> void {
+        this.pushResult(AssertionResult.Failed("Unreachable code reached"))
+    }
+
+    mut fn fail(message: string) -> void {
+        this.pushResult(AssertionResult.Failed(message))
+    }
+}
+
+/**
+ * A suite of `TestUnit`s. Runs each unit, routes output through a `Reporter`
+ * (default `ConsoleReporter`), and returns a process exit code (0 = all
+ * passed, 1 = at least one failed).
+ *
+ * Each unit is reported immediately after it finishes so that the progress
+ * bar updates in real time.
+ */
+type UnitSet = class {
+    let units: TestUnit[]
+    let const name: string
+    let const description: string
+    let reporter: Reporter
+
+    mut fn init(name: string, description: string, mut *units: TestUnit[]) {
+        this.name = name
+        this.description = description
+        this.units = units
+        this.reporter = new ConsoleReporter()
+    }
+
+    mut fn init(name: string, description: string, mut *units: TestUnit[], *reporter: Reporter) {
+        this.name = name
+        this.description = description
+        this.units = units
+        this.reporter = reporter
+    }
+
+    mut fn addUnit(mut *unit: TestUnit) -> void {
+        this.units.push(unit)
+    }
+
+    mut fn run() -> uint {
+        this.reporter.onSuiteStart(this.name)
+
+        let suiteFailed = false
+        let passedUnits: uint = 0u
+        let failedUnits: uint = 0u
+        let passedAssertions: uint = 0u
+        let failedAssertions: uint = 0u
+
+        let i: uint = 0u
+        while i < this.units.length {
+            this.units[i].run()
+            let unitFailed = this.units[i].check()
+            suiteFailed = suiteFailed || unitFailed
+
+            let failedForUnit = this.units[i].countFailedAssertions()
+            let passedForUnit = this.units[i].countPassedAssertions()
+
+            failedAssertions += failedForUnit
+            passedAssertions += passedForUnit
+
+            if unitFailed {
+                failedUnits += 1u
+            } else {
+                passedUnits += 1u
+            }
+
+            // Report immediately so the progress bar updates live
+            this.reporter.onUnitResult(this.units[i].name, passedForUnit, failedForUnit,
+                                       this.units[i].collectFailures())
+            i += 1u
+        }
+
+        this.reporter.onSuiteEnd(this.name, passedUnits, failedUnits,
+                                 passedAssertions, failedAssertions)
+
+        return if suiteFailed => 1u else 0u
+    }
+
+    /**
+     * Run the set without printing or reporting. Useful for a custom
+     * display/reporting driven from the accumulated results.
+     */
+    mut fn runSilent() -> uint {
+        let failed = false
+        let i: uint = 0u
+        while i < this.units.length {
+            this.units[i].run()
+            failed = failed || this.units[i].check()
+            i += 1u
+        }
+
+        return if failed => 1u else 0u
+    }
+}

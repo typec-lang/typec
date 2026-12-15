@@ -1,0 +1,111 @@
+// taskflow.tc — a small task-tracker state machine.
+//
+// A Task moves through a fixed lifecycle driven by events:
+//   Pending -> InProgress -> Blocked -> InProgress -> Done
+//                  |             |
+//                  +--- Cancel --+---> Cancelled
+//
+// `transition` is the pure state-machine core (statement-form match,
+// nested): given the current state and an incoming event it returns the
+// next state, or null if the event is not legal from that state. `Task`
+// wraps it with bookkeeping (success/fail counters, a text history built
+// via `describeState`, an expression-form match over every constructor).
+
+type TaskState = variant {
+    Pending(title: string),
+    InProgress(title: string, worker: string),
+    Blocked(title: string, worker: string, reason: string),
+    Done(title: string, result: string),
+    Cancelled(title: string, reason: string)
+}
+
+type TaskEvent = variant {
+    Assign(worker: string),
+    Block(reason: string),
+    Resume(),
+    Finish(result: string),
+    Cancel(reason: string)
+}
+
+// Pure transition function. Statement-form match (nested): outer match on
+// the current state, inner match on the incoming event. Returns null for
+// any event that is not a legal move from the current state (including
+// every event once the task has reached a terminal state).
+fn transition(state: TaskState, event: TaskEvent) -> TaskState? {
+    match state {
+        TaskState.Pending(title) {
+            match event {
+                TaskEvent.Assign(worker) { return TaskState.InProgress(title, worker) }
+                TaskEvent.Cancel(reason) { return TaskState.Cancelled(title, reason) }
+                _ { return null }
+            }
+        }
+        TaskState.InProgress(title, worker) {
+            match event {
+                TaskEvent.Block(reason) { return TaskState.Blocked(title, worker, reason) }
+                TaskEvent.Finish(result) { return TaskState.Done(title, result) }
+                TaskEvent.Cancel(reason) { return TaskState.Cancelled(title, reason) }
+                _ { return null }
+            }
+        }
+        TaskState.Blocked(title, worker, reason) {
+            match event {
+                TaskEvent.Resume() { return TaskState.InProgress(title, worker) }
+                TaskEvent.Cancel(cancelReason) { return TaskState.Cancelled(title, cancelReason) }
+                _ { return null }
+            }
+        }
+        _ {
+            // Done and Cancelled are terminal: no event moves them further.
+            return null
+        }
+    }
+    // Unreachable in practice (every arm above returns) — kept as an
+    // explicit fallback so return-path completeness never depends on the
+    // checker's understanding of nested-match exhaustiveness.
+    return null
+}
+
+// Expression-form match, exhaustive over every TaskState constructor
+// (no wildcard needed or wanted here).
+fn describeState(state: TaskState) -> string {
+    return match state {
+        TaskState.Pending(title) => "PENDING:" + title,
+        TaskState.InProgress(title, worker) => "IN_PROGRESS:" + title + "@" + worker,
+        TaskState.Blocked(title, worker, reason) => "BLOCKED:" + title + "@" + worker + ":" + reason,
+        TaskState.Done(title, result) => "DONE:" + title + "=" + result,
+        TaskState.Cancelled(title, reason) => "CANCELLED:" + title + ":" + reason
+    }
+}
+
+type Task = class {
+    let title: string
+    let state: TaskState
+    let history: string[]
+    let successCount: uint
+    let failCount: uint
+
+    mut fn init(title: string) {
+        this.title = title
+        this.state = TaskState.Pending(title)
+        this.history = []
+        this.successCount = 0u
+        this.failCount = 0u
+    }
+
+    // Applies one event. Returns true and advances `state` on a legal
+    // transition; returns false and leaves `state` untouched otherwise.
+    mut fn apply(event: TaskEvent) -> bool {
+        let next = transition(this.state, event)
+        if next is null {
+            this.failCount = this.failCount + 1u
+            this.history.push("REJECTED")
+            return false
+        }
+        let nextState = next!
+        this.state = nextState
+        this.successCount = this.successCount + 1u
+        this.history.push(describeState(nextState))
+        return true
+    }
+}

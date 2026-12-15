@@ -1,0 +1,91 @@
+//@exit 42
+// Features: spawn/await (producer pool feeding bounded buffers), channel
+// send/recv with status, select-based fan-in over two bounded buffers,
+// deterministic per-producer ordering + sum/checksum invariants.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from boundedlib import Item, foldSum, foldXor, producer
+
+fn main() -> int {
+    let const producerCount: uint = 4u
+    let const itemsPerProducer: uint = 6u
+    let const bufCapacity: uint = 3u
+    let const totalItems: uint = producerCount * itemsPerProducer
+
+    // Independent, purely sequential ground truth -- no concurrency at all.
+    let const expectedSum: uint = foldSum(producerCount, itemsPerProducer)
+    let const expectedXor: uint = foldXor(producerCount, itemsPerProducer)
+
+    // Two bounded buffers: even-id producers feed bufA, odd-id feed bufB.
+    // Capacity (3) is smaller than what each producer sends (6), so
+    // producers genuinely block on a full buffer.
+    let bufA: channel<Item> = channel<Item>(bufCapacity)
+    let bufB: channel<Item> = channel<Item>(bufCapacity)
+
+    let workers: process<uint>[] = []
+    foreach id: uint in 0u, producerCount {
+        let dest: sender<Item> = if id % 2u == 0u => bufA.getSender() else bufB.getSender()
+        workers.push(spawn producer(id, itemsPerProducer, dest))
+    }
+
+    // Consumer: fan-in via select over both bounded buffers. Per producer,
+    // verify items arrive in strictly increasing sequence order -- a
+    // channel's FIFO guarantee applied per-sender.
+    let seen: bool[] = [false, false, false, false]
+    let lastSeq: uint[] = [0u, 0u, 0u, 0u]
+    let received: uint = 0u
+    let countA: uint = 0u
+    let countB: uint = 0u
+    let runningSum: uint = 0u
+    let runningXor: uint = 0u
+    let orderOk: bool = true
+
+    while received < totalItems {
+        select {
+            a << bufA {
+                if seen[a.producer] && a.seq <= lastSeq[a.producer] { orderOk = false }
+                seen[a.producer] = true
+                lastSeq[a.producer] = a.seq
+                runningSum = runningSum + a.value
+                runningXor = runningXor ^ a.value
+                countA = countA + 1u
+                received = received + 1u
+            }
+            b << bufB {
+                if seen[b.producer] && b.seq <= lastSeq[b.producer] { orderOk = false }
+                seen[b.producer] = true
+                lastSeq[b.producer] = b.seq
+                runningSum = runningSum + b.value
+                runningXor = runningXor ^ b.value
+                countB = countB + 1u
+                received = received + 1u
+            }
+        }
+    }
+
+    if !orderOk { return 1 }
+    if countA != (producerCount / 2u) * itemsPerProducer { return 2 }
+    if countB != (producerCount / 2u) * itemsPerProducer { return 3 }
+    if runningSum != expectedSum { return 4 }
+    if runningXor != expectedXor { return 5 }
+
+    // Independent cross-check via spawn/await: each producer's own local
+    // sum (never sent over the channel) must also total the oracle sum.
+    let awaitedSum: uint = 0u
+    foreach p in workers {
+        let (localSum, status) = p.await()
+        if status != ProcessStatus.Ok { return 6 }
+        awaitedSum = awaitedSum + localSum
+    }
+    if awaitedSum != expectedSum { return 7 }
+
+    // Explicit recv-with-status: after close, a receive on a drained,
+    // closed bounded buffer must report Closed rather than Ok/Empty.
+    bufA.close()
+    bufB.close()
+    let (_, drainA) = bufA.recv()
+    if drainA != ChannelStatus.Closed { return 8 }
+    let (_, drainB) = bufB.recv()
+    if drainB != ChannelStatus.Closed { return 9 }
+
+    return 42
+}

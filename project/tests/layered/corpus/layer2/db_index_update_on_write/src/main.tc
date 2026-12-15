@@ -1,0 +1,106 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_index_update_on_write — a table of rows {id, status} with a SECONDARY index
+// mapping status -> list of row ids. When a row's status is updated, the index is
+// maintained (id removed from old bucket, added to new). Asserts the index reflects
+// the change. Features: struct (Row), class (IndexedTable with status->ids buckets),
+// recursion-free index surgery, deterministic posting lists.
+
+type Row = struct {
+    id: uint,
+    status: uint   // 0=open, 1=closed, 2=archived
+}
+
+type IndexedTable = class {
+    let rowIds: uint[]
+    let rowStatus: uint[]      // parallel to rowIds
+    // secondary index: for status s, idsByStatus[s] is the list of row ids
+    let idsByStatus: uint[][]
+    mut fn init() {
+        this.rowIds = []
+        this.rowStatus = []
+        this.idsByStatus = []
+        for let s: uint = 0u; s < 3u; s += 1 {
+            let bucket: uint[] = []
+            this.idsByStatus.push(bucket)
+        }
+    }
+    mut fn rowIndex(id: uint) -> int {
+        for let i: uint = 0u; i < this.rowIds.length; i += 1 {
+            if this.rowIds[i] == id {
+                return i as int
+            }
+        }
+        return -1
+    }
+    mut fn insert(id: uint, status: uint) -> void {
+        this.rowIds.push(id)
+        this.rowStatus.push(status)
+        this.idsByStatus[status].push(id)
+    }
+    mut fn removeFromBucket(status: uint, id: uint) -> void {
+        let b = this.idsByStatus[status]
+        for let i: uint = 0u; i < b.length; i += 1 {
+            if b[i] == id {
+                this.idsByStatus[status].remove(i)
+                return
+            }
+        }
+    }
+    mut fn update(id: uint, newStatus: uint) -> void {
+        let ri = this.rowIndex(id)
+        if ri < 0 { return }
+        let u = ri as uint
+        let old = this.rowStatus[u]
+        if old == newStatus { return }
+        this.removeFromBucket(old, id)
+        this.idsByStatus[newStatus].push(id)
+        this.rowStatus[u] = newStatus
+    }
+    // ids indexed under a status (the secondary index lookup)
+    fn *idsWithStatus(status: uint) -> uint[] {
+        return this.idsByStatus[status]
+    }
+}
+
+fn t_index_update(mut rn: TestUnit) {
+    let t = new IndexedTable()
+    t.insert(10u, 0u)   // open
+    t.insert(11u, 0u)   // open
+    t.insert(12u, 1u)   // closed
+    t.insert(13u, 0u)   // open
+
+    // initial index: open=[10,11,13], closed=[12], archived=[]
+    rn.assertEq(t.idsWithStatus(0u).length, 3u)
+    rn.assertEq(t.idsWithStatus(1u).length, 1u)
+    rn.assertEq(t.idsWithStatus(2u).length, 0u)
+
+    // update 11: open -> closed
+    t.update(11u, 1u)
+    // open=[10,13], closed=[12,11]
+    let openIds = t.idsWithStatus(0u)
+    rn.assertEq(openIds.length, 2u)
+    rn.assertEq(openIds[0], 10u)
+    rn.assertEq(openIds[1], 13u)
+    let closedIds = t.idsWithStatus(1u)
+    rn.assertEq(closedIds.length, 2u)
+    rn.assertEq(closedIds[0], 12u)
+    rn.assertEq(closedIds[1], 11u)
+
+    // update 10: open -> archived
+    t.update(10u, 2u)
+    rn.assertEq(t.idsWithStatus(0u).length, 1u)   // [13]
+    rn.assertEq(t.idsWithStatus(2u).length, 1u)   // [10]
+    rn.assertEq(t.idsWithStatus(2u)[0], 10u)
+
+    // no-op update (same status) leaves index unchanged
+    t.update(13u, 0u)
+    rn.assertEq(t.idsWithStatus(0u).length, 1u)
+    rn.assertEq(t.idsWithStatus(0u)[0], 13u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-index-update-on-write", "secondary index maintained on update", t_index_update)
+    let set = new UnitSet("layer2/db_index_update_on_write", "Index update on write", [t1])
+    return set.run()
+}

@@ -1,0 +1,177 @@
+// Spec 3.7 / 3.7.1: returning an unmarked parameter and keeping it in a compatible slot are
+// allowed; the result keeps the argument's permissions. A const actual cannot land in a slot
+// or result that allows writes.
+type In = struct { v: int }
+type P = struct { x: int, inner: In }
+type W = struct { a: P? }
+type Box<T> = struct { v: T }
+
+// returns are always allowed
+fn r1(*p: P) -> P = p                                                    /// @NoError
+fn r2(*p: P) -> P { return p }                                           /// @NoError
+fn r3(*p: P) -> In = p.inner                                             /// @NoError
+fn r4(*p: P?) -> P = p!                                                  /// @NoError
+fn r5(*p: P?, *q: P) -> P = p ?? q                                        /// @NoError
+fn r6(*p: P, *q: P, b: bool) -> P = if b => p else q                      /// @NoError
+fn r7(*p: P) -> (P, int) = (p, 1)                                        /// @NoError
+fn r8(*p: P) -> P[] = [p]                                                /// @NoError
+fn r9(*p: P) -> P = { x: 1, inner: p.inner }                             /// @NoError
+fn r10(*p: P) -> fn() -> P = fn() -> P = p                               /// @NoError
+fn r11<T: P>(*p: T) -> T { return p }                                    /// @NoError
+fn r12() -> P {
+    let const c: P = { x: 0, inner: { v: 0 } }
+    /// @Error(TCE30004)
+    return c
+}
+fn r12c() -> const P { let const c: P = { x: 0, inner: { v: 0 } }  return c }   /// @NoError
+fn r13(p: P) -> int = p.x                                               /// @NoError
+fn rConst(*c: const P) -> const P = c                                    /// @NoError
+fn rConstLeak(*c: const P) -> P {
+    /// @Error(TCE30004)
+    return c
+}
+fn rConstInner(*c: const P) -> In {
+    /// @Error(TCE30004)
+    return c.inner
+}
+fn rConstArray(*c: const P) -> P[] {
+    /// @Error(TCE30004)
+    return [c]
+}
+
+// the result keeps the argument's permissions
+fn callerMutable() { let p: P = { x: 0, inner: { v: 0 } }  let q = r1(p)  q.x = 1 }   /// @NoError
+fn callerParam(p: P) {
+    let q = r1(p)
+    /// @Error(TCE30002)
+    q.x = 1
+}
+fn callerInner(p: P) {
+    let i = r3(p)
+    /// @Error(TCE30002)
+    i.v = 1
+}
+fn callerArray(p: P) {
+    let xs = r8(p)
+    xs.push(p)                                                          /// @NoError
+    /// @Error(TCE30002)
+    xs[0u].x = 1
+}
+fn callerConst(c: const P) {
+    let q = r1(c)
+    /// @Error(TCE30002)
+    q.x = 1
+}
+fn callerConstTyped(c: const P) {
+    /// @Error(TCE30004)
+    let q: P = r1(c)
+}
+fn callerGeneric(p: P) {
+    let q = r11(p)
+    /// @Error(TCE30002)
+    q.x = 1
+}
+fn callerLambda(p: P) {
+    let f = r10(p)
+    let q = f()
+    /// @Error(TCE30002)
+    q.x = 1
+}
+
+// retention in compatible slots
+type Keeper = class {
+    let p: P
+    let w: W
+    let xs: P[]
+    let ro: const P
+    mut fn init(*p: P) { this.p = p  this.w = { a: null }  this.xs = []  this.ro = p }   /// @NoError
+    mut fn set(*p: P) { this.p = p }                                         /// @NoError
+    mut fn setInner(*p: P) { this.w.a = p }                                  /// @NoError
+    mut fn push(*p: P) { this.xs.push(p) }                                   /// @NoError
+    mut fn setRo(*p: P) { this.ro = p }                                      /// @NoError
+    fn *get() -> P = this.p
+    mut fn setThenWrite(*p: P) {
+        this.p = p
+        /// @Error(TCE30002)
+        this.p.x = 1
+    }
+    mut fn pushThenWrite(*p: P) {
+        this.xs.push(p)
+        /// @Error(TCE30002)
+        this.xs[0u].x = 1
+    }
+    mut fn bump() { this.p.x = this.p.x + 1 }
+}
+fn storeLocal(*p: P, mut w: W, mut xs: P[]) {
+    w.a = p                                                             /// @NoError
+    xs.push(p)                                                          /// @NoError
+    xs.insert(0u, p)                                                    /// @NoError
+    xs[0u] = p                                                          /// @NoError
+}
+
+// the Box/keep repro: a caller const object cannot be written through a retained alias
+fn repro(c: const P) {
+    let k = new Keeper({ x: 0, inner: { v: 0 } })
+    /// @Error(TCE30004)
+    k.set(c)
+    /// @Error(TCE30004)
+    k.setInner(c)
+    /// @Error(TCE30004)
+    k.push(c)
+    k.setRo(c)                                                          /// @NoError
+}
+fn reproConstLocal() {
+    let const c: P = { x: 0, inner: { v: 0 } }
+    /// @Error(TCE30004)
+    let k = new Keeper(c)
+}
+fn reproCtor(c: const P) {
+    /// @Error(TCE30004)
+    let k = new Keeper(c)
+}
+fn reproCtorStored(*c: const P, mut ks: Keeper[]) {
+    /// @Error(TCE30004)
+    ks.push(new Keeper(c))
+}
+fn reproCtorReturned(*c: const P) -> Keeper {
+    /// @Error(TCE30004)
+    return new Keeper(c)
+}
+fn reproMutable() {
+    let p: P = { x: 0, inner: { v: 0 } }
+    let k = new Keeper(p)
+    k.set(p)
+    k.bump()
+    k.get().x = 2
+}
+fn reproParam(p: P) {
+    let k = new Keeper(p)
+    /// @Error(TCE30002)
+    k.bump()
+}
+fn reproGetter(k: const Keeper) {
+    let q = k.get()
+    /// @Error(TCE30002)
+    q.x = 1
+}
+fn reproGetterMutable(mut k: Keeper) { let q = k.get()  q.x = 1 }      /// @NoError
+
+// constructor with a mut parameter
+type MutInit = class {
+    let p: P
+    mut fn init(mut *p: P) { p.x = 1  this.p = p }
+}
+type MutKeep = class {
+    let p: P
+    mut fn init(mut *p: P) { this.p = p }
+}
+fn ctorWrites(p: P) {
+    /// @Error(TCE30002)
+    let m = new MutInit(p)
+}
+fn ctorKeeps(p: P) { let m = new MutKeep(p) }                           /// @NoError
+fn ctorConst(c: const P) {
+    /// @Error(TCE30003)
+    let m = new MutKeep(c)
+}
+fn main() -> int = 0

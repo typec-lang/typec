@@ -1,0 +1,170 @@
+// whereast.tc — a tiny SQL WHERE-clause AST: typed values, a recursive
+// predicate expression tree, a row-based evaluator, a column-name
+// collector, and structural size/shape measures (node count, depth).
+//
+// Value is a recursive-free leaf variant (the three SQL scalar kinds this
+// lite engine supports). Expr is a recursive variant: Cmp/And/Or/Not carry
+// sub-Expr payloads (a node, not an expansion).
+
+type Value = variant {
+    IntVal(v: int),
+    StrVal(v: string),
+    BoolVal(v: bool)
+}
+
+type Row = struct {
+    names: string[],
+    vals: Value[]
+}
+
+type Expr = variant {
+    Lit(v: Value),
+    Col(name: string),
+    Cmp(op: string, l: Expr, r: Expr),
+    And(l: Expr, r: Expr),
+    Or(l: Expr, r: Expr),
+    Not(e: Expr)
+}
+
+// Look up a column's value in a row by name; falls back to IntVal(0) for an
+// unknown column (never hit by the checks below — every column referenced
+// in the trees below exists in every row).
+fn lookup(*row: Row, name: string) -> Value {
+    foreach idx, n in row.names {
+        if n == name {
+            return row.vals[idx]
+        }
+    }
+    return Value.IntVal(0)
+}
+
+fn asBool(v: Value) -> bool {
+    let b = (v as? Value.BoolVal)!
+    return b.v
+}
+
+// -- typed comparisons: is-check both sides, as!-narrow to read payloads --
+
+fn valuesEqual(l: Value, r: Value) -> bool {
+    if l is Value.IntVal && r is Value.IntVal {
+        let li = (l as? Value.IntVal)!
+        let ri = (r as? Value.IntVal)!
+        return li.v == ri.v
+    }
+    if l is Value.StrVal && r is Value.StrVal {
+        let ls = (l as? Value.StrVal)!
+        let rs = (r as? Value.StrVal)!
+        return ls.v == rs.v
+    }
+    if l is Value.BoolVal && r is Value.BoolVal {
+        let lb = (l as? Value.BoolVal)!
+        let rb = (r as? Value.BoolVal)!
+        return lb.v == rb.v
+    }
+    return false
+}
+
+fn valuesLess(l: Value, r: Value) -> bool {
+    if l is Value.IntVal && r is Value.IntVal {
+        let li = (l as? Value.IntVal)!
+        let ri = (r as? Value.IntVal)!
+        return li.v < ri.v
+    }
+    if l is Value.StrVal && r is Value.StrVal {
+        let ls = (l as? Value.StrVal)!
+        let rs = (r as? Value.StrVal)!
+        return ls.v.compareTo(rs.v) < 0
+    }
+    return false
+}
+
+fn evalCompare(op: string, l: Value, r: Value) -> bool {
+    return match op {
+        "=" => valuesEqual(l, r),
+        "<" => valuesLess(l, r),
+        ">" => valuesLess(r, l),
+        _ => false
+    }
+}
+
+// Recursive evaluation — match EXPRESSION, one Value per arm.
+fn eval(*expr: Expr, *row: Row) -> Value {
+    return match expr {
+        Expr.Lit(v) => v,
+        Expr.Col(name) => lookup(row, name),
+        Expr.Cmp(op, l, r) => Value.BoolVal(evalCompare(op, eval(l, row), eval(r, row))),
+        Expr.And(l, r) => Value.BoolVal(asBool(eval(l, row)) && asBool(eval(r, row))),
+        Expr.Or(l, r) => Value.BoolVal(asBool(eval(l, row)) || asBool(eval(r, row))),
+        Expr.Not(e) => Value.BoolVal(!asBool(eval(e, row)))
+    }
+}
+
+// Column-name collector — match STATEMENT, pure side effect (append into
+// an out-array), no per-arm value.
+fn collectColumns(expr: Expr, mut out: string[]) -> void {
+    match expr {
+        Expr.Lit(_) {
+            // leaf, nothing to collect
+        }
+        Expr.Col(name) {
+            if !out.contains(name) {
+                out.push(name)
+            }
+        }
+        Expr.Cmp(_, l, r) {
+            collectColumns(l, out)
+            collectColumns(r, out)
+        }
+        Expr.And(l, r) {
+            collectColumns(l, out)
+            collectColumns(r, out)
+        }
+        Expr.Or(l, r) {
+            collectColumns(l, out)
+            collectColumns(r, out)
+        }
+        Expr.Not(e) {
+            collectColumns(e, out)
+        }
+    }
+}
+
+// Structural size measure — used to check the tree shape is what we built,
+// not a magic constant pulled from nowhere.
+fn countNodes(expr: Expr) -> int {
+    return match expr {
+        Expr.Lit(_) => 1,
+        Expr.Col(_) => 1,
+        Expr.Cmp(_, l, r) => 1 + countNodes(l) + countNodes(r),
+        Expr.And(l, r) => 1 + countNodes(l) + countNodes(r),
+        Expr.Or(l, r) => 1 + countNodes(l) + countNodes(r),
+        Expr.Not(e) => 1 + countNodes(e)
+    }
+}
+
+fn maxInt(a: int, b: int) -> int = if a > b => a else b
+
+fn treeDepth(expr: Expr) -> int {
+    return match expr {
+        Expr.Lit(_) => 1,
+        Expr.Col(_) => 1,
+        Expr.Cmp(_, l, r) => 1 + maxInt(treeDepth(l), treeDepth(r)),
+        Expr.And(l, r) => 1 + maxInt(treeDepth(l), treeDepth(r)),
+        Expr.Or(l, r) => 1 + maxInt(treeDepth(l), treeDepth(r)),
+        Expr.Not(e) => 1 + treeDepth(e)
+    }
+}
+
+fn makeRow(age: int, city: string, active: bool) -> Row {
+    return {
+        names: ["age", "city", "active"],
+        vals: [Value.IntVal(age), Value.StrVal(city), Value.BoolVal(active)]
+    }
+}
+
+// Independent, non-AST re-implementation of the same predicate — used by
+// main.tc as a cross-check that the AST evaluator agrees with a direct
+// hand-written formula on every row.
+fn directPredicate(age: int, city: string, active: bool) -> bool = age > 18 && (city == "NYC" || active == true)
+
+fn directNotCityNYC(city: string) -> bool = city != "NYC"

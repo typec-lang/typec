@@ -1,0 +1,128 @@
+//@exit 42
+// Features: spawn/await (3 scatter/gather workers), channel send/recv with
+// status, select-based fan-in gather over per-worker channels, deterministic
+// round-robin scatter with id-indexed order-independent reassembly.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from scatterlib import WorkItem, ResultItem, buildWorkload, partitionFor, assignedTo, transform, worker
+
+fn main() -> int {
+    let const N: uint = 29u
+    let const W: uint = 3u
+
+    let items: WorkItem[] = buildWorkload(N)
+    if items.length != N { return 1 }
+
+    // Scatter: split the workload round-robin across three workers.
+    let part0: WorkItem[] = partitionFor(items, W, 0u)
+    let part1: WorkItem[] = partitionFor(items, W, 1u)
+    let part2: WorkItem[] = partitionFor(items, W, 2u)
+
+    // Structural invariant: the three partitions are a total, non-overlapping
+    // split of the workload -- sizes sum to N, and every item lands in the
+    // partition matching its own round-robin assignment.
+    if part0.length + part1.length + part2.length != N { return 2 }
+    foreach item in part0 {
+        if assignedTo(item.id, W) != 0u { return 3 }
+    }
+    foreach item in part1 {
+        if assignedTo(item.id, W) != 1u { return 4 }
+    }
+    foreach item in part2 {
+        if assignedTo(item.id, W) != 2u { return 5 }
+    }
+
+    // Serial oracle: apply transform() directly to every task, with no
+    // concurrency at all -- the independent ground truth the scattered
+    // computation is checked against.
+    let oracle: uint[] = new uint[](N, 0u)
+    let oracleSum: uint = 0u
+    let oracleXor: uint = 0u
+    foreach item in items {
+        let v: uint = transform(item.id, item.value)
+        oracle[item.id] = v
+        oracleSum = oracleSum + v
+        oracleXor = oracleXor ^ v
+    }
+
+    let out0: channel<ResultItem> = channel<ResultItem>(part0.length)
+    let out1: channel<ResultItem> = channel<ResultItem>(part1.length)
+    let out2: channel<ResultItem> = channel<ResultItem>(part2.length)
+
+    let p0: process<uint> = spawn worker(part0, out0)
+    let p1: process<uint> = spawn worker(part1, out1)
+    let p2: process<uint> = spawn worker(part2, out2)
+
+    // Gather: fan-in via select over the three per-worker result channels.
+    // Reassembly is id-indexed, so the result is correct under any arrival
+    // order/interleaving -- the essential scatter/gather invariant, and the
+    // reason the final check is deterministic despite the concurrent race
+    // to fill out0/out1/out2.
+    let results: uint[] = new uint[](N, 0u)
+    let seen: bool[] = new bool[](N, false)
+    let gatherSum: uint = 0u
+    let gatherXor: uint = 0u
+    let totalReceived: uint = 0u
+    while totalReceived < N {
+        select {
+            r << out0 {
+                results[r.id] = r.value
+                seen[r.id] = true
+                gatherSum = gatherSum + r.value
+                gatherXor = gatherXor ^ r.value
+                totalReceived = totalReceived + 1u
+            }
+            r << out1 {
+                results[r.id] = r.value
+                seen[r.id] = true
+                gatherSum = gatherSum + r.value
+                gatherXor = gatherXor ^ r.value
+                totalReceived = totalReceived + 1u
+            }
+            r << out2 {
+                results[r.id] = r.value
+                seen[r.id] = true
+                gatherSum = gatherSum + r.value
+                gatherXor = gatherXor ^ r.value
+                totalReceived = totalReceived + 1u
+            }
+        }
+    }
+
+    // The gathered, id-reassembled results must match the serial oracle
+    // exactly, element for element.
+    foreach i: uint in 0u, N {
+        if !seen[i] { return 6 }
+        if results[i] != oracle[i] { return 7 }
+    }
+    if gatherSum != oracleSum { return 8 }
+    if gatherXor != oracleXor { return 9 }
+
+    // Independent cross-check via spawn/await: each worker's own count of
+    // processed items (returned directly, never sent over a channel) must
+    // match the size of the partition it was handed.
+    let (count0, status0) = p0.await()
+    if status0 != ProcessStatus.Ok { return 10 }
+    if count0 != part0.length { return 11 }
+
+    let (count1, status1) = p1.await()
+    if status1 != ProcessStatus.Ok { return 12 }
+    if count1 != part1.length { return 13 }
+
+    let (count2, status2) = p2.await()
+    if status2 != ProcessStatus.Ok { return 14 }
+    if count2 != part2.length { return 15 }
+
+    // Explicit recv-with-status: after close, a receive on a drained,
+    // closed channel must report Closed.
+    out0.close()
+    out1.close()
+    out2.close()
+    let (_, cst0) = out0.recv()
+    if cst0 != ChannelStatus.Closed { return 16 }
+    let (_, cst1) = out1.recv()
+    if cst1 != ChannelStatus.Closed { return 17 }
+    let (_, cst2) = out2.recv()
+    if cst2 != ChannelStatus.Closed { return 18 }
+
+    return 42
+}

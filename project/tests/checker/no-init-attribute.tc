@@ -1,0 +1,90 @@
+// Definite assignment, the NO-`init` half — and the `new` arity check that reaches it from the
+// other side.
+//
+// TCE33001 ("attribute is not assigned on every path through `init`") runs INSIDE an `init`, so a
+// class declaring no `init` at all was never checked, and `new C()` is legal without one. The two
+// halves differed by a single line of source:
+//
+//     class { let s: string   fn init() {}   … }     TCE33001 — the path assigns nothing
+//     class { let s: string                  … }     accepted, then `illegal access`
+//
+// The rule: a field must be initialized on every init function, because init can be overloaded,
+// unless the field is nullable, which defaults to null. The per-`init`
+// check already delivered the overload half — each one is checked separately. A NULLABLE attribute
+// is exempt because it really does default to null, verified for reference nullables AND for BNT
+// scalars, whose null BIT the zeroed slot sets (`int?`, `f64?`, `bool?`, a nullable enum and a
+// nullable class all read as null when unassigned).
+//
+// The SECOND rule here is the same hole reached from the call side: `new` checked its argument
+// TYPES but never their COUNT, so `new C()` against an `init(v: int)` was accepted and every
+// attribute that init would have assigned stayed unset. A default-valued parameter makes itself
+// optional, so each overload accepts a range.
+//
+//
+type Inner = class { mut fn init() {}  fn v() -> int = 1 }
+
+// ---- rejected: no `init`, and the attribute is non-nullable -------------------------
+
+type NoInitString = class {                     //@Error(TCE33001)
+    let s: string
+    fn go() -> int = this.s.length() as int
+}
+
+type NoInitClass = class {                      //@Error(TCE33001)
+    let i: Inner
+    fn go() -> int = this.i.v()
+}
+
+type NoInitArray = class {                      //@Error(TCE33001)
+    let a: int[]
+    fn go() -> int = this.a.length as int
+}
+
+type NoInitScalar = class {                     //@Error(TCE33001)
+    let n: int
+    fn go() -> int = this.n
+}
+
+// ---- accepted: every remaining shape ------------------------------------------------------------
+
+type NullableAttr = class {                     // defaults to null, which the type admits
+    let s: string?
+    mut fn go() -> int = if this.s == null => 1 else 0
+}
+
+type NullableScalar = class {                    // BNT: the null BIT is set by the zeroed slot
+    let n: int?
+    let d: f64?
+    let b: bool?
+    mut fn go() -> int = if this.n == null => 1 else 0
+}
+
+type WithInitialiser = class {                   // its own initialiser establishes it
+    let s: string = "ok"
+    fn go() -> int = this.s.length() as int
+}
+
+type AssignedInInit = class {
+    let s: string
+    mut fn init() { this.s = "ok" }
+    fn go() -> int = this.s.length() as int
+}
+
+type NoAttributes = class { mut fn init() {}  fn go() -> int = 42 }
+
+// ---- the `new` arity rule ------------------------------------------------------------------------
+
+type NeedsArg = class { let n: int   mut fn init(v: int) { this.n = v } }
+type Defaulted = class { let n: int   mut fn init(v: int = 5) { this.n = v } }
+type Overloaded = class { let n: int   mut fn init() { this.n = 0 }   mut fn init(v: int) { this.n = v } }
+
+fn arity() -> int {
+    let a = new NeedsArg()          //@Error(TCE09025)
+    let b = new NeedsArg(1, 2)      //@Error(TCE09025)
+    let c = new NeedsArg(1)         // exact
+    let d = new Defaulted()         // the default makes the parameter optional
+    let e = new Defaulted(9)
+    let f = new Overloaded()        // the no-arg overload
+    let g = new Overloaded(3)
+    return c.n + d.n + e.n + f.n + g.n
+}

@@ -1,0 +1,140 @@
+// respchain.tc — a small request-processing pipeline modeled as a chain of
+// handlers. Each handler consumes an integer payload and returns a Response:
+// Continue to hand a (possibly transformed) payload to the next handler,
+// Complete to end the chain successfully, or Error to abort it. runChain
+// threads Continue payloads through a fixed handler order, short-circuiting
+// on the first Complete or Error; runWithRetry wraps that in a bounded,
+// deterministic retry loop for the one recoverable error (rate-limiting).
+
+type Response = variant {
+    Continue(payload: int),
+    Complete(status: uint, body: int),
+    Error(code: uint, reason: string)
+}
+
+// Handler 1: rejects non-positive payloads outright.
+fn authHandler(payload: int) -> Response {
+    if payload <= 0 {
+        return Response.Error(401u, "unauthorized")
+    }
+    return Response.Continue(payload)
+}
+
+// Handler 2: doubles the payload, but rejects anything past a rate-limit
+// ceiling before it gets a chance to grow.
+fn rateLimitHandler(payload: int) -> Response {
+    if payload > 3000 {
+        return Response.Error(429u, "rate limited")
+    }
+    return Response.Continue(payload * 2)
+}
+
+// Handler 3: enriches the payload by a fixed offset, but flags anything
+// that would overflow a hard downstream ceiling.
+fn transformHandler(payload: int) -> Response {
+    let enriched = payload + 100
+    if enriched > 5000 {
+        return Response.Error(500u, "internal error")
+    }
+    return Response.Continue(enriched)
+}
+
+// Handler 4: terminal handler — always completes.
+fn finalizeHandler(payload: int) -> Response {
+    return Response.Complete(200u, payload)
+}
+
+// Threads a payload through the fixed handler chain. Only a Continue
+// advances to the next handler; a Complete or Error short-circuits
+// immediately. The chain itself never returns a Continue.
+fn runChain(initial: int) -> Response {
+    let r1 = authHandler(initial)
+    if !(r1 is Response.Continue) {
+        return r1
+    }
+    let c1 = (r1 as? Response.Continue)!
+    let r2 = rateLimitHandler(c1.payload)
+    if !(r2 is Response.Continue) {
+        return r2
+    }
+    let c2 = (r2 as? Response.Continue)!
+    let r3 = transformHandler(c2.payload)
+    if !(r3 is Response.Continue) {
+        return r3
+    }
+    let c3 = (r3 as? Response.Continue)!
+    return finalizeHandler(c3.payload)
+}
+
+// Runs the chain with a bounded, deterministic retry: a 429 (rate limited)
+// halves the payload and tries again; any other outcome (a Complete, or a
+// different Error) is returned immediately. Returns the final Response and
+// the number of attempts actually made.
+fn runWithRetry(initial: int, maxAttempts: uint) -> (Response, uint) {
+    let attempt: uint = 0u
+    let payload = initial
+    while attempt < maxAttempts {
+        attempt = attempt + 1u
+        let r = runChain(payload)
+        if r is Response.Error {
+            let e = (r as? Response.Error)!
+            if e.code == 429u {
+                payload = payload / 2
+                continue
+            }
+        }
+        return (r, attempt)
+    }
+    let r = runChain(payload)
+    return (r, attempt)
+}
+
+// match expression — exhaustive classification into a stable numeric code.
+fn classify(r: Response) -> uint {
+    return match r {
+        Response.Continue(payload) => 0u,
+        Response.Complete(status, body) => 1u,
+        Response.Error(code, reason) => 2u
+    }
+}
+
+fn isSuccess(r: Response) -> bool = r is Response.Complete
+
+// match statement — side-effecting tally over a batch of final responses.
+fn tally(results: Response[]) -> (uint, uint, uint) {
+    let continueN: uint = 0u
+    let completeN: uint = 0u
+    let errorN: uint = 0u
+    foreach r in results {
+        match r {
+            Response.Continue(payload) { continueN = continueN + 1u }
+            Response.Complete(status, body) { completeN = completeN + 1u }
+            Response.Error(code, reason) { errorN = errorN + 1u }
+        }
+    }
+    return (continueN, completeN, errorN)
+}
+
+// is-check + as! narrowing: sum of completed bodies across a batch.
+fn totalCompletedBody(results: Response[]) -> int {
+    let total: int = 0
+    foreach r in results {
+        if r is Response.Complete {
+            let c = (r as? Response.Complete)!
+            total = total + c.body
+        }
+    }
+    return total
+}
+
+// is-check + as! narrowing: sum of error codes across a batch.
+fn sumErrorCodes(results: Response[]) -> uint {
+    let total: uint = 0u
+    foreach r in results {
+        if r is Response.Error {
+            let e = (r as? Response.Error)!
+            total = total + e.code
+        }
+    }
+    return total
+}

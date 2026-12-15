@@ -1,0 +1,111 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, classes, sibling import.
+// Theme: media-player state machine. Drives a full load/play/tick-to-end
+// cycle, a pause/resume run with volume clamping plus a mid-stream buffer
+// underrun and recovery, a couple of events that must be silently dropped
+// (invalid track id, event out of context), and an Ended -> reload cycle —
+// checking algebraic invariants (position bounds, history composition)
+// rather than eyeballing state labels.
+from mediaplayer import PlayerState, PlayerEvent, MediaPlayer, stateName, phase, isStopped, isLoading, isPlaying, isPaused, isBuffering, isEnded, sumPlayingPositions, countMatching, DEFAULT_VOLUME, MAX_VOLUME
+
+fn main() -> int {
+    let durations: uint[] = [100u, 200u, 50u]
+
+    // ---- A: straight play-through to a natural end ----------------------
+    let a = new MediaPlayer(durations)
+    a.apply(PlayerEvent.Load(0u))
+    if !isLoading(a.state) { return 1 }
+
+    a.apply(PlayerEvent.LoadDone())
+    if !isPlaying(a.state) { return 2 }
+    if stateName(a.state) != "PLAYING" { return 3 }
+    if phase(a.state) != "ACTIVE" { return 4 }
+
+    a.apply(PlayerEvent.Tick(40u))
+    let midA = (a.state as? PlayerState.Playing)!
+    if midA.position != 40u { return 5 }
+
+    a.apply(PlayerEvent.Tick(70u))
+    if !isEnded(a.state) { return 6 }
+    if stateName(a.state) != "ENDED" { return 7 }
+    if phase(a.state) != "IDLE" { return 8 }
+
+    a.apply(PlayerEvent.Stop())
+    if !isStopped(a.state) { return 9 }
+    if a.history.length != 6u { return 10 }
+    if countMatching(a.history, isPlaying) != 2u { return 11 }
+    if sumPlayingPositions(a.history) != 40u { return 12 }
+
+    // ---- B: pause/resume, volume clamp, buffer underrun/recovery, seek --
+    let b = new MediaPlayer(durations)
+    b.apply(PlayerEvent.Load(1u))
+    b.apply(PlayerEvent.LoadDone())
+    b.apply(PlayerEvent.Tick(50u))
+    b.apply(PlayerEvent.Pause())
+    if !isPaused(b.state) { return 13 }
+    if phase(b.state) != "ACTIVE" { return 14 }
+
+    b.apply(PlayerEvent.SetVolume(120u))
+    let clampedPaused = (b.state as? PlayerState.Paused)!
+    if clampedPaused.volume != MAX_VOLUME { return 15 }
+
+    b.apply(PlayerEvent.Resume())
+    if !isPlaying(b.state) { return 16 }
+
+    b.apply(PlayerEvent.Tick(60u))
+    b.apply(PlayerEvent.Underrun())
+    if !isBuffering(b.state) { return 17 }
+    if phase(b.state) != "WAIT" { return 18 }
+
+    b.apply(PlayerEvent.Tick(999u))
+    if !isBuffering(b.state) { return 19 }
+    let stalled = (b.state as? PlayerState.Buffering)!
+    if stalled.position != 110u { return 20 }
+
+    b.apply(PlayerEvent.BufferReady())
+    if !isPlaying(b.state) { return 21 }
+
+    b.apply(PlayerEvent.Seek(150u))
+    let sought = (b.state as? PlayerState.Playing)!
+    if sought.position != 150u { return 22 }
+
+    b.apply(PlayerEvent.Tick(60u))
+    if !isEnded(b.state) { return 23 }
+
+    b.apply(PlayerEvent.Stop())
+    if !isStopped(b.state) { return 24 }
+    if b.history.length != 14u { return 25 }
+    if countMatching(b.history, isPlaying) != 6u { return 26 }
+    if countMatching(b.history, isBuffering) != 2u { return 27 }
+    if countMatching(b.history, isPaused) != 2u { return 28 }
+    if sumPlayingPositions(b.history) != 470u { return 29 }
+
+    // ---- C: dropped events never crash or move the state ----------------
+    let c = new MediaPlayer(durations)
+    c.apply(PlayerEvent.Load(99u))
+    if !isStopped(c.state) { return 30 }
+
+    c.apply(PlayerEvent.Pause())
+    if !isStopped(c.state) { return 31 }
+    if countMatching(c.history, isStopped) != 3u { return 32 }
+
+    // ---- D: Ended -> reload starts a fresh track cleanly -----------------
+    let d = new MediaPlayer(durations)
+    d.apply(PlayerEvent.Load(2u))
+    d.apply(PlayerEvent.LoadDone())
+    d.apply(PlayerEvent.Tick(50u))
+    if !isEnded(d.state) { return 33 }
+
+    d.apply(PlayerEvent.Load(0u))
+    if !isLoading(d.state) { return 34 }
+
+    d.apply(PlayerEvent.LoadDone())
+    if !isPlaying(d.state) { return 35 }
+    let reloaded = (d.state as? PlayerState.Playing)!
+    if reloaded.trackId != 0u { return 36 }
+    if reloaded.position != 0u { return 37 }
+    if reloaded.volume != DEFAULT_VOLUME { return 38 }
+
+    return 42
+}

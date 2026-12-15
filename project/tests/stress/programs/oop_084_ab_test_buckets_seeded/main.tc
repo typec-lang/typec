@@ -1,0 +1,94 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through a BucketAssigner-typed
+// variable and a BucketAssigner[] array), stats objects (independent
+// per-class "assignments made" counters, shared across every instance of
+// that class), and an impl bundle (SeededHasher, the deterministic hash
+// mixin both assigner classes are built on).
+from buckets import BucketAssigner, HashBucketAssigner, WeightedBucketAssigner, sumWeights, distribution, HashBucketAssignerStats, WeightedBucketAssignerStats
+
+fn main() -> int {
+    let hashBucketAssignerStats = new HashBucketAssignerStats()
+    let weightedBucketAssignerStats = new WeightedBucketAssignerStats()
+    let weights: uint[] = [50u, 30u, 15u, 5u]
+
+    // -- check 1: the weighted split is a real percentage partition --
+    if sumWeights(weights) != 100u { return 1 }
+
+    // -- check 2: determinism — same seed + same userId always assigns
+    //    the same bucket (no wall-clock, no unseeded randomness) --
+    let ha = new HashBucketAssigner(hashBucketAssignerStats, 4242u, 4u)
+    let d1 = ha.assign(777u)
+    let d2 = ha.assign(777u)
+    if d1 != d2 { return 2 }
+
+    // -- check 3: interface dispatch integrity — a call made through a
+    //    BucketAssigner-typed handle must agree with a call made directly
+    //    on an identically-seeded instance, for both the mutating method
+    //    (assign) and the pure ones (label/bucketCount) --
+    let hc1 = new HashBucketAssigner(hashBucketAssignerStats, 999u, 4u)
+    let hc2 = new HashBucketAssigner(hashBucketAssignerStats, 999u, 4u)
+    let direct = hc1.assign(555u)
+    let bview: BucketAssigner = hc2
+    let viaIface = bview.assign(555u)
+    if direct != viaIface { return 3 }
+    if bview.label() != hc2.label() { return 3 }
+    if bview.bucketCount() != hc2.bucketCount() { return 3 }
+
+    // -- check 4: well-formedness across an interface-typed array mixing
+    //    both nominal classes — every assigned bucket index must be a
+    //    valid index into that assigner's own bucket count --
+    let wa = new WeightedBucketAssigner(weightedBucketAssignerStats, 13579u, weights)
+    let assigners: BucketAssigner[] = [ha, wa]
+    let wellFormed = true
+    foreach a in assigners {
+        let uid = 0u
+        while uid < 300u {
+            let b = a.assign(uid)
+            if b >= a.bucketCount() {
+                wellFormed = false
+            }
+            uid = uid + 1u
+        }
+    }
+    if !wellFormed { return 4 }
+
+    // -- checks 5 & 6: stats objects — hashBucketAssignerStats.totalAssignments
+    //    is ONE counter shared across every HashBucketAssigner instance
+    //    (ha: 2 + 300, hc1: 1, hc2: 1 = 304), while
+    //    weightedBucketAssignerStats.totalAssignments is a completely
+    //    independent counter on the other class (wa: 300), unaffected by
+    //    HashBucketAssigner's calls despite sharing a field name --
+    if hashBucketAssignerStats.totalAssignments != 304u { return 5 }
+    if weightedBucketAssignerStats.totalAssignments != 300u { return 6 }
+
+    // -- check 7: every userId lands in exactly one bucket — bucket hit
+    //    counts over a run must sum back to the run size --
+    let wdist = distribution(wa, 8000u)
+    let wtotal = wdist[0u] + wdist[1u] + wdist[2u] + wdist[3u]
+    if wtotal != 8000u { return 7 }
+
+    // -- check 8: weighted bucketing shape — weights strictly decrease
+    //    (50 > 30 > 15 > 5), so over 8000 samples the observed traffic
+    //    share per bucket should preserve that same order --
+    if wdist[0u] < wdist[1u] { return 8 }
+    if wdist[1u] < wdist[2u] { return 8 }
+    if wdist[2u] < wdist[3u] { return 8 }
+
+    // -- checks 9 & 10: uniform hash bucketing — hit counts still sum to
+    //    the run size, and with 4000 samples over 4 buckets no bucket may
+    //    be completely starved or hold literally every sample --
+    let hdist = distribution(ha, 4000u)
+    let htotal = hdist[0u] + hdist[1u] + hdist[2u] + hdist[3u]
+    if htotal != 4000u { return 9 }
+
+    let hmin = hdist[0u]
+    let hmax = hdist[0u]
+    foreach c in hdist {
+        if c < hmin { hmin = c }
+        if c > hmax { hmax = c }
+    }
+    if hmin == 0u { return 10 }
+    if hmax == 4000u { return 10 }
+
+    return 42
+}

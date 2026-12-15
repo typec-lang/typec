@@ -1,0 +1,124 @@
+// topk.tc — Top-K selection: union-constrained (int | uint | f64) generic
+// helpers plus a streaming TopKTracker<T> class that keeps only the K
+// largest values seen so far, sorted ascending, never storing more than K
+// elements at once. Raw comparisons (`<`, `>`) cannot apply directly to a
+// union-constrained T, so every ordering/arithmetic step routes through
+// per-type `lessThan` / `addVal` overloads and the compiler dispatches the
+// correct one per monomorphization. TopKTracker<T>'s methods never call
+// each other via this.method(...) — a known codegen limitation for generic
+// classes — each method either inlines what it needs or calls a top-level
+// generic helper (sortedInsert) directly.
+
+fn lessThan(a: int, b: int) -> bool = a < b
+fn lessThan(a: uint, b: uint) -> bool = a < b
+fn lessThan(a: f64, b: f64) -> bool = a < b
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: uint, b: uint) -> uint = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+// Inserts `v` into an ascending-sorted array in place (positional insert).
+fn sortedInsert<T: int | uint | f64>(mut arr: T[], *v: T) -> void {
+    let pos: uint = arr.length
+    while pos > 0u && lessThan(v, arr[pos - 1u]) {
+        pos = pos - 1u
+    }
+    arr.insert(pos, v)
+}
+
+// Batch top-K: the k largest elements of `arr`, ascending. k is capped at
+// arr.length. Built by feeding every element through the same incremental
+// keep-or-discard rule the streaming tracker below uses.
+fn topK<T: int | uint | f64>(*arr: T[], k: uint) -> T[] {
+    let cap = if k < arr.length => k else arr.length
+    let kept: T[] = []
+    foreach v in arr {
+        if kept.length < cap {
+            sortedInsert(kept, v)
+        } else if cap > 0u && lessThan(kept[0u], v) {
+            kept.remove(0u)
+            sortedInsert(kept, v)
+        }
+    }
+    return kept
+}
+
+// Sum of a numeric array (union-constrained) — used as a cross-check
+// oracle for algebraic identities in main.tc.
+fn sumAll<T: int | uint | f64>(*arr: T[]) -> T {
+    let acc: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        acc = addVal(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// Plain (unconstrained) generic helper — counts elements satisfying a
+// predicate. Used on unrelated element types (int, string) in main.tc.
+fn countMatching<T>(arr: T[], pred: fn(const T) -> bool) -> uint {
+    let c: uint = 0u
+    foreach v in arr {
+        if pred(v) { c = c + 1u }
+    }
+    return c
+}
+
+// ---- TopKTracker<T>: streaming top-K, sorted ascending, capped at K ----
+
+type TopKTracker<T: int | uint | f64> = class {
+    let kept: T[]
+    let cap: uint
+    let seen: uint
+    let dropped: uint
+    // Cumulative count of `offer` calls that returned true. Distinct from
+    // `size()` (this.kept.length), which caps at capacity and stops
+    // growing once full even as later replacements keep happening.
+    let accepted: uint
+
+    mut fn init(capacity: uint) {
+        this.kept = []
+        this.cap = capacity
+        this.seen = 0u
+        this.dropped = 0u
+        this.accepted = 0u
+    }
+
+    // Offers a value; returns true iff it was kept (added or replaced an
+    // evicted minimum).
+    mut fn offer(*v: T) -> bool {
+        this.seen = this.seen + 1u
+        if this.kept.length < this.cap {
+            sortedInsert(this.kept, v)
+            this.accepted = this.accepted + 1u
+            return true
+        }
+        if this.cap > 0u && lessThan(this.kept[0u], v) {
+            this.kept.remove(0u)
+            sortedInsert(this.kept, v)
+            this.accepted = this.accepted + 1u
+            return true
+        }
+        this.dropped = this.dropped + 1u
+        return false
+    }
+
+    fn size() -> uint = this.kept.length
+    fn capacity() -> uint = this.cap
+    fn seenCount() -> uint = this.seen
+    fn droppedCount() -> uint = this.dropped
+    fn acceptedCount() -> uint = this.accepted
+    fn *snapshot() -> T[] = this.kept
+    fn *minKept() -> T = this.kept[0u]
+    fn *maxKept() -> T = this.kept[this.kept.length - 1u]
+}
+
+// T is inferred from `arr` when the caller omits the type argument.
+fn trackerFromArray<T: int | uint | f64>(capacity: uint, *arr: T[]) -> TopKTracker<T> {
+    let t = new TopKTracker<T>(capacity)
+    foreach v in arr {
+        t.offer(v)
+    }
+    return t
+}

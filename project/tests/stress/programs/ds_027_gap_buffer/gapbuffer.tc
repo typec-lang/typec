@@ -1,0 +1,114 @@
+// gapbuffer.tc — a gap buffer: the array-backed sequence structure text
+// editors use for O(1)-amortized insertion/deletion near a moving cursor.
+// A single backing array holds live bytes on either side of a contiguous
+// unused "gap"; moving the cursor slides bytes across the gap one at a
+// time, and insert/delete always touch only the gap's edges. GapBuffer
+// exposes the operations as a structural interface so callers can depend
+// on it without knowing about gapStart/gapEnd.
+
+type GapBuffer = interface {
+    mut fn insert(b: byte) -> void
+    mut fn deleteBack() -> byte?
+    mut fn deleteForward() -> byte?
+    mut fn moveTo(pos: uint) -> bool
+    mut fn length() -> uint
+    mut fn capacity() -> uint
+    mut fn cursor() -> uint
+    mut fn toBytes() -> byte[]
+}
+
+type ArrayGapBuffer = class GapBuffer {
+    let buf: byte[]
+    let gapStart: uint   // first empty slot (inclusive)
+    let gapEnd: uint      // first occupied slot after the gap (exclusive)
+
+    mut fn init(initialCap: uint) {
+        let c = if initialCap == 0u => 1u else initialCap
+        this.buf = new byte[](c, 0)
+        this.gapStart = 0u
+        this.gapEnd = c
+    }
+
+    fn capacity() -> uint = this.buf.length
+    fn gapSize() -> uint = this.gapEnd - this.gapStart
+    fn length() -> uint = this.buf.length - this.gapSize()
+    fn cursor() -> uint = this.gapStart
+
+    // Double capacity, unwrapping the split layout into a fresh array
+    // whose gap spans the whole newly-added region.
+    mut fn grow() -> void {
+        let oldCap = this.buf.length
+        let newCap = if oldCap == 0u => 1u else oldCap * 2u
+        let nb = new byte[](newCap, 0)
+        let i = 0u
+        while i < this.gapStart {
+            nb[i] = this.buf[i]
+            i = i + 1u
+        }
+        let rightLen = oldCap - this.gapEnd
+        let newGapEnd = newCap - rightLen
+        let j = 0u
+        while j < rightLen {
+            nb[newGapEnd + j] = this.buf[this.gapEnd + j]
+            j = j + 1u
+        }
+        this.buf = nb
+        this.gapEnd = newGapEnd
+        // gapStart is unchanged — the left segment kept its length.
+    }
+
+    // Slide the gap so it begins at logical position `pos` (0..length()).
+    // Returns false and leaves state untouched for an out-of-range pos.
+    mut fn moveTo(pos: uint) -> bool {
+        if pos > this.length() { return false }
+        while this.gapStart > pos {
+            this.gapStart = this.gapStart - 1u
+            this.gapEnd = this.gapEnd - 1u
+            this.buf[this.gapEnd] = this.buf[this.gapStart]
+        }
+        while this.gapStart < pos {
+            this.buf[this.gapStart] = this.buf[this.gapEnd]
+            this.gapStart = this.gapStart + 1u
+            this.gapEnd = this.gapEnd + 1u
+        }
+        return true
+    }
+
+    mut fn insert(b: byte) -> void {
+        if this.gapStart == this.gapEnd { this.grow() }
+        this.buf[this.gapStart] = b
+        this.gapStart = this.gapStart + 1u
+    }
+
+    mut fn deleteBack() -> byte? {
+        if this.gapStart == 0u { return null }
+        this.gapStart = this.gapStart - 1u
+        return this.buf[this.gapStart]
+    }
+
+    mut fn deleteForward() -> byte? {
+        if this.gapEnd == this.buf.length { return null }
+        let v = this.buf[this.gapEnd]
+        this.gapEnd = this.gapEnd + 1u
+        return v
+    }
+
+    // Structural snapshot of the logical contents, left to right. Callers
+    // use this to cross-check against an independent model rather than
+    // poking at gapStart/gapEnd directly.
+    fn toBytes() -> byte[] {
+        let n = this.length()
+        let out = new byte[](n, 0)
+        let i = 0u
+        while i < this.gapStart {
+            out[i] = this.buf[i]
+            i = i + 1u
+        }
+        let k = this.gapStart
+        while k < n {
+            out[k] = this.buf[this.gapEnd + (k - this.gapStart)]
+            k = k + 1u
+        }
+        return out
+    }
+}

@@ -1,0 +1,188 @@
+// packet.tc — a tiny network-packet classifier.
+//
+// Packet is a variant with payload ctors for the packet kinds a simple
+// router would see on the wire: Tcp, Udp, Icmp, Arp, and Malformed (a
+// packet that failed a protocol-specific validity check). Each `make*`
+// constructor performs a real validation (port range, known ICMP type,
+// known ARP opcode) and downgrades to Malformed on failure instead of
+// crashing — the algebraic core of the theme.
+
+type Packet = variant {
+    Tcp(srcPort: uint, dstPort: uint, flags: byte, payloadLen: uint, csum: uint),
+    Udp(srcPort: uint, dstPort: uint, payloadLen: uint, csum: uint),
+    Icmp(icmpType: byte, code: byte, payloadLen: uint, csum: uint),
+    Arp(opcode: uint, senderIp: uint, targetIp: uint),
+    Malformed(reason: string)
+}
+
+let const MAX_PORT: uint = 65535u
+let const PORT_HTTP: uint = 80u
+let const PORT_HTTPS: uint = 443u
+let const PORT_DNS: uint = 53u
+
+let const ARP_REQUEST: uint = 1u
+let const ARP_REPLY: uint = 2u
+
+let const ICMP_ECHO_REPLY: byte = 0 as byte
+let const ICMP_DEST_UNREACH: byte = 3 as byte
+let const ICMP_ECHO_REQUEST: byte = 8 as byte
+let const ICMP_TIME_EXCEEDED: byte = 11 as byte
+
+let const FLAG_SYN: byte = 1 as byte
+let const FLAG_ACK: byte = 2 as byte
+let const FLAG_FIN: byte = 4 as byte
+let const FLAG_RST: byte = 8 as byte
+
+// Simple additive checksum over raw bytes (mod 65536) — deterministic and
+// cheap, real byte-level work rather than a stand-in constant.
+fn checksum(bytes: byte[]) -> uint {
+    let sum: uint = 0u
+    foreach b in bytes {
+        sum = sum + (b as uint)
+    }
+    return sum % 65536u
+}
+
+// Deterministic synthetic payload generator (no randomness): payload[i] =
+// (seed + 7*i) mod 256.
+fn makePayload(n: uint, seed: uint) -> byte[] {
+    let buf: byte[] = new byte[](n, 0)
+    let i: uint = 0u
+    while i < n {
+        buf[i] = ((seed + i * 7u) % 256u) as byte
+        i = i + 1u
+    }
+    return buf
+}
+
+fn hasFlag(flags: byte, bit: byte) -> bool = (flags & bit) != (0 as byte)
+
+fn makeTcp(srcPort: uint, dstPort: uint, flags: byte, payload: byte[]) -> Packet {
+    if srcPort > MAX_PORT || dstPort > MAX_PORT {
+        return Packet.Malformed("tcp: port out of range")
+    }
+    return Packet.Tcp(srcPort, dstPort, flags, payload.length, checksum(payload))
+}
+
+fn makeUdp(srcPort: uint, dstPort: uint, payload: byte[]) -> Packet {
+    if srcPort > MAX_PORT || dstPort > MAX_PORT {
+        return Packet.Malformed("udp: port out of range")
+    }
+    return Packet.Udp(srcPort, dstPort, payload.length, checksum(payload))
+}
+
+fn makeIcmp(icmpType: byte, code: byte, payload: byte[]) -> Packet {
+    let known = icmpType == ICMP_ECHO_REQUEST || icmpType == ICMP_ECHO_REPLY ||
+                icmpType == ICMP_DEST_UNREACH || icmpType == ICMP_TIME_EXCEEDED
+    if !known {
+        return Packet.Malformed("icmp: unknown type")
+    }
+    return Packet.Icmp(icmpType, code, payload.length, checksum(payload))
+}
+
+fn makeArp(opcode: uint, senderIp: uint, targetIp: uint) -> Packet {
+    if opcode != ARP_REQUEST && opcode != ARP_REPLY {
+        return Packet.Malformed("arp: bad opcode")
+    }
+    return Packet.Arp(opcode, senderIp, targetIp)
+}
+
+// True for packets that steer/probe the network rather than carry a data
+// stream: ICMP, ARP, and any TCP packet with SYN/FIN/RST set.
+fn isControl(p: Packet) -> bool {
+    return match p {
+        Packet.Icmp(_, _, _, _) => true,
+        Packet.Arp(_, _, _) => true,
+        Packet.Tcp(_, _, flags, _, _) =>
+            hasFlag(flags, FLAG_SYN) || hasFlag(flags, FLAG_FIN) || hasFlag(flags, FLAG_RST),
+        _ => false
+    }
+}
+
+// Payload length carried by the packet (0 for kinds with no payload).
+fn packetLen(p: Packet) -> uint {
+    return match p {
+        Packet.Tcp(_, _, _, len, _) => len,
+        Packet.Udp(_, _, len, _) => len,
+        Packet.Icmp(_, _, len, _) => len,
+        Packet.Arp(_, _, _) => 0u,
+        Packet.Malformed(_) => 0u
+    }
+}
+
+// Routing lane. Guarded arms handle well-known ports/flags; each ctor also
+// has one unguarded fallback arm so the match stays exhaustive.
+fn route(p: Packet) -> string {
+    return match p {
+        Packet.Tcp(_, dp, _, _, _) if dp == PORT_HTTP || dp == PORT_HTTPS => "web",
+        Packet.Tcp(_, _, flags, _, _) if hasFlag(flags, FLAG_SYN) => "control",
+        Packet.Tcp(_, _, _, _, _) => "fast",
+        Packet.Udp(_, dp, _, _) if dp == PORT_DNS => "dns",
+        Packet.Udp(_, _, _, _) => "fast",
+        Packet.Icmp(_, _, _, _) => "control",
+        Packet.Arp(_, _, _) => "control",
+        Packet.Malformed(_) => "drop"
+    }
+}
+
+fn describe(p: Packet) -> string {
+    return match p {
+        Packet.Tcp(sp, dp, _, len, _) => "TCP " + sp + "->" + dp + " len=" + len,
+        Packet.Udp(sp, dp, len, _) => "UDP " + sp + "->" + dp + " len=" + len,
+        Packet.Icmp(t, c, _, _) => "ICMP type=" + (t as uint) + " code=" + (c as uint),
+        Packet.Arp(op, _, _) => "ARP op=" + op,
+        Packet.Malformed(reason) => "MALFORMED: " + reason
+    }
+}
+
+// Batch tally, consumed via a match STATEMENT (mirrors describe()/route()
+// which use match EXPRESSIONs).
+type PacketStats = class {
+    let tcpCount: uint
+    let udpCount: uint
+    let icmpCount: uint
+    let arpCount: uint
+    let malformedCount: uint
+    let totalBytes: uint
+    let controlCount: uint
+
+    mut fn init() {
+        this.tcpCount = 0u
+        this.udpCount = 0u
+        this.icmpCount = 0u
+        this.arpCount = 0u
+        this.malformedCount = 0u
+        this.totalBytes = 0u
+        this.controlCount = 0u
+    }
+
+    mut fn record(p: Packet) -> void {
+        match p {
+            Packet.Tcp(_, _, flags, len, _) {
+                this.tcpCount = this.tcpCount + 1u
+                this.totalBytes = this.totalBytes + len
+                if hasFlag(flags, FLAG_SYN) || hasFlag(flags, FLAG_FIN) || hasFlag(flags, FLAG_RST) {
+                    this.controlCount = this.controlCount + 1u
+                }
+            }
+            Packet.Udp(_, _, len, _) {
+                this.udpCount = this.udpCount + 1u
+                this.totalBytes = this.totalBytes + len
+            }
+            Packet.Icmp(_, _, len, _) {
+                this.icmpCount = this.icmpCount + 1u
+                this.totalBytes = this.totalBytes + len
+                this.controlCount = this.controlCount + 1u
+            }
+            Packet.Arp(_, _, _) {
+                this.arpCount = this.arpCount + 1u
+                this.controlCount = this.controlCount + 1u
+            }
+            Packet.Malformed(_) {
+                this.malformedCount = this.malformedCount + 1u
+            }
+        }
+    }
+
+    fn total() -> uint = this.tcpCount + this.udpCount + this.icmpCount + this.arpCount + this.malformedCount
+}

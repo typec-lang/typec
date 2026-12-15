@@ -1,0 +1,83 @@
+//@exit 42
+// Regression guard: `return f(...)` where `f` returns a TUPLE must forward ALL of the
+// callee's results (found while fixing).
+//
+// ROOT CAUSE: a call yields only dests[0] as its expression value, so lower_return built a
+// single-value RET and the caller read stale ARGUMENT-WINDOW slots for the remaining
+// elements. `return t3(90.0, 0.0, 0.42)` came back as (107, 0, <bits of 0.42>) — the second
+// and third "results" were literally the arguments still sitting in the window. The tuple
+// LITERAL form (`return (a, b, c)`) always worked, which is why the bug hid behind any
+// `let (x, y, z) = f(); return (x, y, z)` rebind. A one-argument callee also appeared to
+// work by luck, because the callee's results happened to still be in the slots the caller
+// read.
+//
+// Also fixed here: a tuple return type was recorded as ONE IR slot of type VOID
+// (tc_codegen_irtype maps TCS_TUPLE to VOID), so the function mis-described its own arity
+// and lower_return coerced the first value to VOID.
+//
+// DIVERGENCE: the reference compiler gets this WRONG too — it prints (0, 0, 107) for the
+// same program. typec is deliberately more correct here.
+fn t3(a: f64, b: f64, c: f64) -> (byte, byte, byte) {
+    let v = (c * 255.0) as byte
+    return (v, v, v)
+}
+fn t1(c: f64) -> (byte, byte, byte) {
+    let v = (c * 255.0) as byte
+    return (v, v, v)
+}
+fn pair(n: int) -> (int, string) = (n, "s")
+
+// forwarding shapes
+fn tail3() -> (byte, byte, byte) { return t3(90.0, 0.0, 0.42) }
+fn tail1() -> (byte, byte, byte) { return t1(0.42) }
+fn tailPair(n: int) -> (int, string) { return pair(n * 2) }
+fn chained() -> (byte, byte, byte) { return tail3() }        // forward a forwarder
+
+// forwarding from a guarded branch, mixed with a literal return
+fn mixed(flag: bool) -> (byte, byte, byte) {
+    if flag { return (7, 8, 9) }
+    return t3(90.0, 0.0, 0.42)
+}
+
+type Holder = class {
+    let k: f64
+    mut fn init(k: f64) { this.k = k }
+    mut fn fwd() -> (byte, byte, byte) { return t3(1.0, 2.0, this.k) }
+}
+
+fn main() -> int {
+    let (a, b, c) = tail3()
+    if a != 107 { return 1 }
+    if b != 107 { return 2 }
+    if c != 107 { return 3 }
+
+    let (d, e, f) = tail1()
+    if d != 107 { return 4 }
+    if f != 107 { return 5 }
+
+    // mixed-type tuple through a forwarder
+    let (n, s) = tailPair(21)
+    if n != 42 { return 6 }
+    if s != "s" { return 7 }
+
+    // forwarding a forwarder
+    let (g, h, i) = chained()
+    if g != 107 { return 8 }
+    if i != 107 { return 9 }
+
+    // literal-return branch unaffected
+    let (p, q, r) = mixed(true)
+    if p != 7 { return 10 }
+    if r != 9 { return 11 }
+    // call-return branch
+    let (x, y, z) = mixed(false)
+    if x != 107 { return 12 }
+    if z != 107 { return 13 }
+
+    // forwarding out of a method
+    let hold = new Holder(0.42)
+    let (u, v, w) = hold.fwd()
+    if u != 107 { return 14 }
+    if w != 107 { return 15 }
+    return 42
+}

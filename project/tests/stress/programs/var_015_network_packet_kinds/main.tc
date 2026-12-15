@@ -1,0 +1,112 @@
+//@exit 42
+// Features: variants w/ payload ctors (Packet), match statement, match
+// expression, is-checks, as! narrowing, sibling import.
+// Theme: network packet kinds. Builds individual Tcp/Udp/Icmp/Arp packets
+// (some deliberately invalid so they downgrade to Malformed), narrows each
+// valid ctor with `as!` and cross-checks its fields, then runs a mixed
+// batch through PacketStats (match statement) and re-derives every tally
+// from scratch via independent is-checks / match expressions — checking
+// algebraic invariants (partitions, recomputed sums) rather than hard-coded
+// totals.
+from packet import Packet, checksum, makePayload, hasFlag, makeTcp, makeUdp,
+    makeIcmp, makeArp, isControl, packetLen, route, describe, PacketStats,
+    FLAG_SYN, FLAG_ACK, PORT_HTTP, PORT_DNS
+
+fn main() -> int {
+    let payloadA = makePayload(16u, 3u)
+    let payloadB = makePayload(8u, 100u)
+    let emptyPayload = makePayload(0u, 0u)
+
+    // Checksum sanity: deterministic and additive-identity on empty input.
+    if checksum(payloadA) != checksum(payloadA) { return 1 }
+    if checksum(emptyPayload) != 0u { return 2 }
+
+    // ---- TCP: valid, SYN set, destined to HTTP ----
+    let tcp1 = makeTcp(50000u, PORT_HTTP, FLAG_SYN, payloadA)
+    if !(tcp1 is Packet.Tcp) { return 3 }
+    let tcpN = (tcp1 as? Packet.Tcp)!
+    if tcpN.dstPort != PORT_HTTP { return 4 }
+    if tcpN.payloadLen != payloadA.length { return 5 }
+    if tcpN.csum != checksum(payloadA) { return 6 }
+    if !hasFlag(tcpN.flags, FLAG_SYN) { return 7 }
+
+    // ---- TCP: invalid port -> Malformed ----
+    let tcpBad = makeTcp(70000u, PORT_HTTP, FLAG_SYN, payloadA)
+    if !(tcpBad is Packet.Malformed) { return 8 }
+
+    // ---- UDP: valid, DNS ----
+    let udp1 = makeUdp(53211u, PORT_DNS, payloadB)
+    if !(udp1 is Packet.Udp) { return 9 }
+    let udpN = (udp1 as? Packet.Udp)!
+    if udpN.csum != checksum(payloadB) { return 10 }
+
+    // ---- ICMP: valid echo request ----
+    let icmp1 = makeIcmp(8 as byte, 0 as byte, emptyPayload)
+    if !(icmp1 is Packet.Icmp) { return 11 }
+    if !isControl(icmp1) { return 12 }
+
+    // ---- ICMP: unknown type -> Malformed ----
+    let icmpBad = makeIcmp(200 as byte, 0 as byte, emptyPayload)
+    if !(icmpBad is Packet.Malformed) { return 13 }
+
+    // ---- ARP: valid request ----
+    let arp1 = makeArp(1u, 0xC0A80001u, 0xC0A80002u)
+    if !(arp1 is Packet.Arp) { return 14 }
+    let arpN = (arp1 as? Packet.Arp)!
+    if arpN.opcode != 1u { return 15 }
+
+    // ---- ARP: bad opcode -> Malformed ----
+    let arpBad = makeArp(9u, 0u, 0u)
+    if !(arpBad is Packet.Malformed) { return 16 }
+
+    // route() derived from field values, cross-checked case by case.
+    if route(tcp1) != "web" { return 17 }
+    if route(udp1) != "dns" { return 18 }
+    if route(icmp1) != "control" { return 19 }
+    if route(arp1) != "control" { return 20 }
+    if route(tcpBad) != "drop" { return 21 }
+
+    if !describe(tcp1).contains("TCP") { return 22 }
+    if !describe(arpBad).contains("MALFORMED") { return 23 }
+
+    // ---- batch: tally via match STATEMENT, then re-derive independently ----
+    let batch: Packet[] = [
+        tcp1, tcpBad, udp1, icmp1, icmpBad, arp1, arpBad,
+        makeTcp(9000u, 22u, FLAG_ACK, payloadB),
+        makeUdp(4000u, 5000u, emptyPayload)
+    ]
+
+    let stats = new PacketStats()
+    foreach p in batch {
+        stats.record(p)
+    }
+
+    // Invariant 1: per-kind counts partition the batch exactly.
+    let sum = stats.tcpCount + stats.udpCount + stats.icmpCount + stats.arpCount + stats.malformedCount
+    if sum != stats.total() { return 24 }
+    if stats.total() != batch.length { return 25 }
+
+    // Invariant 2: malformed count re-derived from scratch via `is`.
+    let malformedAgain = 0u
+    foreach p in batch {
+        if p is Packet.Malformed { malformedAgain = malformedAgain + 1u }
+    }
+    if malformedAgain != stats.malformedCount { return 26 }
+
+    // Invariant 3: control-packet count re-derived via isControl() (which
+    // itself is a match expression over the same variant).
+    let controlAgain = 0u
+    foreach p in batch {
+        if isControl(p) { controlAgain = controlAgain + 1u }
+    }
+    if controlAgain != stats.controlCount { return 27 }
+
+    // Invariant 4: total payload bytes re-derived via packetLen().
+    let bytesAgain = 0u
+    foreach p in batch {
+        bytesAgain = bytesAgain + packetLen(p)
+    }
+    if bytesAgain != stats.totalBytes { return 28 }
+
+    return 42
+}

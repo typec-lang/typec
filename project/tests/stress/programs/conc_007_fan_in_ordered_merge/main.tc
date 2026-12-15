@@ -1,0 +1,118 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status (start-gate
+// handshake + post-close drain probe), select-based fan-in of completion
+// signals from three producers, and a deterministic three-way ordered merge
+// (k-way merge) of strictly increasing key streams -- checked against the
+// exact permutation the producers were designed to interleave.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from mergelib import Event, WorkerResult, MergeResult, produceResidue, mergeOrdered3
+
+fn main() -> int {
+    let const numWorkers: uint = 3u
+    let const countPerWorker: uint = 8u
+    let const total: uint = numWorkers * countPerWorker
+
+    let ch0: channel<Event> = channel<Event>(4u)
+    let ch1: channel<Event> = channel<Event>(4u)
+    let ch2: channel<Event> = channel<Event>(4u)
+    let ctrl0: channel<bool> = channel<bool>(1u)
+    let ctrl1: channel<bool> = channel<bool>(1u)
+    let ctrl2: channel<bool> = channel<bool>(1u)
+    let done0: channel<bool> = channel<bool>(1u)
+    let done1: channel<bool> = channel<bool>(1u)
+    let done2: channel<bool> = channel<bool>(1u)
+
+    let p0 = spawn produceResidue(0u, numWorkers, countPerWorker, ch0.getSender(), ctrl0.getReceiver(), done0.getSender())
+    let p1 = spawn produceResidue(1u, numWorkers, countPerWorker, ch1.getSender(), ctrl1.getReceiver(), done1.getSender())
+    let p2 = spawn produceResidue(2u, numWorkers, countPerWorker, ch2.getSender(), ctrl2.getReceiver(), done2.getSender())
+
+    // Explicit send-with-status: release every producer's start gate.
+    let g0: ChannelStatus = ctrl0.send(true)
+    let g1: ChannelStatus = ctrl1.send(true)
+    let g2: ChannelStatus = ctrl2.send(true)
+    if g0 != ChannelStatus.Ok || g1 != ChannelStatus.Ok || g2 != ChannelStatus.Ok {
+        return 1
+    }
+
+    // The ordered merge never races: it advances whichever held head is
+    // smallest and refills with a blocking recv, so it cannot depend on
+    // scheduling.
+    let mr: MergeResult = mergeOrdered3(ch0.getReceiver(), ch1.getReceiver(), ch2.getReceiver())
+
+    if mr.count != total {
+        return 2
+    }
+    if !mr.closedAll {
+        return 3
+    }
+
+    // Residue-class construction guarantees the merged stream is exactly
+    // the permutation 0, 1, 2, ..., total-1 in order: worker (i % numWorkers)
+    // contributed key i at its own sequence number (i / numWorkers).
+    let keySum: uint = 0u
+    foreach i: uint in 0u, total {
+        let ev: Event = mr.merged[i]
+        if ev.key != i || ev.source != i % numWorkers || ev.seq != i / numWorkers {
+            return 4
+        }
+        keySum = keySum + ev.key
+    }
+
+    // Independent algebraic cross-check: closed-form sum of 0..total-1,
+    // compared against the sum accumulated while walking the merged stream.
+    let const expectedSum: uint = total * (total - 1u) / 2u
+    if keySum != expectedSum {
+        return 5
+    }
+
+    // Fan-in of the three producers' completion pings via select. The order
+    // they arrive in is scheduling-dependent, but OR-ing a distinct bit per
+    // producer into a mask is commutative, so the final mask is
+    // deterministic regardless of arrival order.
+    let doneMask: uint = 0u
+    let doneCount: uint = 0u
+    while doneCount < numWorkers {
+        select {
+            d0 << done0 {
+                doneMask = doneMask | 1u
+                doneCount = doneCount + 1u
+            }
+            d1 << done1 {
+                doneMask = doneMask | 2u
+                doneCount = doneCount + 1u
+            }
+            d2 << done2 {
+                doneMask = doneMask | 4u
+                doneCount = doneCount + 1u
+            }
+        }
+    }
+    if doneMask != 7u {
+        return 6
+    }
+
+    let (r0, st0) = p0.await()
+    let (r1, st1) = p1.await()
+    let (r2, st2) = p2.await()
+    if st0 != ProcessStatus.Ok || st1 != ProcessStatus.Ok || st2 != ProcessStatus.Ok {
+        return 7
+    }
+    if r0.sent != countPerWorker || r1.sent != countPerWorker || r2.sent != countPerWorker {
+        return 8
+    }
+    if r0.sendFailures != 0u || r1.sendFailures != 0u || r2.sendFailures != 0u {
+        return 9
+    }
+    if !r0.gotGo || !r1.gotGo || !r2.gotGo {
+        return 10
+    }
+
+    // Explicit recv-with-status: after close, a drained closed channel must
+    // report Closed rather than Ok/Empty.
+    let (drainVal, drainStatus) = ch0.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 11
+    }
+
+    return 42
+}

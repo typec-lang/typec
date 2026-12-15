@@ -1,0 +1,119 @@
+// envconfig.tc — environment-variable configuration resolution with
+// deterministic fallback-to-default semantics, plus a text serialization
+// format so a resolved config can round-trip through disk.
+//
+// A ConfigSpec names an env var key and the default value to use when the
+// var is unset. resolveOne distinguishes "unset" from "set to the empty
+// string" (mirrors std.os.env.get's own has-vs-empty distinction: a var
+// deliberately set to "" resolves to value="" with usedDefault=false, it
+// never silently falls back to the default just because the value is
+// falsy-looking).
+
+from std.common import Option, Result
+from std.os import env
+
+type ConfigSpec = struct {
+    key: string,
+    def: string
+}
+
+type ResolvedEntry = struct {
+    key: string,
+    value: string,
+    usedDefault: bool
+}
+
+// Resolve a single spec against the process environment.
+fn resolveOne(spec: ConfigSpec) -> ResolvedEntry {
+    match env.get(spec.key) {
+        Option.Some(v) {
+            return {key: spec.key, value: v, usedDefault: false}
+        }
+        Option.None() {
+            return {key: spec.key, value: spec.def, usedDefault: true}
+        }
+    }
+}
+
+fn resolveAll(specs: ConfigSpec[]) -> ResolvedEntry[] {
+    let out: ResolvedEntry[] = []
+    foreach spec in specs {
+        out.push(resolveOne(spec))
+    }
+    return out
+}
+
+// Parse a decimal string into an int, falling back to `def` when the text
+// isn't purely numeric. Used to show a real consumer of a resolved entry
+// (a "port" or "retries" style setting) rather than treating values as
+// opaque strings end to end.
+fn parseIntOr(value: string, def: int) -> int {
+    if value.isEmpty() || !value.isNumeric() {
+        return def
+    }
+    return value.toInt()
+}
+
+// --- djb2 structural checksum over a whole ResolvedEntry[] -----------------
+//
+// Folds (key, value, usedDefault) of every entry left to right. Used to
+// confirm a round trip through encodeEntries/decodeEntries reproduces
+// exactly the same data, without comparing field-by-field twice.
+
+let const DJB2_SEED: uint = 5381u
+
+fn djb2Update(h: uint, b: byte) -> uint = ((h << 5u) + h) + (b as uint)
+
+fn djb2Str(h: uint, s: string) -> uint {
+    let acc = h
+    foreach b in s.bytes() {
+        acc = djb2Update(acc, b)
+    }
+    return acc
+}
+
+fn checksum(entries: ResolvedEntry[]) -> uint {
+    let h = DJB2_SEED
+    foreach e in entries {
+        h = djb2Str(h, e.key)
+        h = djb2Update(h, 61 as byte)             // '='
+        h = djb2Str(h, e.value)
+        h = djb2Str(h, if e.usedDefault => "#1" else "#0")
+    }
+    return h
+}
+
+// --- Text serialization ("key|value|flag" lines) ---------------------------
+//
+// Callers guarantee keys/values never contain '|' or '\n' (see main.tc —
+// every env var this program sets is under its own control).
+
+fn encodeEntries(entries: ResolvedEntry[]) -> string {
+    let out = ""
+    foreach e in entries {
+        let flag = if e.usedDefault => "1" else "0"
+        out = out + e.key + "|" + e.value + "|" + flag + "\n"
+    }
+    return out
+}
+
+fn decodeEntries(text: string) -> Result<ResolvedEntry[], string> {
+    let lines = text.split("\n")
+    let out: ResolvedEntry[] = []
+    foreach line in lines {
+        if line.length() == 0u {
+            continue
+        }
+        let fields = line.split("|")
+        if fields.length != 3u {
+            return Result.Err("malformed line: " + line)
+        }
+        let flag = fields[2u]
+        if flag != "0" && flag != "1" {
+            return Result.Err("bad flag in line: " + line)
+        }
+        let used = flag == "1"
+        out.push({key: fields[0u], value: fields[1u], usedDefault: used})
+    }
+    return Result.Ok(out)
+}

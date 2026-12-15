@@ -1,0 +1,95 @@
+//@exit 42
+// Features: string builtins (charAt, substring, split, indexOf, toInt, cat), string arrays
+// EAN-13 barcode check-digit validation: parses/derives the ISO/IEC 15420
+// weighted check digit, validates full 13-digit codes, cross-checks the
+// UPC-A-into-EAN-13 leading-zero embedding against UPC-A's own independent
+// weight scheme, round-trips a grouped human-readable format back to raw
+// digits, and proves the single-substitution-error-detection property that
+// makes the checksum useful in the first place.
+from eanlib import isValidEAN13, computeCheckDigit, computeUPCACheckDigit, appendCheckDigit, upcaToEan13, formatGrouped, parseGrouped, padTo12, mutateDigit, digitAt, batchValidate
+
+fn main() -> int {
+    // 0. Sanity: charAt(i) and substring(i, i+1) must agree -- both are the
+    // "single character at position i" primitive, just spelled differently.
+    let base: string = "4006381333931"
+    foreach i: uint in 0u, base.length() {
+        if base.charAt(i) != base.substring(i, i + 1u) { return 1 }
+    }
+
+    // 1. Known reference GTIN (the worked example from the EAN-13 spec):
+    // data "400638133393" must produce check digit 1, and the full code
+    // must validate.
+    if computeCheckDigit("400638133393") != 1 { return 1 }
+    if !isValidEAN13(base) { return 1 }
+
+    // 2. UPC-A embedding is check-digit-preserving. Pick 11 arbitrary data
+    // digits, derive their check digit TWO independent ways -- UPC-A's own
+    // weight scheme, and EAN-13's weight scheme applied after a leading-zero
+    // shift -- and require them to agree. This is a structural proof, not a
+    // coincidence: shifting every position right by one flips odd/even, and
+    // weightUPC is exactly weightEAN with even/odd flipped.
+    let upcData11: string = "12345678901"
+    let eanTwelve: string = "0".cat(upcData11)
+    let upcCheck = computeUPCACheckDigit(upcData11)
+    let eanCheck = computeCheckDigit(eanTwelve)
+    if upcCheck != eanCheck { return 2 }
+
+    let ean13FromUpc = appendCheckDigit(eanTwelve)
+    if !isValidEAN13(ean13FromUpc) { return 2 }
+    let upcFull = ean13FromUpc.substring(1u, 13u)
+    if upcaToEan13(upcFull) != ean13FromUpc { return 2 }
+
+    // 3. Generate several full codes from scratch, round-trip each through
+    // the grouped "p-mmmmmm-ppppp-c" text format and back, and check the
+    // group boundaries land exactly where the format definition says.
+    let seeds: int[] = [0, 1, 42, 7, 999999999999, 100000000001, 123456789012]
+    foreach n in seeds {
+        let twelve = padTo12(n)
+        if twelve.length() != 12u { return 3 }
+        let code = appendCheckDigit(twelve)
+        if !isValidEAN13(code) { return 3 }
+
+        let grouped = formatGrouped(code)
+        if grouped.indexOf("-") != 1u { return 3 }
+        let parts = grouped.split("-")
+        if parts.length != 4u { return 3 }
+        if parts[0u].length() != 1u || parts[1u].length() != 6u || parts[2u].length() != 5u || parts[3u].length() != 1u {
+            return 3
+        }
+        if parseGrouped(grouped) != code { return 3 }
+    }
+
+    // 4. The whole point of a checksum: every SINGLE-digit substitution at
+    // every one of the 13 positions must be detected, and only the identity
+    // substitution (replacing a digit with itself) may pass. 13 * 10 = 130
+    // cases derived purely from `base`, no lookup tables.
+    foreach pos: uint in 0u, 13u {
+        let original = digitAt(base, pos)
+        foreach d in 0, 10 {
+            let mutated = mutateDigit(base, pos, d)
+            let expectValid = d == original
+            if isValidEAN13(mutated) != expectValid { return 4 }
+        }
+    }
+
+    // 5. Batch validation over a string array: every generated seed code is
+    // valid, and a single deliberately-corrupted code (its leading digit
+    // bumped by 1 mod 10, guaranteed different from the original) is not.
+    let codes: string[] = []
+    foreach n in seeds {
+        codes.push(appendCheckDigit(padTo12(n)))
+    }
+    let firstDigit = digitAt(codes[0u], 0u)
+    let corrupted = mutateDigit(codes[0u], 0u, (firstDigit + 1) % 10)
+    codes.push(corrupted)
+
+    let results = batchValidate(codes)
+    if results.length != codes.length { return 5 }
+    let lastIdx: uint = results.length - 1u
+    foreach i: uint in 0u, lastIdx {
+        if !results[i] { return 5 }
+    }
+    if results[lastIdx] { return 5 }
+
+    return 42
+}

@@ -1,0 +1,172 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Buddy-system allocator over a 64-unit arena (order 0..6, block sizes 1..64).
+// Each order keeps a free-list of base offsets. alloc(size) rounds size up to the
+// next power of two, finds the smallest order with a free block, and splits down
+// from larger orders (pushing the buddy halves). free(offset,size) coalesces with
+// its buddy (offset ^ blockSize) when the buddy is also free, walking up orders.
+// Returns Result on OOM. Assert merged block size after a free that coalesces.
+// Mix: class (Buddy), variant (AllocOutcome), generics-free arrays, recursion-free
+// split/merge loops, closure (a popcount helper passed nowhere — kept simple).
+
+type AllocOutcome = variant {
+    Ok(offset: uint),
+    Oom()
+}
+
+// order for a given size: smallest k with (1<<k) >= size, clamped to [0, maxOrder]
+fn orderFor(size: uint, maxOrder: uint) -> uint {
+    let k: uint = 0u
+    let cap: uint = 1u
+    while cap < size {
+        cap = cap * 2u
+        k = k + 1u
+    }
+    if k > maxOrder {
+        return maxOrder + 1u  // sentinel: too big
+    }
+    return k
+}
+
+type Buddy = class {
+    // free[order] is an array of free base offsets at that order
+    let free: uint[][]
+    let maxOrder: uint
+    mut fn init(maxOrder: uint) {
+        this.maxOrder = maxOrder
+        this.free = []
+        let o: uint = 0u
+        while o <= maxOrder {
+            let empty: uint[] = []
+            this.free.push(empty)
+            o = o + 1u
+        }
+        // whole arena = one block at maxOrder, base 0
+        this.free[maxOrder].push(0u)
+    }
+    mut fn blockSize(order: uint) -> uint {
+        let s: uint = 1u
+        let i: uint = 0u
+        while i < order {
+            s = s * 2u
+            i = i + 1u
+        }
+        return s
+    }
+    fn freeCountAt(order: uint) -> uint = this.free[order].length
+    mut fn alloc(size: uint) -> AllocOutcome {
+        let want = orderFor(size, this.maxOrder)
+        if want > this.maxOrder {
+            return AllocOutcome.Oom()
+        }
+        // find smallest order >= want that has a free block
+        let o: uint = want
+        let found: bool = false
+        while (o <= this.maxOrder) && (found == false) {
+            if this.free[o].length > 0u {
+                found = true
+            } else {
+                o = o + 1u
+            }
+        }
+        if found == false {
+            return AllocOutcome.Oom()
+        }
+        // take the block at order o; split down to `want`
+        let base = this.free[o].pop()
+        while o > want {
+            o = o - 1u
+            let half = this.blockSize(o)
+            // push the buddy half (upper) onto free[o]; keep lower for further split
+            this.free[o].push(base + half)
+        }
+        return AllocOutcome.Ok(base)
+    }
+    mut fn freeBlock(offset: uint, order: uint) -> void {
+        let curOrder = order
+        let curOff = offset
+        let merging: bool = true
+        while merging {
+            if curOrder >= this.maxOrder {
+                merging = false
+            } else {
+                let bs = this.blockSize(curOrder)
+                let buddy = curOff ^ bs
+                // look for buddy in free[curOrder]
+                let lst = this.free[curOrder]
+                let idx: int = -1
+                let j: uint = 0u
+                while j < lst.length {
+                    if lst[j] == buddy {
+                        idx = j as int
+                        j = lst.length
+                    } else {
+                        j = j + 1u
+                    }
+                }
+                if idx >= 0 {
+                    this.free[curOrder].remove(idx as uint)
+                    if buddy < curOff {
+                        curOff = buddy
+                    }
+                    curOrder = curOrder + 1u
+                } else {
+                    merging = false
+                }
+            }
+        }
+        this.free[curOrder].push(curOff)
+    }
+}
+
+fn t_buddy(mut rn: TestUnit) {
+    // maxOrder 6 -> arena of 64 units, one free block at order 6
+    let b = new Buddy(6u)
+    rn.assertEq(b.freeCountAt(6u), 1u)
+
+    // alloc 8 -> need order 3 (size 8). split 6->5->4->3.
+    // base 0 goes to alloc; free lists get buddies at orders 5,4,3.
+    let r1 = b.alloc(8u)
+    rn.assertEq(r1 is AllocOutcome.Ok, true)
+    let a1 = (r1 as? AllocOutcome.Ok)!
+    rn.assertEq(a1.offset, 0u)
+    // after split: free[5]={32}, free[4]={16}, free[3]={8}, free[6]={}
+    rn.assertEq(b.freeCountAt(6u), 0u)
+    rn.assertEq(b.freeCountAt(5u), 1u)
+    rn.assertEq(b.freeCountAt(4u), 1u)
+    rn.assertEq(b.freeCountAt(3u), 1u)
+
+    // alloc another 8 -> order 3 has free block {8}, take it. no split.
+    let r2 = b.alloc(5u)  // size 5 -> order 3
+    rn.assertEq(r2 is AllocOutcome.Ok, true)
+    let a2 = (r2 as? AllocOutcome.Ok)!
+    rn.assertEq(a2.offset, 8u)
+    rn.assertEq(b.freeCountAt(3u), 0u)
+
+    // free block at offset 0, order 3. its buddy is 8 (0 ^ 8). 8 is allocated (not free)
+    // so no coalesce -> free[3] gets {0}, count 1.
+    b.freeBlock(0u, 3u)
+    rn.assertEq(b.freeCountAt(3u), 1u)
+
+    // now free block at offset 8, order 3. buddy = 0, which IS free -> coalesce to
+    // order 4 block at base 0. buddy of 0 at order4 is 16, which is free -> coalesce
+    // to order5 base 0. buddy at order5 is 32, free -> coalesce to order6 base 0.
+    // result: one free block at order 6 again.
+    b.freeBlock(8u, 3u)
+    rn.assertEq(b.freeCountAt(3u), 0u)
+    rn.assertEq(b.freeCountAt(4u), 0u)
+    rn.assertEq(b.freeCountAt(5u), 0u)
+    rn.assertEq(b.freeCountAt(6u), 1u)
+    // the merged block spans the whole arena = 64 units
+    rn.assertEq(b.blockSize(6u), 64u)
+
+    // OOM: ask for more than the arena
+    let r3 = b.alloc(200u)
+    rn.assertEq(r3 is AllocOutcome.Oom, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-buddy-allocator", "buddy split/coalesce", t_buddy)
+    let set = new UnitSet("layer2/sched_buddy_allocator", "Buddy allocator", [t1])
+    return set.run()
+}

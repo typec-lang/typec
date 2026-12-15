@@ -1,0 +1,133 @@
+//@exit 42
+// Features: variants w/ payload ctors (self-referential Expr: Num/Var/Add/
+// Mul/Neg), match STATEMENT (countNodes) and match EXPRESSION (fold/size/
+// evalWithEnv/isConstant), is-checks, as! narrowing (always bound to a let
+// before field access), sibling import.
+// Theme: AST constant folding. Checks are algebraic/structural, never magic
+// constants: fold must preserve semantics under EVERY binding of a tree's
+// free variable (evalWithEnv(e,env) == evalWithEnv(fold(e),env) for several
+// distinct values, including one that would make a wrong fold accidentally
+// agree); zero/one identities must collapse a subtree even though the
+// variable's value is unknown at fold time; a genuinely non-constant tree
+// must stay symbolic; two independently-written node counters (a match
+// expression and a match statement over a mutated Stats accumulator) must
+// always agree on tree shape.
+from cfold import Expr, Env, Stats, newStats, statsTotal, size, countNodes
+from cfold import evalWithEnv, isConstant, fold
+
+// Cross-check: the match-STATEMENT counter and the match-EXPRESSION counter
+// must agree on every tree, folded or not.
+fn countsAgree(e: Expr) -> bool {
+    let stats: Stats = newStats()
+    countNodes(e, stats)
+    return statsTotal(stats) == size(e)
+}
+
+// The one true invariant of a constant folder: whatever `fold` produces
+// must evaluate identically to the original, for every possible value of
+// the tree's one free variable.
+fn preservesSemantics(e: Expr, varName: string) -> bool {
+    let folded: Expr = fold(e)
+    let envLo: Env = {name: varName, value: -3}
+    let envZero: Env = {name: varName, value: 0}
+    let envHi: Env = {name: varName, value: 5}
+    if evalWithEnv(e, envLo) != evalWithEnv(folded, envLo) {
+        return false
+    }
+    if evalWithEnv(e, envZero) != evalWithEnv(folded, envZero) {
+        return false
+    }
+    if evalWithEnv(e, envHi) != evalWithEnv(folded, envHi) {
+        return false
+    }
+    return true
+}
+
+fn main() -> int {
+    let const dummyEnv: Env = {name: "unused", value: 0}
+
+    // c1 = (2*3) + -(4)  ==  6 - 4, fully constant.
+    let c1: Expr = Expr.Add(Expr.Mul(Expr.Num(2), Expr.Num(3)), Expr.Neg(Expr.Num(4)))
+    if !countsAgree(c1) { return 1 }
+    let c1Folded: Expr = fold(c1)
+    if !isConstant(c1Folded) { return 2 }
+    if !(c1Folded is Expr.Num) { return 3 }
+    let c1Num = (c1Folded as? Expr.Num)!
+    if c1Num.value != 2 * 3 - 4 { return 4 }
+    if evalWithEnv(c1, dummyEnv) != c1Num.value { return 5 }
+
+    // x*0 must fold to 0 no matter what x is (the zero-identity fires
+    // before any attempt to know x's value).
+    let zeroMul: Expr = Expr.Mul(Expr.Var("x"), Expr.Num(0))
+    if !countsAgree(zeroMul) { return 6 }
+    if !preservesSemantics(zeroMul, "x") { return 7 }
+    let zeroMulFolded: Expr = fold(zeroMul)
+    if !(zeroMulFolded is Expr.Num) { return 8 }
+    let zeroMulNum = (zeroMulFolded as? Expr.Num)!
+    if zeroMulNum.value != 0 { return 9 }
+
+    // 1*y folds away to the bare variable — structurally a Var, not a Num.
+    let oneMul: Expr = Expr.Mul(Expr.Num(1), Expr.Var("y"))
+    if !countsAgree(oneMul) { return 10 }
+    if !preservesSemantics(oneMul, "y") { return 11 }
+    let oneMulFolded: Expr = fold(oneMul)
+    if isConstant(oneMulFolded) { return 12 }
+    if !(oneMulFolded is Expr.Var) { return 13 }
+    let oneMulVar = (oneMulFolded as? Expr.Var)!
+    if oneMulVar.name != "y" { return 14 }
+
+    // z+0 folds away to the bare variable too.
+    let zeroAdd: Expr = Expr.Add(Expr.Var("z"), Expr.Num(0))
+    if !countsAgree(zeroAdd) { return 15 }
+    if !preservesSemantics(zeroAdd, "z") { return 16 }
+    let zeroAddFolded: Expr = fold(zeroAdd)
+    if !(zeroAddFolded is Expr.Var) { return 17 }
+    let zeroAddVar = (zeroAddFolded as? Expr.Var)!
+    if zeroAddVar.name != "z" { return 18 }
+
+    // Mixed tree: (x*0) + (3+4) folds fully to a constant despite the
+    // unresolved variable, because the x*0 subtree collapses independently
+    // of what x actually is.
+    let mixed: Expr = Expr.Add(
+        Expr.Mul(Expr.Var("x"), Expr.Num(0)),
+        Expr.Add(Expr.Num(3), Expr.Num(4))
+    )
+    if !countsAgree(mixed) { return 19 }
+    if !preservesSemantics(mixed, "x") { return 20 }
+    let mixedFolded: Expr = fold(mixed)
+    if !isConstant(mixedFolded) { return 21 }
+    let mixedNum = (mixedFolded as? Expr.Num)!
+    if mixedNum.value != 3 + 4 { return 22 }
+
+    // Double negation cancels: -(-5) == 5.
+    let doubleNeg: Expr = Expr.Neg(Expr.Neg(Expr.Num(5)))
+    if !countsAgree(doubleNeg) { return 23 }
+    let doubleNegFolded: Expr = fold(doubleNeg)
+    if !(doubleNegFolded is Expr.Num) { return 24 }
+    let doubleNegNum = (doubleNegFolded as? Expr.Num)!
+    if doubleNegNum.value != 5 { return 25 }
+
+    // A genuinely non-constant tree (no zero/one identity applies to it)
+    // must stay symbolic — fold cannot invent a value for an unknown
+    // variable, and must still preserve semantics for every binding.
+    let notConst: Expr = Expr.Add(Expr.Var("x"), Expr.Num(3))
+    if !countsAgree(notConst) { return 26 }
+    if !preservesSemantics(notConst, "x") { return 27 }
+    if isConstant(fold(notConst)) { return 28 }
+
+    // A tree combining a real non-constant remainder with an inner fully-
+    // constant subtree: (x + (2*3)) must simplify the (2*3) but still
+    // depend on x, i.e. still be a non-constant Add at the top.
+    let partial: Expr = Expr.Add(Expr.Var("x"), Expr.Mul(Expr.Num(2), Expr.Num(3)))
+    if !countsAgree(partial) { return 29 }
+    if !preservesSemantics(partial, "x") { return 30 }
+    let partialFolded: Expr = fold(partial)
+    if isConstant(partialFolded) { return 31 }
+    if !(partialFolded is Expr.Add) { return 32 }
+    let partialAdd = (partialFolded as? Expr.Add)!
+    if !(partialAdd.rhs is Expr.Num) { return 33 }
+    let partialRhsNum = (partialAdd.rhs as? Expr.Num)!
+    if partialRhsNum.value != 2 * 3 { return 34 }
+
+    return 42
+}

@@ -1,0 +1,185 @@
+// patricia.tc — a lowercase-ASCII Patricia trie (radix tree with edge
+// compression). Unlike a plain trie (one node per character), each edge
+// here carries a whole label string, and a node only splits when two
+// inserted words actually diverge. Two things fall out of that for free:
+//   - nodeCount() grows only where words actually branch, never per
+//     character — a single word costs exactly one compressed edge.
+//   - longestPrefixWord() is the classic Patricia use case (longest
+//     prefix match / IP-routing-style lookup): the longest previously
+//     inserted word that is itself a prefix of the query.
+// insert() implements the four-way edge split that makes compression work:
+// exact match (mark word), label fully consumed (descend), query fully
+// consumed inside the label (split, new mid becomes the word), or a
+// genuine partial divergence (split into a shared prefix node with two
+// children).
+
+type WordSet = interface {
+    mut fn insert(word: string) -> void
+    mut fn contains(word: string) -> bool
+    mut fn size() -> uint
+}
+
+let local const ALPHABET: string = "abcdefghijklmnopqrstuvwxyz"
+let local const ALPHABET_SIZE: uint = 26u
+
+// 'a'..'z' -> 0..25; anything else (not found) lands >= ALPHABET_SIZE,
+// which every caller below treats as "not a trie letter".
+local fn letterIndex(c: string) -> uint = ALPHABET.indexOf(c)
+
+// Length of the longest common leading run of `a` and `b`.
+local fn commonPrefixLen(a: string, b: string) -> uint {
+    let n = if a.length() < b.length() => a.length() else b.length()
+    let i = 0u
+    while i < n {
+        if a.charAt(i) != b.charAt(i) { return i }
+        i = i + 1u
+    }
+    return n
+}
+
+type PatriciaNode = class {
+    let label: string      // edge label leading INTO this node from its parent
+    let isWord: bool        // true if some inserted word ends exactly here
+    let children: PatriciaNode?[]
+
+    mut fn init(label: string, isWord: bool) {
+        this.label = label
+        this.isWord = isWord
+        this.children = new PatriciaNode?[](ALPHABET_SIZE, null)
+    }
+}
+
+type PatriciaTrie = class WordSet {
+    let root: PatriciaNode
+    let wordTotal: uint
+    let nodeTotal: uint    // non-root node count, tracked incrementally
+
+    mut fn init() {
+        this.root = new PatriciaNode("", false)
+        this.wordTotal = 0u
+        this.nodeTotal = 0u
+    }
+
+    fn size() -> uint = this.wordTotal
+    fn nodeCount() -> uint = this.nodeTotal
+
+    mut fn insert(word: string) -> void {
+        if word.length() == 0u { return }
+        this.insertAt(this.root, word)
+    }
+
+    // Places `remaining` (a still-to-insert suffix) below `cur`.
+    mut fn *insertAt(mut *cur: PatriciaNode, remaining: string) -> void {
+        let idx = letterIndex(remaining.charAt(0u))
+        if idx >= ALPHABET_SIZE { return }
+        let childSlot = cur.children[idx]
+        if childSlot == null {
+            let leaf = new PatriciaNode(remaining, true)
+            cur.children[idx] = leaf
+            this.nodeTotal = this.nodeTotal + 1u
+            this.wordTotal = this.wordTotal + 1u
+            return
+        }
+        let child = childSlot!
+        let label = child.label
+        let cpl = commonPrefixLen(label, remaining)
+
+        if cpl == label.length() && cpl == remaining.length() {
+            // Exact match: word already on this path.
+            if !child.isWord {
+                child.isWord = true
+                this.wordTotal = this.wordTotal + 1u
+            }
+            return
+        }
+
+        if cpl == label.length() {
+            // Whole edge consumed; keep descending with what's left.
+            let suffix = remaining.substring(cpl, remaining.length())
+            this.insertAt(child, suffix)
+            return
+        }
+
+        if cpl == remaining.length() {
+            // `remaining` is a strict prefix of `label`: split so the new
+            // word becomes the mid node, old child hangs below it shortened.
+            let oldRest = label.substring(cpl, label.length())
+            let mid = new PatriciaNode(remaining, true)
+            let midIdx = letterIndex(oldRest.charAt(0u))
+            child.label = oldRest
+            mid.children[midIdx] = child
+            cur.children[idx] = mid
+            this.nodeTotal = this.nodeTotal + 1u
+            this.wordTotal = this.wordTotal + 1u
+            return
+        }
+
+        // Genuine divergence partway through: split into a shared-prefix
+        // node with two children (the shortened old edge, and a new leaf).
+        let commonLabel = label.substring(0u, cpl)
+        let oldRest = label.substring(cpl, label.length())
+        let newRest = remaining.substring(cpl, remaining.length())
+        let mid = new PatriciaNode(commonLabel, false)
+        let oldIdx = letterIndex(oldRest.charAt(0u))
+        let newIdx = letterIndex(newRest.charAt(0u))
+        child.label = oldRest
+        mid.children[oldIdx] = child
+        let newLeaf = new PatriciaNode(newRest, true)
+        mid.children[newIdx] = newLeaf
+        cur.children[idx] = mid
+        this.nodeTotal = this.nodeTotal + 2u
+        this.wordTotal = this.wordTotal + 1u
+    }
+
+    // Node reached after consuming `word` edge-by-edge from the root, or
+    // null if that exact path (respecting edge boundaries) isn't present.
+    fn *findNode(word: string) -> PatriciaNode? {
+        let cur = this.root
+        let remaining = word
+        while remaining.length() > 0u {
+            let idx = letterIndex(remaining.charAt(0u))
+            if idx >= ALPHABET_SIZE { return null }
+            let childSlot = cur.children[idx]
+            if childSlot == null { return null }
+            let child = childSlot!
+            let label = child.label
+            if label.length() > remaining.length() { return null }
+            if remaining.substring(0u, label.length()) != label { return null }
+            remaining = remaining.substring(label.length(), remaining.length())
+            cur = child
+        }
+        return cur
+    }
+
+    mut fn contains(word: string) -> bool {
+        if word.length() == 0u { return false }
+        let node = this.findNode(word)
+        if node == null { return false }
+        return node!.isWord
+    }
+
+    // Longest previously inserted word that is a prefix of `query`, or
+    // null if none is. Walks edges from the root, remembering the deepest
+    // word-boundary crossed so far.
+    mut fn longestPrefixWord(query: string) -> string? {
+        let cur = this.root
+        let remaining = query
+        let matched = ""
+        let lastWord: string? = null
+        while remaining.length() > 0u {
+            let idx = letterIndex(remaining.charAt(0u))
+            if idx >= ALPHABET_SIZE { break }
+            let childSlot = cur.children[idx]
+            if childSlot == null { break }
+            let child = childSlot!
+            let label = child.label
+            if label.length() > remaining.length() { break }
+            if remaining.substring(0u, label.length()) != label { break }
+            matched = matched + label
+            remaining = remaining.substring(label.length(), remaining.length())
+            if child.isWord { lastWord = matched }
+            cur = child
+        }
+        return lastWord
+    }
+}

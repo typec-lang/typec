@@ -1,0 +1,119 @@
+// eqlib.tc — null-safe equality and reconciliation over sparse Profile
+// records built entirely from nullable BASIC types (int?, f64?, bool?).
+// Core rule: two absent values are equal to each other, one absent and
+// one present are never equal, two present values compare by value
+// (f64 with an epsilon tolerance). Diffing, merging, reconciling and
+// array matching are all built on that one null-safe-equals rule.
+
+type Profile = struct {
+    age: int?,
+    score: f64?,
+    active: bool?
+}
+
+// Two independently-sourced profile slots, either of which may itself be
+// entirely absent — used for 2-level ?. chains through a nested
+// nullable struct field.
+type Registry = struct {
+    primary: Profile?,
+    secondary: Profile?
+}
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn eqInt(a: int?, b: int?) -> bool {
+    if a == null {
+        if b == null { return true } else { return false }
+    } else {
+        if b == null { return false } else { return a! == b! }
+    }
+}
+
+fn eqF64(a: f64?, b: f64?) -> bool {
+    if a == null {
+        if b == null { return true } else { return false }
+    } else {
+        if b == null { return false } else { return absF64(a! - b!) < 1e-9 }
+    }
+}
+
+fn eqBool(a: bool?, b: bool?) -> bool {
+    if a == null {
+        if b == null { return true } else { return false }
+    } else {
+        if b == null { return false } else { return a! == b! }
+    }
+}
+
+fn profilesEqual(p1: Profile, p2: Profile) -> bool = eqInt(p1.age, p2.age) && eqF64(p1.score, p2.score) && eqBool(p1.active, p2.active)
+
+// number of fields (0..3) that are NOT null-safe-equal between p1 and p2
+fn diffCount(p1: Profile, p2: Profile) -> uint {
+    let n = 0u
+    if !eqInt(p1.age, p2.age) { n = n + 1u }
+    if !eqF64(p1.score, p2.score) { n = n + 1u }
+    if !eqBool(p1.active, p2.active) { n = n + 1u }
+    return n
+}
+
+// fill absences on the left from the right, field by field
+fn mergePreferLeft(p1: Profile, p2: Profile) -> Profile {
+    return {
+        age: p1.age ?? p2.age,
+        score: p1.score ?? p2.score,
+        active: p1.active ?? p2.active
+    }
+}
+
+// deterministic per-field reconciliation: absent side yields to the
+// present side; both present and null-safe-equal -> the shared value;
+// both present and differing -> a field-specific tie-break rule.
+fn reconcileAge(a: int?, b: int?) -> int? {
+    if a == null { return b }
+    if b == null { return a }
+    if a! >= b! { return a! } else { return b! }
+}
+
+fn reconcileScore(a: f64?, b: f64?) -> f64? {
+    if a == null { return b }
+    if b == null { return a }
+    if eqF64(a, b) { return a! } else { return (a! + b!) / 2.0 }
+}
+
+fn reconcileActive(a: bool?, b: bool?) -> bool? {
+    if a == null { return b }
+    if b == null { return a }
+    return a! || b!
+}
+
+fn reconcile(p1: Profile, p2: Profile) -> Profile {
+    return {
+        age: reconcileAge(p1.age, p2.age),
+        score: reconcileScore(p1.score, p2.score),
+        active: reconcileActive(p1.active, p2.active)
+    }
+}
+
+fn safeProfileEquals(a: Profile?, b: Profile?) -> bool {
+    if a == null {
+        if b == null { return true } else { return false }
+    } else {
+        if b == null { return false } else { return profilesEqual(a!, b!) }
+    }
+}
+
+// counts index-aligned pairs (up to the shorter length) that are
+// safe-equal, including both-missing pairs
+fn countMatches(left: Profile?[], right: Profile?[]) -> uint {
+    let n = left.length
+    if right.length < n { n = right.length }
+    let matches = 0u
+    foreach i: uint in 0u, n {
+        if safeProfileEquals(left[i], right[i]) { matches = matches + 1u }
+    }
+    return matches
+}
+
+// 2-level ?. chains through a nested nullable struct field
+fn primaryAgeOrDefault(r: Registry?, d: int) -> int = r?.primary?.age ?? d
+fn secondaryScoreOrDefault(r: Registry?, d: f64) -> f64 = r?.secondary?.score ?? d

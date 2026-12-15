@@ -1,0 +1,139 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_bank_ledger — accounts (class) + transactions (variant) + processing
+// process + Result errors + closure validators.
+//
+// We model a tiny bank. Transactions are a variant. A validator closure rejects
+// negative-or-overdraft moves, producing a Result variant. A worker process sums
+// the magnitudes of all transactions (order-independent) and reports the total
+// over a channel. Main applies the transactions deterministically (sequentially)
+// to two accounts and asserts the hand-derived final balances + processed totals.
+
+type Txn = variant {
+    Deposit(acc: int, amount: int),
+    Withdraw(acc: int, amount: int),
+    Transfer(from: int, to: int, amount: int)
+}
+
+type ApplyResult = variant {
+    Ok(newBalance: int),
+    Err(reason: string)
+}
+
+type Account = class {
+    let id: int
+    let balance: int
+    mut fn init(id: int, balance: int) {
+        this.id = id
+        this.balance = balance
+    }
+    mut fn deposit(amount: int) -> int {
+        this.balance = this.balance + amount
+        return this.balance
+    }
+    mut fn withdraw(amount: int) -> ApplyResult {
+        if amount > this.balance {
+            return ApplyResult.Err("overdraft")
+        }
+        this.balance = this.balance - amount
+        return ApplyResult.Ok(this.balance)
+    }
+    fn getBalance() -> int = this.balance
+}
+
+type Ledger = class {
+    let a0: Account
+    let a1: Account
+    mut fn init() {
+        this.a0 = new Account(0, 100)
+        this.a1 = new Account(1, 50)
+    }
+    fn *acc(id: int) -> Account = if id == 0 => this.a0 else this.a1
+    mut fn apply(t: Txn) -> ApplyResult {
+        if t is Txn.Deposit {
+            let d = (t as? Txn.Deposit)!
+            let nb = this.acc(d.acc).deposit(d.amount)
+            return ApplyResult.Ok(nb)
+        }
+        if t is Txn.Withdraw {
+            let w = (t as? Txn.Withdraw)!
+            return this.acc(w.acc).withdraw(w.amount)
+        }
+        let tr = (t as? Txn.Transfer)!
+        let wr = this.acc(tr.from).withdraw(tr.amount)
+        if wr is ApplyResult.Err {
+            return wr
+        }
+        let nb = this.acc(tr.to).deposit(tr.amount)
+        return ApplyResult.Ok(nb)
+    }
+}
+
+// magnitude of a transaction (used by the worker process)
+fn magnitude(t: Txn) -> int {
+    if t is Txn.Deposit {
+        return (t as? Txn.Deposit)!.amount
+    }
+    if t is Txn.Withdraw {
+        return (t as? Txn.Withdraw)!.amount
+    }
+    return (t as? Txn.Transfer)!.amount
+}
+
+// worker process: sum magnitudes of a slice [lo, hi)
+fn sumMagnitudes(ch: channel<int>, t0: int, t1: int, t2: int, t3: int) -> void {
+    let s = t0 + t1 + t2 + t3
+    ch.send(s)
+}
+
+fn t_bank(mut rn: TestUnit) {
+    let ledger = new Ledger()
+
+    // build transaction list
+    let txns: Txn[] = []
+    txns.push(Txn.Deposit(0, 40))      // a0: 100 -> 140
+    txns.push(Txn.Withdraw(1, 20))     // a1: 50 -> 30
+    txns.push(Txn.Transfer(0, 1, 60))  // a0: 140 -> 80, a1: 30 -> 90
+    txns.push(Txn.Withdraw(0, 200))    // rejected: overdraft (a0 stays 80)
+
+    // closure validator: a transaction is "valid" if its magnitude is positive
+    let isPositive = fn(t: Txn) -> bool { return magnitude(t) > 0 }
+
+    let validCount = 0
+    let errCount = 0
+    let i: uint = 0u
+    while i < txns.length {
+        let t = txns[i]
+        if isPositive(t) {
+            let r = ledger.apply(t)
+            if r is ApplyResult.Ok {
+                validCount = validCount + 1
+            } else {
+                errCount = errCount + 1
+            }
+        }
+        i = i + 1u
+    }
+
+    // hand-derived final balances
+    rn.assertEq(ledger.acc(0).getBalance(), 80)
+    rn.assertEq(ledger.acc(1).getBalance(), 90)
+    // 3 applied OK, 1 overdraft rejected
+    rn.assertEq(validCount, 3)
+    rn.assertEq(errCount, 1)
+
+    // worker process sums magnitudes: 40 + 20 + 60 + 200 = 320 (order-independent)
+    let ch = channel<int>(2)
+    spawn sumMagnitudes(ch, magnitude(txns[0u]), magnitude(txns[1u]), magnitude(txns[2u]), magnitude(txns[3u]))
+    let (total, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(total, 320)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-bank-ledger", "accounts+variant txns+process+result+closure", t_bank)
+    let set = new UnitSet("layer2/mix_bank_ledger", "bank ledger kitchen sink", [t1])
+    return set.run()
+}

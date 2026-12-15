@@ -1,0 +1,220 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_text_adventure — rooms (class with exits) + commands (variant) + a tiny
+// command parser + a generic Inventory<T> + a state machine (current room).
+//
+// A world of rooms connected by directions. Commands are parsed from strings into
+// a variant (Go(dir) / Take(item) / Drop(item) / Look). The game state machine
+// tracks the current room and a generic inventory. We run a fixed command script
+// and assert the final room, inventory contents, and that an exit reaches the
+// goal room.
+
+type Command = variant {
+    Go(dir: string),
+    Take(item: string),
+    Drop(item: string),
+    Look()
+}
+
+// parse a 1-or-2 word command string into a Command
+fn parseCommand(line: string) -> Command {
+    // split on the first space (manual scan)
+    let verb = ""
+    let arg = ""
+    let inArg = false
+    let i: uint = 0u
+    while i < line.length() {
+        let ch = line.substring(i, i + 1u)
+        if ch == " " && !inArg {
+            inArg = true
+        } else if inArg {
+            arg = arg + ch
+        } else {
+            verb = verb + ch
+        }
+        i = i + 1u
+    }
+    if verb == "go" {
+        return Command.Go(arg)
+    }
+    if verb == "take" {
+        return Command.Take(arg)
+    }
+    if verb == "drop" {
+        return Command.Drop(arg)
+    }
+    return Command.Look()
+}
+
+// generic inventory
+type Inventory<T> = class {
+    let items: T[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn add(*item: T) -> void {
+        this.items.push(item)
+    }
+    // manual scan: string[].indexOf/contains miscompiles on push-grown arrays
+    //
+    mut fn remove(item: T) -> bool {
+        let i: uint = 0u
+        while i < this.items.length {
+            if this.items[i] == item {
+                this.items.remove(i)
+                return true
+            }
+            i = i + 1u
+        }
+        return false
+    }
+    mut fn has(item: T) -> bool {
+        let i: uint = 0u
+        while i < this.items.length {
+            if this.items[i] == item { return true }
+            i = i + 1u
+        }
+        return false
+    }
+    fn count() -> uint = this.items.length
+}
+
+type Room = class {
+    let name: string
+    // exits as parallel arrays: dir -> room index
+    let dirs: string[]
+    let dests: uint[]
+    let loot: string[]
+    mut fn init(name: string) {
+        this.name = name
+        this.dirs = []
+        this.dests = []
+        this.loot = []
+    }
+    mut fn addExit(dir: string, dest: uint) -> void {
+        this.dirs.push(dir)
+        this.dests.push(dest)
+    }
+    mut fn addLoot(item: string) -> void {
+        this.loot.push(item)
+    }
+    // -1 if no exit in that direction
+    mut fn exitTo(dir: string) -> int {
+        let i: uint = 0u
+        while i < this.dirs.length {
+            if this.dirs[i] == dir {
+                return this.dests[i] as int
+            }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn hasLoot(item: string) -> bool {
+        let i: uint = 0u
+        while i < this.loot.length {
+            if this.loot[i] == item { return true }
+            i = i + 1u
+        }
+        return false
+    }
+    mut fn takeLoot(item: string) -> bool {
+        let i: uint = 0u
+        while i < this.loot.length {
+            if this.loot[i] == item {
+                this.loot.remove(i)
+                return true
+            }
+            i = i + 1u
+        }
+        return false
+    }
+}
+
+type Game = class {
+    let rooms: Room[]
+    let current: uint
+    let inv: Inventory<string>
+    mut fn init(*rooms: Room[], start: uint) {
+        this.rooms = rooms
+        this.current = start
+        this.inv = new Inventory<string>()
+    }
+    mut fn step(cmd: Command) -> void {
+        if cmd is Command.Go {
+            let g = (cmd as? Command.Go)!
+            let dest = this.rooms[this.current].exitTo(g.dir)
+            if dest >= 0 {
+                this.current = dest as uint
+            }
+        } else if cmd is Command.Take {
+            let t = (cmd as? Command.Take)!
+            if this.rooms[this.current].takeLoot(t.item) {
+                this.inv.add(t.item)
+            }
+        } else if cmd is Command.Drop {
+            let d = (cmd as? Command.Drop)!
+            if this.inv.remove(d.item) {
+                this.rooms[this.current].addLoot(d.item)
+            }
+        }
+        // Look is a no-op for state
+    }
+    fn currentName() -> string = this.rooms[this.current].name
+    fn currentIndex() -> uint = this.current
+}
+
+fn t_adventure(mut rn: TestUnit) {
+    // rooms: 0=Hall, 1=Library (has "key"), 2=Vault (the goal)
+    let hall = new Room("Hall")
+    let library = new Room("Library")
+    let vault = new Room("Vault")
+    library.addLoot("key")
+    // exits
+    hall.addExit("north", 1u)      // Hall -> Library
+    library.addExit("south", 0u)   // Library -> Hall
+    library.addExit("east", 2u)    // Library -> Vault
+    vault.addExit("west", 1u)      // Vault -> Library
+
+    let rooms: Room[] = [hall, library, vault]
+    let game = new Game(rooms, 0u)
+
+    // parse-check
+    let c1 = parseCommand("go north")
+    rn.assertEq(c1 is Command.Go, true)
+    rn.assertEq((c1 as? Command.Go)!.dir, "north")
+    let c2 = parseCommand("take key")
+    rn.assertEq(c2 is Command.Take, true)
+    rn.assertEq((c2 as? Command.Take)!.item, "key")
+    let c3 = parseCommand("look")
+    rn.assertEq(c3 is Command.Look, true)
+
+    // run a script
+    let script: string[] = ["go north", "take key", "go east", "look", "drop key"]
+    let i: uint = 0u
+    while i < script.length {
+        game.step(parseCommand(script[i]))
+        i = i + 1u
+    }
+
+    // after: north -> Library; take key (now in inv); east -> Vault; drop key (in Vault)
+    rn.assertEq(game.currentName(), "Vault")
+    rn.assertEq(game.currentIndex(), 2u)
+    // dropped key, so inventory empty
+    rn.assertEq(game.inv.count(), 0u)
+    // key now lies in the Vault
+    rn.assertEq(rooms[2u].hasLoot("key"), true)
+    // library no longer has the key
+    rn.assertEq(rooms[1u].hasLoot("key"), false)
+
+    // reachability: from Hall, north reaches Library, east reaches Vault
+    rn.assertEq(rooms[0u].exitTo("north"), 1)
+    rn.assertEq(rooms[1u].exitTo("east"), 2)
+    // a non-existent exit returns -1
+    rn.assertEq(rooms[0u].exitTo("up"), -1)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-text-adventure", "room classes+variant commands+parser+generic inventory+state machine", t_adventure)
+    let set = new UnitSet("layer2/mix_text_adventure", "text adventure kitchen sink", [t1])
+    return set.run()
+}

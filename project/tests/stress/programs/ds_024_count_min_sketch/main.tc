@@ -1,0 +1,103 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Drives a Count-Min Sketch (approximate frequency counter) through two
+// streams and a merge, checking the sketch against an exact ground-truth
+// registry via algebraic invariants: the row-sum-equals-total identity
+// (holds regardless of hash collisions) and the no-underestimate guarantee
+// (a CMS may over-count on collision but must never under-count).
+from cms import CountMinSketch, FrequencyEstimator, ExactRegistry
+
+fn wordOf(i: uint) -> string = "word" + i
+
+// Adds through the structural interface, not the concrete class.
+fn addViaEstimator(mut fe: FrequencyEstimator, item: string, n: uint) -> void {
+    fe.add(item, n)
+}
+
+fn main() -> int {
+    let width = 17u
+    let depth = 4u
+    let n = 12u
+
+    // A never-touched sketch must report no peak and zero total.
+    let probe = new CountMinSketch(width, depth)
+    if probe.heaviestSeen() != null { return 1 }
+    if probe.totalAdded() != 0u { return 2 }
+
+    let cms = new CountMinSketch(width, depth)
+    let registry = new ExactRegistry()
+
+    // Phase 1: word i added (i+1) times, i = 0..11 -> reps 1..12.
+    foreach i: uint in 0u, n {
+        let w = wordOf(i)
+        let reps = i + 1u
+        addViaEstimator(cms, w, reps)
+        registry.record(w, reps)
+    }
+
+    let expectedTotal1 = 78u   // sum_{k=1}^{12} k
+    if cms.totalAdded() != expectedTotal1 { return 3 }
+    if registry.totalCount() != expectedTotal1 { return 4 }
+    if registry.size() != n { return 5 }
+
+    // Row-sum invariant: every row's counters sum to the grand total,
+    // no matter how the hash spread items across columns.
+    foreach r: uint in 0u, depth {
+        if cms.rowSum(r) != cms.totalAdded() { return 6 }
+    }
+
+    // No-underestimate guarantee, checked against exact counts.
+    foreach i: uint in 0u, n {
+        let w = wordOf(i)
+        if cms.estimate(w) < registry.countOf(w) { return 7 }
+    }
+
+    // Query purity: estimate() has no side effects.
+    let firstWord = wordOf(0u)
+    let e1 = cms.estimate(firstWord)
+    let e2 = cms.estimate(firstWord)
+    if e1 != e2 { return 8 }
+
+    let peak1 = cms.heaviestSeen()
+    if peak1 == null { return 9 }
+    // word11 has the true max rep count (12); whichever name the peak
+    // tracker landed on, its estimate can only be >= the true max.
+    if cms.estimate(peak1!) < n { return 10 }
+
+    // Phase 2: a second same-shaped sketch tracks an overlapping stream,
+    // then gets merged in — CMS supports elementwise-sum merging.
+    let cms2 = new CountMinSketch(width, depth)
+    foreach i: uint in 5u, n {
+        let w = wordOf(i)
+        let reps = n - i          // i=5..11 -> reps 7,6,5,4,3,2,1
+        addViaEstimator(cms2, w, reps)
+        registry.record(w, reps)
+    }
+    let expectedTotal2 = 28u      // 7+6+5+4+3+2+1
+    if cms2.totalAdded() != expectedTotal2 { return 11 }
+
+    if !cms.merge(cms2) { return 12 }
+
+    let expectedGrandTotal = expectedTotal1 + expectedTotal2
+    if cms.totalAdded() != expectedGrandTotal { return 13 }
+    if registry.totalCount() != expectedGrandTotal { return 14 }
+
+    foreach r: uint in 0u, depth {
+        if cms.rowSum(r) != cms.totalAdded() { return 15 }
+    }
+
+    foreach i: uint in 0u, n {
+        let w = wordOf(i)
+        if cms.estimate(w) < registry.countOf(w) { return 16 }
+    }
+
+    // Merging mismatched shapes is rejected outright, not silently applied.
+    let bad = new CountMinSketch(width + 1u, depth)
+    if cms.merge(bad) { return 17 }
+    if cms.totalAdded() != expectedGrandTotal { return 18 }
+
+    // An entirely unseen name is a genuine miss in the exact registry.
+    if registry.find("no-such-word") != null { return 19 }
+
+    return 42
+}

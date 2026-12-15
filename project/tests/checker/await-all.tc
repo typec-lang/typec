@@ -1,0 +1,401 @@
+// process.awaitAll (spec 3.1.23, 3.10.2): its types, the warning for a result read without its status,
+// and where it ends the sharing of the data its processes read.
+from std.concurrent.primitives import ProcessStatus
+type Holder = struct { hs: process<uint>[] }
+fn work(k: int) -> int = k * 2
+fn label(k: int) -> string = "w"
+fn idle() -> void { }
+fn leaf() -> int = 1
+fn maybe() -> process<int>? = spawn leaf()
+fn read(xs: int[]) -> uint = xs.length
+fn relay(*xs: int[]) -> uint { let p = spawn read(xs)  return 1u }
+fn unknown(f: fn(process<uint>[]) -> void, hs: process<uint>[]) -> void { f(hs) }
+fn drops(mut hs: process<uint>[]) -> void { hs.pop() }
+fn count<T>(hs: process<T>[]) -> uint { let (v, s) = process.awaitAll(hs)  return s.length }
+
+fn types() -> int {
+    let ws: process<int>[] = [spawn work(1), spawn work(2)]
+    let (values, statuses) = process.awaitAll(ws)
+    let tv: int[] = values
+    let ts: ProcessStatus[] = statuses
+    let (names, ns) = process.awaitAll([spawn label(1)])
+    let tn: string[] = names
+    let (nothing, vs) = process.awaitAll([spawn idle()])
+    let tu: void[] = nothing
+    let none: process<int>[] = []
+    let (ev, es) = process.awaitAll(none)
+    let n = count<int>(ws) + count<void>([spawn idle()])
+    let (ov, os) = process.awaitAll([spawn maybe()])
+    let to: process<int>?[] = ov
+    return (n as int) + (vs.length as int) + (ev.length as int) + (es.length as int)
+}
+
+fn checked_reads() -> int {
+    let ws: process<int>[] = []
+    foreach k in [1, 2, 3] { ws.push(spawn work(k)) }
+    let (values, statuses) = process.awaitAll(ws)
+    let total = 0
+    let i = 0u
+    while i < statuses.length {
+        /// @NoWarn(TCW34800)
+        if statuses[i] == ProcessStatus.Ok { total = total + values[i] }
+        i = i + 1u
+    }
+    let j = 0u
+    while j < statuses.length {
+        if statuses[j] != ProcessStatus.Ok { j = j + 1u  continue }
+        /// @NoWarn(TCW34800)
+        total = total + values[j]
+        j = j + 1u
+    }
+    foreach k in 0u, statuses.length {
+        if ProcessStatus.Ok != statuses[k] { break }
+        /// @NoWarn(TCW34800)
+        total = total + values[k]
+    }
+    /// @NoWarn(TCW34800)
+    if statuses[1u] == ProcessStatus.Ok { total = total + values[1u] }
+    if statuses[0u] != ProcessStatus.Ok { return 0 }
+    /// @NoWarn(TCW34800)
+    total = total + values[0u]
+    /// @NoWarn(TCW34800)
+    values[2u] = 7
+    return total
+}
+
+fn unchecked_reads() -> int {
+    let ws: process<int>[] = []
+    foreach k in [1, 2, 3] { ws.push(spawn work(k)) }
+    let (values, statuses) = process.awaitAll(ws)
+    let total = values[0u]                                                    // @Warn(TCW34800)
+    let i = 0u
+    if statuses[i] == ProcessStatus.Ok {
+        i = i + 1u
+        total = total + values[i]                                             // @Warn(TCW34800)
+    }
+    if statuses[1u] == ProcessStatus.Ok { total = total + values[2u] }        // @Warn(TCW34800)
+    if statuses[1u] == ProcessStatus.Crashed { total = total + values[1u] }   // @Warn(TCW34800)
+    if statuses[i] != ProcessStatus.Ok { total = total + values[i] }          // @Warn(TCW34800)
+    if statuses.length > 0u { total = total + values[i + 0u] }                // @Warn(TCW34800)
+    total = total + values[-1]                                                // @Warn(TCW34800)
+    foreach v in values { total = total + v }                                 // @Warn(TCW34800)
+    values[0u] += 1                                                           // @Warn(TCW34800)
+    let (other, os) = process.awaitAll(ws)
+    if os[0u] == ProcessStatus.Ok { total = total + values[0u] }              // @Warn(TCW34800)
+    return total
+}
+
+/// @NoError
+fn ends_by_push() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)
+}
+/// @NoError
+fn ends_by_literal() -> void {
+    let buf = [1, 2, 3]
+    let hs = [spawn read(buf), spawn read(buf)]
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)
+}
+/// @NoError
+fn ends_two_spawns() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    hs.push(spawn read(buf))
+    foreach k in [1, 2] { hs.push(spawn read(buf)) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)
+}
+/// @NoError
+fn ends_each_round() -> void {
+    let buf = [1, 2, 3]
+    foreach k in [1, 2, 3] {
+        let hs: process<uint>[] = []
+        hs.push(spawn read(buf))
+        hs.push(spawn read(buf))
+        let (rs, sts) = process.awaitAll(hs)
+        buf.push(4)
+    }
+}
+/// @NoError
+fn ends_before_array_changes() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    let (rs, sts) = process.awaitAll(hs)
+    hs.pop()
+    buf.push(4)
+}
+
+fn write_before() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+    let (rs, sts) = process.awaitAll(hs)
+}
+fn one_more_spawn() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    let extra = spawn read(buf)
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @Error(TCE34009)
+}
+fn handle_dropped() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf))  spawn read(buf) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn array_in_a_field() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    let h: Holder = { hs: hs }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn array_to_unknown_code(f: fn(process<uint>[]) -> void) -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    unknown(f, hs)
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn element_removed() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    hs.pop()
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn element_removed_by_a_call() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    drops(hs)
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn element_replaced() -> void {
+    let buf = [1, 2, 3]
+    let other = [9]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    hs[0u] = spawn read(other)
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn second_array() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    let more: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf))  more.push(spawn read(buf)) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn handle_named_first() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { let p = spawn read(buf)  hs.push(p) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn child_passes_on() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn relay(buf)) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn array_made_each_round() -> void {
+    let buf = [1, 2, 3]
+    foreach k in [1, 2, 3] {
+        let hs: process<uint>[] = []
+        hs.push(spawn read(buf))
+        if k == 3 { let (rs, sts) = process.awaitAll(hs)  buf.push(4) }       // @NoError // not certain: the processes start in loop rounds
+    }
+}
+fn name_bound_again() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf))  if k == 2 { hs = [] } }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn array_of_a_parameter(mut hs: process<uint>[]) -> void {
+    let buf = [1, 2, 3]
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+
+fn array_made_by_a_lambda() -> void {
+    let buf = [1, 2, 3]
+    let mk = fn() -> process<uint>[] { let hs: process<uint>[] = []  hs.push(spawn read(buf))  return hs }
+    let a = mk()
+    let b = mk()
+    let (rs, sts) = process.awaitAll(b)
+    buf.push(4)                                                               // @Error(TCE34009)
+}
+fn pushed_inside_a_lambda() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    let add = fn() -> void { hs.push(spawn read(buf)) }   /// @Error(TCE30002) // closure capture write
+    add()
+    add()
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start inside runs of a function value
+}
+fn all_inside_a_lambda() -> void {
+    let buf = [1, 2, 3]
+    let round = fn(last: bool) -> void {
+        let hs: process<uint>[] = []
+        hs.push(spawn read(buf))
+        if last { let (rs, sts) = process.awaitAll(hs) }
+    }
+    round(false)
+    round(true)
+    buf.push(4)                                                               // @NoError // not certain: the processes start inside runs of a function value
+}
+
+/// @NoError
+fn awaited_inside_a_lambda() -> void {
+    let buf = [1, 2, 3]
+    let round = fn() -> void {
+        let hs = [spawn read(buf), spawn read(buf)]
+        let (rs, sts) = process.awaitAll(hs)
+    }
+    round()
+    round()
+    buf.push(4)
+}
+
+fn receiver_bound_again_keeps_alias() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    let first = hs
+    let late: process<uint>[] = []
+    foreach k in [1, 2, 3] {
+        hs.push(spawn read(buf))
+        if k == 2 { hs = []  late = hs }
+    }
+    let (rs, sts) = process.awaitAll(first)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn receiver_bound_again_after_continue() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    foreach k in [1, 2, 3] {
+        hs.push(spawn read(buf))
+        if k < 2 { continue }
+        hs = hs.slice(0u, 0u)
+    }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn one_literal_two_arrays() -> void {
+    let buf = [1, 2, 3]
+    let x: process<uint>[]? = null
+    let y: process<uint>[]? = null
+    foreach k in [1, 2] { let t: process<uint>[] = []  if k == 1 { x = t } else { y = t } }
+    x!.push(spawn read(buf))
+    y!.push(spawn read(buf))
+    let (rs, sts) = process.awaitAll(x!)
+    buf.push(4)                                                               // @NoError // not certain: the array may hold the handles of both spawns, so the await may end both
+}
+fn two_arrays_of_a_lambda() -> void {
+    let buf = [1, 2, 3]
+    let mk = fn() -> process<uint>[] { let r: process<uint>[] = []  return r }
+    let a = mk()
+    let b = mk()
+    a.push(spawn read(buf))
+    b.push(spawn read(buf))
+    let (rs, sts) = process.awaitAll(a)
+    buf.push(4)                                                               // @Error(TCE34009) // certain: the process of the other array still reads the data
+}
+fn two_arrays_of_a_nested_function() -> void {
+    let buf = [1, 2, 3]
+    fn mk() -> process<uint>[] { let r: process<uint>[] = []  return r }
+    let a = mk()
+    let b = mk()
+    a.push(spawn read(buf))
+    b.push(spawn read(buf))
+    let (rs, sts) = process.awaitAll(a)
+    buf.push(4)                                                               // @Error(TCE34009) // certain: the process of the other array still reads the data
+}
+fn older_array_of_the_same_let() -> void {
+    let buf = [1, 2, 3]
+    let first: process<uint>[]? = null
+    foreach k in [1, 2] {
+        let hs: process<uint>[] = []
+        if k == 1 { first = hs }
+        hs.push(spawn read(buf))
+        let (rs, sts) = process.awaitAll(first!)
+        buf.push(4)                                                           // @NoError // not certain: the processes start in loop rounds
+    }
+}
+fn awaited_through_an_alias() -> void {
+    let buf = [1, 2, 3]
+    let hs: process<uint>[] = []
+    let same = hs
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    let (rs, sts) = process.awaitAll(same)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+fn array_made_by_new() -> void {
+    let buf = [1, 2, 3]
+    let hs = new process<uint>[](0u, spawn read([1]))
+    foreach k in [1, 2, 3] { hs.push(spawn read(buf)) }
+    let (rs, sts) = process.awaitAll(hs)
+    buf.push(4)                                                               // @NoError // not certain: the processes start in loop rounds
+}
+/// @NoError
+fn ends_for_a_literal_argument() -> void {
+    let buf = [1, 2, 3]
+    let (rs, sts) = process.awaitAll([spawn read(buf), spawn read(buf)])
+    buf.push(4)
+}
+
+fn whole_uses() -> int {
+    let ws: process<int>[] = [spawn work(1), spawn work(2)]
+    let (values, statuses) = process.awaitAll(ws)
+    let (other, os) = process.awaitAll(ws)
+    let total = 0
+    /// @NoWarn(TCW34800)
+    if statuses[1u] == ProcessStatus.Ok { total = total + values[1] + values[0x1u] }
+    /// @NoWarn(TCW34800)
+    foreach s in statuses { if s == ProcessStatus.Ok { total = total + (values.length as int) } }
+    let alias = values                                                        // @Warn(TCW34800)
+    total = total + sum(values)                                               // @Warn(TCW34800)
+    let [a, b] = values                                                       // @Warn(TCW34800)
+    let copy = [...values]                                                    // @Warn(TCW34800)
+    total = total + values.pop()                                              // @Warn(TCW34800)
+    let late = fn() -> int = values[0u]                                       // @Warn(TCW34800)
+    if os[0u] == ProcessStatus.Ok {
+        other.remove(0u)                                                      // @Warn(TCW34800)
+    }
+    statuses.remove(0u)
+    if statuses[0u] == ProcessStatus.Ok { total = total + values[0u] }        // @Warn(TCW34800)
+    return total + a + b + (alias.length as int) + (copy.length as int) + late()
+}
+fn names_bound_again() -> int {
+    let ws: process<int>[] = [spawn work(1), spawn work(2)]
+    let (values, statuses) = process.awaitAll(ws)
+    let (other, os) = process.awaitAll(ws)
+    let total = 0
+    statuses = os                                                             // @NoWarn(TCW34800)
+    if statuses[1u] == ProcessStatus.Ok { total = total + values[1u] }        // @Warn(TCW34800)
+    values = other                                                            // @Warn(TCW34800)
+    return total
+}
+fn sum(xs: int[]) -> int { let t = 0  foreach x in xs { t = t + x }  return t }
+
+fn main() -> int = types() + checked_reads() + unchecked_reads() + whole_uses() + names_bound_again()

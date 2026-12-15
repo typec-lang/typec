@@ -1,0 +1,203 @@
+//@exit 42
+// Features: generic functions lowerBound/upperBound/binarySearch — all
+// union-constrained <T: int | uint> — plus binarySearchBy<T, K: int | uint>
+// which mixes an UNCONSTRAINED structural element type T with a
+// union-constrained key K, and a union-constrained generic class
+// SortedArray<T: int | uint>. Exercises BOTH explicit (`new
+// SortedArray<int>()`, `binarySearch<int>(...)`, `sortedArrayFrom<uint>(...)`,
+// `binarySearchBy<Record, uint>(...)`) and inferred (`binarySearch(arr, v)`,
+// `sortedArrayFrom(items)`, `binarySearchBy(records, key, id)`)
+// instantiation. Domain: a small in-memory index — a sorted numeric log and
+// a sorted record-by-id lookup table — checked against independent
+// reference implementations (insertion sort, linear scan) rather than
+// magic constants.
+from search import lowerBound, upperBound, binarySearch, binarySearchBy, SortedArray, emptySortedArray, sortedArrayFrom
+
+type Record = struct { id: uint, name: string }
+
+// ---- independent reference helpers (deliberately NOT binary search) ------
+
+local fn insertionSortInt(arr: int[]) -> int[] {
+    let out: int[] = [...arr]
+    let i: uint = 1u
+    while i < out.length {
+        let key = out[i]
+        let j: int = (i as int) - 1
+        while j >= 0 && out[j as uint] > key {
+            out[(j + 1) as uint] = out[j as uint]
+            j = j - 1
+        }
+        out[(j + 1) as uint] = key
+        i = i + 1u
+    }
+    return out
+}
+
+local fn arraysEqualInt(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a {
+        if v != b[i] { return false }
+    }
+    return true
+}
+
+local fn arraysEqualUint(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a {
+        if v != b[i] { return false }
+    }
+    return true
+}
+
+local fn linearContainsInt(arr: int[], v: int) -> bool {
+    foreach x in arr {
+        if x == v { return true }
+    }
+    return false
+}
+
+local fn linearCountRangeInt(arr: int[], lo: int, hi: int) -> uint {
+    let n: uint = 0u
+    foreach x in arr {
+        if x >= lo && x <= hi { n = n + 1u }
+    }
+    return n
+}
+
+fn main() -> int {
+    // 1. Explicit generic class instantiation; a fresh SortedArray is empty.
+    let sa = new SortedArray<int>()
+    if sa.size() != 0u { return 1 }
+
+    // 2. Scripted insertions (duplicates + negatives) must keep `items`
+    //    sorted after EVERY insert, matching an independent insertion sort
+    //    of the elements seen so far.
+    let script: int[] = [15, -3, 8, 8, 0, 42, -17, 8, 5, -3, 100, 1]
+    let refSorted: int[] = []
+    foreach v in script {
+        sa.insert(v)
+        refSorted.push(v)
+        let expect = insertionSortInt(refSorted)
+        if !arraysEqualInt(sa.toArray(), expect) { return 2 }
+    }
+    if sa.size() != script.length { return 3 }
+
+    let finalArr = sa.toArray()
+    let refFinal = insertionSortInt(script)
+    if !arraysEqualInt(finalArr, refFinal) { return 4 }
+
+    // 3. binarySearch (inferred T) on the maintained array must agree with
+    //    a linear scan for every present AND absent probe.
+    let probes: int[] = [15, -3, 8, 0, 42, -17, 5, 100, 1, 7, -100, 999, -3]
+    foreach p in probes {
+        let idx = binarySearch(finalArr, p)
+        let present = linearContainsInt(finalArr, p)
+        if present {
+            if idx < 0 || finalArr[idx as uint] != p { return 5 }
+        } else {
+            if idx != -1 { return 6 }
+        }
+    }
+
+    // 4. Explicit generic-function instantiation must agree with inferred.
+    if binarySearch<int>(finalArr, 8) != binarySearch(finalArr, 8) { return 7 }
+
+    // 5. lowerBound/upperBound invariants: for every value actually present,
+    //    lowerBound <= upperBound, arr[lowerBound] == v, and the gap between
+    //    them equals v's multiplicity (checked via linear count).
+    foreach v in finalArr {
+        let lo = lowerBound(finalArr, v)
+        let hi = upperBound(finalArr, v)
+        if lo > hi { return 8 }
+        let mult = linearCountRangeInt(finalArr, v, v)
+        if hi - lo != mult { return 9 }
+        if lo >= finalArr.length || finalArr[lo] != v { return 10 }
+    }
+
+    // 6. SortedArray.countInRange agrees with a linear reference scan over
+    //    a spread of ranges (including empty and full-span ranges).
+    let rangeLos: int[] = [-20, 0, 8, 50, -3, -100]
+    let rangeHis: int[] = [20, 10, 8, 100, 5, 200]
+    let ri: uint = 0u
+    while ri < rangeLos.length {
+        let got = sa.countInRange(rangeLos[ri], rangeHis[ri])
+        let want = linearCountRangeInt(finalArr, rangeLos[ri], rangeHis[ri])
+        if got != want { return 11 }
+        ri = ri + 1u
+    }
+
+    // 7. SortedArray.contains / indexOf agree with a linear reference scan.
+    let checkVals: int[] = [15, -3, 8, 999, -100, 42, 0]
+    foreach v in checkVals {
+        let want = linearContainsInt(finalArr, v)
+        if sa.contains(v) != want { return 12 }
+        let idx = sa.indexOf(v)
+        if want {
+            if idx < 0 || finalArr[idx as uint] != v { return 13 }
+        } else {
+            if idx != -1 { return 14 }
+        }
+    }
+
+    // 8. Union-constrained monomorphization over uint: sortedArrayFrom,
+    //    explicit vs. inferred instantiation must produce identical results.
+    let uItems: uint[] = [7u, 2u, 9u, 2u, 4u, 0u, 100u, 4u]
+    let uaInferred = sortedArrayFrom(uItems)
+    let uaExplicit = sortedArrayFrom<uint>(uItems)
+    if !arraysEqualUint(uaInferred.toArray(), uaExplicit.toArray()) { return 15 }
+
+    let uArr = uaInferred.toArray()
+    let uExpect: uint[] = [0u, 2u, 2u, 4u, 4u, 7u, 9u, 100u]
+    if !arraysEqualUint(uArr, uExpect) { return 16 }
+
+    // 9. Explicit no-arg factory (forces explicit instantiation — no value
+    //    to infer T from) plus its own insertion trace.
+    let emptyU = emptySortedArray<uint>()
+    if emptyU.size() != 0u { return 17 }
+    emptyU.insert(5u)
+    emptyU.insert(1u)
+    emptyU.insert(3u)
+    let uSmallExpect: uint[] = [1u, 3u, 5u]
+    if !arraysEqualUint(emptyU.toArray(), uSmallExpect) { return 18 }
+
+    // 10. Duplicate multiplicity on the uint array via upperBound-lowerBound.
+    if upperBound(uArr, 2u) - lowerBound(uArr, 2u) != 2u { return 19 }
+    if upperBound(uArr, 4u) - lowerBound(uArr, 4u) != 2u { return 20 }
+    if upperBound(uArr, 100u) - lowerBound(uArr, 100u) != 1u { return 21 }
+
+    // 11. binarySearchBy over a structurally-typed Record array sorted by a
+    //     uint key — T (Record) is unconstrained, K (uint) is
+    //     union-constrained. Both explicit and inferred instantiation must
+    //     agree with each other and with a linear reference scan.
+    let records: Record[] = [
+        {id: 3u, name: "gamma"},
+        {id: 10u, name: "kappa"},
+        {id: 25u, name: "omega"},
+        {id: 42u, name: "answer"},
+        {id: 100u, name: "century"}
+    ]
+    let keyFn = fn(r: const Record) -> uint = r.id
+
+    let idxExplicit = binarySearchBy<Record, uint>(records, keyFn, 42u)
+    let idxInferred = binarySearchBy(records, keyFn, 42u)
+    if idxExplicit != idxInferred { return 22 }
+    if idxExplicit < 0 || records[idxExplicit as uint].name != "answer" { return 23 }
+
+    let missing = binarySearchBy(records, keyFn, 99u)
+    if missing != -1 { return 24 }
+
+    // Linear cross-check across every record id, present and a few absent.
+    let probeIds: uint[] = [3u, 10u, 25u, 42u, 100u, 1u, 50u, 101u]
+    foreach pid in probeIds {
+        let byBin = binarySearchBy(records, keyFn, pid)
+        let ri2: uint = 0u
+        let found = -1
+        foreach r in records {
+            if r.id == pid { found = ri2 as int }
+            ri2 = ri2 + 1u
+        }
+        if byBin != found { return 25 }
+    }
+
+    return 42
+}

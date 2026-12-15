@@ -1,0 +1,133 @@
+//@exit 42
+// Features: variant with payload ctors (Command: MoveTo/LineTo/HLineTo/
+// VLineTo/ClosePath), match statement AND match expression, is-checks,
+// as! narrowing.
+// Theme: a lite SVG path-command interpreter. Checks lean on algebraic
+// invariants (translating a path shifts its bounding box by exactly
+// (dx, dy) and leaves perimeter unchanged, and translation preserves the
+// command-kind tally) cross-checked against two hand-verified concrete
+// shapes: a 10x10 square (perimeter 40) and a two-subpath figure built
+// from a 3-4-5 right triangle plus a lone segment (perimeter 17).
+from svgcmd import Command, Point, BBox, CommandStats, commandName, isDrawCommand, nextPoint, classifyCommands, computeBBox, pathLength, translateCommand, translatePath
+
+fn closeEnough(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { return (-d) < 0.0001 }
+    return d < 0.0001
+}
+
+fn main() -> int {
+    // ---- match expression: commandName covers every constructor -------
+    let samples: Command[] = [Command.MoveTo(0.0, 0.0), Command.LineTo(0.0, 0.0), Command.HLineTo(0.0), Command.VLineTo(0.0), Command.ClosePath()]
+    let expected: string[] = ["M", "L", "H", "V", "Z"]
+    foreach i, s in samples {
+        if commandName(s) != expected[i] { return 1 }
+    }
+
+    // ---- is-checks: only pen-up MoveTo is not a draw command -----------
+    if isDrawCommand(Command.MoveTo(1.0, 1.0)) { return 2 }
+    if !isDrawCommand(Command.LineTo(1.0, 1.0)) { return 2 }
+    if !isDrawCommand(Command.HLineTo(1.0)) { return 2 }
+    if !isDrawCommand(Command.VLineTo(1.0)) { return 2 }
+    if !isDrawCommand(Command.ClosePath()) { return 2 }
+
+    // ---- shape A: a 10x10 square, drawn with H/V shorthand commands ---
+    let square: Command[] = [
+        Command.MoveTo(0.0, 0.0),
+        Command.LineTo(10.0, 0.0),
+        Command.LineTo(10.0, 10.0),
+        Command.HLineTo(0.0),
+        Command.VLineTo(0.0),
+        Command.ClosePath()
+    ]
+
+    let squareStats = classifyCommands(square)
+    if squareStats.moves != 1u { return 3 }
+    if squareStats.lines != 4u { return 3 }
+    if squareStats.closes != 1u { return 3 }
+
+    let squareBox = computeBBox(square)
+    if !closeEnough(squareBox.minX, 0.0) { return 4 }
+    if !closeEnough(squareBox.minY, 0.0) { return 4 }
+    if !closeEnough(squareBox.maxX, 10.0) { return 4 }
+    if !closeEnough(squareBox.maxY, 10.0) { return 4 }
+
+    if !closeEnough(pathLength(square), 40.0) { return 5 }
+
+    // ---- shape B: two subpaths — a 3-4-5 right triangle (perimeter 12)
+    // plus a disconnected 5-unit segment (perimeter contribution 5) —
+    // exercises that each MoveTo independently resets the subpath start.
+    let twoShapes: Command[] = [
+        Command.MoveTo(0.0, 0.0),
+        Command.LineTo(4.0, 0.0),
+        Command.LineTo(4.0, 3.0),
+        Command.ClosePath(),
+        Command.MoveTo(20.0, 20.0),
+        Command.LineTo(25.0, 20.0)
+    ]
+
+    let twoStats = classifyCommands(twoShapes)
+    if twoStats.moves != 2u { return 6 }
+    if twoStats.lines != 3u { return 6 }
+    if twoStats.closes != 1u { return 6 }
+
+    let twoBox = computeBBox(twoShapes)
+    if !closeEnough(twoBox.minX, 0.0) { return 7 }
+    if !closeEnough(twoBox.minY, 0.0) { return 7 }
+    if !closeEnough(twoBox.maxX, 25.0) { return 7 }
+    if !closeEnough(twoBox.maxY, 20.0) { return 7 }
+
+    if !closeEnough(pathLength(twoShapes), 17.0) { return 8 }
+
+    // ---- translation invariants, checked on both shapes ----------------
+    // moved = translatePath(shape, dx, dy):
+    //   * bbox(moved) == bbox(shape) shifted by exactly (dx, dy)
+    //   * pathLength(moved) == pathLength(shape)   (rigid motion)
+    //   * classifyCommands(moved) == classifyCommands(shape) (kinds preserved)
+    let shapes: Command[][] = [square, twoShapes]
+    let dx = 7.0
+    let dy = -3.0
+    foreach shape in shapes {
+        let original = computeBBox(shape)
+        let moved = translatePath(shape, dx, dy)
+        let movedBox = computeBBox(moved)
+
+        if !closeEnough(movedBox.minX, original.minX + dx) { return 9 }
+        if !closeEnough(movedBox.minY, original.minY + dy) { return 9 }
+        if !closeEnough(movedBox.maxX, original.maxX + dx) { return 9 }
+        if !closeEnough(movedBox.maxY, original.maxY + dy) { return 9 }
+
+        if !closeEnough(pathLength(moved), pathLength(shape)) { return 10 }
+
+        let originalStats = classifyCommands(shape)
+        let movedStats = classifyCommands(moved)
+        if movedStats.moves != originalStats.moves { return 11 }
+        if movedStats.lines != originalStats.lines { return 11 }
+        if movedStats.closes != originalStats.closes { return 11 }
+    }
+
+    // ---- single-command translation sanity, via as! narrowing already
+    // exercised inside computeBBox/pathLength — spot-check translateCommand
+    // directly on each constructor kind.
+    let m2 = translateCommand(Command.MoveTo(1.0, 2.0), 10.0, 10.0)
+    if m2 is Command.MoveTo {
+        let mv = (m2 as? Command.MoveTo)!
+        let mx = mv.x
+        let my = mv.y
+        if !closeEnough(mx, 11.0) { return 12 }
+        if !closeEnough(my, 12.0) { return 12 }
+    } else {
+        return 12
+    }
+
+    let h2 = translateCommand(Command.HLineTo(5.0), 10.0, 10.0)
+    if h2 is Command.HLineTo {
+        let hv = (h2 as? Command.HLineTo)!
+        let hx = hv.x
+        if !closeEnough(hx, 15.0) { return 13 }
+    } else {
+        return 13
+    }
+
+    return 42
+}

@@ -1,0 +1,102 @@
+// slit.tc — Fraunhofer (far-field) single-slit diffraction.
+//
+// For a slit of width `a` illuminated by a plane wave of wavelength
+// `lambda`, the far-field diffraction angle theta relates to intensity by
+//   beta(theta)  = pi * a * sin(theta) / lambda
+//   I(theta)/I0  = sinc(beta)^2,   sinc(x) = sin(x)/x  (sinc(0) = 1)
+// Dark fringes (minima) sit where a*sin(theta) = m*lambda, m = 1, 2, 3, ...
+// Bright fringes besides the central one (secondary maxima) sit roughly
+// halfway between successive minima, with rapidly decaying height.
+
+from std.math import PI, sin, tan, atan2, sqrt, absF
+
+// Physical setup: slit width, wavelength (same length unit), and the
+// distance to an observation screen (for converting angle -> position).
+type SlitConfig = struct {
+    width: f64,
+    wavelength: f64,
+    screenDist: f64
+}
+
+// A single (angle, intensity) sample recovered from a scan.
+type ScanPeak = struct {
+    theta: f64,
+    intensity: f64
+}
+
+// arcsine via atan2(x, sqrt(1 - x^2)) — std.math exposes no asin directly.
+fn asinF(x: f64) -> f64 = atan2(x, sqrt(1.0 - x * x))
+
+// Normalized sinc^2, with the removable singularity at 0 handled explicitly.
+fn sincSq(beta: f64) -> f64 {
+    if absF(beta) < 0.000000001 {
+        return 1.0
+    }
+    let s = sin(beta) / beta
+    return s * s
+}
+
+fn betaOf(cfg: SlitConfig, theta: f64) -> f64 =
+    PI * cfg.width * sin(theta) / cfg.wavelength
+
+// Normalized intensity I(theta)/I0, in [0, 1].
+fn intensityOf(cfg: SlitConfig, theta: f64) -> f64 = sincSq(betaOf(cfg, theta))
+
+// Angle of the m-th dark fringe: a*sin(theta) = m*lambda.
+fn minimaAngle(cfg: SlitConfig, order: uint) -> f64 =
+    asinF((order as f64) * cfg.wavelength / cfg.width)
+
+// Highest fringe order that still fits within +/-90 degrees.
+fn maxMinimaOrder(cfg: SlitConfig) -> uint {
+    let m = 1u
+    while (m as f64) * cfg.wavelength / cfg.width <= 1.0 {
+        m = m + 1u
+    }
+    return m - 1u
+}
+
+// Position on a screen at distance `screenDist`, for a ray leaving at angle theta.
+fn screenPosition(cfg: SlitConfig, theta: f64) -> f64 = cfg.screenDist * tan(theta)
+
+// Scan [thetaStart, thetaEnd] with `steps` evenly spaced samples (steps >= 2)
+// and report the sample with the largest intensity — used to locate the
+// secondary-maximum lobes between two known dark fringes.
+fn scanForPeak(cfg: SlitConfig, thetaStart: f64, thetaEnd: f64, steps: uint) -> ScanPeak {
+    let h = (thetaEnd - thetaStart) / ((steps - 1u) as f64)
+    let bestTheta = thetaStart
+    let bestIntensity = intensityOf(cfg, thetaStart)
+    foreach i: uint in 1u, steps {
+        let theta = thetaStart + (i as f64) * h
+        let inten = intensityOf(cfg, theta)
+        if inten > bestIntensity {
+            bestIntensity = inten
+            bestTheta = theta
+        }
+    }
+    return {theta: bestTheta, intensity: bestIntensity}
+}
+
+// Sweep outward from theta=0 in `steps` equal steps up to thetaMax and
+// return the first angle whose intensity drops below `threshold` — a
+// numerical estimate of the first dark fringe, independent of minimaAngle.
+fn scanForFirstNull(cfg: SlitConfig, thetaMax: f64, steps: uint, threshold: f64) -> f64 {
+    let h = thetaMax / (steps as f64)
+    foreach i: uint in 1u, steps + 1u {
+        let theta = (i as f64) * h
+        if intensityOf(cfg, theta) < threshold {
+            return theta
+        }
+    }
+    return thetaMax
+}
+
+// Midpoint Riemann sum of I(theta)/I0 over [thetaStart, thetaEnd).
+fn integrateIntensity(cfg: SlitConfig, thetaStart: f64, thetaEnd: f64, steps: uint) -> f64 {
+    let h = (thetaEnd - thetaStart) / (steps as f64)
+    let total = 0.0
+    foreach i: uint in 0u, steps {
+        let theta = thetaStart + ((i as f64) + 0.5) * h
+        total = total + intensityOf(cfg, theta)
+    }
+    return total * h
+}

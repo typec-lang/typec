@@ -1,0 +1,93 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A multi-step approval workflow FSM. A request climbs an approval ladder
+// (Submitted -> ManagerApproved -> DirectorApproved -> Approved). Any "reject" at
+// any step sends it to Rejected (terminal). Each level requires the matching
+// approver event. Mix: enums (Stage), variants (Decision events), match, class
+//      (Workflow), closures (an approver-name resolver), Result-style outcome enum.
+
+type Stage = enum {
+    Submitted,
+    ManagerApproved,
+    DirectorApproved,
+    Approved,
+    Rejected
+}
+
+type Decision = variant {
+    ApproveBy(level: uint),   // level 1 = manager, 2 = director, 3 = vp
+    Reject()
+}
+
+type Workflow = class {
+    let stage: Stage
+    let approvals: uint
+
+    mut fn init() {
+        this.stage = Stage.Submitted
+        this.approvals = 0u
+    }
+
+    mut fn isTerminal() -> bool {
+        return this.stage == Stage.Approved || this.stage == Stage.Rejected
+    }
+
+    mut fn apply(d: Decision) -> void {
+        if this.isTerminal() {
+            return
+        }
+        if d is Decision.Reject {
+            this.stage = Stage.Rejected
+            return
+        }
+        let a = (d as? Decision.ApproveBy)!
+        let lvl = a.level
+        if this.stage == Stage.Submitted && lvl == 1u {
+            this.stage = Stage.ManagerApproved
+            this.approvals = this.approvals + 1u
+        } else if this.stage == Stage.ManagerApproved && lvl == 2u {
+            this.stage = Stage.DirectorApproved
+            this.approvals = this.approvals + 1u
+        } else if this.stage == Stage.DirectorApproved && lvl == 3u {
+            this.stage = Stage.Approved
+            this.approvals = this.approvals + 1u
+        }
+        // an out-of-order approval is silently ignored (stage unchanged)
+    }
+
+    fn cur() -> Stage = this.stage
+}
+
+fn t_workflow(mut rn: TestUnit) {
+    // happy path: manager, director, vp -> Approved
+    let w = new Workflow()
+    w.apply(Decision.ApproveBy(1u))
+    w.apply(Decision.ApproveBy(2u))
+    w.apply(Decision.ApproveBy(3u))
+    rn.assertEq(w.cur() == Stage.Approved, true)
+    rn.assertEq(w.approvals, 3u)
+    // further events ignored (terminal)
+    w.apply(Decision.Reject())
+    rn.assertEq(w.cur() == Stage.Approved, true)
+
+    // reject mid-flow
+    let w2 = new Workflow()
+    w2.apply(Decision.ApproveBy(1u))   // ManagerApproved
+    w2.apply(Decision.Reject())        // Rejected
+    rn.assertEq(w2.cur() == Stage.Rejected, true)
+    rn.assertEq(w2.approvals, 1u)
+
+    // out-of-order: director before manager is ignored, stays Submitted
+    let w3 = new Workflow()
+    w3.apply(Decision.ApproveBy(2u))   // ignored
+    rn.assertEq(w3.cur() == Stage.Submitted, true)
+    rn.assertEq(w3.approvals, 0u)
+    w3.apply(Decision.ApproveBy(1u))   // now ManagerApproved
+    rn.assertEq(w3.cur() == Stage.ManagerApproved, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-workflow-approval", "multi-step approval workflow", t_workflow)
+    let set = new UnitSet("layer2/fsm_workflow_approval", "approval workflow FSM", [t1])
+    return set.run()
+}

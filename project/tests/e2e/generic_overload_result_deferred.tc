@@ -1,0 +1,64 @@
+//@exit 42
+// Regression guard: the RESULT type of an overloaded call picked against an argument that
+// is still an unbound type parameter must stay deferred until monomorphization.
+//
+// Inside a generic body, `addVal(x, lo)` with `x, lo: T` used to type as a concrete `int` —
+// the chosen candidate's return. Feeding that straight into a nested generic call then gave
+// `clamp` one witness saying `int` and two saying `T`, and generic_infer_binds reported
+// TCE06007 "cannot infer a common type for generic parameter" on a program the reference
+// accepts and runs correctly.
+//
+// pick_overload already knew: its `open` flag suppresses ambiguity for exactly this reason,
+// and codegen's reresolve_overload does the deciding. Only the result type committed early.
+//
+// Two things must hold, and the second is why this is an e2e test rather than a checker one:
+// it has to COMPILE, and both instantiations have to compute the RIGHT values. A fix that
+// deferred the type but let codegen keep the wrong overload would pass a checker-only test.
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+fn subVal(a: int, b: int) -> int = a - b
+fn subVal(a: f64, b: f64) -> f64 = a - b
+
+fn clamp<T: int | f64>(x: T, lo: T, hi: T) -> T {
+    if x < lo { return lo }
+    if hi < x { return hi }
+    return x
+}
+
+// The annotated form, which always worked — kept so a regression cannot pass by
+// breaking this instead.
+fn viaLet<T: int | f64>(x: T, lo: T, hi: T) -> T {
+    let sum: T = addVal(x, lo)
+    return clamp(sum, lo, hi)
+}
+
+// Un-annotated, fed directly into a nested generic call.
+fn nested<T: int | f64>(x: T, lo: T, hi: T) -> T {
+    return clamp(addVal(x, lo), lo, hi)
+}
+
+// Two levels of nesting, so the deferred type has to survive being an argument twice.
+fn twice<T: int | f64>(x: T, lo: T, hi: T) -> T {
+    return clamp(addVal(subVal(x, lo), lo), lo, hi)
+}
+
+fn main() -> int {
+    // f64 must keep its fractional part. The int overload is declared FIRST, so committing
+    // early truncates here and every f64 check below fails.
+    if nested(3.5, 0.0, 100.0) != 3.5 { return 1 }
+    if viaLet(3.5, 0.0, 100.0) != 3.5 { return 2 }
+    if twice(3.5, 0.0, 100.0) != 3.5 { return 3 }
+
+    // and the clamping itself still has to work through the deferred type
+    if nested(250.5, 0.0, 100.0) != 100.0 { return 4 }
+    if nested(-4.5, 0.0, 100.0) != 0.0 { return 5 }
+
+    // the int instantiation of the very same functions
+    if nested(7, 0, 100) != 7 { return 6 }
+    if nested(250, 0, 100) != 100 { return 7 }
+    if twice(7, 2, 100) != 7 { return 8 }
+
+    return 42
+}

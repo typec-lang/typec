@@ -1,0 +1,89 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A bank-account FSM driven by VARIANT events carrying payloads.
+// Events: Deposit(uint), Withdraw(uint), Freeze(), Unfreeze().
+// State: enum {Active, Frozen}. A withdraw that exceeds balance is rejected.
+// Withdraw/Deposit while Frozen are rejected. We dispatch each event with `is`/`as!`
+// (block-body match arms are known-broken) and count rejections.
+// Mix: variant (events w/ payload), enum (state), class (Account), match-via-is,
+// recursion-free drive over an event array.
+
+type AcctState = enum {
+    Active,
+    Frozen
+}
+
+type Event = variant {
+    Deposit(amount: uint),
+    Withdraw(amount: uint),
+    Freeze(),
+    Unfreeze()
+}
+
+type Account = class {
+    let state: AcctState
+    let balance: uint
+    let rejected: uint
+
+    mut fn init() -> void {
+        this.state = AcctState.Active
+        this.balance = 0u
+        this.rejected = 0u
+    }
+
+    mut fn step(ev: Event) -> void {
+        if ev is Event.Deposit {
+            let d = (ev as? Event.Deposit)!
+            if this.state == AcctState.Active {
+                this.balance = this.balance + d.amount
+            } else {
+                this.rejected = this.rejected + 1u
+            }
+        } else if ev is Event.Withdraw {
+            let w = (ev as? Event.Withdraw)!
+            if this.state == AcctState.Active {
+                if w.amount <= this.balance {
+                    this.balance = this.balance - w.amount
+                } else {
+                    this.rejected = this.rejected + 1u
+                }
+            } else {
+                this.rejected = this.rejected + 1u
+            }
+        } else if ev is Event.Freeze {
+            this.state = AcctState.Frozen
+        } else {
+            this.state = AcctState.Active
+        }
+    }
+
+    mut fn drive(events: Event[]) -> void {
+        foreach ev in events {
+            this.step(ev)
+        }
+    }
+}
+
+fn t_account(mut rn: TestUnit) {
+    let a = new Account()
+    let events: Event[] = [
+        Event.Deposit(100u),    // bal=100
+        Event.Withdraw(30u),    // bal=70
+        Event.Withdraw(200u),   // reject (over-balance) -> rejected=1
+        Event.Freeze(),         // Frozen
+        Event.Deposit(50u),     // reject (frozen)        -> rejected=2
+        Event.Withdraw(10u),    // reject (frozen)        -> rejected=3
+        Event.Unfreeze(),       // Active
+        Event.Deposit(5u)       // bal=75
+    ]
+    a.drive(events)
+    rn.assertEq(a.balance, 75u)
+    rn.assertEq(a.rejected, 3u)
+    rn.assertEq(a.state == AcctState.Active, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-variant-event-dispatch", "variant events drive an account FSM", t_account)
+    let set = new UnitSet("layer2/fsm_variant_event_dispatch", "variant event dispatch FSM", [t1])
+    return set.run()
+}

@@ -1,0 +1,146 @@
+//@exit 42
+// Features: nullable BASIC types (int?, f64?, bool?), ?? defaulting, ! denull,
+// ?. optional-chain access through nested nullable struct fields (2-level:
+// Sensor?[] -> station? -> latest), and explicit null checks with BOTH
+// branches doing real work — classifying a sparse day of temperature
+// readings into bands (cold/mild/warm/hot/unknown).
+from bandlib import Station, Sensor, BandCounts, bandOf, classify, tally, averageOrNull, hottestOrNull, coldestOrNull, isFreezing, clampToBand, thresholdOverrideOrDefault, activeAlertCount, daysSinceOrDefault
+
+fn main() -> int {
+    // ---- a sparse day of hourly readings, 3 sensors offline ---------------
+    let readings: f64?[] = [-5.0, null, 3.0, 12.0, null, 18.0, 27.0, null, 33.0, 9.0]
+
+    let counts = tally(readings)
+    if counts.unknown != 3u { return 1 }
+    if counts.cold != 1u { return 2 }
+    if counts.mild != 3u { return 3 }
+    if counts.warm != 2u { return 4 }
+    if counts.hot != 1u { return 5 }
+    // structural invariant: band counts must reconstruct the full length
+    let total = counts.cold + counts.mild + counts.warm + counts.hot + counts.unknown
+    if total != readings.length { return 6 }
+
+    // ---- classify(): null propagates through unchanged ---------------------
+    if classify(null) != null { return 7 }
+    let c1 = classify(-5.0)
+    if c1 == null {
+        return 8
+    } else {
+        if c1! != "cold" { return 9 }
+    }
+    let c2 = classify(27.0)
+    if c2 == null {
+        return 10
+    } else {
+        if c2! != "warm" { return 11 }
+    }
+
+    // ---- averageOrNull: cross-checked against a hand-rolled second pass ----
+    let avg = averageOrNull(readings)
+    if avg == null {
+        return 12
+    } else {
+        let acc = 0.0
+        let n = 0u
+        foreach r in readings {
+            if r == null {
+                // skipped
+            } else {
+                acc = acc + r!
+                n = n + 1u
+            }
+        }
+        let manual = acc / (n as f64)
+        if avg! != manual { return 13 }
+    }
+    let allGaps: f64?[] = [null, null, null]
+    if averageOrNull(allGaps) != null { return 14 }
+    if (averageOrNull(allGaps) ?? -999.0) != -999.0 { return 15 }
+
+    // ---- hottestOrNull / coldestOrNull + a sandwich invariant --------------
+    let hi = hottestOrNull(readings)
+    if hi == null {
+        return 16
+    } else {
+        if hi! != 33.0 { return 17 }
+    }
+    let lo = coldestOrNull(readings)
+    if lo == null {
+        return 18
+    } else {
+        if lo! != -5.0 { return 19 }
+    }
+    if hottestOrNull(allGaps) != null { return 20 }
+    if coldestOrNull(allGaps) != null { return 21 }
+    if !(lo! <= avg! && avg! <= hi!) { return 22 }
+
+    // ---- isFreezing: explicit null check, both branches do real work -------
+    if isFreezing(null) { return 23 }
+    if !isFreezing(-1.0) { return 24 }
+    if isFreezing(1.0) { return 25 }
+
+    // ---- clampToBand: null propagates; both clamp directions checked -------
+    if clampToBand(null, 0.0, 30.0) != null { return 26 }
+    let clampedHi = clampToBand(45.0, 0.0, 30.0)
+    if clampedHi == null {
+        return 27
+    } else {
+        if clampedHi! != 30.0 { return 28 }
+    }
+    let clampedLo = clampToBand(-20.0, 0.0, 30.0)
+    if clampedLo == null {
+        return 29
+    } else {
+        if clampedLo! != 0.0 { return 30 }
+    }
+
+    // ---- thresholdOverrideOrDefault: ?? default -----------------------------
+    if thresholdOverrideOrDefault(null, 18.0) != 18.0 { return 31 }
+    if thresholdOverrideOrDefault(5.0, 18.0) != 5.0 { return 32 }
+
+    // ---- bool? alert flags: unknown treated as inactive ---------------------
+    let alerts: bool?[] = [true, null, false, true, null, true, false, null, true, false]
+    if activeAlertCount(alerts) != 4u { return 33 }
+
+    // ---- int? calibration-age overrides --------------------------------------
+    if daysSinceOrDefault(null, 30) != 30 { return 34 }
+    if daysSinceOrDefault(3, 30) != 3 { return 35 }
+
+    // ---- Station prototype: delta() null propagation + effectiveLatest ?? ---
+    let north: Station = {name: "north", latest: 22.0, previous: 19.0, manual: null}
+    let d1 = north.delta()
+    if d1 == null {
+        return 36
+    } else {
+        if d1! != 3.0 { return 37 }
+    }
+    let south: Station = {name: "south", latest: null, previous: 19.0, manual: 10.0}
+    if south.delta() != null { return 38 }
+    let el2 = south.effectiveLatest()
+    if el2 == null {
+        return 39
+    } else {
+        if el2! != 10.0 { return 40 }
+    }
+    let east: Station = {name: "east", latest: null, previous: null, manual: null}
+    if east.effectiveLatest() != null { return 41 }
+
+    // ---- Sensor?[] -> station? -> latest: 2-level optional chain -----------
+    let sensors: Sensor?[] = [
+        {id: "s-north", station: north},
+        null,
+        {id: "s-east", station: east}
+    ]
+    // sensors[1] is entirely missing: the chain short-circuits at the first link
+    if (sensors[1]?.station?.latest ?? -1.0) != -1.0 { return 43 }
+    // sensors[2] has a station, but its latest reading is missing: the chain
+    // short-circuits at the SECOND link instead
+    if (sensors[2]?.station?.latest ?? -1.0) != -1.0 { return 44 }
+    // sensors[0] has both links present: the chain resolves all the way through
+    if (sensors[0]?.station?.latest ?? -1.0) != 22.0 { return 45 }
+    // chaining through to a method call at the end of the ?. chain
+    if (sensors[0]?.station?.delta() ?? -999.0) != 3.0 { return 46 }
+    if (sensors[2]?.station?.effectiveLatest() ?? -999.0) != -999.0 { return 47 }
+
+    return 42
+}

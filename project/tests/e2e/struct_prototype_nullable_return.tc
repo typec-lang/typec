@@ -1,0 +1,63 @@
+// Runtime guard: a `prototype` method returning a nullable scalar keeps its null through `?.`.
+//
+// `mark_method_ret_snull` bailed out twice for structs: a named struct's sem is TCS_STRUCT (not
+// TCS_NOMINAL), and a struct's methods live in module-level `prototype` blocks rather than on
+// the type. So a prototype method's nullable-scalar result was never marked as carrying a null
+// bit — and `lower_optional`, seeing a value that was "not genuinely null", emitted CLEAR_NULL
+// and destroyed it.
+//
+// The tell was that the identical CLASS spelling worked, and so did a plain `.` call: only
+// `?.` runs the branch that clears the bit.
+//@exit 42
+type B = struct { value: f64?, count: int? }
+type S = struct { name: string, latest: B?, backup: int? }
+
+prototype S {
+    fn latestValue() -> f64? = this.latest?.value       // a ?. chain INSIDE the method too
+    fn backupOr(def: int) -> int = this.backup ?? def
+}
+
+type C = class {                                        // the spelling that always worked
+    let v: f64?
+    mut fn init(v: f64?) { this.v = v }
+    fn get() -> f64? = this.v
+}
+
+fn main() -> int {
+    let withVal: S = {name: "A", latest: {value: 10.0, count: 3}, backup: null}
+    let noBatch: S = {name: "B", latest: null, backup: 42}
+    let noValue: S = {name: "C", latest: {value: null, count: 1}, backup: null}
+
+    // the reported shape: `?.` onto a prototype method whose result is null
+    let a: S? = noBatch
+    if (a?.latestValue() ?? -1.0) != -1.0 { return 1 }
+    let b: S? = withVal
+    if (b?.latestValue() ?? -1.0) != 10.0 { return 2 }
+    let c: S? = noValue
+    if (c?.latestValue() ?? -1.0) != -1.0 { return 3 }
+
+    // a NULL receiver still short-circuits
+    let d: S? = null
+    if (d?.latestValue() ?? -1.0) != -1.0 { return 4 }
+
+    // through an array of nullable structs, which is how the corpus program holds them
+    let rack: S?[] = [withVal, null, noBatch, noValue]
+    if (rack[0]?.latestValue() ?? -1.0) != 10.0 { return 5 }
+    if (rack[1]?.latestValue() ?? -1.0) != -1.0 { return 6 }
+    if (rack[2]?.latestValue() ?? -1.0) != -1.0 { return 7 }
+    if (rack[3]?.latestValue() ?? -1.0) != -1.0 { return 8 }
+
+    // a NON-nullable return from a prototype method must be unaffected
+    if rack[0]?.backupOr(7) != 7 { return 9 }
+    if rack[2]?.backupOr(7) != 42 { return 10 }
+
+    // plain `.` (no optional chain) always worked — keep it pinned
+    if (noBatch.latestValue() ?? -1.0) != -1.0 { return 11 }
+
+    // and the class spelling, which is what made the struct case look correct
+    let k: C? = new C(null)
+    if (k?.get() ?? -1.0) != -1.0 { return 12 }
+    let k2: C? = new C(5.0)
+    if (k2?.get() ?? -1.0) != 5.0 { return 13 }
+    return 42
+}

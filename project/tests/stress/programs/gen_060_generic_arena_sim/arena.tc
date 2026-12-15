@@ -1,0 +1,138 @@
+// arena.tc -- Arena<T>: a generational slot arena (bump-allocate + LIFO
+// free-list reuse), the pattern behind slotmap allocators. A handle is an
+// (index, generation) pair: freeing a slot bumps its generation, so a
+// handle issued before the free is rejected afterward even once the slot
+// is reused (guards the classic ABA bug). free() and get() share one
+// validity test, this.isLive(...), so both are sibling-method calls from
+// inside a generic class. allocBatch/freeBatch are standalone generic
+// functions layered on the class.
+//
+// weighOf<T: int | uint> folds a batch into one weight via a fixed formula
+// applied through an `as int` cast on each item -- NOT through a pair of
+// same-shape overloaded helpers (e.g. unitCost(x: int) / unitCost(x: uint)
+// dispatched as unitCost(it)). The overload-dispatch
+// idiom for union-constrained generics hits a real typec bug: a call
+// to an overloaded helper inside a generic body always resolves to the
+// FIRST-declared candidate for every monomorphization, silently corrupting
+// the other type's result (see
+// tests/stress/repros/union-constrained-overload-order-miscompile).
+// Confirmed while authoring this file that for an int | uint pair
+// specifically, swapping declaration order does not help either
+// direction -- it only moves which monomorphization comes out wrong -- so
+// the cast form below is used instead.
+fn weighOf<T: int | uint>(items: T[]) -> int {
+    let total: int = 0
+    foreach it in items {
+        total += (it as int) * 2 + 1
+    }
+    return total
+}
+
+type Arena<T> = class {
+    let slots: T[]
+    let generations: uint[]
+    let occupied: bool[]
+    let freeList: uint[]
+    let capacity: uint
+    let liveCount: uint
+    let allocCount: uint
+    let freedCount: uint
+    let highWater: uint
+
+    mut fn init(capacity: uint, *fill: T) {
+        this.capacity = capacity
+        this.slots = []
+        this.generations = []
+        this.occupied = []
+        foreach i: uint in 0u, capacity {
+            this.slots.push(fill)
+            this.generations.push(0u)
+            this.occupied.push(false)
+        }
+        this.freeList = []
+        this.liveCount = 0u
+        this.allocCount = 0u
+        this.freedCount = 0u
+        this.highWater = 0u
+    }
+
+    // (index, generation, ok) -- reuses the last-freed slot before bumping
+    // fresh capacity; fails once both are exhausted.
+    mut fn alloc(*value: T) -> (uint, uint, bool) {
+        let idx: uint = 0u
+        let has: bool = false
+        if this.freeList.length > 0u {
+            idx = this.freeList.pop()
+            has = true
+        } else if this.highWater < this.capacity {
+            idx = this.highWater
+            this.highWater += 1u
+            has = true
+        }
+        if !has {
+            return (0u, 0u, false)
+        }
+        this.slots[idx] = value
+        this.occupied[idx] = true
+        this.allocCount += 1u
+        this.liveCount += 1u
+        return (idx, this.generations[idx], true)
+    }
+
+    // A handle is live iff it is in range, its slot is occupied, and its
+    // generation still matches. The single source of truth for both free()
+    // and get(), reached through `this`.
+    mut fn isLive(index: uint, generation: uint) -> bool {
+        if index >= this.capacity {
+            return false
+        }
+        return this.occupied[index] && this.generations[index] == generation
+    }
+
+    // Frees the slot iff the handle is still current; bumps its generation.
+    mut fn free(index: uint, generation: uint) -> bool {
+        if !this.isLive(index, generation) {
+            return false
+        }
+        this.occupied[index] = false
+        this.generations[index] += 1u
+        this.freeList.push(index)
+        this.liveCount -= 1u
+        this.freedCount += 1u
+        return true
+    }
+
+    // (value, ok) -- ok is false for out-of-range, freed, or stale handles.
+    fn *get(index: uint, generation: uint) -> (T, bool) {
+        if !this.isLive(index, generation) {
+            return (this.slots[0u], false)
+        }
+        return (this.slots[index], true)
+    }
+}
+
+// Allocates every value in `values` in order; returns parallel index/
+// generation arrays for whichever calls succeeded.
+fn allocBatch<T>(mut arena: Arena<T>, *values: T[]) -> (uint[], uint[]) {
+    let indices: uint[] = []
+    let gens: uint[] = []
+    foreach v in values {
+        let (idx, gen, ok) = arena.alloc(v)
+        if ok {
+            indices.push(idx)
+            gens.push(gen)
+        }
+    }
+    return (indices, gens)
+}
+
+// Frees every (index, generation) pair; returns how many succeeded.
+fn freeBatch<T>(mut arena: Arena<T>, indices: uint[], gens: uint[]) -> uint {
+    let count: uint = 0u
+    foreach i: uint in 0u, indices.length {
+        if arena.free(indices[i], gens[i]) {
+            count += 1u
+        }
+    }
+    return count
+}

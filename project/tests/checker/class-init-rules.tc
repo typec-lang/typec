@@ -1,0 +1,238 @@
+// Spec 3.1.17.1 and 3.1.17.2: field reads, escape of `this`, closures and field initializers
+// while an instance is under construction.
+type Mode = enum { A, B }
+
+fn note() -> void {}
+fn publish(value: Published) -> void {}
+fn publish2(value: Cycle) -> void {}
+
+// ---- every non-nullable type must be assigned ----
+type Unset = class {
+    let n: int
+    let b: bool
+    let e: Mode
+    /// @Error(TCE33001)
+    mut fn init() { note() }
+}
+
+type NoInit = class { let x: int }                  // @Error(TCE33001)
+
+// ---- accepted ----
+type Config = class { let level: int = 3 }
+type Pending = class { let name: string? }
+type Mixed = class {
+    let count: int
+    let name: string?
+    mut fn init() { this.count = 0 }
+}
+type Counter = class {
+    let count: int
+    mut fn init() { this.count = 0 }
+    mut fn add() -> int { this.count = this.count + 1  return this.count }
+}
+type ReadAfterAssign = class {
+    let a: int
+    let b: int
+    let c: int = 1
+    let d: int?
+    mut fn init(x: int) {
+        let e = this.c
+        let f = this.d
+        this.a = x
+        this.b = this.a + 1 + e
+    }
+}
+type AllThenCall = class {
+    let a: int
+    mut fn init() { this.a = 1  this.go()  publish3(this) }
+    mut fn go() -> void {}
+}
+fn publish3(value: AllThenCall) -> void {}
+
+// ---- read before assignment ----
+type Bad = class {
+    let count: int
+    mut fn init() {
+        let previous = this.count                   // @Error(TCE33002)
+        this.count = 0
+    }
+}
+type BareRead = class {
+    let count: int
+    mut fn init() {
+        let previous = this.count                        // @Error(TCE33002)
+        this.count = 0
+    }
+}
+type ShadowedName = class {
+    let count: int
+    mut fn init(count: int) { this.count = count }
+}
+type InCondition = class {
+    let a: bool
+    mut fn init() {
+        if this.a { note() }                        // @Error(TCE33002)
+        this.a = true
+    }
+}
+type Compound = class {
+    let a: int
+    mut fn init() {
+        this.a += 1                                 // @Error(TCE33002)
+    }
+}
+type OnOnePath = class {
+    let a: int
+    mut fn init(f: bool) {
+        if f { this.a = 1 }
+        let x = this.a                              // @Error(TCE33002)
+        this.a = x
+    }
+}
+type Receiver = class {
+    let s: string
+    mut fn init() {
+        let n = this.s.length()                     // @Error(TCE33002)
+        this.s = "a"
+    }
+}
+type SelfAssign = class {
+    let a: int
+    mut fn init() {
+        this.a = this.a + 1                         // @Error(TCE33002)
+    }
+}
+
+// ---- method calls on `this` ----
+type Helper = class {
+    let a: int
+    mut fn init() {
+        this.helper()                               // @Error(TCE33002)
+        this.a = 1
+    }
+    mut fn helper() -> void {}
+}
+type BareHelper = class {
+    let a: int
+    mut fn init() {
+        this.helper()                                    // @Error(TCE33002)
+        this.a = 1
+    }
+    mut fn helper() -> void {}
+}
+
+// ---- escape ----
+type Published = class {
+    let count: int
+    mut fn init() {
+        publish(this)                               // @Error(TCE33003)
+        this.count = 0
+    }
+}
+type Alias = class {
+    let count: int
+    mut fn init() {
+        let other = this                            // @Error(TCE33003)
+        this.count = 0
+    }
+}
+type Stored = class {
+    let count: int
+    let box: Holder
+    mut fn init(h: Holder) {
+        this.box = h
+        h.value = this                              // @Error(TCE33003)
+        this.count = 0
+    }
+}
+type Holder = class { let value: Stored?  }
+type Cycle = class {
+    let self: Cycle
+    let n: int
+    mut fn init() {
+        this.self = this
+        this.n = 1
+    }
+}
+type CycleNotAllowedOut = class {
+    let self: CycleNotAllowedOut
+    let n: int
+    mut fn init() {
+        this.self = this
+        take(this)                                  // @Error(TCE33003)
+        this.n = 1
+    }
+}
+fn take(c: CycleNotAllowedOut) -> void {}
+
+// ---- closures ----
+type CaptureRead = class {
+    let a: int
+    mut fn init() {
+        let f = fn() -> int = this.a                // @Error(TCE33002)
+        this.a = f()
+    }
+}
+type CaptureThis = class {
+    let a: int
+    mut fn init() {
+        let f = fn() -> CaptureThis = this          // @Error(TCE33003)
+        this.a = 1
+    }
+}
+type CaptureAfter = class {
+    let a: int
+    mut fn init() {
+        this.a = 1
+        let f = fn() -> int = this.a
+        this.a = f()
+    }
+}
+type WriteInClosure = class {
+    let a: int
+    mut fn init() {
+        let f = fn() -> void { this.a = 1 }         // @Error(TCE33003)
+        f()
+        this.a = 2
+    }
+}
+
+// ---- declaration initializers ----
+type UsesThis = class {
+    let a: int = 1
+    let b: int = this.a                             // @Error(TCE33004)
+}
+type UsesBare = class {
+    let a: int = 1
+    let b: int = a                                  // @Error(TCE33004)
+}
+fn seven() -> int = 7
+type UsesFunction = class {
+    let a: int = seven()
+    let static const s: int = 2
+    let b: int = UsesFunction.s
+}
+
+// ---- unconditional recursion ----
+type Forever = class {
+    let c: Forever
+    /// @Warn(TCW33800)
+    mut fn init() { this.c = new Forever() }
+}
+type ForeverOnBothPaths = class {
+    let c: ForeverOnBothPaths
+    /// @Warn(TCW33800)
+    mut fn init(f: bool) {
+        if f { this.c = new ForeverOnBothPaths(true) } else { this.c = new ForeverOnBothPaths(false) }
+    }
+}
+type Finishes = class {
+    let c: Finishes?
+    mut fn init(n: int) {
+        if n > 0 { this.c = new Finishes(n - 1) }
+    }
+}
+type Tied = class {
+    let c: Tied
+    mut fn init() { this.c = this }
+}

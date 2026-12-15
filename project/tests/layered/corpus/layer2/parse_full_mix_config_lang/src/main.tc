@@ -1,0 +1,413 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A small CONFIG DSL parser that mixes the whole theme toolbox:
+//   - Lexer class producing a variant Token stream
+//   - string-enum keywords (true/false/null)
+//   - recursive-descent parser into a Value variant (Str | Int | Bool | Null | Obj | Arr)
+//   - closures used as field VALIDATORS
+//   - Result variant for parse + validation errors
+//   - a coroutine token stream (yields token kinds) used to independently count tokens
+//
+// Grammar (line-oriented; whitespace incl. newlines is insignificant between tokens):
+//   config -> (ident '=' value)*
+//   value  -> string | int | bool | null | '{' (ident '=' value (','? ))* '}'
+//                                          | '[' (value (','? ))* ']'
+//
+// Parse a 12-line config, assert a DEEP value (limits.max) and a VALIDATION error
+// (port out of allowed range). Deterministic, hand-derived.
+
+// string-enum = union of string literals (Type-C string-enum form)
+type Keyword = "true" | "false" | "null"
+
+type Token = variant {
+    TIdent(text: string),
+    TStr(text: string),
+    TInt(v: int),
+    TBool(b: bool),
+    TNull(),
+    TEq(),
+    TLBrace(),
+    TRBrace(),
+    TLBracket(),
+    TRBracket(),
+    TComma()
+}
+
+type Value = variant {
+    VStr(s: string),
+    VInt(v: int),
+    VBool(b: bool),
+    VNull(),
+    VObj(keys: string[], vals: Value[]),
+    VArr(items: Value[])
+}
+
+type ParseResult = variant {
+    Ok(v: Value),
+    Err(reason: string)
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+fn isIdentStart(c: uint) -> bool = (c >= 97u && c <= 122u) || (c >= 65u && c <= 90u) || c == 95u
+fn isIdentChar(c: uint) -> bool = isIdentStart(c) || isDigit(c)
+fn isSpace(c: uint) -> bool = c == 32u || c == 10u || c == 9u || c == 13u
+
+// --- Lexer: produces a variant Token array ---
+type Lexer = class {
+    let src: string
+    let pos: uint
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+    }
+    mut fn skip() -> void {
+        let n = this.src.length()
+        while this.pos < n && isSpace(this.src.charCodeAt(this.pos)) {
+            this.pos = this.pos + 1u
+        }
+    }
+    mut fn lexAll() -> Token[] {
+        let out: Token[] = []
+        let n = this.src.length()
+        this.skip()
+        while this.pos < n {
+            let c = this.src.charCodeAt(this.pos)
+            if c == 61u {                       // '='
+                out.push(Token.TEq())
+                this.pos = this.pos + 1u
+            } else if c == 123u {               // '{'
+                out.push(Token.TLBrace())
+                this.pos = this.pos + 1u
+            } else if c == 125u {               // '}'
+                out.push(Token.TRBrace())
+                this.pos = this.pos + 1u
+            } else if c == 91u {                // '['
+                out.push(Token.TLBracket())
+                this.pos = this.pos + 1u
+            } else if c == 93u {                // ']'
+                out.push(Token.TRBracket())
+                this.pos = this.pos + 1u
+            } else if c == 44u {                // ','
+                out.push(Token.TComma())
+                this.pos = this.pos + 1u
+            } else if c == 34u {                // string literal
+                this.pos = this.pos + 1u
+                let start = this.pos
+                while this.pos < n && this.src.charCodeAt(this.pos) != 34u {
+                    this.pos = this.pos + 1u
+                }
+                let s = this.src.substring(start, this.pos)
+                this.pos = this.pos + 1u        // consume closing quote
+                out.push(Token.TStr(s))
+            } else if isDigit(c) {
+                let v = 0
+                while this.pos < n && isDigit(this.src.charCodeAt(this.pos)) {
+                    v = v * 10 + ((this.src.charCodeAt(this.pos) - 48u) as int)
+                    this.pos = this.pos + 1u
+                }
+                out.push(Token.TInt(v))
+            } else if isIdentStart(c) {
+                let start = this.pos
+                while this.pos < n && isIdentChar(this.src.charCodeAt(this.pos)) {
+                    this.pos = this.pos + 1u
+                }
+                let w = this.src.substring(start, this.pos)
+                if w == "true" {
+                    // round-trip through the Keyword string-enum to exercise the type
+                    let kw: Keyword = "true"
+                    out.push(Token.TBool((kw as string) == w))
+                } else if w == "false" {
+                    out.push(Token.TBool(false))
+                } else if w == "null" {
+                    out.push(Token.TNull())
+                } else {
+                    out.push(Token.TIdent(w))
+                }
+            } else {
+                this.pos = this.pos + 1u        // skip unknown
+            }
+            this.skip()
+        }
+        return out
+    }
+}
+
+// --- coroutine token stream: yields a kind code per token, then EOF (99) forever ---
+// kind codes: 0 ident, 1 str, 2 int, 3 bool, 4 null, 5 '=', 6 '{', 7 '}',
+//             8 '[', 9 ']', 10 ',' ; 99 = EOF
+fn tokenKind(t: Token) -> uint {
+    if t is Token.TIdent { return 0u }
+    if t is Token.TStr { return 1u }
+    if t is Token.TInt { return 2u }
+    if t is Token.TBool { return 3u }
+    if t is Token.TNull { return 4u }
+    if t is Token.TEq { return 5u }
+    if t is Token.TLBrace { return 6u }
+    if t is Token.TRBrace { return 7u }
+    if t is Token.TLBracket { return 8u }
+    if t is Token.TRBracket { return 9u }
+    return 10u  // comma
+}
+
+cfn kindStream(*toks: Token[]) -> uint {
+    let i = 0u
+    while i < toks.length {
+        yield tokenKind(toks[i])
+        i = i + 1u
+    }
+    while true {
+        yield 99u
+    }
+}
+
+// --- Parser: recursive descent over the variant token array into a Value tree ---
+type Parser = class {
+    let toks: Token[]
+    let pos: uint
+    mut fn init(*toks: Token[]) {
+        this.toks = toks
+        this.pos = 0u
+    }
+    fn atEnd() -> bool = this.pos >= this.toks.length
+    fn *cur() -> Token = this.toks[this.pos]
+    mut fn parseValue() -> Value {
+        let t = this.cur()
+        if t is Token.TStr {
+            let ts = (t as? Token.TStr)!
+            let s = ts.text
+            this.pos = this.pos + 1u
+            return Value.VStr(s)
+        }
+        if t is Token.TInt {
+            let ti = (t as? Token.TInt)!
+            let v = ti.v
+            this.pos = this.pos + 1u
+            return Value.VInt(v)
+        }
+        if t is Token.TBool {
+            let tb = (t as? Token.TBool)!
+            let b = tb.b
+            this.pos = this.pos + 1u
+            return Value.VBool(b)
+        }
+        if t is Token.TNull {
+            this.pos = this.pos + 1u
+            return Value.VNull()
+        }
+        if t is Token.TLBrace {
+            return this.parseObj()
+        }
+        if t is Token.TLBracket {
+            return this.parseArr()
+        }
+        // fallback (shouldn't happen on valid input)
+        this.pos = this.pos + 1u
+        return Value.VNull()
+    }
+    mut fn parseObj() -> Value {
+        this.pos = this.pos + 1u  // consume '{'
+        let keys: string[] = []
+        let vals: Value[] = []
+        let done = false
+        while !done {
+            if this.atEnd() {
+                done = true
+            } else {
+                let t = this.cur()
+                if t is Token.TRBrace {
+                    this.pos = this.pos + 1u
+                    done = true
+                } else if t is Token.TComma {
+                    this.pos = this.pos + 1u
+                } else if t is Token.TIdent {
+                    let ti = (t as? Token.TIdent)!
+                    let k = ti.text
+                    this.pos = this.pos + 1u
+                    // consume '='
+                    if !this.atEnd() && this.cur() is Token.TEq {
+                        this.pos = this.pos + 1u
+                    }
+                    let v = this.parseValue()
+                    keys.push(k)
+                    vals.push(v)
+                } else {
+                    this.pos = this.pos + 1u  // skip stray
+                }
+            }
+        }
+        return Value.VObj(keys, vals)
+    }
+    mut fn parseArr() -> Value {
+        this.pos = this.pos + 1u  // consume '['
+        let items: Value[] = []
+        let done = false
+        while !done {
+            if this.atEnd() {
+                done = true
+            } else {
+                let t = this.cur()
+                if t is Token.TRBracket {
+                    this.pos = this.pos + 1u
+                    done = true
+                } else if t is Token.TComma {
+                    this.pos = this.pos + 1u
+                } else {
+                    items.push(this.parseValue())
+                }
+            }
+        }
+        return Value.VArr(items)
+    }
+    // top-level: a VObj of name=value bindings
+    mut fn parseConfig() -> Value {
+        let keys: string[] = []
+        let vals: Value[] = []
+        while !this.atEnd() {
+            let t = this.cur()
+            if t is Token.TIdent {
+                let ti = (t as? Token.TIdent)!
+                let k = ti.text
+                this.pos = this.pos + 1u
+                if !this.atEnd() && this.cur() is Token.TEq {
+                    this.pos = this.pos + 1u
+                }
+                let v = this.parseValue()
+                keys.push(k)
+                vals.push(v)
+            } else {
+                this.pos = this.pos + 1u
+            }
+        }
+        return Value.VObj(keys, vals)
+    }
+}
+
+// --- lookups over the Value tree ---
+fn lookup(*v: Value, key: string) -> Value {
+    if v is Value.VObj {
+        let vo = (v as? Value.VObj)!
+        let i = 0u
+        while i < vo.keys.length {
+            if vo.keys[i] == key {
+                return vo.vals[i]
+            }
+            i = i + 1u
+        }
+    }
+    return Value.VNull()
+}
+
+fn asInt(v: Value) -> int {
+    if v is Value.VInt {
+        let vi = (v as? Value.VInt)!
+        return vi.v
+    }
+    return -1
+}
+
+fn asStr(v: Value) -> string {
+    if v is Value.VStr {
+        let vs = (v as? Value.VStr)!
+        return vs.s
+    }
+    return ""
+}
+
+fn arrLen(v: Value) -> uint {
+    if v is Value.VArr {
+        let va = (v as? Value.VArr)!
+        return va.items.length
+    }
+    return 0u
+}
+
+// validate an int value against an injected closure predicate -> Result
+fn validateInt(*v: Value, ok: fn(int) -> bool) -> ParseResult {
+    if v is Value.VInt {
+        let vi = (v as? Value.VInt)!
+        let n = vi.v
+        if ok(n) {
+            return ParseResult.Ok(v)
+        }
+        return ParseResult.Err("out of range")
+    }
+    return ParseResult.Err("not an int")
+}
+
+fn t_config(mut rn: TestUnit) {
+    // a 12-line config DSL document
+    let cfg = "name = \"server\"\n" +
+        "port = 8080\n" +
+        "debug = true\n" +
+        "owner = null\n" +
+        "limits = {\n" +
+        "  max = 100,\n" +
+        "  min = 5\n" +
+        "}\n" +
+        "tags = [ \"a\", \"b\", \"c\" ]\n" +
+        "retries = 3\n" +
+        "nested = { inner = { deep = 42 } }\n" +
+        "flags = [ true, false, true ]\n"
+
+    let lx = new Lexer(cfg)
+    let toks = lx.lexAll()
+
+    // coroutine independently counts tokens (kind != 99 EOF) until EOF marker
+    let co = coro kindStream
+    let count = 0u
+    let stop = false
+    while !stop {
+        let k = co(toks) as uint
+        if k == 99u {
+            stop = true
+        } else {
+            count = count + 1u
+        }
+    }
+    // the coroutine-counted token total must equal the lexer's array length
+    rn.assertEq<uint>(count, toks.length)
+
+    // parse the token stream into a Value tree
+    let parser = new Parser(toks)
+    let root = parser.parseConfig()
+    rn.assertEq<bool>(root is Value.VObj, true)
+
+    // shallow values
+    rn.assertEq<string>(asStr(lookup(root, "name")), "server")
+    rn.assertEq<int>(asInt(lookup(root, "port")), 8080)
+    rn.assertEq<bool>(lookup(root, "debug") is Value.VBool, true)
+    rn.assertEq<bool>(lookup(root, "owner") is Value.VNull, true)
+    rn.assertEq<int>(asInt(lookup(root, "retries")), 3)
+
+    // DEEP value: limits.max == 100, limits.min == 5
+    let limits = lookup(root, "limits")
+    rn.assertEq<int>(asInt(lookup(limits, "max")), 100)
+    rn.assertEq<int>(asInt(lookup(limits, "min")), 5)
+
+    // DEEPER value: nested.inner.deep == 42
+    let nested = lookup(root, "nested")
+    let inner = lookup(nested, "inner")
+    rn.assertEq<int>(asInt(lookup(inner, "deep")), 42)
+
+    // arrays
+    rn.assertEq<uint>(arrLen(lookup(root, "tags")), 3u)
+    rn.assertEq<uint>(arrLen(lookup(root, "flags")), 3u)
+
+    // VALIDATION: port must be in [1, 1024] -> 8080 fails
+    let portOk = fn(n: int) -> bool { return n >= 1 && n <= 1024 }
+    let vr = validateInt(lookup(root, "port"), portOk)
+    rn.assertEq<bool>(vr is ParseResult.Err, true)
+    let err = (vr as? ParseResult.Err)!
+    rn.assertEq<string>(err.reason, "out of range")
+
+    // VALIDATION: retries must be in [0, 10] -> 3 passes
+    let retryOk = fn(n: int) -> bool { return n >= 0 && n <= 10 }
+    let vr2 = validateInt(lookup(root, "retries"), retryOk)
+    rn.assertEq<bool>(vr2 is ParseResult.Ok, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_full_mix_config_lang", "config DSL: lexer+coroutine+recursive parse+validators", t_config)
+    let set = new UnitSet("layer2/parse_full_mix_config_lang", "full mix config lang", [t1])
+    return set.run()
+}

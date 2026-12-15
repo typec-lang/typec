@@ -1,0 +1,117 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_ml_decision_tree — a decision tree classifier. The tree is a variant
+// (Node/Leaf). Each internal node tests one feature against a threshold using a
+// split closure; prediction recurses to a leaf label. Feature vectors are arrays.
+// Worker processes evaluate batches of samples in parallel and report correct
+// counts (order-independent sum). Asserts each sample's predicted label + the
+// total accuracy.
+//
+// Features: variant (tree), recursion (predict), closures (split test), classes
+// (none required; use functions), processes/channel, structs (samples).
+
+type Tree = variant {
+    Leaf(label: uint),
+    Node(feature: uint, threshold: int, left: Tree, right: Tree)
+}
+
+type Sample = struct {
+    f0: int,
+    f1: int,
+    label: uint
+}
+
+fn featureAt(s: Sample, idx: uint) -> int {
+    if idx == 0u { return s.f0 }
+    return s.f1
+}
+
+// recursive predict; `test` is the split closure (value, threshold) -> goLeft
+fn predict(t: Tree, s: Sample, test: fn(int, int) -> bool) -> uint {
+    if t is Tree.Leaf {
+        return (t as? Tree.Leaf)!.label
+    }
+    let n = (t as? Tree.Node)!
+    let v = featureAt(s, n.feature)
+    if test(v, n.threshold) {
+        return predict(n.left, s, test)
+    }
+    return predict(n.right, s, test)
+}
+
+// worker: count correct predictions over a slice of samples (flat scalar)
+fn countCorrect(ch: channel<uint>, c: uint) -> void {
+    ch.send(c)
+}
+
+fn t_dtree(mut rn: TestUnit) {
+    // tree:
+    //   if f0 <= 5:
+    //       if f1 <= 0: label 0  else label 1
+    //   else:
+    //       label 2
+    let leaf0: Tree = Tree.Leaf(0u)
+    let leaf1: Tree = Tree.Leaf(1u)
+    let leaf2: Tree = Tree.Leaf(2u)
+    let inner: Tree = Tree.Node(1u, 0, leaf0, leaf1)   // test f1 <= 0
+    let root: Tree = Tree.Node(0u, 5, inner, leaf2)    // test f0 <= 5
+
+    // split closure: go left iff value <= threshold
+    let goLeft = fn(v: int, thr: int) -> bool { return v <= thr }
+
+    // samples with known labels
+    let samples: Sample[] = []
+    samples.push({f0: 3, f1: -1, label: 0u})   // f0<=5, f1<=0 -> 0
+    samples.push({f0: 4, f1: 7, label: 1u})    // f0<=5, f1>0  -> 1
+    samples.push({f0: 9, f1: 2, label: 2u})    // f0>5         -> 2
+    samples.push({f0: 5, f1: 0, label: 0u})    // f0<=5(==5), f1<=0(==0) -> 0
+    samples.push({f0: 6, f1: -3, label: 2u})   // f0>5         -> 2
+
+    // predict each, assert matches expected label
+    let correct = 0u
+    let i: uint = 0u
+    while i < samples.length {
+        let p = predict(root, samples[i], goLeft)
+        rn.assertEq(p, samples[i].label)
+        if p == samples[i].label { correct = correct + 1u }
+        i = i + 1u
+    }
+    rn.assertEq(correct, 5u)   // perfect on training set
+
+    // parallel batch evaluation: split samples into two halves, each worker reports
+    // the number of class-2 predictions it sees.
+    // half A = samples[0..2], half B = samples[3..4]
+    let class2A = 0u
+    let class2B = 0u
+    let j: uint = 0u
+    while j < 3u {
+        if predict(root, samples[j], goLeft) == 2u { class2A = class2A + 1u }
+        j = j + 1u
+    }
+    let k: uint = 3u
+    while k < samples.length {
+        if predict(root, samples[k], goLeft) == 2u { class2B = class2B + 1u }
+        k = k + 1u
+    }
+    let ch = channel<uint>(2)
+    spawn countCorrect(ch, class2A)
+    spawn countCorrect(ch, class2B)
+    let total = 0u
+    let got = 0u
+    while got < 2u {
+        let (c, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        total = total + c
+        got = got + 1u
+    }
+    // class-2 predictions: sample2 and sample4 -> 2 total
+    rn.assertEq(total, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-ml-decision-tree", "tree variant+predict recursion+split closure+parallel eval", t_dtree)
+    let set = new UnitSet("layer2/mix_ml_decision_tree", "decision tree kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,103 @@
+//@exit 42
+// Features: generic class (Chain<T,E>, wrapping a Result<T,E> + step
+// counter) built via explicit `new Chain<int,string>(...)`, generic
+// functions (chainOk/chainErr/chainAndThen/chainMapErr/chainUnwrapOr/
+// chainIsOk/chainIsErr) with BOTH explicit (chainErr<uint,string>, via
+// chainlib) and inferred (chainAndThen, chainMapErr) type-argument
+// instantiation, and union-constrained generic functions (clampVal,
+// describeVal — T: int | uint) called both explicitly (clampVal<int>,
+// describeVal<int>) and via inference from a uint call site, dispatched
+// through the overloaded ltVal. Domain: a two-stage Result chain that
+// validates raw temperature-delta sensor readings and normalizes the
+// survivors into clamped magnitude codes; every check is cross-checked
+// against an independently-written reference formula rather than a table
+// of hardcoded per-value expectations.
+from chainlib import Chain, Result, chainOk, chainErr, chainIsOk, chainIsErr, chainUnwrapOr, chainAndThen, chainMapErr, clampVal, describeVal, processDelta, sanitizeDelta, toMagnitude
+
+fn main() -> int {
+    // ---- explicit generic class instantiation + fluent Self-returning touch() ----
+    let manualOk: Chain<int, string> = new Chain<int, string>(Result.Ok(7))
+    if !chainIsOk(manualOk) { return 1 }
+    manualOk.touch()
+    manualOk.touch()
+    if manualOk.steps != 2u { return 2 }
+    if chainUnwrapOr(manualOk, -1) != 7 { return 3 }
+
+    let manualErr: Chain<int, string> = new Chain<int, string>(Result.Err("boom"))
+    if !chainIsErr(manualErr) { return 4 }
+    if chainUnwrapOr(manualErr, -1) != -1 { return 5 }
+
+    // ---- explicit generic-function instantiation on union-constrained fns ----
+    if clampVal<int>(75, -50, 50) != 50 { return 6 }
+    if clampVal<int>(-75, -50, 50) != -50 { return 7 }
+    if clampVal<uint>(5u, 0u, 20u) != 5u { return 8 }
+    if describeVal<int>(75, -50, 50) != "clamped-high" { return 9 }
+    if describeVal<int>(-75, -50, 50) != "clamped-low" { return 10 }
+    if describeVal<int>(10, -50, 50) != "in-range" { return 11 }
+
+    // ---- inferred generic-function instantiation: chainAndThen / chainMapErr ----
+    let staged = chainAndThen(sanitizeDelta(5), toMagnitude)   // T=int,U=uint,E=string inferred
+    if !chainIsOk(staged) { return 12 }
+    if chainUnwrapOr(staged, 999u) != 5u { return 13 }
+    if staged.steps != 1u { return 14 }
+
+    let tagged = chainMapErr(sanitizeDelta(9000), fn(e: string) -> string = "[test] " + e)
+    if !chainIsErr(tagged) { return 15 }
+    if tagged.steps != 1u { return 16 }
+
+    // ---- full pipeline over a batch, cross-checked against an
+    // independently-written reference implementation ----
+    let deltas: int[] = [5, -3, 60, -75, 12, 0, 22, -50, 51, -12, 8, -8, 50, 30]
+    let okCount: uint = 0u
+    let errCount: uint = 0u
+
+    foreach raw in deltas {
+        let result = processDelta(raw)
+        if result.steps != 2u { return 17 }
+
+        let inRange = raw >= -50 && raw <= 50
+        let expectedOk = inRange && raw != 0
+
+        if chainIsOk(result) != expectedOk { return 18 }
+
+        if expectedOk {
+            let mag: int = if raw < 0 => -raw else raw
+            let expectedCode: uint = if mag > 20 => 20u else mag as uint
+            if chainUnwrapOr(result, 999u) != expectedCode { return 19 }
+            okCount = okCount + 1u
+        } else {
+            errCount = errCount + 1u
+            match result.get() {
+                Result.Err(e) {
+                    if inRange {
+                        if !e.contains("zero delta") { return 20 }
+                    } else {
+                        if !e.contains("out-of-range") { return 20 }
+                    }
+                }
+                Result.Ok(_) { return 21 }
+            }
+        }
+    }
+    if okCount + errCount != deltas.length { return 22 }
+    if okCount == 0u || errCount == 0u { return 23 }
+
+    // ---- symmetry invariant: magnitude classification is sign-agnostic
+    // for in-range values — processDelta(x) and processDelta(-x) must
+    // agree on outcome and, when both ok, on the resulting code. This is
+    // a structural property of the pipeline, not a per-value constant. ----
+    foreach raw in deltas {
+        if raw == 0 { continue }
+        let negRaw = -raw
+        if negRaw >= -50 && negRaw <= 50 {
+            let a = processDelta(raw)
+            let b = processDelta(negRaw)
+            if chainIsOk(a) != chainIsOk(b) { return 24 }
+            if chainIsOk(a) {
+                if chainUnwrapOr(a, 0u) != chainUnwrapOr(b, 0u) { return 25 }
+            }
+        }
+    }
+
+    return 42
+}

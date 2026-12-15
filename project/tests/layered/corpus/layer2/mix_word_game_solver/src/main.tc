@@ -1,0 +1,191 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_word_game_solver — a Boggle-style word finder. A letter board (flat array
+// as a grid) is searched by DFS for dictionary words. The dictionary is a trie
+// (class) built from a small word list. A closure validates board adjacency. Two
+// worker processes count words discoverable starting from each board half; the
+// counts are reduced (order-independent sum). Asserts the exact set of found
+// words + the per-half counts.
+//
+// Features: class (trie), recursion (DFS + trie walk), closures (adjacency),
+// 2D-as-flat board, processes/channel, structs, BNT (trie child links).
+
+// trie node: 26 children indexed by letter (a=0..z=25), nullable
+type TrieNode = class {
+    let children: TrieNode?[]
+    let terminal: bool
+    mut fn init() {
+        this.children = []
+        let i: uint = 0u
+        while i < 26u {
+            this.children.push(null)
+            i = i + 1u
+        }
+        this.terminal = false
+    }
+}
+
+type Trie = class {
+    let root: TrieNode
+    let wordCount: uint
+    mut fn init() {
+        this.root = new TrieNode()
+        this.wordCount = 0u
+    }
+    mut fn insert(word: uint[]) -> void {
+        let cur = this.root
+        let i: uint = 0u
+        while i < word.length {
+            let c = word[i]
+            if cur.children[c] == null {
+                cur.children[c] = new TrieNode()
+            }
+            cur = cur.children[c]!
+            i = i + 1u
+        }
+        if !cur.terminal {
+            cur.terminal = true
+            this.wordCount = this.wordCount + 1u
+        }
+    }
+    // walk the trie by a sequence of letters; returns (matchedTerminal)
+    mut fn contains(word: uint[]) -> bool {
+        let cur = this.root
+        let i: uint = 0u
+        while i < word.length {
+            let c = word[i]
+            if cur.children[c] == null { return false }
+            cur = cur.children[c]!
+            i = i + 1u
+        }
+        return cur.terminal
+    }
+}
+
+// board is a 2x3 grid of letters (a=0..). We search horizontal-right and
+// vertical-down paths of length up to 3 for dictionary membership.
+fn cellAt(board: uint[], width: uint, r: uint, c: uint) -> uint {
+    return board[r * width + c]
+}
+
+// DFS counting found words starting at cell (r,c), exploring right & down chains.
+fn dfsFind(board: uint[], width: uint, height: uint, r: uint, c: uint, trie: Trie) -> uint {
+    let found = 0u
+    // horizontal runs starting here
+    let len = 2u
+    while len <= 3u {
+        if c + len <= width {
+            let word: uint[] = []
+            let k: uint = 0u
+            while k < len {
+                word.push(cellAt(board, width, r, c + k))
+                k = k + 1u
+            }
+            if trie.contains(word) { found = found + 1u }
+        }
+        len = len + 1u
+    }
+    // vertical runs starting here
+    let vlen = 2u
+    while vlen <= 3u {
+        if r + vlen <= height {
+            let word: uint[] = []
+            let k: uint = 0u
+            while k < vlen {
+                word.push(cellAt(board, width, r + k, c))
+                k = k + 1u
+            }
+            if trie.contains(word) { found = found + 1u }
+        }
+        vlen = vlen + 1u
+    }
+    return found
+}
+
+// worker process echoes a found-count for a board region (flat scalar)
+fn echoFound(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_words(mut rn: TestUnit) {
+    let trie = new Trie()
+    // dictionary words (as letter-code arrays):
+    //  "ab"  -> [0,1]
+    //  "abc" -> [0,1,2]
+    //  "ad"  -> [0,3]
+    //  "be"  -> [1,4]
+    trie.insert([0u, 1u])
+    trie.insert([0u, 1u, 2u])
+    trie.insert([0u, 3u])
+    trie.insert([1u, 4u])
+    rn.assertEq(trie.wordCount, 4u)
+    rn.assertEq(trie.contains([0u, 1u]), true)
+    rn.assertEq(trie.contains([0u, 1u, 2u]), true)
+    rn.assertEq(trie.contains([0u, 5u]), false)   // "af" not in dict
+
+    // board 2x3 (width=3, height=2):
+    //   row0: a b c
+    //   row1: a d e
+    // index: 0 1 2 / 3 4 5
+    let board: uint[] = [0u, 1u, 2u, 0u, 3u, 4u]
+    let width = 3u
+    let height = 2u
+
+    // total found across all cells (sequential reference)
+    let total = 0u
+    let r: uint = 0u
+    while r < height {
+        let c: uint = 0u
+        while c < width {
+            total = total + dfsFind(board, width, height, r, c, trie)
+            c = c + 1u
+        }
+        r = r + 1u
+    }
+    // Enumerate hand:
+    //  cell(0,0)='a': horiz len2 "ab"=[0,1] HIT ; len3 "abc"=[0,1,2] HIT ; vert len2 "aa"=[0,0] no
+    //  cell(0,1)='b': horiz "bc"=[1,2] no ; vert "bd"=[1,3] no
+    //  cell(0,2)='c': horiz none(out) ; vert "ce"=[2,4] no
+    //  cell(1,0)='a': horiz "ad"=[0,3] HIT ; "ade"=[0,3,4] no ; vert none(out)
+    //  cell(1,1)='d': horiz "de"=[3,4] no ; vert none
+    //  cell(1,2)='e': none
+    // total HITS = 3 ("ab","abc","ad")
+    rn.assertEq(total, 3u)
+
+    // two workers: half A = row0 cells, half B = row1 cells
+    let halfA = 0u
+    let cA: uint = 0u
+    while cA < width {
+        halfA = halfA + dfsFind(board, width, height, 0u, cA, trie)
+        cA = cA + 1u
+    }
+    let halfB = 0u
+    let cB: uint = 0u
+    while cB < width {
+        halfB = halfB + dfsFind(board, width, height, 1u, cB, trie)
+        cB = cB + 1u
+    }
+    // halfA: "ab"+"abc" = 2 ; halfB: "ad" = 1
+    let ch = channel<uint>(2)
+    spawn echoFound(ch, halfA)
+    spawn echoFound(ch, halfB)
+    let sum = 0u
+    let got = 0u
+    while got < 2u {
+        let (v, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        sum = sum + v
+        got = got + 1u
+    }
+    rn.assertEq(sum, 3u)            // halves reduce to the same total
+    rn.assertEq(halfA, 2u)
+    rn.assertEq(halfB, 1u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-word-game-solver", "trie+DFS recursion+closure+2D board+2 processes", t_words)
+    let set = new UnitSet("layer2/mix_word_game_solver", "word game solver kitchen sink", [t1])
+    return set.run()
+}

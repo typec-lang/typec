@@ -1,0 +1,64 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Each worker process scans an assigned slice of an array and produces a partial
+// summary struct {count, sum, evens}. All partial summaries are sent on a channel
+// and the reducer sums each field independently. Field-wise addition is associative
+// and commutative, so the per-field totals are independent of arrival order.
+// Mix: processes/channels + structs (Summary payload over a channel) + reduction.
+
+type Summary = {
+    count: uint,
+    sum: uint,
+    evens: uint,
+}
+
+fn summarize(out: channel<Summary>, data: uint[], start: uint, end: uint) -> void {
+    let c: uint = 0u
+    let s: uint = 0u
+    let e: uint = 0u
+    let i: uint = start
+    while i < end {
+        c = c + 1u
+        s = s + data[i]
+        if data[i] % 2u == 0u {
+            e = e + 1u
+        }
+        i = i + 1u
+    }
+    let summary: Summary = {count: c, sum: s, evens: e}
+    out.send(summary)
+}
+
+fn t_aggregate_struct_fields(mut rn: TestUnit) {
+    let data: uint[] = [3u, 8u, 1u, 6u, 5u, 4u, 7u, 2u, 9u, 10u, 11u, 12u]
+    let out = channel<Summary>(8)
+    spawn summarize(out, data, 0u, 4u)
+    spawn summarize(out, data, 4u, 8u)
+    spawn summarize(out, data, 8u, 12u)
+
+    let tCount: uint = 0u
+    let tSum: uint = 0u
+    let tEvens: uint = 0u
+    let got: uint = 0u
+    while got < 3u {
+        let (sm, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        tCount = tCount + sm.count
+        tSum = tSum + sm.sum
+        tEvens = tEvens + sm.evens
+        got = got + 1u
+    }
+    rn.assertEq(tCount, 12u)
+    // sum 1..12 = 78
+    rn.assertEq(tSum, 78u)
+    // evens: 8,6,4,2,10,12 = 6
+    rn.assertEq(tEvens, 6u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("aggregate-struct-fields", "workers emit summary structs, sum fields", t_aggregate_struct_fields)
+    let set = new UnitSet("layer2/pipe_aggregate_struct_fields", "pipe aggregate struct fields", [t1])
+    return set.run()
+}

@@ -1,0 +1,113 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_transaction_rollback_mock — a key/value store that can snapshot its state,
+// apply a batch of operations, then either commit or rollback to the snapshot.
+// Features: class (Store), variant (Op = Set/Del), match-free dispatch via `is`,
+// generic-ish parallel-array map over uint keys, recursion-free.
+
+type Op = variant {
+    Set(key: uint, value: int),
+    Del(key: uint)
+}
+
+type Store = class {
+    let keys: uint[]
+    let vals: int[]
+    // snapshot storage
+    let snapKeys: uint[]
+    let snapVals: int[]
+    mut fn init() {
+        this.keys = []
+        this.vals = []
+        this.snapKeys = []
+        this.snapVals = []
+    }
+    mut fn idxOf(k: uint) -> int {
+        for let i: uint = 0u; i < this.keys.length; i += 1 {
+            if this.keys[i] == k { return i as int }
+        }
+        return -1
+    }
+    mut fn set(k: uint, v: int) -> void {
+        let i = this.idxOf(k)
+        if i >= 0 {
+            this.vals[i as uint] = v
+        } else {
+            this.keys.push(k)
+            this.vals.push(v)
+        }
+    }
+    mut fn del(k: uint) -> void {
+        let i = this.idxOf(k)
+        if i >= 0 {
+            this.keys.remove(i as uint)
+            this.vals.remove(i as uint)
+        }
+    }
+    mut fn get(k: uint) -> int {
+        let i = this.idxOf(k)
+        if i < 0 { return -1 }
+        return this.vals[i as uint]
+    }
+    mut fn snapshot() -> void {
+        // deep copy current state
+        this.snapKeys = []
+        this.snapVals = []
+        foreach k in this.keys { this.snapKeys.push(k) }
+        foreach v in this.vals { this.snapVals.push(v) }
+    }
+    mut fn rollback() -> void {
+        this.keys = []
+        this.vals = []
+        foreach k in this.snapKeys { this.keys.push(k) }
+        foreach v in this.snapVals { this.vals.push(v) }
+    }
+    mut fn apply(op: Op) -> void {
+        if op is Op.Set {
+            let s = (op as? Op.Set)!
+            this.set(s.key, s.value)
+        } else {
+            let d = (op as? Op.Del)!
+            this.del(d.key)
+        }
+    }
+}
+
+fn t_rollback(mut rn: TestUnit) {
+    let s = new Store()
+    s.set(1u, 100)
+    s.set(2u, 200)
+    s.set(3u, 300)
+    rn.assertEq(s.keys.length, 3u)
+
+    // begin transaction
+    s.snapshot()
+
+    // apply a batch of ops
+    let ops: Op[] = []
+    ops.push(Op.Set(2u, 999))
+    ops.push(Op.Del(3u))
+    ops.push(Op.Set(4u, 400))
+    foreach op in ops {
+        s.apply(op)
+    }
+
+    // mid-transaction state
+    rn.assertEq(s.get(2u), 999)
+    rn.assertEq(s.get(3u), -1)   // deleted
+    rn.assertEq(s.get(4u), 400)
+    rn.assertEq(s.keys.length, 3u)  // removed 3, added 4 -> still 3
+
+    // rollback restores snapshot
+    s.rollback()
+    rn.assertEq(s.get(2u), 200)  // restored
+    rn.assertEq(s.get(3u), 300)  // back
+    rn.assertEq(s.get(4u), -1)   // gone
+    rn.assertEq(s.keys.length, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-transaction-rollback-mock", "snapshot/apply/rollback", t_rollback)
+    let set = new UnitSet("layer2/db_transaction_rollback_mock", "Transaction rollback", [t1])
+    return set.run()
+}

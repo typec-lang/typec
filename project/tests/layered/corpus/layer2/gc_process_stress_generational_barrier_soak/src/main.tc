@@ -1,0 +1,106 @@
+from std.concurrent.primitives import ProcessStatus
+from std.testing.test import TestUnit, UnitSet
+
+type Entry = class {
+    let key: string
+    let values: uint[]
+
+    mut fn init(key: string) {
+        this.key = key
+        this.values = []
+    }
+}
+
+type BigContainer = class {
+    let entries: Entry[]
+    let metadata: string[]
+    let counts: uint[]
+    let id: uint
+
+    mut fn init(id: uint) {
+        this.id = id
+        this.entries = []
+        this.metadata = []
+        this.counts = []
+    }
+}
+
+fn buildBigContainer(id: uint) -> BigContainer {
+    let bc = new BigContainer(id)
+    foreach i: uint in 0, 20 {
+        let e = new Entry("key_" + id + "_" + i)
+        foreach j: uint in 0, 5 {
+            e.values = [...e.values, id * 1000u + i * 10u + j]
+        }
+        bc.entries = [...bc.entries, e]
+        bc.metadata = [...bc.metadata, "meta_" + i]
+        bc.counts = [...bc.counts, i]
+    }
+    return bc
+}
+
+fn gcNoise(n: uint) {
+    let trash: Entry[] = []
+    foreach i: uint in 0, n {
+        let e = new Entry("trash_" + i)
+        e.values = [i, i + 1u]
+        trash = [...trash, e]
+    }
+}
+
+fn t_soak(mut rn: TestUnit) {
+    let mismatches: uint = 0u
+
+    foreach round: uint in 0, 15 {
+        let h = spawn buildBigContainer(round)
+        let (bc, _s) = h.await()
+
+        let newEntries: Entry[] = []
+        foreach i: uint in 0, 20 {
+            let e = new Entry("new_" + round + "_" + i)
+            foreach j: uint in 0, 3 {
+                e.values = [...e.values, round * 10000u + i * 100u + j]
+            }
+            newEntries = [...newEntries, e]
+        }
+        if _s != ProcessStatus.Ok { throw "status not Ok" }
+        bc.entries = newEntries
+
+        bc.metadata = []
+        foreach i: uint in 0, 20 {
+            bc.metadata = [...bc.metadata, "new_meta_" + round + "_" + i]
+        }
+
+        bc.counts = []
+        foreach i: uint in 0, 20 {
+            bc.counts = [...bc.counts, round * 100u + i]
+        }
+
+        gcNoise(200u)
+
+        if bc.entries.length != 20u { mismatches = mismatches + 1u }
+        if bc.metadata.length != 20u { mismatches = mismatches + 1u }
+        if bc.counts.length != 20u { mismatches = mismatches + 1u }
+
+        foreach i: uint in 0, 20 {
+            if bc.entries[i].values.length != 3u {
+                mismatches = mismatches + 1u
+            } else {
+                if bc.entries[i].values[0u] != round * 10000u + i * 100u {
+                    mismatches = mismatches + 1u
+                }
+            }
+            if bc.counts[i] != round * 100u + i {
+                mismatches = mismatches + 1u
+            }
+        }
+    }
+
+    rn.assertEq(mismatches, 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("generational-barrier-soak", "heavy OLD->YOUNG store barrier soak", t_soak)
+    let set = new UnitSet("gc_process_stress/generational_barrier_soak", "generational barrier soak", [t1])
+    return set.run()
+}

@@ -1,0 +1,117 @@
+// gyro.tc — steady-state gyroscopic precession. A spinning rotor (moment of
+// inertia I, spin rate omega) is mounted on a pivoted arm of length r, out
+// in a horizontal gravity field. Gravity exerts a torque tau = m*g*r about
+// the pivot; because that torque is always perpendicular to the rotor's
+// angular-momentum vector L (a pure cross-product identity, not a
+// simulation artifact), L cannot change magnitude — it can only turn,
+// sweeping around the vertical axis at the classic precession rate
+// Omega = tau / L = m*g*r / (I*omega). We integrate the torque with simple
+// forward Euler over many small steps and check the numerically-accumulated
+// sweep angle against that closed-form rate, plus a battery of pure-algebra
+// invariants on the rate formula itself.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import sqrt, atan2, absF
+
+type Vec3 = struct {
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+type GyroParams = struct {
+    mass: f64,
+    gravity: f64,
+    armLength: f64,
+    momentOfInertia: f64,
+    spinRate: f64
+}
+
+// L: current angular-momentum vector. time: elapsed simulated seconds.
+// angle: accumulated signed sweep angle (radians) about the vertical axis.
+// lMin/lMax: smallest/largest |L| observed — should stay essentially flat
+// since precession is a pure rotation of L, not a change in its magnitude.
+type GyroState = struct {
+    L: Vec3,
+    time: f64,
+    angle: f64,
+    lMin: f64,
+    lMax: f64
+}
+
+fn fabs(x: f64) -> f64 = absF(x)
+
+fn addVec3(a: Vec3, b: Vec3) -> Vec3 = {x: a.x + b.x, y: a.y + b.y, z: a.z + b.z}
+fn scaleVec3(v: Vec3, s: f64) -> Vec3 = {x: v.x * s, y: v.y * s, z: v.z * s}
+fn crossVec3(a: Vec3, b: Vec3) -> Vec3 = {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x
+}
+fn lengthVec3(v: Vec3) -> f64 = sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+
+// Signed angle swept from a to b about the z axis, via atan2(cross_z, dot) —
+// robust to tiny per-step angles without any wraparound bookkeeping.
+fn signedAngleXY(a: Vec3, b: Vec3) -> f64 = atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y)
+
+// Closed-form steady-state precession rate: Omega = m*g*r / (I*omega).
+fn analyticPrecessionRate(p: GyroParams) -> f64 = (p.mass * p.gravity * p.armLength) / (p.momentOfInertia * p.spinRate)
+
+fn spinAngularMomentum(p: GyroParams) -> f64 = p.momentOfInertia * p.spinRate
+
+// Start with L horizontal along +x, magnitude I*omega — an arbitrary choice
+// of the zero-angle reference direction.
+fn makeInitialState(p: GyroParams) -> GyroState {
+    let lmag = spinAngularMomentum(p)
+    let l0: Vec3 = {x: lmag, y: 0.0, z: 0.0}
+    return {L: l0, time: 0.0, angle: 0.0, lMin: lmag, lMax: lmag}
+}
+
+// Gravity torque about the pivot: the arm is taken to lie along the current
+// spin axis (direction of L), length armLength, so r = armLength * L-hat;
+// the force is straight down. tau = r x F.
+fn torqueOn(p: GyroParams, L: Vec3) -> Vec3 {
+    let lmag = lengthVec3(L)
+    let r = scaleVec3(L, p.armLength / lmag)
+    let gravityForce: Vec3 = {x: 0.0, y: 0.0, z: 0.0 - p.mass * p.gravity}
+    return crossVec3(r, gravityForce)
+}
+
+// One forward-Euler step: advance L by tau*dt, track the swept angle and
+// the running min/max of |L|.
+fn stepState(state: GyroState, p: GyroParams, dt: f64) -> GyroState {
+    let tq = torqueOn(p, state.L)
+    let dL = scaleVec3(tq, dt)
+    let newL = addVec3(state.L, dL)
+    let dtheta = signedAngleXY(state.L, newL)
+    let lm = lengthVec3(newL)
+    let newMin = if lm < state.lMin => lm else state.lMin
+    let newMax = if lm > state.lMax => lm else state.lMax
+    return {L: newL, time: state.time + dt, angle: state.angle + dtheta, lMin: newMin, lMax: newMax}
+}
+
+fn simulate(mut *initial: GyroState, p: GyroParams, dt: f64, steps: uint) -> GyroState {
+    let s = initial
+    foreach k: uint in 0u, steps {
+        s = stepState(s, p, dt)
+    }
+    return s
+}
+
+// Parameter-variant builders (all-explicit struct literals — never mix
+// shorthand and explicit fields in one literal).
+fn withSpinRate(p: GyroParams, newSpin: f64) -> GyroParams = {
+    mass: p.mass, gravity: p.gravity, armLength: p.armLength,
+    momentOfInertia: p.momentOfInertia, spinRate: newSpin
+}
+fn withArmLength(p: GyroParams, newArm: f64) -> GyroParams = {
+    mass: p.mass, gravity: p.gravity, armLength: newArm,
+    momentOfInertia: p.momentOfInertia, spinRate: p.spinRate
+}
+fn withMass(p: GyroParams, newMass: f64) -> GyroParams = {
+    mass: newMass, gravity: p.gravity, armLength: p.armLength,
+    momentOfInertia: p.momentOfInertia, spinRate: p.spinRate
+}
+fn withMomentOfInertia(p: GyroParams, newI: f64) -> GyroParams = {
+    mass: p.mass, gravity: p.gravity, armLength: p.armLength,
+    momentOfInertia: newI, spinRate: p.spinRate
+}

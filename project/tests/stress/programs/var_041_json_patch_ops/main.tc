@@ -1,0 +1,124 @@
+//@exit 42
+// Features: variants w/ payload ctors (Json, PatchOp), match statement
+// (opKind, OpTally.record), match expression (jsonEquals, jsonSize,
+// applyOp), is-checks, as! narrowing, sibling import.
+// Theme: a tiny JSON-Patch engine. Builds a small document, applies a
+// sequence of add/replace/remove/test ops functionally, and checks the
+// result against an independently-built expected document (structural
+// equality) plus several invariants: original doc untouched, a failing
+// Test op aborts the whole patch, and an add-then-remove round trip is
+// the identity.
+from jsonpatch import Json, JEntry, PatchOp, OpTally, jNull, jBool, jNum, jStr, jArr, jObj, mkEntry, getPath, setPath, removePath, jsonEquals, jsonSize, applyOp, applyPatch, opKind
+
+fn main() -> int {
+    // { name: "Ada", age: 36, tags: ["math", "cs"], meta: { active: true } }
+    let doc: Json = jObj([
+        mkEntry("name", jStr("Ada")),
+        mkEntry("age", jNum(36.0)),
+        mkEntry("tags", jArr([jStr("math"), jStr("cs")])),
+        mkEntry("meta", jObj([mkEntry("active", jBool(true))]))
+    ])
+
+    // ---- structural size: root + 4 top-level entries' subtrees --------
+    // name(1) + age(1) + tags(1 arr + 2 str) + meta(1 obj + 1 bool) + root(1)
+    let baseSize = jsonSize(doc)
+    if baseSize != 8u { return 1 }
+
+    // ---- getPath: nested object + array lookups, is/as! narrowing ------
+    let nameVal = getPath(doc, ["name"])
+    if nameVal is null { return 2 }
+    if !jsonEquals(nameVal!, jStr("Ada")) { return 2 }
+
+    let tagVal = getPath(doc, ["tags", "1"])
+    if tagVal is null { return 3 }
+    if !jsonEquals(tagVal!, jStr("cs")) { return 3 }
+
+    let metaVal = getPath(doc, ["meta", "active"])
+    if metaVal is null { return 4 }
+    if !jsonEquals(metaVal!, jBool(true)) { return 4 }
+
+    // missing key, out-of-range index, and drilling through a leaf all
+    // fail gracefully (null), never a crash
+    if getPath(doc, ["nope"]) != null { return 5 }
+    if getPath(doc, ["tags", "5"]) != null { return 5 }
+    if getPath(doc, ["name", "x"]) != null { return 5 }
+
+    // ---- apply a patch: test (guard) + replace + add + remove ---------
+    let ops: PatchOp[] = [
+        PatchOp.OpTest(["tags", "0"], jStr("math")),
+        PatchOp.OpReplace(["age"], jNum(37.0)),
+        PatchOp.OpAdd(["email"], jStr("ada@example.com")),
+        PatchOp.OpRemove(["meta", "active"])
+    ]
+
+    let patched = applyPatch(doc, ops)
+    if patched is null { return 6 }
+    let result = patched!
+
+    // the result must equal an INDEPENDENTLY built expected document —
+    // the strongest possible structural invariant on the patch engine
+    let expected: Json = jObj([
+        mkEntry("name", jStr("Ada")),
+        mkEntry("age", jNum(37.0)),
+        mkEntry("tags", jArr([jStr("math"), jStr("cs")])),
+        mkEntry("meta", jObj([])),
+        mkEntry("email", jStr("ada@example.com"))
+    ])
+    if !jsonEquals(result, expected) { return 7 }
+
+    // one node removed (meta.active), one node added (email) => net zero
+    if jsonSize(result) != baseSize { return 8 }
+
+    // ---- the original document must be provably untouched -------------
+    if jsonSize(doc) != baseSize { return 9 }
+    let origAge = getPath(doc, ["age"])
+    if origAge is null { return 9 }
+    if !jsonEquals(origAge!, jNum(36.0)) { return 9 }
+    if getPath(doc, ["email"]) != null { return 9 }
+
+    // ---- a failing Test op aborts the WHOLE patch (returns null) ------
+    let badOps: PatchOp[] = [
+        PatchOp.OpTest(["age"], jNum(999.0)),
+        PatchOp.OpReplace(["age"], jNum(1.0))
+    ]
+    if applyPatch(doc, badOps) != null { return 10 }
+    // still untouched after the failed attempt
+    if jsonSize(doc) != baseSize { return 11 }
+
+    // ---- add-then-remove of the same key is the identity ---------------
+    let roundtripOps: PatchOp[] = [
+        PatchOp.OpAdd(["scratch"], jNum(0.0)),
+        PatchOp.OpRemove(["scratch"])
+    ]
+    let roundtrip = applyPatch(doc, roundtripOps)
+    if roundtrip is null { return 12 }
+    if !jsonEquals(roundtrip!, doc) { return 12 }
+
+    // ---- opKind: top-level match STATEMENT classification --------------
+    if opKind(PatchOp.OpAdd(["x"], jNull())) != "add" { return 13 }
+    if opKind(PatchOp.OpRemove(["x"])) != "remove" { return 13 }
+    if opKind(PatchOp.OpReplace(["x"], jNull())) != "replace" { return 13 }
+    if opKind(PatchOp.OpTest(["x"], jNull())) != "test" { return 13 }
+
+    // ---- OpTally: class-method match STATEMENT, mutating this ---------
+    let tally = new OpTally()
+    foreach op in ops {
+        tally.record(op)
+    }
+    if tally.total() != ops.length { return 14 }
+    if tally.adds != 1u { return 14 }
+    if tally.removes != 1u { return 14 }
+    if tally.replaces != 1u { return 14 }
+    if tally.tests != 1u { return 14 }
+
+    // ---- is-check + as! narrowing directly on a constructed variant ---
+    let arrJson: Json = jArr([jNum(1.0), jNum(2.0), jNum(3.0)])
+    if arrJson is Json.JArr {
+        let arrPayload = (arrJson as? Json.JArr)!
+        if arrPayload.items.length != 3u { return 15 }
+    } else {
+        return 15
+    }
+
+    return 42
+}

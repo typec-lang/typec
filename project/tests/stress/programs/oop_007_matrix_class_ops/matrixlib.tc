@@ -1,0 +1,231 @@
+// matrixlib.tc — dense/diagonal matrix classes for oop_007_matrix_class_ops.
+//
+// Two nominally-distinct classes with DIFFERENT internal storage —
+//   Matrix     (rows*cols flat f64[], any shape)
+//   DiagMatrix (a single f64[] holding just the diagonal, always square)
+// — both implement the same structural `Tensor` interface, so free
+// functions below can fold/mutate over a `Tensor[]` array without caring
+// which concrete representation backs each element. Both classes also
+// reuse the SAME `OpLog` impl bundle (positionally bound to differently
+// named host fields, and under a name that doesn't match either host's
+// field names at all) to count mutating calls — the mixin composition
+// stress point mirrors oop_003/oop_006.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type Tensor = interface {
+    fn rows() -> uint
+    fn cols() -> uint
+    fn sum() -> f64
+    fn opsPerformed() -> uint
+    mut fn scaleInPlace(factor: f64) -> void
+    mut fn describe() -> string
+}
+
+// Reusable mutation-counter bundle. Its own parameter names (mutCount,
+// lastScale) intentionally differ from BOTH host classes' field names, so
+// every reference inside the bundle body goes through the bundle's own
+// aliases while storage lives on the host via positional binding.
+type OpLog = impl (mutCount: uint, lastScale: f64) {
+    mut fn recordOp(factor: f64) -> void {
+        this.mutCount = this.mutCount + 1u
+        this.lastScale = factor
+    }
+
+    fn opsPerformed() -> uint = this.mutCount
+
+    fn lastOpFactor() -> f64 = this.lastScale
+}
+
+// The running numbers kept for Matrix as a whole: main creates one and hands it to every Matrix.
+type MatrixStats = class {
+    let created: uint = 0u
+}
+
+type Matrix = class Tensor {
+    let nRows: uint
+    let nCols: uint
+    let data: f64[]
+    let opCount: uint
+    let lastFactor: f64
+    let matrixStats: MatrixStats
+
+    impl OpLog(opCount, lastFactor)
+
+    mut fn init(mut *matrixStats: MatrixStats, nRows: uint, nCols: uint) {
+        this.matrixStats = matrixStats
+        this.nRows = nRows
+        this.nCols = nCols
+        this.data = new f64[](nRows * nCols, 0.0)
+        this.opCount = 0u
+        this.lastFactor = 1.0
+        matrixStats.created = matrixStats.created + 1u
+    }
+
+    fn rows() -> uint = this.nRows
+    fn cols() -> uint = this.nCols
+
+    fn get(r: uint, c: uint) -> f64 = this.data[r * this.nCols + c]
+    mut fn set(r: uint, c: uint, v: f64) -> void { this.data[r * this.nCols + c] = v }
+
+    fn sum() -> f64 {
+        let s = 0.0
+        foreach v in this.data { s = s + v }
+        return s
+    }
+
+    mut fn scaleInPlace(factor: f64) -> void {
+        foreach idx, v in this.data { this.data[idx] = v * factor }
+        this.recordOp(factor)
+    }
+
+    // Element-wise add of an equal-shaped matrix into this one. Returns
+    // false (no mutation at all) on a shape mismatch — checked BEFORE any
+    // write, so a failed call is guaranteed to leave `this` untouched.
+    mut fn addInPlace(other: Matrix) -> bool {
+        if other.nRows != this.nRows || other.nCols != this.nCols {
+            return false
+        }
+        foreach idx, v in this.data { this.data[idx] = v + other.data[idx] }
+        return true
+    }
+
+    // Returns null (rather than throwing) on an inner-dimension mismatch —
+    // callers narrow with `!= null` / `!`.
+    mut fn *mul(mut other: Matrix) -> Matrix? {
+        if this.nCols != other.nRows {
+            return null
+        }
+        let out = new Matrix(this.matrixStats, this.nRows, other.nCols)
+        foreach i: uint in 0u, this.nRows {
+            foreach j: uint in 0u, other.nCols {
+                let acc = 0.0
+                foreach k: uint in 0u, this.nCols {
+                    acc = acc + this.get(i, k) * other.get(k, j)
+                }
+                out.set(i, j, acc)
+            }
+        }
+        return out
+    }
+
+    mut fn *transpose() -> Matrix {
+        let out = new Matrix(this.matrixStats, this.nCols, this.nRows)
+        foreach i: uint in 0u, this.nRows {
+            foreach j: uint in 0u, this.nCols {
+                out.set(j, i, this.get(i, j))
+            }
+        }
+        return out
+    }
+
+    // Trace over the leading square sub-block (min(rows, cols) terms).
+    mut fn trace() -> f64 {
+        let n = if this.nRows < this.nCols => this.nRows else this.nCols
+        let s = 0.0
+        foreach i: uint in 0u, n { s = s + this.get(i, i) }
+        return s
+    }
+
+    fn describe() -> string = "Matrix(" + this.nRows + "x" + this.nCols + ")"
+}
+
+// The running numbers kept for DiagMatrix as a whole: main creates one and hands it to every DiagMatrix.
+type DiagMatrixStats = class {
+    let created: uint = 0u
+}
+
+type DiagMatrix = class Tensor {
+    let size: uint
+    let diag: f64[]
+    let scaleCount: uint
+    let recentFactor: f64
+    let matrixStats: MatrixStats
+
+    impl OpLog(scaleCount, recentFactor)
+
+    mut fn init(mut *matrixStats: MatrixStats, mut diagMatrixStats: DiagMatrixStats, size: uint) {
+        this.matrixStats = matrixStats
+        this.size = size
+        this.diag = new f64[](size, 0.0)
+        this.scaleCount = 0u
+        this.recentFactor = 1.0
+        diagMatrixStats.created = diagMatrixStats.created + 1u
+    }
+
+    fn rows() -> uint = this.size
+    fn cols() -> uint = this.size
+
+    fn get(i: uint) -> f64 = this.diag[i]
+    mut fn set(i: uint, v: f64) -> void { this.diag[i] = v }
+
+    // Off-diagonal entries are all zero, so the full-matrix sum equals the
+    // diagonal sum without ever materializing zeros.
+    fn sum() -> f64 {
+        let s = 0.0
+        foreach v in this.diag { s = s + v }
+        return s
+    }
+
+    mut fn scaleInPlace(factor: f64) -> void {
+        foreach idx, v in this.diag { this.diag[idx] = v * factor }
+        this.recordOp(factor)
+    }
+
+    mut fn trace() -> f64 = this.sum()
+
+    // Expand to a full dense Matrix — a real cross-representation
+    // conversion, not just a relabeling.
+    mut fn *toMatrix() -> Matrix {
+        let out = new Matrix(this.matrixStats, this.size, this.size)
+        foreach i: uint in 0u, this.size { out.set(i, i, this.diag[i]) }
+        return out
+    }
+
+    fn describe() -> string = "DiagMatrix(" + this.size + "x" + this.size + ")"
+}
+
+fn identity(mut *matrixStats: MatrixStats, n: uint) -> Matrix {
+    let m = new Matrix(matrixStats, n, n)
+    foreach i: uint in 0u, n { m.set(i, i, 1.0) }
+    return m
+}
+
+// Row-major literal builder — lets main.tc hand-write matrix contents
+// without exposing `data` directly.
+fn fromRowMajor(mut *matrixStats: MatrixStats, nRows: uint, nCols: uint, vals: f64[]) -> Matrix {
+    let m = new Matrix(matrixStats, nRows, nCols)
+    foreach idx, v in vals {
+        m.set(idx / nCols, idx % nCols, v)
+    }
+    return m
+}
+
+// -- free functions operating purely through the Tensor interface --
+
+fn totalElementSum(tensors: Tensor[]) -> f64 {
+    let s = 0.0
+    foreach t in tensors { s = s + t.sum() }
+    return s
+}
+
+fn totalOps(tensors: Tensor[]) -> uint {
+    let n = 0u
+    foreach t in tensors { n = n + t.opsPerformed() }
+    return n
+}
+
+fn scaleAll(mut tensors: Tensor[], factor: f64) -> void {
+    foreach t in tensors { t.scaleInPlace(factor) }
+}
+
+fn describeAll(mut tensors: Tensor[]) -> string {
+    let s = ""
+    foreach idx, t in tensors {
+        if idx > 0u { s = s + " | " }
+        s = s + t.describe()
+    }
+    return s
+}

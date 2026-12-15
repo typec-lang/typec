@@ -1,0 +1,162 @@
+//@exit 42
+// Features: generic functions (diffSnapshots, pickPreferred, mergeSnapshots)
+// with BOTH explicit and inferred type-argument instantiation, a generic
+// class (Snapshot<T>) explicitly instantiated at two different T's, and a
+// union-constrained generic (pickPreferred / mergeSnapshots, T: int |
+// string) that only ever forwards T through (never applies a raw operator
+// to it), so it stays safe across both union members. Domain: snapshot
+// diffing/merging — comparing two point-in-time key/value captures (int
+// counters, string labels) and reconciling "reset" values back to their
+// prior state. Checks are algebraic/structural invariants (diff counts
+// partition the key sets, merge is idempotent on identical inputs) rather
+// than magic constants.
+from mylib import Entry, DiffResult, Snapshot, diffSnapshots, pickPreferred, mergeSnapshots
+
+fn buildIntSnapshots() -> (Snapshot<int>, Snapshot<int>) {
+    let oldS = new Snapshot<int>()
+    oldS.add("cpu", 40)
+    oldS.add("mem", 512)
+    oldS.add("disk", 100)
+
+    let newS = new Snapshot<int>()
+    newS.add("cpu", 40)      // same
+    newS.add("mem", 640)     // changed
+    newS.add("net", 12)      // added
+    // "disk" removed
+
+    return (oldS, newS)
+}
+
+fn buildStringSnapshots() -> (Snapshot<string>, Snapshot<string>) {
+    let oldS = new Snapshot<string>()
+    oldS.add("stage", "build")
+    oldS.add("owner", "alice")
+
+    let newS = new Snapshot<string>()
+    newS.add("stage", "deploy")   // changed
+    newS.add("owner", "alice")    // same
+    newS.add("region", "eu")      // added
+    // nothing removed
+
+    return (oldS, newS)
+}
+
+fn checkIntDiff() -> bool {
+    let (oldS, newS) = buildIntSnapshots()
+    // explicit instantiation of the generic function
+    let result = diffSnapshots<int>(oldS, newS, fn(a: int, b: int) -> bool = a == b)
+
+    if result.addedCount != 1u { return false }
+    if result.removedCount != 1u { return false }
+    if result.changedCount != 1u { return false }
+    if result.sameCount != 1u { return false }
+    // structural invariant: added+changed+same partitions the new key set,
+    // removed+changed+same partitions the old key set.
+    return result.addedCount + result.changedCount + result.sameCount == newS.size() &&
+           result.removedCount + result.changedCount + result.sameCount == oldS.size()
+}
+
+fn checkStringDiff() -> bool {
+    let (oldS, newS) = buildStringSnapshots()
+    // inferred instantiation: T comes from the Snapshot<string> arguments
+    let result = diffSnapshots(oldS, newS, fn(a: string, b: string) -> bool = a == b)
+
+    if result.addedCount != 1u { return false }
+    if result.removedCount != 0u { return false }
+    if result.changedCount != 1u { return false }
+    if result.sameCount != 1u { return false }
+    return result.addedCount + result.changedCount + result.sameCount == newS.size()
+}
+
+fn checkEmptyDiffIsIdentity() -> bool {
+    let a = new Snapshot<int>()
+    let b = new Snapshot<int>()
+    let result = diffSnapshots(a, b, fn(x: int, y: int) -> bool = x == y)
+    return result.addedCount == 0u && result.removedCount == 0u && result.changedCount == 0u && result.sameCount == 0u
+}
+
+fn checkSelfDiffIsAllSame() -> bool {
+    // Diffing two independently-built but content-identical snapshots:
+    // every key must land in "same", none in added/removed/changed.
+    let a = new Snapshot<int>()
+    a.add("a", 1)
+    a.add("b", 2)
+    a.add("c", 3)
+    let b = new Snapshot<int>()
+    b.add("a", 1)
+    b.add("b", 2)
+    b.add("c", 3)
+    let result = diffSnapshots(a, b, fn(x: int, y: int) -> bool = x == y)
+    return result.sameCount == a.size() && result.addedCount == 0u && result.removedCount == 0u && result.changedCount == 0u
+}
+
+fn checkPickPreferredInt() -> bool {
+    let isZero = fn(x: int) -> bool = x == 0
+    // explicit instantiation of the union-constrained generic
+    let kept = pickPreferred<int>(0, 77, isZero)      // new is a reset -> keep old
+    let taken = pickPreferred<int>(55, 77, isZero)    // new is real -> keep new
+    return kept == 77 && taken == 55
+}
+
+fn checkPickPreferredString() -> bool {
+    let isEmptyStr = fn(x: string) -> bool = x.isEmpty()
+    // inferred instantiation of the same union-constrained generic
+    let kept = pickPreferred("", "prod", isEmptyStr)
+    let taken = pickPreferred("staging", "prod", isEmptyStr)
+    return kept == "prod" && taken == "staging"
+}
+
+fn checkMergeIdempotent() -> bool {
+    // Merging two content-identical snapshots (no resets present) must
+    // reproduce the same key/value set exactly — an algebraic invariant.
+    let a = new Snapshot<int>()
+    a.add("x", 10)
+    a.add("y", 20)
+    let b = new Snapshot<int>()
+    b.add("x", 10)
+    b.add("y", 20)
+
+    let isZero = fn(v: int) -> bool = v == 0
+    let merged = mergeSnapshots(a, b, isZero)
+    if merged.size() != a.size() { return false }
+
+    let result = diffSnapshots(a, merged, fn(p: int, q: int) -> bool = p == q)
+    return result.sameCount == a.size() && result.changedCount == 0u
+}
+
+fn checkMergeReconcilesResets() -> bool {
+    // A "reset" (0) in the new snapshot for a pre-existing key must be
+    // reconciled back to the old value; a genuine change must survive.
+    let oldS = new Snapshot<int>()
+    oldS.add("count", 9)
+    oldS.add("errors", 3)
+
+    let newS = new Snapshot<int>()
+    newS.add("count", 0)    // reset -> reconciled back to 9
+    newS.add("errors", 5)   // real change -> stays 5
+
+    let isZero = fn(v: int) -> bool = v == 0
+    let merged = mergeSnapshots(oldS, newS, isZero)
+    if merged.size() != 2u { return false }
+
+    let countVal = 0
+    let errorsVal = 0
+    foreach e in merged.entries {
+        if e.key == "count" { countVal = e.value }
+        if e.key == "errors" { errorsVal = e.value }
+    }
+
+    return countVal == 9 && errorsVal == 5
+}
+
+fn main() -> int {
+    if !checkIntDiff() { return 1 }
+    if !checkStringDiff() { return 2 }
+    if !checkEmptyDiffIsIdentity() { return 3 }
+    if !checkSelfDiffIsAllSame() { return 4 }
+    if !checkPickPreferredInt() { return 5 }
+    if !checkPickPreferredString() { return 6 }
+    if !checkMergeIdempotent() { return 7 }
+    if !checkMergeReconcilesResets() { return 8 }
+    return 42
+}

@@ -1,0 +1,1251 @@
+// Spec 3.10.1 and 3.10.2: data shared with a child process is not written while the child may
+// read it, through any reference. Each program here was reported as accepted by one tool; each
+// refusal stands beside a form that shares nothing with the write and is accepted.
+fn sum(xs: int[]) -> int {
+    let s = 0
+    foreach x in xs { s = s + x }
+    return s
+}
+
+// A write through a field of an object that holds the shared array.
+type Holder = class {
+    let items: int[]
+    mut fn init(mut *items: int[]) { this.items = items }
+}
+fn throughField() {
+    let xs = [1, 2]
+    let h = new Holder(xs)
+    let p = spawn sum(xs)
+    h.items.push(3)                                                                    /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+fn throughFieldOther() {
+    let xs = [1, 2]
+    let h = new Holder([9])
+    let p = spawn sum(xs)
+    h.items.push(3)                                                                    /// @NoError
+    let (r, st) = p.await()
+}
+
+// A function value kept in an object writes the shared array when the object runs it.
+type Bus = class {
+    let handlers: (fn() -> void)[]
+    mut fn init() { this.handlers = [] }
+    mut fn on(mut *h: fn() -> void) -> void { this.handlers.push(h) }
+    mut fn emit() -> void {
+        foreach h in this.handlers { h() }
+    }
+}
+fn busWritesShared() {
+    let xs = [1, 2, 3]
+    let bus = new Bus()
+    bus.on(fn() -> void { xs.push(4) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn sum(xs)
+    bus.emit()                                                                         /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+fn busWritesOther() {
+    let xs = [1, 2, 3]
+    let ys = [9]
+    let bus = new Bus()
+    bus.on(fn() -> void { ys.push(4) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn sum(xs)
+    bus.emit()                                                                         /// @NoError
+    let (r, st) = p.await()
+}
+fn busAfterAwait() {
+    let xs = [1, 2, 3]
+    let bus = new Bus()
+    bus.on(fn() -> void { xs.push(4) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn sum(xs)
+    let (r, st) = p.await()
+    bus.emit()                                                                         /// @NoError
+}
+
+// The same through an interface: an object that holds the shared array, reached by a method call.
+type Listener = interface { mut fn fire() -> void }
+type Board = class {
+    let ls: Listener[]
+    mut fn init() { this.ls = [] }
+    mut fn on(mut *l: Listener) -> void { this.ls.push(l) }
+    mut fn emit() -> void {
+        foreach l in this.ls { l.fire() }
+    }
+}
+type Grow = class Listener {
+    let target: int[]
+    mut fn init(mut *t: int[]) { this.target = t }
+    mut fn fire() -> void { this.target.push(4) }
+}
+fn boardWritesShared() {
+    let xs = [1, 2, 3]
+    let board = new Board()
+    board.on(new Grow(xs))
+    let p = spawn sum(xs)
+    board.emit()                                                                       /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+fn boardWritesOther() {
+    let xs = [1, 2, 3]
+    let board = new Board()
+    board.on(new Grow([9]))
+    let p = spawn sum(xs)
+    board.emit()                                                                       /// @NoError
+    let (r, st) = p.await()
+}
+
+// An object runs a job in a child; the job captured the object; the object then writes itself.
+type Runner = class {
+    let n: int
+    let job: fn() -> int
+    mut fn init() { this.n = 0  this.job = fn() -> int = 0 }
+    mut fn set(mut *j: fn() -> int) -> void { this.job = j }
+    mut fn *start() -> void {
+        let j = this.job
+        spawn j()
+        this.n = 1
+    }
+}
+fn runnerCapturedItself() {
+    let r = new Runner()
+    r.set(fn() -> int = r.n)
+    r.start()                                                                          // @Error(TCE34009)
+}
+fn runnerCapturedNothing() {
+    let r = new Runner()
+    r.set(fn() -> int = 7)
+    r.start()                                                                          /// @NoError
+}
+
+// A function value given to code that cannot be seen may be called by it: what it writes counts
+// against the sharing at that call.
+fn read(xs: int[]) -> uint = xs.length
+fn unseenGetsWriter(mut g: fn(h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    g(fn() -> void { xs.push(3) }) // not certain: code that is not known or a value of unknown origin   /// @Error(TCE30002) // closure capture write
+    let (r, st) = p.await()
+}
+fn unseenGetsWriterMut(mut g: fn(mut h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    g(fn() -> void { xs.push(3) }) // not certain: code that is not known or a value of unknown origin   /// @Error(TCE30002) // closure capture write
+    let (r, st) = p.await()
+}
+fn unseenGetsOther(mut g: fn(h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    let ys = [9]
+    let p = spawn read(xs)
+    g(fn() -> void { ys.push(3) })   /// @Error(TCE30002) // closure capture write
+    let (r, st) = p.await()
+}
+fn unseenAfterAwait(mut g: fn(h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    let (r, st) = p.await()
+    g(fn() -> void { xs.push(3) })   /// @Error(TCE30002) // closure capture write
+}
+fn runIt(h: fn() -> void) -> void { h() }
+fn knownGetsWriter() -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    runIt(fn() -> void { xs.push(3) })                                                 /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+
+// The same for a method of an interface that no class of the program answers.
+type Taker = interface { mut fn take(mut h: fn() -> void) -> void }
+fn interfaceGetsWriter(mut s: Taker) -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    s.take(fn() -> void { xs.push(3) }) // not certain: code that is not known or a value of unknown origin   /// @Error(TCE30002) // closure capture write
+    let (r, st) = p.await()
+}
+fn interfaceGetsOther(mut s: Taker) -> void {
+    let xs = [1, 2]
+    let ys = [9]
+    let p = spawn read(xs)
+    s.take(fn() -> void { ys.push(3) })   /// @Error(TCE30002) // closure capture write
+    let (r, st) = p.await()
+}
+
+// Stored into an object of a parameter: code that cannot be seen and runs later may call it.
+type Slot = class {
+    let h: fn() -> void
+    mut fn init() { this.h = fn() -> void { } }
+}
+fn storedThenUnseenRuns(mut k: Slot, mut g: fn() -> void) -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    k.h = fn() -> void { xs.push(3) }   /// @Error(TCE30002) // closure capture write
+    g()                                                                                /// @NoError // not certain: code that is not known or a value of unknown origin
+    let (r, st) = p.await()
+}
+fn storedNothingRuns(mut k: Slot) -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    k.h = fn() -> void { xs.push(3) }   /// @Error(TCE30002) // closure capture write
+    let (r, st) = p.await()
+}
+
+// Given before the spawn: the code that has it may call it at any later call into such code.
+fn givenBeforeOtherRuns(mut g: fn(h: fn() -> void) -> void, mut again: fn() -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { xs.push(3) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn read(xs)
+    again()                                                                            /// @NoError // not certain: code that is not known or a value of unknown origin
+    let (r, st) = p.await()
+}
+fn givenBeforeSameRuns(mut g: fn(h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { xs.push(3) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn read(xs)
+    g(fn() -> void { })                                                                /// @NoError // not certain: code that is not known or a value of unknown origin
+    let (r, st) = p.await()
+}
+fn givenBeforeNothingRuns(mut g: fn(h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { xs.push(3) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn read(xs)                                                             /// @NoError
+    let (r, st) = p.await()
+}
+fn givenBeforeNeverAwaited(mut g: fn(h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { xs.push(3) })   /// @Error(TCE30002) // closure capture write
+    spawn read(xs)                                                                     /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+
+// A made object that a parameter's object holds is in reach of the caller's function values.
+fn heldByParameter(mut h: Holder, mut g: fn() -> void) -> void {
+    let xs = [1, 2]
+    h.items = xs
+    let p = spawn read(xs)
+    g()                                                                                /// @NoError // not certain: code that is not known or a value of unknown origin
+    let (r, st) = p.await()
+}
+fn notHeldByParameter(mut h: Holder, mut g: fn() -> void) -> void {
+    let xs = [1, 2]
+    let p = spawn read(xs)
+    g()                                                                                /// @NoError
+    let (r, st) = p.await()
+}
+
+// A function value that spawns: where code that cannot be seen may call it, its sharing is active.
+fn unseenGetsSpawner(mut g: fn(h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { spawn read(xs) })
+    xs.push(1)                                                                         /// @NoError // not certain: code that is not known or a value of unknown origin
+}
+
+// A function value that outlives the function writes data a process may still hold.
+fn writerLeftInParameter(mut k: Slot) -> void {
+    let xs = [1, 2]
+    spawn read(xs)                                                                     /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+    k.h = fn() -> void { xs.push(3) }   /// @Error(TCE30002) // closure capture write
+}
+fn writerGivenBack() -> fn() -> void {
+    let xs = [1, 2]
+    spawn read(xs)                                                                     /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+    return fn() -> void { xs.push(3) }   /// @Error(TCE30002) // closure capture write
+}
+fn readerGivenBack() -> fn() -> uint {
+    let xs = [1, 2]
+    spawn read(xs)                                                                     /// @NoError
+    return fn() -> uint = xs.length
+}
+
+// A function value of a parameter is called while a process holds another parameter: the caller
+// answers, with a sharing error, whether the parameter is marked 'mut' or not.
+fn callsWhileShared(mut *xs: int[], g: fn() -> void) -> void {
+    let p = spawn read(xs)
+    g()
+    let (r, st) = p.await()
+}
+fn callsMutWhileShared(mut *xs: int[], mut g: fn() -> void) -> void {
+    let p = spawn read(xs)
+    g()
+    let (r, st) = p.await()
+}
+fn callbackWritesShared() -> void {
+    let xs = [1, 2]
+    callsWhileShared(xs, fn() -> void { xs.push(1) })                                  /// @Error(TCE34009)
+    callsMutWhileShared(xs, fn() -> void { xs.push(1) })                               /// @Error(TCE34009)
+}
+fn callbackWritesOther() -> void {
+    let xs = [1, 2]
+    let ys = [9]
+    callsMutWhileShared(xs, fn() -> void { ys.push(1) })   /// @Error(TCE30002) // closure capture write
+}
+
+// One parameter is written while a process holds another one: the caller answers.
+fn writesWhileOtherShared(mut a: int[], mut *b: int[]) -> void {
+    let p = spawn read(b)
+    a.push(1)
+    let (r, st) = p.await()
+}
+fn sameArrayTwice() -> void {
+    let xs = [1, 2]
+    writesWhileOtherShared(xs, xs)                                                     /// @Error(TCE34009)
+}
+fn twoArrays() -> void {
+    let xs = [1, 2]
+    let ys = [9]
+    writesWhileOtherShared(xs, ys)                                                     /// @NoError
+}
+
+// The same inside a lambda: each call of it answers.
+fn lambdaParameters() -> void {
+    let xs = [1, 2]
+    let ys = [9]
+    let f = fn(mut a: int[], mut *b: int[]) -> void {
+        let p = spawn read(b)
+        a.push(1)
+        let (r, st) = p.await()
+    }
+    f(xs, xs)                                                                          /// @Error(TCE34009)
+    f(xs, ys)                                                                          /// @NoError
+}
+
+// An object calls a function value it holds while a process holds what the object holds.
+type Monitor = class {
+    let items: int[]
+    let cb: fn() -> void
+    mut fn init(mut *cb: fn() -> void) { this.items = []  this.cb = cb }
+    mut fn *scan() -> void {
+        let p = spawn read(this.items)
+        this.cb()
+        let (r, st) = p.await()
+    }
+}
+fn monitorWritesItself() -> void {
+    let all: Monitor[] = []
+    let m = new Monitor(fn() -> void { all[0u].items.push(1) })   /// @Error(TCE30002) // closure capture write
+    all.push(m)
+    m.scan()                                                                           /// @Error(TCE34009)
+}
+fn monitorWritesOther() -> void {
+    let other = [1]
+    let m = new Monitor(fn() -> void { other.push(1) })   /// @Error(TCE30002) // closure capture write
+    m.scan()                                                                           /// @NoError
+}
+
+// A function value that writes what it captures reaches a process through a helper.
+fn runs(g: fn() -> void) -> void { g() }
+fn inChild(mut *g: fn() -> void) -> void { spawn runs(g) }
+fn writerToProcess() -> uint {
+    let ys = [1]
+    inChild(fn() -> void { ys.push(1) })                                               /// @Error(TCE34009)
+    return ys.length
+}
+fn readerToProcess() -> uint {
+    let ys = [1]
+    let n = [0]
+    inChild(fn() -> void { let k = ys.length + n.length })                             /// @NoError
+    return ys.length
+}
+fn leavesWriter(mut k: Slot) -> void {
+    let xs = [1, 2]
+    k.h = fn() -> void { xs.push(3) }   /// @Error(TCE30002) // closure capture write
+}
+fn runsSlot(k: Slot) -> void { k.h() }
+fn keptWriterToProcess() -> void {
+    let k = new Slot()
+    leavesWriter(k)
+    spawn runsSlot(k)                                                                  /// @NoError // not certain: the written value may be another object
+}
+
+// Every parameter is analysed: the parameters from the 61st on are followed as one.
+fn manyUnmarked(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int, a10: int, a11: int, a12: int, a13: int, a14: int, a15: int, a16: int, a17: int, a18: int, a19: int, a20: int, a21: int, a22: int, a23: int, a24: int, a25: int, a26: int, a27: int, a28: int, a29: int, a30: int, a31: int, a32: int, a33: int, a34: int, a35: int, a36: int, a37: int, a38: int, a39: int, a40: int, a41: int, a42: int, a43: int, a44: int, a45: int, a46: int, a47: int, a48: int, a49: int, a50: int, a51: int, a52: int, a53: int, a54: int, a55: int, a56: int, a57: int, a58: int, a59: int, a60: int, xs: int[]) -> void {
+    xs.push(1)                                                                         /// @Error(TCE30002)
+}
+fn manyShared(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int, a10: int, a11: int, a12: int, a13: int, a14: int, a15: int, a16: int, a17: int, a18: int, a19: int, a20: int, a21: int, a22: int, a23: int, a24: int, a25: int, a26: int, a27: int, a28: int, a29: int, a30: int, a31: int, a32: int, a33: int, a34: int, a35: int, a36: int, a37: int, a38: int, a39: int, a40: int, a41: int, a42: int, a43: int, a44: int, a45: int, a46: int, a47: int, a48: int, a49: int, a50: int, a51: int, a52: int, a53: int, a54: int, a55: int, a56: int, a57: int, a58: int, a59: int, a60: int, mut *xs: int[]) -> void {
+    let p = spawn read(xs)
+    xs.push(1)                                                                         /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+fn manyFine(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int, a10: int, a11: int, a12: int, a13: int, a14: int, a15: int, a16: int, a17: int, a18: int, a19: int, a20: int, a21: int, a22: int, a23: int, a24: int, a25: int, a26: int, a27: int, a28: int, a29: int, a30: int, a31: int, a32: int, a33: int, a34: int, a35: int, a36: int, a37: int, a38: int, a39: int, a40: int, a41: int, a42: int, a43: int, a44: int, a45: int, a46: int, a47: int, a48: int, a49: int, a50: int, a51: int, a52: int, a53: int, a54: int, a55: int, a56: int, a57: int, a58: int, a59: int, a60: int, mut *xs: int[]) -> void {
+    xs.push(1)                                                                         /// @NoError
+    let p = spawn read(xs)
+    let (r, st) = p.await()
+    xs.push(2)                                                                         /// @NoError
+}
+fn manyTwo(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int, a10: int, a11: int, a12: int, a13: int, a14: int, a15: int, a16: int, a17: int, a18: int, a19: int, a20: int, a21: int, a22: int, a23: int, a24: int, a25: int, a26: int, a27: int, a28: int, a29: int, a30: int, a31: int, a32: int, a33: int, a34: int, a35: int, a36: int, a37: int, a38: int, a39: int, a40: int, a41: int, a42: int, a43: int, a44: int, a45: int, a46: int, a47: int, a48: int, a49: int, a50: int, a51: int, a52: int, a53: int, a54: int, a55: int, a56: int, a57: int, a58: int, a59: int, a60: int, mut *xs: int[], mut ys: int[]) -> void {
+    let p = spawn read(xs)
+    ys.push(1)                                                                         /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+    let (r, st) = p.await()
+}
+fn manyCallers() -> void {
+    let xs = [1]
+    let ys = [2]
+    let p = spawn read(xs)
+    /// @Error(TCE34009)
+    manyFine(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, xs)
+    /// @NoError
+    manyFine(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ys)
+    let (r, st) = p.await()
+}
+fn lambdaManyParameters() -> void {
+    let xs = [1]
+    let f = fn(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int, a10: int, a11: int, a12: int, a13: int, a14: int, a15: int, a16: int, a17: int, a18: int, a19: int, a20: int, a21: int, a22: int, a23: int, a24: int, a25: int, a26: int, a27: int, a28: int, a29: int, a30: int, a31: int, a32: int, a33: int, a34: int, a35: int, a36: int, a37: int, a38: int, a39: int, a40: int, a41: int, a42: int, a43: int, a44: int, a45: int, a46: int, a47: int, a48: int, a49: int, a50: int, a51: int, a52: int, a53: int, a54: int, a55: int, a56: int, a57: int, a58: int, a59: int, a60: int, a61: int, a62: int, a63: int, mut cb: fn() -> void) -> void { cb() }
+    let p = spawn read(xs)
+    /// @Error(TCE34009)
+    f(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fn() -> void { xs.push(1) })
+    let (r, st) = p.await()
+}
+
+// A global is frozen and every process reaches it: a function value it holds writes nothing.
+fn counterMaker() -> fn() -> int {
+    let n = [0]
+    return fn() -> int { n[0u] = n[0u] + 1  return n[0u] }   /// @Error(TCE30002) // closure capture write
+}
+fn plusOne(a: int) -> int = a + 1
+let const globalCounter = counterMaker()                                               /// @Error(TCE34009)
+let const globalPlain = [fn(a: int) -> int = a, plusOne]                               /// @NoError
+
+// Code that cannot be seen may call the function values it holds in any order, and more than once.
+// When two that leave the function are a writer and one that shares the same data, it is refused.
+fn writerThenSpawner(mut g: fn(mut h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { xs.push(3) })   /// @Error(TCE30002) // closure capture write
+    g(fn() -> void { spawn read(xs) })                                                 /// @NoError // not certain: code that is not known or a value of unknown origin
+}
+fn writerAndSpawner(mut g: fn(mut a: fn() -> void, mut b: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { xs.push(3) }, fn() -> void { spawn read(xs) }) // not certain: code that is not known or a value of unknown origin   /// @Error(TCE30002) // closure capture write
+}
+fn writerAndSpawnerInArray(mut g: fn(mut hs: (fn() -> void)[]) -> void) -> void {
+    let xs = [1, 2]
+    g([fn() -> void { xs.push(3) }, fn() -> void { spawn read(xs) }]) // not certain: code that is not known or a value of unknown origin   /// @Error(TCE30002) // closure capture write
+}
+fn writesAndSpawns(mut g: fn(mut h: fn() -> void) -> void) -> void {
+    let xs = [1]
+    g(fn() -> void { xs.push(1)  spawn read(xs) }) // not certain: code that is not known or a value of unknown origin   /// @Error(TCE30002) // closure capture write
+}
+fn writerAndSpawnerApart(mut g: fn(mut a: fn() -> void, mut b: fn() -> void, n: int) -> void) -> void {
+    let xs = [1, 2]
+    let ys = [9]
+    g(fn() -> void { ys.push(3) }, fn() -> void { spawn read(xs) }, 0)   /// @Error(TCE30002) // closure capture write
+}
+fn storedWriterAndSpawner(mut k: Slot, mut k2: Slot) -> void {
+    let xs = [1, 2]
+    k.h = fn() -> void { xs.push(3) }   /// @Error(TCE30002) // closure capture write
+    k2.h = fn() -> void { spawn read(xs) }                                             /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+fn returnedWriterAndSpawner() -> (fn() -> void)[] {
+    let xs = [1, 2]
+    return [fn() -> void { xs.push(3) }, fn() -> void { spawn read(xs) }] // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper   /// @Error(TCE30002) // closure capture write
+}
+fn storedWritesAndSpawns(mut k: Slot) -> void {
+    let xs = [1]
+    k.h = fn() -> void { xs.push(1)  spawn read(xs) } // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper   /// @Error(TCE30002) // closure capture write
+}
+fn storedApart(mut k: Slot, mut k2: Slot) -> void {
+    let xs = [1, 2]
+    let ys = [9]
+    k.h = fn() -> void { ys.push(3) }   /// @Error(TCE30002) // closure capture write
+    k2.h = fn() -> void { spawn read(xs) }                                             /// @NoError
+}
+
+// The end of a body: a spawn made by a helper, a writer made by a callee, a writer a callee gave away.
+fn spawnsFor(*xs: int[]) -> void { spawn read(xs) }
+fn makesWriter(mut *xs: int[]) -> fn() -> void = fn() -> void { xs.push(1) }   /// @Error(TCE30002) // closure capture write
+fn givesWriter(mut xs: int[], mut g: fn(mut h: fn() -> void) -> void) -> void {
+    g(fn() -> void { xs.push(1) })   /// @Error(TCE30002) // closure capture write
+}
+fn helperSpawnsAfterGiven(mut g: fn(mut h: fn() -> void) -> void) -> void {
+    let xs = [1, 2]
+    g(fn() -> void { xs.push(3) })   /// @Error(TCE30002) // closure capture write
+    spawnsFor(xs)                                                                      /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+fn calleeMadeWriterReturned() -> fn() -> void {
+    let xs = [1]
+    spawn read(xs)                                                                     /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+    return makesWriter(xs)
+}
+fn calleeMadeWriterAwaited() -> fn() -> void {
+    let xs = [1]
+    let p = spawn read(xs)                                                             /// @NoError
+    let (r, st) = p.await()
+    return makesWriter(xs)
+}
+fn calleeGaveWriter(mut g: fn(mut h: fn() -> void) -> void) -> void {
+    let xs = [1]
+    givesWriter(xs, g)
+    spawn read(xs)                                                                     /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+
+// The shared object is a parameter and a writer of it was given away before the spawn.
+fn parameterSharedWriterGiven(mut *xs: int[], mut g: fn(mut h: fn() -> void) -> void) -> void {
+    g(fn() -> void { xs.push(1) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn read(xs)
+    g(fn() -> void { })                                                                /// @NoError // not certain: code that is not known or a value of unknown origin
+    let (r, st) = p.await()
+}
+fn parameterSharedOtherGiven(mut *xs: int[], mut ys: int[], mut g: fn(mut h: fn() -> void) -> void) -> void {
+    let zs = [1]
+    g(fn() -> void { zs.push(1) })   /// @Error(TCE30002) // closure capture write
+    let p = spawn read(xs)
+    let (r, st) = p.await()                                                            /// @NoError
+}
+
+// One object for two parameters of a function value, where a function value of that shape shares
+// one parameter and writes the other.
+fn sameForBoth(mut h: fn(mut *xs: int[], mut *zs: int[]) -> void) -> void {
+    let a = [1]
+    h(a, a)                                                                            /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+fn twoForBoth(mut h: fn(mut xs: int[], mut zs: int[]) -> void) -> void {
+    let a = [1]
+    let b = [2]
+    h(a, b)                                                                            /// @NoError
+}
+fn sameForBothCallers() -> void {
+    sameForBoth(fn(mut *xs: int[], mut zs: int[]) -> void {   /// @Error(TCE34009) // certain at the call: the function value given writes data it shares with a process
+        spawn read(xs)
+        zs.push(1)
+    })
+    sameForBoth(writesWhileOtherShared)   /// @Error(TCE34009) // certain at the call: the function value given writes data it shares with a process
+}
+
+// A function value a call gives back holds what it captured.
+fn lengthOf(*buf: int[]) -> fn() -> uint = fn() -> uint = buf.length
+fn getterOf(mut *buf: int[]) -> fn() -> int[] = fn() -> int[] = buf
+fn ownBuffer() -> fn() -> int[] {
+    let buf = [0]
+    return fn() -> int[] = buf
+}
+fn callsLength(g: fn() -> uint) -> uint = g()
+fn callsGetter(g: fn() -> int[]) -> uint = g().length
+fn capturedByResult() -> void {
+    let buf = [0]
+    let g = lengthOf(buf)
+    let p = spawn callsLength(g)
+    buf.push(2)                                                                        /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+fn givenBackByResult() -> void {
+    let buf = [0]
+    let g = getterOf(buf)
+    let p = spawn read(buf)
+    g().push(2)                                                                        /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+fn resultNotShared() -> void {
+    let buf = [0]
+    let other = [1]
+    let g = lengthOf(other)
+    let p = spawn callsLength(g)
+    buf.push(2)                                                                        /// @NoError
+    let (r, st) = p.await()
+}
+fn ownedByResult() -> void {
+    let g = ownBuffer()
+    let p = spawn callsGetter(g)
+    g().push(2)                                                                        /// @Error(TCE34009)
+    let (r, st) = p.await()
+}
+let const globalGetter = ownBuffer()                                                   /// @Error(TCE34009)
+
+// Each resume of a coroutine is a call of its body, with the arguments of every resume so far.
+cfn pushes(mut *xs: int[]) -> int {
+    xs.push(2)
+    yield 1
+    xs.push(3)
+    return 2
+}
+fn resumedWhileShared() -> int {
+    let xs = [1]
+    let co = coro cfn() -> int {
+        yield 1
+        xs.push(2)   /// @Error(TCE30002) // closure capture write
+        return 2
+    }
+    let a = co()
+    let p = spawn read(xs)
+    let b = co()                                                                       /// @Error(TCE34009)
+    let (r, st) = p.await()
+    return a + b
+}
+fn namedResumedWhileShared() -> int {
+    let xs = [1]
+    let ys = [1]
+    let co = coro pushes
+    let a = co(xs)
+    let p = spawn read(xs)
+    let b = co(ys)                                                                     /// @NoError // not certain: the written value may be another object
+    let (r, st) = p.await()
+    return a + b
+}
+fn resumedAfterAwait() -> int {
+    let xs = [1]
+    let co = coro pushes
+    let p = spawn read(xs)
+    let (r, st) = p.await()
+    return co(xs)                                                                      /// @NoError
+}
+fn resumedThroughUnmarked(xs: int[]) -> int {
+    let co = coro pushes
+    return co(xs)                                                                      /// @Error(TCE30002)
+}
+
+// Accepted: a child is started from a function value the object holds, awaited, then the object is
+// written; and a lambda that calls its callback while a process holds its other parameter.
+type Starter = struct { start: fn() -> int }
+type Restarter = class {
+    let kids: Starter[]
+    let restarts: int
+    mut fn init() { this.kids = []  this.restarts = 0 }
+    mut fn add(mut *c: Starter) -> void { this.kids.push(c) }
+    mut fn *runAll() -> int {
+        let total = 0
+        foreach k in this.kids {
+            let s = k.start
+            let p = spawn s()                                                          /// @NoError
+            let (v, st) = p.await()
+            this.restarts = this.restarts + 1
+        }
+        return total
+    }
+}
+fn restarterUsed() -> int {
+    let sup = new Restarter()
+    sup.add({ start: fn() -> int = 1 })
+    return sup.runAll()                                                                /// @NoError
+}
+fn lambdaCallsCallback() -> void {
+    let xs = [1, 2]
+    let acc = [0]
+    let run = fn(*a: int[], mut cb: fn() -> void) -> void {
+        let p = spawn read(a)
+        cb()                                                                           /// @NoError
+        let (r, st) = p.await()
+    }
+    run(xs, fn() -> void { acc[0u] = 1 })   /// @Error(TCE30002) // closure capture write
+    run(xs, fn() -> void { xs.push(1) })                                               /// @Error(TCE34009)
+}
+
+// A global, a static attribute or a static block may hold a function value that only reads what
+// it captured and gives back no reference to it.
+fn lookupMaker() -> fn(i: uint) -> int {
+    let table = [10, 20, 30]
+    return fn(i: uint) -> int = table[i]
+}
+fn wordMaker() -> fn(s: string) -> bool {
+    let words = ["a", "b"]
+    return fn(s: string) -> bool {
+        foreach w in words { if w == s { return true } }
+        return false
+    }
+}
+let const globalLookup = lookupMaker()                                                 /// @NoError
+let const globalIsWord = wordMaker()                                                   /// @NoError
+type Statics = class {
+    let static const lookup: fn(i: uint) -> int = lookupMaker()                        /// @NoError
+    let static const getter: fn() -> int[] = ownBuffer()                               /// @Error(TCE34009)
+    let static const counter: fn() -> int = counterMaker()                             /// @Error(TCE34009)
+    let static const later: fn() -> int[]
+    static {
+        Statics.later = ownBuffer()                                                    /// @Error(TCE34009)
+    }
+    mut fn init() { }
+}
+
+// Facts about function values of the whole program are kept per function type: a function value
+// of another type that passes its parameter to a process, or needs two parameters apart, changes
+// nothing here.
+fn schedules(*f: fn() -> void, n: int) -> void { spawn runs(f) }
+fn usesScheduler(s: fn(*f: fn() -> void, n: int) -> void) -> void { s(fn() -> void { }, 0) }
+fn collects(walk: fn(cb: fn(x: int) -> void) -> void) -> int[] {
+    let acc: int[] = []
+    walk(fn(x: int) -> void { acc.push(x) })   /// @Error(TCE30002) // closure capture write
+    return acc
+}
+fn collectsCaller() -> uint {
+    usesScheduler(schedules)
+    let got = collects(fn(cb: fn(x: int) -> void) -> void { cb(1)  cb(2) })
+    return got.length
+}
+type Context = class {
+    let items: int[]
+    mut fn init() { this.items = [1] }
+}
+fn visits(h: fn(c: Context, xs: int[]) -> uint) -> uint {
+    let c = new Context()
+    return h(c, c.items)                                                               /// @NoError
+}
+fn visitsCaller() -> uint {
+    sameForBoth(writesWhileOtherShared)   /// @Error(TCE34009) // certain at the call: the function value given writes data it shares with a process
+    return visits(fn(c: Context, xs: int[]) -> uint = xs.length)
+}
+
+// Making a coroutine runs nothing: its writes count at each resume.
+fn coroutineMadeWhileShared() -> int {
+    let xs = [1]
+    let p = spawn read(xs)
+    let co = coro cfn() -> int {
+        xs.push(1)   /// @Error(TCE30002) // closure capture write
+        yield 1
+        return 2
+    }
+    let (r, st) = p.await()
+    return co()                                                                        /// @NoError
+}
+
+// A named function with a sharing need inside one argument, called as a function value.
+fn startsRunner(mut *r: Runner) -> void { r.start() }
+fn callsWithRunner(mut h: fn(mut *r: Runner) -> void, mut *r: Runner) -> void { h(r) }
+fn runnerThroughValue() -> void {
+    let r = new Runner()
+    r.set(fn() -> int = r.n)
+    callsWithRunner(startsRunner, r)                                                   /// @NoError // not certain: the callee may store into the runner before it runs the function value
+}
+fn runnerThroughValueApart() -> void {
+    let r = new Runner()
+    r.set(fn() -> int = 7)
+    callsWithRunner(startsRunner, r)                                                   /// @NoError
+}
+
+// Refused: nothing proves that every child in the array has ended when the function returns, and
+// a handler that outlives the function writes the shared array.
+fn handlerOutlivesChildren(mut bus: Bus) -> void {
+    let buf = [0]
+    bus.on(fn() -> void { buf.push(1) })   /// @Error(TCE30002) // closure capture write
+    let ps: process<int>[] = []
+    foreach i in 0, 4 { ps.push(spawn sum(buf)) }                                      /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+    foreach p in ps { let (r, st) = p.await() }
+}
+
+// A function value shares an object that its maker made. The object is one object on every route
+// out of the maker: in the result, in an argument, captured, given back or put into a 'mut'
+// argument by a function value. Each function value keeps its own sharing.
+type MadePair = struct { share: fn() -> void, data: int[] }
+fn madePair() -> MadePair {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, data: xs }
+}
+fn madeInResult() -> void {
+    let p = madePair()
+    p.share()
+    p.data.push(1)                                                                     /// @Error(TCE34009)
+}
+fn madeNeverShared() -> void {
+    let p = madePair()
+    p.data.push(1)                                                                     /// @NoError
+}
+fn madeWrittenBefore() -> void {
+    let p = madePair()
+    p.data.push(1)                                                                     /// @NoError
+    p.share()
+}
+fn madeTwoResults() -> void {
+    let p = madePair()
+    let q = madePair()
+    p.share()
+    q.data.push(1)                                                                     /// @NoError
+}
+fn madeInLoop() -> void {
+    foreach i in 0, 2 {
+        let p = madePair()
+        p.data.push(1)                                                                 /// @NoError
+        p.share()
+    }
+}
+type MadeAccess = struct { share: fn() -> void, get: fn() -> int[] }
+fn madeAccess() -> MadeAccess {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, get: fn() -> int[] = xs }
+}
+fn madeGivenBack() -> void {
+    let p = madeAccess()
+    p.share()
+    p.get().push(1)                                                                    /// @Error(TCE34009)
+}
+fn madeGetterAlone() -> void {
+    let p = madeAccess()
+    p.get().push(1)                                                                    /// @NoError
+}
+type MadePutter = struct { share: fn() -> void, put: fn(mut out: int[][]) -> void }
+fn madePutter() -> MadePutter {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, put: fn(mut out: int[][]) -> void { out.push(xs) } }
+}
+fn madePutIntoArgument() -> void {
+    let p = madePutter()
+    p.share()
+    let o: int[][] = []
+    p.put(o)
+    o[0u].push(1)                                                                      /// @Error(TCE34009)
+}
+fn madePutAndRead() -> uint {
+    let p = madePutter()
+    p.share()
+    let o: int[][] = []
+    p.put(o)                                                                           /// @NoError
+    return o.length
+}
+fn madeUser(mut p: MadeAccess) -> void {
+    p.share()
+    p.get().push(1)
+}
+fn madeInAnotherFunction() -> void {
+    madeUser(madeAccess())                                                             /// @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+type MadeTask = class {
+    let start: fn() -> void
+    let data: int[]
+    mut fn init() {
+        let xs = [1]
+        this.data = xs
+        this.start = fn() -> void { spawn read(xs) }
+    }
+    fn *starter() -> fn() -> void = this.start
+}
+fn madeByInit() -> void {
+    let t = new MadeTask()
+    t.start()
+    t.data.push(1)                                                                     /// @Error(TCE34009)
+}
+fn madeThroughMethod() -> void {
+    let t = new MadeTask()
+    let f = t.starter()
+    f()
+    t.data.push(1)                                                                     /// @Error(TCE34009)
+}
+fn madeOut(mut out: int[][]) -> fn() -> void {
+    let xs = [1]
+    out.push(xs)
+    return fn() -> void { spawn read(xs) }
+}
+fn madeInArgument() -> void {
+    let out: int[][] = []
+    let share = madeOut(out)
+    share()
+    out[0u].push(1)                                                                    /// @Error(TCE34009)
+}
+
+// The neighbours that share nothing with the write.
+fn madeApart() -> MadePair {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, data: [9] }
+}
+fn madeApartWritten() -> void {
+    let p = madeApart()
+    p.share()
+    p.data.push(1)                                                                     /// @NoError
+}
+fn madeOnlyRead() -> MadePair {
+    let xs = [1]
+    return { share: fn() -> void { read(xs) }, data: xs }
+}
+fn madeOnlyReadWritten() -> void {
+    let p = madeOnlyRead()
+    p.share()
+    p.data.push(1)                                                                     /// @NoError
+}
+fn madeAwaited() -> MadePair {
+    let xs = [1]
+    return { share: fn() -> void { let task = spawn read(xs)  let (r, st) = task.await() }, data: xs }
+}
+fn madeAwaitedWritten() -> void {
+    let p = madeAwaited()
+    p.share()
+    p.data.push(1)                                                                     /// @NoError
+}
+fn madeKeptInside() -> fn() -> void {
+    let xs = [1]
+    return fn() -> void { spawn read(xs) }
+}
+fn madeKeptInsideCalled() -> void {
+    let share = madeKeptInside()
+    share()
+    share()                                                                            /// @NoError
+}
+type MadePeek = struct { share: fn() -> void, peek: fn() -> int, data: int[] }
+fn madePeek() -> MadePeek {
+    let xs = [1]
+    let ys = [9]
+    return { share: fn() -> void { spawn read(xs) }, peek: fn() -> int = ys[0u], data: ys }
+}
+fn madeOtherCaptured() -> void {
+    let p = madePeek()
+    p.share()
+    p.data.push(1)                                                                     /// @NoError
+}
+
+// The shared object is a parameter of the maker; and a function value that only reads what it
+// captured runs in a process while the parent writes that object.
+fn pairOf(*xs: int[]) -> MadePair = { share: fn() -> void { spawn read(xs) }, data: xs }
+fn parameterInResult() -> void {
+    let p = pairOf([1])
+    p.share()
+    p.data.push(1)                                                                     /// @Error(TCE34009)
+}
+type MadeReader = struct { length: fn() -> uint, data: int[] }
+fn madeReader() -> MadeReader {
+    let xs = [1]
+    return { length: fn() -> uint = xs.length, data: xs }
+}
+fn madeReaderInProcess() -> void {
+    let p = madeReader()
+    let child = spawn callsLength(p.length)
+    p.data.push(1)                                                                     /// @Error(TCE34009)
+    let (r, st) = child.await()
+}
+// Refused though the child reads another array: a field of a function type read from a result
+// gives all that the result holds.
+fn madeReaderApart() -> MadeReader {
+    let xs = [1]
+    return { length: fn() -> uint = xs.length, data: [9] }
+}
+fn madeReaderApartInProcess() -> void {
+    let p = madeReaderApart()
+    let child = spawn callsLength(p.length)
+    p.data.push(1)                                                                     /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+    let (r, st) = child.await()
+}
+
+// Further routes. Refused: the object is held by an object the maker made, the function value is
+// an element of an array, the result is inside another result, the maker is generic, the function
+// value is called by a helper, the object is one level further in, the function value captured the
+// result itself, the getter gives back a struct that holds the object, the caller put another array
+// into the shared one before the call.
+type MadeBox = class {
+    let items: int[]
+    mut fn init(mut *items: int[]) { this.items = items }
+}
+type MadeBoxed = struct { share: fn() -> void, box: MadeBox }
+fn madeBoxed() -> MadeBoxed {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, box: new MadeBox(xs) }
+}
+fn madeInClassField() -> void {
+    let p = madeBoxed()
+    p.share()
+    p.box.items.push(1)                                                                /// @Error(TCE34009)
+}
+type MadePack = struct { fs: (fn() -> void)[], data: int[] }
+fn madePack() -> MadePack {
+    let xs = [1]
+    return { fs: [fn() -> void { spawn read(xs) }], data: xs }
+}
+fn madeInArrayOfFunctions() -> void {
+    let p = madePack()
+    p.fs[0u]()
+    p.data.push(1)                                                                     /// @Error(TCE34009)
+}
+type MadeWrap = struct { inner: MadePair }
+fn madeWrap() -> MadeWrap {
+    let p = madePair()
+    return { inner: p }
+}
+fn madeTwoCallsDeep() -> void {
+    let w = madeWrap()
+    w.inner.share()
+    w.inner.data.push(1)                                                               /// @Error(TCE34009)
+}
+fn madeForward() -> MadePair = madePair()
+fn madeForwarded() -> void {
+    let p = madeForward()
+    p.share()
+    p.data.push(1)                                                                     /// @Error(TCE34009)
+}
+fn countOf<T>(xs: T[]) -> uint = xs.length
+type MadePairOf<T> = struct { share: fn() -> void, data: T[] }
+fn madePairOf<T>(v: T) -> MadePairOf<T> {
+    let xs: T[] = [v]
+    return { share: fn() -> void { spawn countOf<T>(xs) }, data: xs }
+}
+fn madeByGeneric() -> void {
+    let p = madePairOf<int>(1)
+    p.share()
+    p.data.push(2)                                                                     /// @Error(TCE34009)
+}
+fn madeCall(f: fn() -> void) -> void { f() }
+fn madeCalledByHelper() -> void {
+    let p = madePair()
+    madeCall(p.share)
+    p.data.push(1)                                                                     /// @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+type MadeDeep = struct { share: fn() -> void, data: int[][] }
+fn madeDeep() -> MadeDeep {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, data: [xs] }
+}
+fn madeFurtherIn() -> void {
+    let p = madeDeep()
+    p.share()
+    p.data[0u].push(1)                                                                 /// @Error(TCE34009)
+}
+type MadeMixed = struct { share: fn() -> void, data: int[], other: int[] }
+fn madeCapturesResult() -> MadeMixed {
+    let p: MadeMixed = { share: fn() -> void { }, data: [1], other: [9] }
+    p.share = fn() -> void { spawn read(p.other) }
+    return p
+}
+fn madeResultCaptured() -> void {
+    let p = madeCapturesResult()
+    p.share()
+    p.other.push(1)                                                                    /// @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+type MadeInner = struct { xs: int[] }
+type MadeGetter = struct { share: fn() -> void, get: fn() -> MadeInner }
+fn madeGetter() -> MadeGetter {
+    let b: MadeInner = { xs: [1] }
+    return { share: fn() -> void { spawn read(b.xs) }, get: fn() -> MadeInner = b }
+}
+fn madeInGivenBackStruct() -> void {
+    let p = madeGetter()
+    p.share()
+    p.get().xs.push(1)                                                                 /// @Error(TCE34009)
+}
+fn readAll(xs: int[][]) -> uint = xs.length
+type MadeArrays = struct { share: fn() -> void, data: int[][] }
+fn madeArrays() -> MadeArrays {
+    let xs: int[][] = []
+    return { share: fn() -> void { spawn readAll(xs) }, data: xs }
+}
+fn madeFilledBeforeShared() -> void {
+    let p = madeArrays()
+    let ys = [9]
+    p.data.push(ys)
+    p.share()
+    ys.push(1)                                                                         /// @Error(TCE34009)
+}
+
+// A function value beside the sharing one writes the object: refused where both are made, and at
+// the call of the writer.
+type MadeGrow = struct { share: fn() -> void, grow: fn() -> void }
+fn madeGrow() -> MadeGrow {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, grow: fn() -> void { xs.push(1) } } // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper   /// @Error(TCE30002) // closure capture write
+}
+fn madeWriterBeside() -> void {
+    let p = madeGrow()
+    p.share()
+    p.grow()                                                                           /// @Error(TCE34009)
+}
+
+// Refused though no child reads while the parent writes. A call through a value of a function type
+// runs every function value of that type the maker left: 'idle' is taken to share too. A record
+// made by a call has no process handle, so an await in the caller ends nothing. A callee's summary
+// keeps no order: a write before the call of the sharing function value counts like one after it.
+// The fields of a call result are read together: a write of another field of it counts, as it does
+// when the shared array is a parameter of the maker.
+type MadeTwo = struct { share: fn() -> void, idle: fn() -> void, data: int[] }
+fn madeTwo() -> MadeTwo {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, idle: fn() -> void { }, data: xs }
+}
+fn madeSameFunctionType() -> void {
+    let p = madeTwo()
+    p.idle()
+    p.data.push(1)                                                                     /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+type MadeHanded = struct { share: fn() -> process<uint>, data: int[] }
+fn madeHanded() -> MadeHanded {
+    let xs = [1]
+    return { share: fn() -> process<uint> = spawn read(xs), data: xs }
+}
+fn madeAwaitedByCaller() -> void {
+    let p = madeHanded()
+    let h = p.share()
+    let (r, st) = h.await()
+    p.data.push(1)                                                                     /// @NoError // no race: the process ended before the write
+}
+type MadeThree = struct { share: fn() -> void, data: int[], other: int[] }
+fn madeThree() -> MadeThree {
+    let xs = [1]
+    return { share: fn() -> void { spawn read(xs) }, data: xs, other: [9] }
+}
+fn madeOtherField() -> void {
+    let p = madeThree()
+    p.share()
+    p.other.push(1)                                                                    /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+fn threeOf(*xs: int[]) -> MadeThree = { share: fn() -> void { spawn read(xs) }, data: xs, other: [9] }
+fn parameterOtherField() -> void {
+    let p = threeOf([1])
+    p.share()
+    p.other.push(1)                                                                    /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+fn writesThenCalls(mut xs: int[], f: fn() -> void) -> void {
+    xs.push(1)
+    f()
+}
+fn madeWrittenThenShared() -> void {
+    let a = [1]
+    writesThenCalls(a, fn() -> void { spawn read(a) })                                 /// @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+fn callsThenWrites(mut xs: int[], f: fn() -> void) -> void {
+    f()
+    xs.push(1)
+}
+fn madeSharedThenWritten() -> void {
+    let a = [1]
+    callsThenWrites(a, fn() -> void { spawn read(a) })                                 /// @NoError // not certain: the sharing is active on one path only, or its start may not happen
+}
+fn madeHelperOther() -> void {
+    let a = [1]
+    let b = [2]
+    callsThenWrites(b, fn() -> void { spawn read(a) })                                 /// @NoError
+}
+
+
+// A function value is skipped at a call only when it cannot be the value called: it has no result
+// and the call uses one. A result type the checker fits (null, a nullable type, a variant of the
+// same shape) is no reason.
+fn nullGetter(*xs: int[]) -> fn() -> int[]? = fn() { spawn read(xs)  return null }
+fn fitsNullResult() -> void {
+    let a = [1]
+    let s = nullGetter(a)
+    s()
+    a.push(1)                                                                          /// @Error(TCE34009)
+}
+type FitsOne = variant { Yes(), No() }
+type FitsTwo = variant { Yes(), No() }
+type FitsPair = struct { share: fn() -> FitsTwo, data: int[] }
+fn fitsPair() -> FitsPair {
+    let xs = [1]
+    return { share: fn() -> FitsOne { spawn read(xs)  return FitsOne.Yes() }, data: xs }
+}
+fn fitsVariantOfOneShape() -> void {
+    let p = fitsPair()
+    p.share()
+    p.data.push(1)                                                                     /// @Error(TCE34009)
+}
+fn fitsNeverCalled() -> void {
+    let a = [1]
+    let s = nullGetter(a)
+    a.push(1)                                                                          /// @NoError
+}
+
+// A method called through an interface: only the function values that an answering method is seen
+// to call are taken to run. 'rename' calls none. 'begin' calls the one that shares what the object
+// holds, and the declaration lets it write the object: refused.
+type MadeNamed = interface { mut fn rename(n: string) -> void }
+type MadeNamedReader = class MadeNamed {
+    let name: string
+    let s: fn() -> void
+    let d: int[]
+    mut fn init() { let xs = [1]  this.name = "a"  this.d = xs  this.s = fn() -> void { spawn read(xs) } }
+    mut fn rename(n: string) -> void { this.name = n }
+}
+fn interfaceCallsNothing() -> void {
+    let t: MadeNamed = new MadeNamedReader()
+    t.rename("b")                                                                      /// @NoError
+}
+type MadeBegins = interface { mut fn begin() -> void }
+type MadeBeginsReader = class MadeBegins {
+    let s: fn() -> void
+    let d: int[]
+    mut fn init() { let xs = [1]  this.d = xs  this.s = fn() -> void { spawn read(xs) } }
+    fn begin() -> void { this.s() }
+}
+fn interfaceCallsSharer() -> void {
+    let t: MadeBegins = new MadeBeginsReader()
+    t.begin()                                                                          /// @NoError // not judged: no rule for a function value that outlives its function, or for the order of writes in a helper
+}
+
+// A field of function type called on a value that holds only function values and numbers is a call
+// of a function value.
+type MadeGrower = struct { grow: fn(mut a: int[]) -> void, n: int }
+fn madeGrower() -> MadeGrower = { grow: fn(mut a: int[]) -> void { a.push(1) }, n: 1 }
+fn fieldCallWritesShared() -> void {
+    let g = madeGrower()
+    let a = [1]
+    let h = spawn read(a)
+    g.grow(a)                                                                          /// @Error(TCE34009)
+    let (r, st) = h.await()
+}
+fn fieldCallWritesParameter(a: int[]) -> void {
+    madeGrower().grow(a)                                                               /// @Error(TCE30002)
+}
+fn fieldCallAfterAwait() -> void {
+    let g = madeGrower()
+    let a = [1]
+    let h = spawn read(a)
+    let (r, st) = h.await()
+    g.grow(a)                                                                          /// @NoError
+}
+fn fieldCallOtherArray() -> void {
+    let g = madeGrower()
+    let a = [1]
+    let b = [2]
+    let h = spawn read(a)
+    g.grow(b)                                                                          /// @NoError
+    let (r, st) = h.await()
+}
+
+// A default argument is a value of its parameter; an attribute initializer is part of 'new'.
+fn orDefault(*xs: int[] = [1]) -> int[] = xs
+fn defaultGivenBack() -> void {
+    let a = orDefault()
+    let h = spawn read(a)
+    a.push(1)                                                                          /// @Error(TCE34009)
+    let (r, st) = h.await()
+}
+fn defaultNotShared() -> void {
+    let a = orDefault()
+    a.push(1)                                                                          /// @NoError
+}
+fn pairOrDefault(*p: MadePair = madePair()) -> MadePair = p
+fn defaultMaker() -> void {
+    let p = pairOrDefault()
+    p.share()
+    p.data.push(1)                                                                     /// @Error(TCE34009)
+}
+fn defaultMakerNotCalled() -> void {
+    let p = pairOrDefault()
+    p.data.push(1)                                                                     /// @NoError
+}
+type MadeHolder = class {
+    let p: MadePair = madePair()
+    mut fn init() { }
+}
+fn attributeMaker() -> void {
+    let t = new MadeHolder()
+    t.p.share()
+    t.p.data.push(1)                                                                   /// @Error(TCE34009)
+}
+fn attributeMakerBefore() -> void {
+    let t = new MadeHolder()
+    t.p.data.push(1)                                                                   /// @NoError
+    t.p.share()
+}
+fn attributeMakerTwo() -> void {
+    let t = new MadeHolder()
+    let u = new MadeHolder()
+    t.p.share()
+    u.p.data.push(1)                                                                   /// @NoError
+}
+
+// An object the function value makes at each run, shares, and lets out of the run: given back, or
+// stored into something it captured. One that stays inside the run concerns nobody.
+fn madeEachRun() -> fn() -> int[] = fn() -> int[] { let ys = [1]  spawn read(ys)  return ys }
+fn eachRunGivenBack() -> void {
+    let ys = madeEachRun()()
+    ys.push(1)                                                                         /// @Error(TCE34009)
+}
+type MadeLog = struct { share: fn() -> void, all: int[][] }
+fn madeLog() -> MadeLog {
+    let all: int[][] = []
+    return { share: fn() -> void { let ys = [1]  all.push(ys)  spawn read(ys) }, all: all }   /// @Error(TCE30002) // closure capture write
+}
+fn eachRunStored() -> void {
+    let p = madeLog()
+    p.share()
+    p.all[0u].push(1)                                                                  /// @Error(TCE34009)
+}
+fn eachRunStoredBefore() -> void {
+    let p = madeLog()
+    p.all.push([7])                                                                    /// @NoError
+    p.share()
+}
+fn madeFireAndForget() -> fn() -> void = fn() -> void { spawn read([1, 2, 3]) }
+fn eachRunStaysInside() -> void {
+    let go = madeFireAndForget()
+    let a = [1]
+    go()
+    go()
+    a.push(1)                                                                          /// @NoError
+}

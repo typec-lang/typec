@@ -1,0 +1,46 @@
+// Runtime guard: the semantic constant evaluator (tc_opt.c constfold_func) may propagate a value
+// only through a register with exactly ONE definition — and a register defined at frame ENTRY
+// (parameter, upvalue: tc_ir_func_npredef) already has one. It once counted only in-body writes,
+// so a `mut` parameter assigned in ONE branch looked single-def and became a compile-time constant
+// for every later use: `f(10, false)` returned 6. The same shape through a coroutine (param slots
+// re-delivered on every resume) and a tail-recursive function (params rewritten by TAILREC).
+// Runs at every optimization level (the evaluator is not a TYPEC_OPT pass).
+//@exit 42
+
+fn f(mut x: int, c: bool) -> int {
+    if c { x = 5 }
+    return x + 1
+}
+
+fn g(mut n: uint, mut acc: uint) -> uint {       // tail-recursive: params rewritten in place
+    if n == 0u { return acc }
+    acc = acc + n
+    return g(n - 1u, acc)
+}
+
+cfn counter(mut step: int) -> int {              // each resume delivers a new input
+    step = step * 2
+    step = yield step
+    return step + 1
+}
+
+fn make(seed: int) -> fn(bool) -> int {
+    return fn(c: bool) -> int {                  // upvalue written in one branch
+        let s = seed
+        if c { s = 100 }
+        return s + 1
+    }
+}
+
+fn main() -> int {
+    if f(10, false) != 11 { return 1 }
+    if f(10, true) != 6 { return 2 }
+    if g(4u, 0u) != 10u { return 3 }
+    let c = coro counter
+    if (c(3) as int) != 6 { return 4 }
+    if (c(3) as int) != 4 { return 5 }               // `step` takes the resume input; folding `6 + 1` here was the bug
+    let k = make(20)
+    if k(false) != 21 { return 6 }
+    if k(true) != 101 { return 7 }
+    return 42
+}

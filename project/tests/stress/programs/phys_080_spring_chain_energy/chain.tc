@@ -1,0 +1,155 @@
+// chain.tc — a free (unanchored) 1-D chain of point masses connected in
+// series by identical linear springs: (m0)--k--(m1)--k--...--k--(m_{n-1}).
+// No walls: interior spring forces are exactly equal and opposite (Newton's
+// third law), so total momentum is conserved and the center of mass drifts
+// at the constant velocity fixed by it — an algebraic prediction to check
+// the simulator against. Integrator: velocity-Verlet (symplectic, so energy
+// error stays bounded instead of drifting like plain Euler would).
+
+type Particle = struct {
+    pos: f64,
+    vel: f64,
+    mass: f64
+}
+
+type Chain = struct {
+    particles: Particle[],
+    k: f64,
+    restLen: f64
+}
+
+type DriftStats = struct {
+    maxEnergyDrift: f64,
+    minMomentum: f64,
+    maxMomentum: f64,
+    minPotential: f64,
+    minKinetic: f64,
+    final: Chain
+}
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// Per-particle acceleration from interior springs only (open ends).
+fn accelerations(ch: Chain) -> f64[] {
+    let n: uint = ch.particles.length
+    let acc: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        acc[i] = 0.0
+    }
+    foreach i: uint in 0u, n - 1u {
+        let const a = ch.particles[i]
+        let const b = ch.particles[i + 1u]
+        let stretch = (b.pos - a.pos) - ch.restLen
+        let f = ch.k * stretch
+        acc[i] = acc[i] + f / a.mass
+        acc[i + 1u] = acc[i + 1u] - f / b.mass
+    }
+    return acc
+}
+
+// One velocity-Verlet step.
+fn step(ch: Chain, dt: f64) -> Chain {
+    let n: uint = ch.particles.length
+    let acc0 = accelerations(ch)
+
+    let halfway: Particle[] = new Particle[](n, {pos: 0.0, vel: 0.0, mass: 0.0})
+    foreach i: uint in 0u, n {
+        let const p = ch.particles[i]
+        let newPos = p.pos + p.vel * dt + 0.5 * acc0[i] * dt * dt
+        halfway[i] = {pos: newPos, vel: p.vel, mass: p.mass}
+    }
+    let mid: Chain = {particles: halfway, k: ch.k, restLen: ch.restLen}
+    let acc1 = accelerations(mid)
+
+    let updated: Particle[] = new Particle[](n, {pos: 0.0, vel: 0.0, mass: 0.0})
+    foreach i: uint in 0u, n {
+        let p = halfway[i]
+        let newVel = p.vel + 0.5 * (acc0[i] + acc1[i]) * dt
+        updated[i] = {pos: p.pos, vel: newVel, mass: p.mass}
+    }
+    return {particles: updated, k: ch.k, restLen: ch.restLen}
+}
+
+fn simulate(mut *ch: Chain, dt: f64, steps: uint) -> Chain {
+    let cur = ch
+    foreach s: uint in 0u, steps {
+        cur = step(cur, dt)
+    }
+    return cur
+}
+
+fn kineticEnergy(ch: Chain) -> f64 {
+    let n: uint = ch.particles.length
+    let sum = 0.0
+    foreach i: uint in 0u, n {
+        let const p = ch.particles[i]
+        sum = sum + 0.5 * p.mass * p.vel * p.vel
+    }
+    return sum
+}
+
+fn potentialEnergy(ch: Chain) -> f64 {
+    let n: uint = ch.particles.length
+    let sum = 0.0
+    foreach i: uint in 0u, n - 1u {
+        let const a = ch.particles[i]
+        let const b = ch.particles[i + 1u]
+        let stretch = (b.pos - a.pos) - ch.restLen
+        sum = sum + 0.5 * ch.k * stretch * stretch
+    }
+    return sum
+}
+
+fn totalMass(ch: Chain) -> f64 {
+    let n: uint = ch.particles.length
+    let sum = 0.0
+    foreach i: uint in 0u, n {
+        sum = sum + ch.particles[i].mass
+    }
+    return sum
+}
+
+fn totalMomentum(ch: Chain) -> f64 {
+    let n: uint = ch.particles.length
+    let sum = 0.0
+    foreach i: uint in 0u, n {
+        sum = sum + ch.particles[i].mass * ch.particles[i].vel
+    }
+    return sum
+}
+
+fn centerOfMass(ch: Chain) -> f64 {
+    let n: uint = ch.particles.length
+    let sum = 0.0
+    foreach i: uint in 0u, n {
+        sum = sum + ch.particles[i].mass * ch.particles[i].pos
+    }
+    return sum / totalMass(ch)
+}
+
+// Runs `steps` velocity-Verlet updates, tracking the worst energy drift from
+// the starting total, the momentum extremes, and the energy-term extremes,
+// in a single pass.
+fn trackDrift(mut *ch: Chain, dt: f64, steps: uint) -> DriftStats {
+    let e0 = kineticEnergy(ch) + potentialEnergy(ch)
+    let p0 = totalMomentum(ch)
+    let cur = ch
+    let worstE = 0.0
+    let loP = p0
+    let hiP = p0
+    let minPe = potentialEnergy(ch)
+    let minKe = kineticEnergy(ch)
+    foreach s: uint in 0u, steps {
+        cur = step(cur, dt)
+        let ke = kineticEnergy(cur)
+        let pe = potentialEnergy(cur)
+        let dE = fabs((ke + pe) - e0)
+        if dE > worstE { worstE = dE }
+        let p = totalMomentum(cur)
+        if p < loP { loP = p }
+        if p > hiP { hiP = p }
+        if pe < minPe { minPe = pe }
+        if ke < minKe { minKe = ke }
+    }
+    return {maxEnergyDrift: worstE, minMomentum: loP, maxMomentum: hiP, minPotential: minPe, minKinetic: minKe, final: cur}
+}

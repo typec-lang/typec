@@ -1,0 +1,114 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Slab allocator for fixed-size objects. A Slab has `capacity` slots; a free-list
+// (stack of free slot indices) hands out and recycles slots. alloc() pops a free
+// slot, free(i) pushes it back. When the slab is full, alloc returns a Result Err.
+// We also model an Object as a class living in a slot (heap ref). Assert free count
+// across an alloc/free sequence and that a freed slot is reused (LIFO).
+// Mix: class (Slab, SlabObject), variant (SlotResult), interface (Sized), closures-free.
+
+type SlotResult = variant {
+    Slot(idx: uint),
+    Full()
+}
+
+type Sized = interface {
+    mut fn objSize() -> uint
+}
+
+type SlabObject = class Sized {
+    let id: uint
+    let size: uint
+    mut fn init(id: uint, size: uint) {
+        this.id = id
+        this.size = size
+    }
+    fn objSize() -> uint = this.size
+}
+
+type Slab = class {
+    let capacity: uint
+    let objSize: uint
+    let freeSlots: uint[]      // stack of free slot indices
+    let live: uint             // count of allocated slots
+    mut fn init(capacity: uint, objSize: uint) {
+        this.capacity = capacity
+        this.objSize = objSize
+        this.live = 0u
+        this.freeSlots = []
+        // push slots in reverse so popping yields 0,1,2,... initially
+        let i: uint = capacity
+        while i > 0u {
+            i = i - 1u
+            this.freeSlots.push(i)
+        }
+    }
+    fn freeCount() -> uint = this.freeSlots.length
+    fn liveCount() -> uint = this.live
+    mut fn allocSlot() -> SlotResult {
+        if this.freeSlots.length == 0u {
+            return SlotResult.Full()
+        }
+        let idx = this.freeSlots.pop()
+        this.live = this.live + 1u
+        return SlotResult.Slot(idx)
+    }
+    mut fn freeSlot(idx: uint) -> void {
+        this.freeSlots.push(idx)
+        this.live = this.live - 1u
+    }
+}
+
+fn slotIdx(r: SlotResult) -> int {
+    if r is SlotResult.Slot {
+        let s = (r as? SlotResult.Slot)!
+        return s.idx as int
+    }
+    return -1
+}
+
+fn t_slab(mut rn: TestUnit) {
+    let slab = new Slab(4u, 32u)
+    rn.assertEq(slab.freeCount(), 4u)
+    rn.assertEq(slab.liveCount(), 0u)
+
+    // allocate three slots -> 0,1,2 (free list popped in order 0,1,2)
+    let r0 = slab.allocSlot()
+    let r1 = slab.allocSlot()
+    let r2 = slab.allocSlot()
+    rn.assertEq(slotIdx(r0), 0)
+    rn.assertEq(slotIdx(r1), 1)
+    rn.assertEq(slotIdx(r2), 2)
+    rn.assertEq(slab.freeCount(), 1u)
+    rn.assertEq(slab.liveCount(), 3u)
+
+    // build a heap object for slot 1, check interface dispatch
+    let obj = new SlabObject(99u, slab.objSize)
+    let szd: Sized = obj
+    rn.assertEq(szd.objSize(), 32u)
+
+    // free slot 1 -> it goes on top of the free list (alongside slot 3)
+    slab.freeSlot(1u)
+    rn.assertEq(slab.freeCount(), 2u)
+    rn.assertEq(slab.liveCount(), 2u)
+
+    // next alloc reuses the most-recently-freed slot (LIFO) = slot 1
+    let r3 = slab.allocSlot()
+    rn.assertEq(slotIdx(r3), 1)
+
+    // now slots 0,1,2 live and one free (slot 3). allocate it -> slab full
+    let r4 = slab.allocSlot()
+    rn.assertEq(slotIdx(r4), 3)
+    rn.assertEq(slab.freeCount(), 0u)
+
+    // slab full -> Full
+    let r5 = slab.allocSlot()
+    rn.assertEq(r5 is SlotResult.Full, true)
+    rn.assertEq(slab.liveCount(), 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-slab-allocator", "slab slot reuse + full", t_slab)
+    let set = new UnitSet("layer2/sched_slab_allocator", "Slab allocator", [t1])
+    return set.run()
+}

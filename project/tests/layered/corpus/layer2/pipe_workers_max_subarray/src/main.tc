@@ -1,0 +1,86 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Maximum-subarray sum (allows negatives, so values are `int`) computed in parallel
+// via the divide-and-conquer combine. Each worker process computes a Seg summary of
+// its contiguous slice: total, best prefix, best suffix, and best inner subarray.
+// The coordinator awaits all segments (in adjacency order) and combines adjacent
+// segments with the standard rule, where a crossing subarray = left.suffix +
+// right.prefix. The global best is independent of how the array is split, so the
+// result is deterministic. Mix: processes/channels (await a struct) + structs (Seg)
+// + signed arithmetic (int) + a pure combine function + recursion-free reduction.
+
+type Seg = {
+    total: int,
+    pre: int,    // best prefix sum (>= first element)
+    suf: int,    // best suffix sum
+    best: int,   // best inner subarray sum
+}
+
+fn maxI(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
+
+// build a Seg for a single element
+fn leaf(x: int) -> Seg {
+    let s: Seg = {total: x, pre: x, suf: x, best: x}
+    return s
+}
+
+// combine adjacent segments L (left) and R (right)
+fn combine(l: Seg, r: Seg) -> Seg {
+    let total: int = l.total + r.total
+    let pre: int = maxI(l.pre, l.total + r.pre)
+    let suf: int = maxI(r.suf, r.total + l.suf)
+    let cross: int = l.suf + r.pre
+    let best: int = maxI(maxI(l.best, r.best), cross)
+    let out: Seg = {total, pre, suf, best}
+    return out
+}
+
+// worker: build a Seg over data[start..end) by folding leaves left-to-right
+fn segOf(data: int[], start: uint, end: uint) -> Seg {
+    let acc: Seg = leaf(data[start])
+    let i: uint = start + 1u
+    while i < end {
+        acc = combine(acc, leaf(data[i]))
+        i = i + 1u
+    }
+    return acc
+}
+
+fn t_workers_max_subarray(mut rn: TestUnit) {
+    // classic example: max subarray [4,-1,2,1] = 6
+    let data: int[] = [-2, 1, -3, 4, -1, 2, 1, -5, 4]
+    let n: uint = data.length
+
+    // 3 adjacent slices: [0,3) [3,6) [6,9)
+    let p0 = spawn segOf(data, 0u, 3u)
+    let p1 = spawn segOf(data, 3u, 6u)
+    let p2 = spawn segOf(data, 6u, n)
+
+    let (s0, st0) = p0.await()
+    rn.assertEq(st0 == ProcessStatus.Ok, true)
+    let (s1, st1) = p1.await()
+    rn.assertEq(st1 == ProcessStatus.Ok, true)
+    let (s2, st2) = p2.await()
+    rn.assertEq(st2 == ProcessStatus.Ok, true)
+
+    // combine in adjacency order: (s0 + s1) + s2
+    if st1 != ProcessStatus.Ok { throw "status not Ok" }
+    if st0 != ProcessStatus.Ok { throw "status not Ok" }
+    let s01: Seg = combine(s0, s1)
+    if st2 != ProcessStatus.Ok { throw "status not Ok" }
+    let whole: Seg = combine(s01, s2)
+
+    rn.assertEq(whole.best, 6)
+    // total of all = -2+1-3+4-1+2+1-5+4 = 1
+    rn.assertEq(whole.total, 1)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("workers-max-subarray", "parallel max-subarray via segment combine", t_workers_max_subarray)
+    let set = new UnitSet("layer2/pipe_workers_max_subarray", "pipe workers max subarray", [t1])
+    return set.run()
+}

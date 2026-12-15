@@ -1,0 +1,95 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// An interpreter for a long left-associative Add chain (a flat operand list).
+// Evaluation is parallelized: the operand list is split in half, each half is
+// summed by a worker process which SENDS its partial sum on a shared channel;
+// the coordinator receives both partials and reduces them. Addition is
+// associative+commutative so the result is interleaving-independent.
+// Mixes: processes/channels (workers + channel reduce), classes (the Program
+// holding operands), recursion-free fold, enums-free, BNT-free.
+
+type Program = class {
+    let operands: uint[]
+    mut fn init(*ops: uint[]) { this.operands = ops }
+    mut fn count() -> uint { return this.operands.length }
+    mut fn at(i: uint) -> uint { return this.operands[i] }
+    // sequential reference evaluation of the Add chain
+    mut fn evalSeq() -> uint {
+        let s = 0u
+        foreach v in this.operands {
+            s = s + v
+        }
+        return s
+    }
+}
+
+// Worker: sum operands[start..end) and send the partial on the channel.
+fn sumWorker(ops: uint[], start: uint, end: uint, out: channel<uint>) -> void {
+    let s = 0u
+    let i = start
+    while i < end {
+        s = s + ops[i]
+        i = i + 1u
+    }
+    out.send(s)
+}
+
+fn t_parallel_sum(mut rn: TestUnit) {
+    // operands 1..20 ; reference sum = 20*21/2 = 210
+    let ops: uint[] = []
+    let k = 1u
+    while k <= 20u {
+        ops.push(k)
+        k = k + 1u
+    }
+    let prog = new Program(ops)
+    let n = prog.count()
+    rn.assertEq(n, 20u)
+
+    let ch = channel<uint>(4)
+    let mid = n / 2u
+
+    spawn sumWorker(ops, 0u, mid, ch)
+    spawn sumWorker(ops, mid, n, ch)
+
+    // receive two partials and reduce (order-independent addition)
+    let total = 0u
+    let got = 0u
+    while got < 2u {
+        let (v, st) = ch.recv()
+        if st == ChannelStatus.Ok {
+            total = total + v
+            got = got + 1u
+        }
+    }
+
+    rn.assertEq(total, 210u)
+    rn.assertEq(total, prog.evalSeq())
+}
+
+fn t_uneven_split(mut rn: TestUnit) {
+    // 7 operands [10,20,30,40,50,60,70] ; sum = 280 ; split 3/4
+    let ops: uint[] = [10u, 20u, 30u, 40u, 50u, 60u, 70u]
+    let ch = channel<uint>(2)
+    spawn sumWorker(ops, 0u, 3u, ch)   // 60
+    spawn sumWorker(ops, 3u, 7u, ch)   // 220
+
+    let total = 0u
+    let got = 0u
+    while got < 2u {
+        let (v, st) = ch.recv()
+        if st == ChannelStatus.Ok {
+            total = total + v
+            got = got + 1u
+        }
+    }
+    rn.assertEq(total, 280u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-2w-partial", "two-worker Add chain", t_parallel_sum)
+    let t2 = new TestUnit("interp-2w-uneven", "uneven split sum", t_uneven_split)
+    let set = new UnitSet("layer2/interp_two_workers_partial_sum", "Two workers partial sum", [t1, t2])
+    return set.run()
+}

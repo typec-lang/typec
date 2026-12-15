@@ -1,0 +1,172 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_lzw_compression — a generic string->uint dictionary (Dict<V> class) +
+// LZW encode/decode + variant Token + a recursion-free roundtrip assertion.
+//
+// We implement classic LZW over a small alphabet. The dictionary maps known
+// substrings to integer codes; encode walks the input building the longest
+// known prefix, emits its code, and learns prefix+nextChar. Decode rebuilds the
+// dictionary in lockstep. We assert the decoded text equals the original and the
+// hand-derivable emitted-code count for a fixed input.
+
+// generic map class: string key -> V value (linear, deterministic)
+type Dict<V> = class {
+    let keys: string[]
+    let vals: V[]
+    mut fn init() {
+        this.keys = []
+        this.vals = []
+    }
+    mut fn has(k: string) -> bool {
+        let i: uint = 0u
+        while i < this.keys.length {
+            if this.keys[i] == k { return true }
+            i = i + 1u
+        }
+        return false
+    }
+    fn *get(k: string) -> V {
+        let i: uint = 0u
+        while i < this.keys.length {
+            if this.keys[i] == k { return this.vals[i] }
+            i = i + 1u
+        }
+        return this.vals[0u]
+    }
+    mut fn set(k: string, *v: V) -> void {
+        this.keys.push(k)
+        this.vals.push(v)
+    }
+    fn size() -> uint = this.keys.length
+}
+
+// token variant: a code from the stream
+type Token = variant {
+    Code(value: uint)
+}
+
+fn tokenValue(t: Token) -> uint {
+    let c = (t as? Token.Code)!
+    return c.value
+}
+
+// build the seed dictionary over the distinct chars of the alphabet
+fn seedEncode(alphabet: string) -> Dict<uint> {
+    let d = new Dict<uint>()
+    let i: uint = 0u
+    while i < alphabet.length() {
+        let ch = alphabet.substring(i, i + 1u)
+        if !d.has(ch) {
+            d.set(ch, d.size())
+        }
+        i = i + 1u
+    }
+    return d
+}
+
+// LZW encode -> array of Token codes
+fn lzwEncode(text: string, alphabet: string) -> Token[] {
+    let d = seedEncode(alphabet)
+    let out: Token[] = []
+    let w = ""
+    let i: uint = 0u
+    while i < text.length() {
+        let c = text.substring(i, i + 1u)
+        let wc = w + c
+        if d.has(wc) {
+            w = wc
+        } else {
+            out.push(Token.Code(d.get(w)))
+            d.set(wc, d.size())
+            w = c
+        }
+        i = i + 1u
+    }
+    if w.length() > 0u {
+        out.push(Token.Code(d.get(w)))
+    }
+    return out
+}
+
+// LZW decode -> reconstruct string from codes
+fn lzwDecode(codes: Token[], alphabet: string) -> string {
+    // seed: code -> string, in alphabet order
+    let strs: string[] = []
+    let i: uint = 0u
+    while i < alphabet.length() {
+        let ch = alphabet.substring(i, i + 1u)
+        if strs.contains(ch) == false {
+            strs.push(ch)
+        }
+        i = i + 1u
+    }
+    if codes.length == 0u { return "" }
+
+    let result = ""
+    let prev = strs[tokenValue(codes[0u])]
+    result = result + prev
+    let k: uint = 1u
+    while k < codes.length {
+        let code = tokenValue(codes[k])
+        let entry = ""
+        if code < strs.length {
+            entry = strs[code]
+        } else {
+            // special case: code == next-to-add
+            entry = prev + prev.substring(0, 1)
+        }
+        result = result + entry
+        // learn prev + first char of entry
+        strs.push(prev + entry.substring(0, 1))
+        prev = entry
+        k = k + 1u
+    }
+    return result
+}
+
+fn t_lzw(mut rn: TestUnit) {
+    let alphabet = "ab"
+    let text = "ababababab"  // 10 chars
+
+    let codes = lzwEncode(text, alphabet)
+    // hand trace LZW over "ababababab" with seed {a:0,b:1}:
+    //   w=a,c=b -> ab not in dict -> emit 0, learn ab:2, w=b
+    //   w=b,c=a -> ba not -> emit 1, learn ba:3, w=a
+    //   w=a,c=b -> ab in -> w=ab
+    //   w=ab,c=a -> aba not -> emit 2, learn aba:4, w=a
+    //   w=a,c=b -> ab in -> w=ab
+    //   w=ab,c=a -> aba in -> w=aba
+    //   w=aba,c=b -> abab not -> emit 4, learn abab:5, w=b
+    //   w=b,c=a -> ba in -> w=ba
+    //   w=ba,c=b -> bab not -> emit 3, learn bab:6, w=b
+    //   end -> emit 1
+    // emitted codes: [0,1,2,4,3,1] -> 6 codes
+    rn.assertEq(codes.length, 6u)
+    rn.assertEq(tokenValue(codes[0u]), 0u)
+    rn.assertEq(tokenValue(codes[1u]), 1u)
+    rn.assertEq(tokenValue(codes[2u]), 2u)
+    rn.assertEq(tokenValue(codes[3u]), 4u)
+    rn.assertEq(tokenValue(codes[4u]), 3u)
+    rn.assertEq(tokenValue(codes[5u]), 1u)
+
+    let decoded = lzwDecode(codes, alphabet)
+    rn.assertEq(decoded, text)
+    rn.assertEq(decoded.length(), 10u)
+
+    // a second input to vary the shape
+    let text2 = "aaaa"
+    let codes2 = lzwEncode(text2, alphabet)
+    // w=a,c=a -> aa not -> emit 0, learn aa:2, w=a
+    // w=a,c=a -> aa in -> w=aa
+    // w=aa,c=a -> aaa not -> emit 2, learn aaa:3, w=a
+    // end -> emit 0
+    // codes: [0,2,0] -> 3 codes
+    rn.assertEq(codes2.length, 3u)
+    rn.assertEq(lzwDecode(codes2, alphabet), text2)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-lzw-compression", "generic dict+variant token+lzw roundtrip", t_lzw)
+    let set = new UnitSet("layer2/mix_lzw_compression", "lzw compression kitchen sink", [t1])
+    return set.run()
+}

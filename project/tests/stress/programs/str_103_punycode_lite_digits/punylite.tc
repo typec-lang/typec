@@ -1,0 +1,224 @@
+// punylite.tc — a "punycode-lite" codec: the exact RFC 3492 generalized
+// variable-length-integer scheme (adaptive bias insertion coding), but
+// applied to sequences of decimal digits (0..9) instead of full Unicode
+// code points. Exercises: charAt, substring, split, indexOf, toInt, cat.
+
+let const PL_ALPHABET: string = "abcdefghijklmnopqrstuvwxyz0123456789"
+let const PL_DIGIT_CHARS: string = "0123456789"
+
+let const PL_BASE: uint = 36u
+let const PL_TMIN: uint = 1u
+let const PL_TMAX: uint = 26u
+let const PL_SKEW: uint = 38u
+let const PL_DAMP: uint = 700u
+let const PL_INITIAL_BIAS: uint = 72u
+let const PL_INITIAL_N: uint = 0u
+
+// --- base-36 alphabet digit <-> char -----------------------------------
+
+fn plDigitToChar(d: uint) -> string {
+    return PL_ALPHABET.charAt(d)
+}
+
+fn plCharToDigit(c: string) -> uint {
+    return PL_ALPHABET.indexOf(c)
+}
+
+// --- adaptive bias (RFC 3492 section 6.1) -------------------------------
+
+fn plAdapt(deltaIn: uint, numPoints: uint, firstTime: bool) -> uint {
+    let delta: uint = if firstTime => deltaIn / PL_DAMP else deltaIn / 2u
+    delta = delta + delta / numPoints
+    let k: uint = 0u
+    while delta > ((PL_BASE - PL_TMIN) * PL_TMAX) / 2u {
+        delta = delta / (PL_BASE - PL_TMIN)
+        k = k + PL_BASE
+    }
+    return k + (((PL_BASE - PL_TMIN + 1u) * delta) / (delta + PL_SKEW))
+}
+
+// Encode one generalized variable-length integer.
+fn plEncodeVarInt(deltaIn: uint, biasIn: uint) -> string {
+    let q: uint = deltaIn
+    let k: uint = PL_BASE
+    let out: string = ""
+    while true {
+        let t: uint = if k <= biasIn + PL_TMIN => PL_TMIN else if k >= biasIn + PL_TMAX => PL_TMAX else k - biasIn
+        if q < t {
+            out = out.cat(plDigitToChar(q))
+            break
+        }
+        out = out.cat(plDigitToChar(t + (q - t) % (PL_BASE - t)))
+        q = (q - t) / (PL_BASE - t)
+        k = k + PL_BASE
+    }
+    return out
+}
+
+// --- core codec ----------------------------------------------------------
+
+// Encode a sequence of digit values (each 0..9) into a compact base-36
+// string via the adaptive insertion coder.
+fn plEncode(digits: uint[]) -> string {
+    let n: uint = PL_INITIAL_N
+    let delta: uint = 0u
+    let bias: uint = PL_INITIAL_BIAS
+    let h: uint = 0u
+    let total: uint = digits.length
+    let output: string = ""
+    while h < total {
+        let m: uint = 999999u
+        foreach c in digits {
+            if c >= n && c < m {
+                m = c
+            }
+        }
+        delta = delta + (m - n) * (h + 1u)
+        n = m
+        foreach c in digits {
+            if c < n {
+                delta = delta + 1u
+            }
+            if c == n {
+                output = output.cat(plEncodeVarInt(delta, bias))
+                bias = plAdapt(delta, h + 1u, h == 0u)
+                delta = 0u
+                h = h + 1u
+            }
+        }
+        delta = delta + 1u
+        n = n + 1u
+    }
+    return output
+}
+
+// Decode a plEncode()-produced string back into its digit-value sequence.
+fn plDecode(encoded: string) -> uint[] {
+    let n: uint = PL_INITIAL_N
+    let i: uint = 0u
+    let bias: uint = PL_INITIAL_BIAS
+    let output: uint[] = []
+    let pos: uint = 0u
+    let total: uint = encoded.length()
+    while pos < total {
+        let oldi: uint = i
+        let w: uint = 1u
+        let k: uint = PL_BASE
+        while true {
+            let c: string = encoded.charAt(pos)
+            pos = pos + 1u
+            let digit: uint = plCharToDigit(c)
+            i = i + digit * w
+            let t: uint = if k <= bias + PL_TMIN => PL_TMIN else if k >= bias + PL_TMAX => PL_TMAX else k - bias
+            if digit < t {
+                break
+            }
+            w = w * (PL_BASE - t)
+            k = k + PL_BASE
+        }
+        let outLen: uint = output.length
+        bias = plAdapt(i - oldi, outLen + 1u, oldi == 0u)
+        n = n + i / (outLen + 1u)
+        i = i % (outLen + 1u)
+        output.insert(i, n)
+        i = i + 1u
+    }
+    return output
+}
+
+// --- string <-> digit-array bridges ---------------------------------------
+
+fn plStringToDigits(s: string) -> uint[] {
+    let result: uint[] = []
+    let total: uint = s.length()
+    let idx: uint = 0u
+    while idx < total {
+        let ch: string = s.charAt(idx)
+        result.push(ch.toInt() as uint)
+        idx = idx + 1u
+    }
+    return result
+}
+
+fn plDigitsToString(digits: uint[]) -> string {
+    let out: string = ""
+    foreach d in digits {
+        out = out.cat(PL_DIGIT_CHARS.charAt(d))
+    }
+    return out
+}
+
+// --- grouped codec (fixed-width digit groups joined with '-') ------------
+
+fn plEncodeGrouped(s: string, groupSize: uint) -> string {
+    let total: uint = s.length()
+    let out: string = ""
+    let idx: uint = 0u
+    let first: bool = true
+    while idx < total {
+        let stop: uint = if idx + groupSize > total => total else idx + groupSize
+        let chunk: string = s.substring(idx, stop)
+        let digits: uint[] = plStringToDigits(chunk)
+        let encoded: string = plEncode(digits)
+        if first {
+            out = encoded
+            first = false
+        } else {
+            out = out.cat("-").cat(encoded)
+        }
+        idx = stop
+    }
+    return out
+}
+
+fn plDecodeGrouped(s: string) -> string {
+    let groups: string[] = s.split("-")
+    let out: string = ""
+    foreach g in groups {
+        let digits: uint[] = plDecode(g)
+        out = out.cat(plDigitsToString(digits))
+    }
+    return out
+}
+
+// --- misc helpers used by the checks --------------------------------------
+
+fn plUintArraysEqual(a: uint[], b: uint[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let idx: uint = 0u
+    while idx < a.length {
+        if a[idx] != b[idx] {
+            return false
+        }
+        idx = idx + 1u
+    }
+    return true
+}
+
+fn plIsValidEncoding(s: string) -> bool {
+    let total: uint = s.length()
+    let idx: uint = 0u
+    while idx < total {
+        let c: string = s.charAt(idx)
+        if c != "-" && PL_ALPHABET.indexOf(c) >= PL_ALPHABET.length() {
+            return false
+        }
+        idx = idx + 1u
+    }
+    return true
+}
+
+fn plJoinWith(parts: string[], sep: string) -> string {
+    let out: string = ""
+    let idx: uint = 0u
+    while idx < parts.length {
+        if idx > 0u {
+            out = out.cat(sep)
+        }
+        out = out.cat(parts[idx])
+        idx = idx + 1u
+    }
+    return out
+}

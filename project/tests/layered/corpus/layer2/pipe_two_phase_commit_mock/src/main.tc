@@ -1,0 +1,72 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Two-phase-commit mock: a coordinator broadcasts a prepare and each participant
+// process votes Yes or No on a shared votes channel. The coordinator gathers all
+// votes and decides COMMIT iff every vote is Yes (logical AND), else ABORT. The
+// decision is order-independent because AND is commutative. We run two rounds:
+// one all-Yes (commit) and one with a single No (abort). Mix: processes/channels
+// + variants (Vote) + match + closures (none). Decision encoded as enum.
+
+type Vote = variant {
+    Yes(),
+    No()
+}
+
+type Decision = enum {
+    Commit,
+    Abort
+}
+
+fn participant(votes: channel<Vote>, vote: bool) -> void {
+    if vote {
+        votes.send(Vote.Yes())
+    } else {
+        votes.send(Vote.No())
+    }
+}
+
+fn decide(votes: channel<Vote>, n: uint) -> Decision {
+    let allYes: bool = true
+    let got: uint = 0u
+    while got < n {
+        let (v, st) = votes.recv()
+        if st == ChannelStatus.Ok {
+            match v {
+                Vote.Yes()  {}
+                Vote.No()  { allYes = false }
+            }
+            got = got + 1u
+        }
+    }
+    if allYes {
+        return Decision.Commit
+    }
+    return Decision.Abort
+}
+
+fn t_two_phase_commit_mock(mut rn: TestUnit) {
+    // round 1: all yes -> Commit
+    let v1 = channel<Vote>(8)
+    spawn participant(v1, true)
+    spawn participant(v1, true)
+    spawn participant(v1, true)
+    spawn participant(v1, true)
+    let d1 = decide(v1, 4u)
+    rn.assertEq(d1 == Decision.Commit, true)
+
+    // round 2: one no -> Abort
+    let v2 = channel<Vote>(8)
+    spawn participant(v2, true)
+    spawn participant(v2, true)
+    spawn participant(v2, false)
+    spawn participant(v2, true)
+    let d2 = decide(v2, 4u)
+    rn.assertEq(d2 == Decision.Abort, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("two-phase-commit-mock", "gather votes, AND decides commit/abort", t_two_phase_commit_mock)
+    let set = new UnitSet("layer2/pipe_two_phase_commit_mock", "pipe two phase commit mock", [t1])
+    return set.run()
+}

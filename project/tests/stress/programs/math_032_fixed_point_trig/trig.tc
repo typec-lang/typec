@@ -1,0 +1,90 @@
+// trig.tc — signed Q16.16 fixed-point sine/cosine via Taylor series with
+// angle-range reduction, plus an independent f32 Bhaskara-I approximation
+// used purely for cross-validation against a second algorithm family.
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges
+
+let const FP_SHIFT: uint = 16u
+let const FP_ONE: int = 65536          // round(1 * 2^16)
+let const FP_PI: int = 205887          // round(pi * 2^16)
+let const FP_TWO_PI: int = FP_PI * 2   // derived, not independently rounded
+let const FP_HALF_PI: int = FP_PI / 2
+
+// Odd-factorial denominators 3!,5!,7!,9!,11!,13! for the sine series and
+// even-factorial denominators 2!,4!,6!,8!,10!,12! for the cosine series.
+// Driving the Taylor sum from these tables (rather than unrolled literal
+// terms) is what lets both series share one accumulation loop shape.
+let const SIN_DENOMS: int[] = [6, 120, 5040, 362880, 39916800, 6227020800]
+let const COS_DENOMS: int[] = [2, 24, 720, 40320, 3628800, 479001600]
+
+fn absInt(x: int) -> int = if x < 0 => -x else x
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+fn absF32(x: f32) -> f32 = if x < 0.0f => -x else x
+
+fn fpFromF64(x: f64) -> int = (x * 65536.0) as int
+fn fpToF64(x: int) -> f64 = (x as f64) / 65536.0
+
+// Q16.16 signed multiply: (a*b) uses an arithmetic (sign-preserving) shift.
+// int and uint don't implicitly bridge, so the shift amount is cast to int.
+fn fpMul(a: int, b: int) -> int = (a * b) >> (FP_SHIFT as int)
+
+// Wrap an arbitrary fixed-point angle into the half-open interval
+// (-FP_PI, FP_PI], the domain the Taylor series below is accurate on.
+fn fpWrapAngle(xIn: int) -> int {
+    let x = xIn
+    while x > FP_PI {
+        x = x - FP_TWO_PI
+    }
+    while x <= -FP_PI {
+        x = x + FP_TWO_PI
+    }
+    return x
+}
+
+// sin(x) = x - x^3/3! + x^5/5! - x^7/7! + x^9/9! - x^11/11! + x^13/13!
+fn fpSin(xIn: int) -> int {
+    let x = fpWrapAngle(xIn)
+    let x2 = fpMul(x, x)
+    let term = x
+    let sum = x
+    foreach i: uint in 0u, SIN_DENOMS.length {
+        term = fpMul(term, x2)
+        if i % 2u == 0u {
+            sum = sum - term / SIN_DENOMS[i]
+        } else {
+            sum = sum + term / SIN_DENOMS[i]
+        }
+    }
+    return sum
+}
+
+// cos(x) = 1 - x^2/2! + x^4/4! - x^6/6! + x^8/8! - x^10/10! + x^12/12!
+// Computed from its OWN series (not via sin(x + pi/2)) so that the
+// Pythagorean-identity check in main.tc is a real cross-check between two
+// independently-truncated series, not a tautology.
+fn fpCos(xIn: int) -> int {
+    let x = fpWrapAngle(xIn)
+    let x2 = fpMul(x, x)
+    let term = FP_ONE
+    let sum = FP_ONE
+    foreach i: uint in 0u, COS_DENOMS.length {
+        term = fpMul(term, x2)
+        if i % 2u == 0u {
+            sum = sum - term / COS_DENOMS[i]
+        } else {
+            sum = sum + term / COS_DENOMS[i]
+        }
+    }
+    return sum
+}
+
+// Bhaskara I's 7th-century sine approximation (degrees, valid on [0, 180]):
+//   sin(x deg) ~= 4x(180-x) / (40500 - x(180-x))
+// This is a *different* algorithm family (rational, degree-based, f32) from
+// the fixed-point Taylor series above, so agreement between the two is a
+// meaningful cross-check rather than comparing an algorithm to itself.
+fn bhaskaraSinDeg(xDeg: f32) -> f32 {
+    let span = xDeg * (180.0f - xDeg)
+    return (4.0f * span) / (40500.0f - span)
+}
+
+fn bhaskaraCosDeg(xDeg: f32) -> f32 = bhaskaraSinDeg(90.0f - xDeg)

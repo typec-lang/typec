@@ -1,0 +1,105 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A scheduler dispatches jobs by KIND. Jobs are a variant carrying per-kind data:
+//   CPU(burst)  -> consumes CPU time units = burst
+//   IO(bytes)   -> consumes IO units = bytes / 4 (block transfers)
+//   Sleep(ms)   -> consumes wall time = ms, no CPU/IO
+// The Dispatcher class walks a job array, narrows each variant via is/as!, and
+// accumulates per-kind totals. Mix: variant (Job kinds), class (Dispatcher),
+// struct (Tallies), recursion-free loop, deterministic hand-derived totals.
+// NOTE: variant arms narrowed with `if j is Job.CPU { let c = j as! Job.CPU; ... }`
+// chains; after the CPU/IO arms return, flow narrowing proves the remaining kind
+// is Sleep, so the last arm casts directly (a third `is` check would be
+// statically true and is rejected by the compiler). Method-result bound to a
+// local before any further use.
+
+type Job = variant {
+    CPU(burst: uint),
+    IO(bytes: uint),
+    Sleep(ms: uint)
+}
+
+type Tallies = struct {
+    cpu: uint,
+    io: uint,
+    sleep: uint
+}
+
+type Dispatcher = class {
+    let cpuTotal: uint
+    let ioTotal: uint
+    let sleepTotal: uint
+    mut fn init() {
+        this.cpuTotal = 0u
+        this.ioTotal = 0u
+        this.sleepTotal = 0u
+    }
+    mut fn dispatch(j: Job) -> void {
+        if j is Job.CPU {
+            let c = (j as? Job.CPU)!
+            this.cpuTotal = this.cpuTotal + c.burst
+            return
+        }
+        if j is Job.IO {
+            let io = (j as? Job.IO)!
+            this.ioTotal = this.ioTotal + (io.bytes / 4u)
+            return
+        }
+        // only Job.Sleep remains here (flow narrowing after the returns above)
+        let s = (j as? Job.Sleep)!
+        this.sleepTotal = this.sleepTotal + s.ms
+    }
+    mut fn runAll(jobs: Job[]) -> void {
+        let i: uint = 0u
+        let n: uint = jobs.length
+        while i < n {
+            this.dispatch(jobs[i])
+            i = i + 1u
+        }
+    }
+    fn totals() -> Tallies {
+        let t: Tallies = {cpu: this.cpuTotal, io: this.ioTotal, sleep: this.sleepTotal}
+        return t
+    }
+}
+
+fn t_dispatch_by_kind(mut rn: TestUnit) {
+    let d = new Dispatcher()
+    // workload: CPU 10,5,7 ; IO 16,40 ; Sleep 3,9
+    let jobs: Job[] = [
+        Job.CPU(10u), Job.IO(16u), Job.Sleep(3u),
+        Job.CPU(5u), Job.IO(40u), Job.CPU(7u), Job.Sleep(9u)
+    ]
+    d.runAll(jobs)
+    let t = d.totals()
+    // hand-derived:
+    // cpu  = 10+5+7 = 22
+    // io   = 16/4 + 40/4 = 4 + 10 = 14
+    // sleep= 3+9 = 12
+    rn.assertEq(t.cpu, 22u)
+    rn.assertEq(t.io, 14u)
+    rn.assertEq(t.sleep, 12u)
+}
+
+fn t_empty_and_single(mut rn: TestUnit) {
+    let d = new Dispatcher()
+    let none: Job[] = []
+    d.runAll(none)
+    let t0 = d.totals()
+    rn.assertEq(t0.cpu, 0u)
+    rn.assertEq(t0.io, 0u)
+    rn.assertEq(t0.sleep, 0u)
+
+    let one: Job[] = [Job.IO(8u)]
+    d.runAll(one)
+    let t1 = d.totals()
+    rn.assertEq(t1.io, 2u)
+    rn.assertEq(t1.cpu, 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-variant-job-kinds", "dispatch jobs by variant kind", t_dispatch_by_kind)
+    let t2 = new TestUnit("sched-variant-empty", "empty + single job dispatch", t_empty_and_single)
+    let set = new UnitSet("layer2/sched_variant_job_kinds", "Variant job kinds", [t1, t2])
+    return set.run()
+}

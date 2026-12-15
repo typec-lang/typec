@@ -1,0 +1,69 @@
+// A select send arm whose message is built by a call that runs its own select: the inner
+// select leaves the outer one's cases and winner alone. Struct messages, in the statement
+// form, the expression form, and against a receiver parked in another process.
+//@exit 42
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+
+type Msg = struct { id: int, text: string }
+
+fn mk(k: int, side: channel<int>, idle: channel<int>) -> Msg {
+    let pick = select {
+        v << idle => v,
+        side >> k * 10 => 1,
+        _ => 0
+    }
+    let (back, s) = side.recv()
+    if s != ChannelStatus.Ok || back != k * 10 { return {id: -100, text: "bad"} }
+    return {id: k + pick, text: "m"}
+}
+
+fn reader(b: channel<Msg>, n: int) -> int {
+    let sum = 0
+    let i = 0
+    while i < n {
+        let (m, s) = b.recv()
+        if s != ChannelStatus.Ok || m.text != "m" { return -1 }
+        sum = sum + m.id
+        i = i + 1
+    }
+    return sum
+}
+
+fn main() -> int {
+    let side = channel<int>(1u)
+    let idle = channel<int>(1u)
+    let b = channel<Msg>(1u)
+    let other = channel<Msg>(1u)
+    let fill: Msg = {id: 0, text: "full"}
+    let s0 = other.send(fill)
+
+    select {
+        b >> mk(2, side, idle) { },
+        other >> mk(5, side, idle) { return 1 }
+    }
+    let (m, s1) = b.recv()
+    if s1 != ChannelStatus.Ok || m.id != 3 || m.text != "m" { return 2 }
+
+    let r = select {
+        other >> mk(7, side, idle) => 9,
+        b >> mk(4, side, idle) => 4,
+        _ => 0
+    }
+    if r != 4 { return 3 }
+    let (m2, s2) = b.recv()
+    if s2 != ChannelStatus.Ok || m2.id != 5 { return 4 }
+
+    let p = spawn reader(b, 20)
+    let i = 0
+    while i < 20 {
+        select {
+            other >> mk(100, side, idle) { return 5 },
+            b >> mk(i, side, idle) { }
+        }
+        i = i + 1
+    }
+    let (got, ps) = p.await()
+    if ps != ProcessStatus.Ok { throw "status not Ok" }
+    if got != 210 { return 6 }
+    return 42
+}

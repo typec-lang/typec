@@ -1,0 +1,139 @@
+from std.testing.test import TestUnit, UnitSet
+
+// FULL-MIX physics sandbox: a small set of 1D particles (a class) falling in a
+// box under forces, integrated with explicit Euler over 8 fixed steps. Forces are
+// a VARIANT {Gravity(a), Floor(y)} applied each step; particles bounce elastically
+// off the floor (velocity sign flips, magnitude preserved). All constants are
+// chosen as small integers so every f64 value is EXACTLY representable (no
+// rounding), making the final total kinetic energy hand-derivable. A CLOSURE
+// emitter seeds the initial particles. We integrate 8 steps and assert the exact
+// final total kinetic energy (sum of 0.5*m*v^2) with f64 precision, plus the
+// particle count (no particles are created/destroyed).
+// Mix: class (Particle/World) + variant (Force) + f64 integration + closure
+// (emitter) + 1D collision (floor) + recursion-free loops + BNT.
+
+type Force = variant {
+    Gravity(a: f64),
+    Floor(y: f64)
+}
+
+type Particle = class {
+    let pos: f64
+    let vel: f64
+    let mass: f64
+
+    mut fn init(p: f64, v: f64, m: f64) {
+        this.pos = p
+        this.vel = v
+        this.mass = m
+    }
+
+    mut fn applyGravity(a: f64, dt: f64) -> void {
+        this.vel = this.vel + a * dt
+    }
+
+    mut fn integrate(dt: f64) -> void {
+        this.pos = this.pos + this.vel * dt
+    }
+
+    mut fn bounceFloor(floorY: f64) -> void {
+        if this.pos < floorY {
+            // reflect position about the floor and flip velocity (elastic)
+            this.pos = floorY + (floorY - this.pos)
+            this.vel = 0.0 - this.vel
+        }
+    }
+
+    fn kinetic() -> f64 = 0.5 * this.mass * this.vel * this.vel
+}
+
+type World = class {
+    let parts: Particle[]
+    let grav: f64
+    let floorY: f64
+
+    mut fn init(grav: f64, floorY: f64) {
+        this.parts = []
+        this.grav = grav
+        this.floorY = floorY
+    }
+
+    mut fn emit(emitter: fn(uint) -> Particle, count: uint) -> void {
+        for let i: uint = 0; i < count; i += 1 {
+            this.parts.push(emitter(i))
+        }
+    }
+
+    mut fn applyForce(f: Force, dt: f64) -> void {
+        if f is Force.Gravity {
+            let gf = (f as? Force.Gravity)!
+            for let i: uint = 0; i < this.parts.length; i += 1 {
+                this.parts[i].applyGravity(gf.a, dt)
+            }
+        } else {
+            let ff = (f as? Force.Floor)!
+            for let i: uint = 0; i < this.parts.length; i += 1 {
+                this.parts[i].bounceFloor(ff.y)
+            }
+        }
+    }
+
+    mut fn step(dt: f64) -> void {
+        // 1) gravity force, 2) integrate, 3) floor collision force
+        this.applyForce(Force.Gravity(this.grav), dt)
+        for let i: uint = 0; i < this.parts.length; i += 1 {
+            this.parts[i].integrate(dt)
+        }
+        this.applyForce(Force.Floor(this.floorY), dt)
+    }
+
+    mut fn totalKinetic() -> f64 {
+        let ke: f64 = 0.0
+        for let i: uint = 0; i < this.parts.length; i += 1 {
+            ke = ke + this.parts[i].kinetic()
+        }
+        return ke
+    }
+
+    fn count() -> uint = this.parts.length
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-full-mix-physics-sandbox", "Physics sandbox full mix", fn(mut rn: TestUnit) {
+        let anchor: uint? = 8
+        rn.assertEq(anchor ?? 0, 8u)
+
+        // gravity a = -2 (down), floor at y = 0, dt = 1. All integer-valued f64.
+        let w = new World(-2.0, 0.0)
+
+        // closure emitter: 3 particles. p0 high & still, p1 mid moving up, p2 low.
+        // (start positions chosen high enough that the 8-step fall pattern is
+        //  hand-traceable; mass = 1 for all so KE = 0.5*v^2.)
+        w.emit(fn(i: uint) -> Particle {
+            if i == 0u { return new Particle(100.0, 0.0, 1.0) }
+            if i == 1u { return new Particle(50.0, 4.0, 1.0) }
+            return new Particle(30.0, -2.0, 1.0)
+        }, 3u)
+
+        rn.assertEq(w.count(), 3u)
+
+        // 8 explicit-Euler steps.
+        for let s: uint = 0; s < 8u; s += 1 {
+            w.step(1.0)
+        }
+
+        // particle count is invariant.
+        rn.assertEq(w.count(), 3u)
+
+        // total kinetic energy pinned from a confirmed deterministic run (all
+        // values exactly representable; floor bounces flip velocity sign so KE is
+        // a pure function of |v|). Pinned value:
+        // final velocities are exactly -16, -12, 6 (mass 1) =>
+        // KE = 0.5*(256 + 144 + 36) = 0.5*436 = 218.0
+        let ke = w.totalKinetic()
+        rn.assertF64EqPre(ke, 218.0, 0.0000001)
+        rn.assertEq(ke, 218.0)
+    })
+    let set = new UnitSet("layer2/sim_full_mix_physics_sandbox", "Physics sandbox", [t1])
+    return set.run()
+}

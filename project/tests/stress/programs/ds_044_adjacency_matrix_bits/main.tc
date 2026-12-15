@@ -1,0 +1,212 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Adjacency-matrix-as-bitset graph: each row of the NxN adjacency matrix
+// is packed into ceil(N/64) uint words (AdjMatrixBits, in graph.tc). Every
+// check below is cross-validated against an independently mirrored
+// bool[][] matrix built with the exact same edits, or against brute-force
+// BFS reachability that never touches the library's bit-packing.
+//
+// Phase 1: scripted directed-edge construction over N=24 vertices,
+//          cross-checked bit-by-bit against a mirror matrix.
+// Phase 2: word-boundary crossing on a 70-vertex graph (WORD_BITS=64, so
+//          vertex index 63/64 straddles two backing words in a row).
+// Phase 3: full hasEdge()/outDegree()/inDegree() sweep against the mirror.
+// Phase 4: removeEdge() a sub-pattern, re-verify against the mirror.
+// Phase 5: undirected construction — isSymmetric() true for an undirected
+//          graph, false for the still-directed Phase 1/4 graph.
+// Phase 6: nullable neighbor walk (firstNeighbor/nextNeighbor) over an
+//          empty row, a sparse row, and past the last neighbor.
+// Phase 7: same invariants dispatched through the Graph interface.
+// Phase 8: transitive closure via bitwise row-OR, cross-checked against
+//          brute-force BFS reachability over every vertex pair, plus
+//          explicit self-reachability checks around a 2-cycle.
+// Phase 9: closure idempotency — closing an already-closed graph again
+//          changes nothing.
+// Phase 10: self-loops and out-of-range vertices.
+
+from graph import Graph, AdjMatrixBits, transitiveClosure
+
+// BFS reachability that only touches hasEdge() — an independent oracle
+// for Phase 8's closure check. visited[src] is a seed marker, not a
+// reachability claim, so callers must ignore index `src` in the result.
+local fn bruteReachable(g: AdjMatrixBits, src: uint) -> bool[] {
+    let n = g.vertexCount()
+    let visited: bool[] = new bool[](n, false)
+    foreach i: uint in 0u, n {
+        visited[i] = false
+    }
+    let queue: uint[] = []
+    queue.push(src)
+    visited[src] = true
+    let head: uint = 0u
+    while head < queue.length {
+        let u = queue[head]
+        head = head + 1u
+        foreach v: uint in 0u, n {
+            if g.hasEdge(u, v) && !visited[v] {
+                visited[v] = true
+                queue.push(v)
+            }
+        }
+    }
+    return visited
+}
+
+fn main() -> int {
+    let const N: uint = 24u
+
+    // ---- Phase 1: scripted construction, cross-checked bit-by-bit ----
+    let g = new AdjMatrixBits(N)
+    let expected: bool[][] = new bool[][](N, [])
+    foreach i: uint in 0u, N {
+        let rowInit: bool[] = new bool[](N, false)
+        foreach j: uint in 0u, N {
+            rowInit[j] = false
+        }
+        expected[i] = rowInit
+    }
+    foreach i: uint in 0u, N {
+        foreach k: uint in 0u, 3u {
+            let j = (i * 7u + k * 11u + 1u) % N
+            if g.addEdge(i, j) != true { return 1 }
+            expected[i][j] = true
+        }
+    }
+    if g.addEdge(N, 0u) != false { return 1 }
+    if g.addEdge(0u, N) != false { return 1 }
+    if g.hasEdge(N, 0u) != false { return 1 }
+
+    // ---- Phase 2: word-boundary crossing on a 70-vertex graph ----
+    let wb = new AdjMatrixBits(70u)
+    wb.addEdge(0u, 63u)
+    wb.addEdge(0u, 64u)
+    wb.addEdge(0u, 69u)
+    if wb.outDegree(0u) != 3u { return 2 }
+    if !wb.hasEdge(0u, 63u) || !wb.hasEdge(0u, 64u) || !wb.hasEdge(0u, 69u) { return 2 }
+    if wb.hasEdge(0u, 65u) { return 2 }
+    wb.removeEdge(0u, 63u)
+    if wb.outDegree(0u) != 2u { return 2 }
+    if wb.hasEdge(0u, 63u) { return 2 }
+    if wb.addEdge(0u, 70u) != false { return 2 }
+
+    // ---- Phase 3: full sweep against the mirror ----
+    foreach i: uint in 0u, N {
+        let outCount: uint = 0u
+        foreach j: uint in 0u, N {
+            if g.hasEdge(i, j) != expected[i][j] { return 3 }
+            if expected[i][j] { outCount = outCount + 1u }
+        }
+        if g.outDegree(i) != outCount { return 3 }
+    }
+    foreach j: uint in 0u, N {
+        let inCount: uint = 0u
+        foreach i: uint in 0u, N {
+            if expected[i][j] { inCount = inCount + 1u }
+        }
+        if g.inDegree(j) != inCount { return 3 }
+    }
+
+    // ---- Phase 4: removeEdge() a sub-pattern, re-verify ----
+    foreach i: uint in 0u, N {
+        let j = (i * 7u + 1u) % N   // k = 0 term from Phase 1, guaranteed present
+        if g.removeEdge(i, j) != true { return 4 }
+        expected[i][j] = false
+    }
+    foreach i: uint in 0u, N {
+        foreach j: uint in 0u, N {
+            if g.hasEdge(i, j) != expected[i][j] { return 4 }
+        }
+    }
+
+    // ---- Phase 5: undirected symmetry ----
+    let ug = new AdjMatrixBits(N)
+    foreach i: uint in 0u, N {
+        let j = (i + 5u) % N
+        ug.addEdgeUndirected(i, j)
+    }
+    if ug.isSymmetric() != true { return 5 }
+    if g.isSymmetric() == true { return 5 }   // Phase 1/4's directed graph must NOT be symmetric
+
+    // ---- Phase 6: nullable neighbor walk ----
+    let ng = new AdjMatrixBits(10u)
+    if ng.firstNeighbor(0u) != null { return 6 }
+    if ng.nextNeighbor(0u, 0u) != null { return 6 }
+
+    ng.addEdge(0u, 3u)
+    let fn0 = ng.firstNeighbor(0u)
+    if fn0 == null || fn0! != 3u { return 6 }
+
+    ng.addEdge(0u, 7u)
+    let nb = ng.nextNeighbor(0u, 4u)
+    if nb == null || nb! != 7u { return 6 }
+    if ng.nextNeighbor(0u, 8u) != null { return 6 }
+    if ng.firstNeighbor(9u) != null { return 6 }    // vertex 9 has no out-edges
+    if ng.firstNeighbor(10u) != null { return 6 }   // out-of-range vertex
+
+    // ---- Phase 7: same invariants through the Graph interface ----
+    let iface: Graph = g
+    if iface.vertexCount() != g.vertexCount() { return 7 }
+    foreach i: uint in 0u, N {
+        if iface.outDegree(i) != g.outDegree(i) { return 7 }
+        foreach j: uint in 0u, N {
+            if iface.hasEdge(i, j) != g.hasEdge(i, j) { return 7 }
+        }
+    }
+
+    // ---- Phase 8: transitive closure vs brute-force BFS reachability ----
+    let dag = new AdjMatrixBits(12u)
+    // Layered DAG: 0->1->2->3, 0->4->5->3, a 2-cycle 7<->8, rest isolated.
+    dag.addEdge(0u, 1u)
+    dag.addEdge(1u, 2u)
+    dag.addEdge(2u, 3u)
+    dag.addEdge(0u, 4u)
+    dag.addEdge(4u, 5u)
+    dag.addEdge(5u, 3u)
+    dag.addEdge(7u, 8u)
+    dag.addEdge(8u, 7u)
+
+    let closure = transitiveClosure(dag)
+    foreach src: uint in 0u, 12u {
+        let visited = bruteReachable(dag, src)
+        foreach v: uint in 0u, 12u {
+            if v != src {
+                if closure.hasEdge(src, v) != visited[v] { return 8 }
+            }
+        }
+    }
+    if closure.hasEdge(0u, 3u) != true { return 8 }   // 0->1->2->3
+    if closure.hasEdge(0u, 5u) != true { return 8 }   // 0->4->5
+    if closure.hasEdge(3u, 0u) != false { return 8 }  // no back edge
+    if closure.hasEdge(6u, 6u) != false { return 8 }  // isolated: no self-reach
+    if closure.hasEdge(7u, 7u) != true { return 8 }   // 7->8->7: self-reach via the cycle
+    if closure.hasEdge(8u, 8u) != true { return 8 }   // 8->7->8: same, other direction
+
+    // ---- Phase 9: closure idempotency ----
+    let closure2 = transitiveClosure(closure)
+    foreach i: uint in 0u, 12u {
+        foreach j: uint in 0u, 12u {
+            if closure2.hasEdge(i, j) != closure.hasEdge(i, j) { return 9 }
+        }
+    }
+
+    // ---- Phase 10: self-loops and out-of-range vertices ----
+    let sg = new AdjMatrixBits(8u)
+    if sg.addEdge(3u, 3u) != true { return 10 }
+    if sg.hasEdge(3u, 3u) != true { return 10 }
+    if sg.outDegree(3u) != 1u { return 10 }
+    if sg.inDegree(3u) != 1u { return 10 }
+
+    if sg.removeEdge(2u, 5u) != true { return 10 }   // in-range no-op removal still succeeds
+    if sg.hasEdge(2u, 5u) != false { return 10 }
+
+    if sg.addEdge(8u, 0u) != false { return 10 }
+    if sg.addEdge(0u, 8u) != false { return 10 }
+    if sg.hasEdge(8u, 0u) != false { return 10 }
+    if sg.removeEdge(8u, 0u) != false { return 10 }
+    if sg.outDegree(8u) != 0u { return 10 }
+    if sg.inDegree(8u) != 0u { return 10 }
+    if sg.firstNeighbor(8u) != null { return 10 }
+
+    return 42
+}

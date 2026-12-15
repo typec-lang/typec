@@ -1,0 +1,116 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A tokenizer coroutine yields encoded tokens for an arithmetic string; a parser
+// class drives the coroutine via resume to evaluate a left-to-right sum/difference.
+// Tokens are encoded into a uint: kind in the high part, value in the low part.
+// Mix: coroutine (token source), class (Parser driver), enum (Kind), recursion-free.
+//
+// Encoding: token = kind * 100000u + value
+//   kind 0 = number (value = the integer)
+//   kind 1 = plus
+//   kind 2 = minus
+//   kind 9 = EOF
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+
+cfn tokenize(src: string) -> uint {
+    let n = src.length()
+    let i = 0u
+    while i < n {
+        let c = src.charCodeAt(i)
+        if c == 32u {
+            i = i + 1u
+            continue
+        }
+        if isDigit(c) {
+            let v = 0u
+            while i < n && isDigit(src.charCodeAt(i)) {
+                v = v * 10u + (src.charCodeAt(i) - 48u)
+                i = i + 1u
+            }
+            yield 0u * 100000u + v
+            continue
+        }
+        if c == 43u {
+            yield 1u * 100000u
+        } else if c == 45u {
+            yield 2u * 100000u
+        }
+        i = i + 1u
+    }
+    // EOF marker, then keep yielding EOF forever
+    while true {
+        yield 9u * 100000u
+    }
+}
+
+fn kindOf(tok: uint) -> uint = tok / 100000u
+fn valueOf(tok: uint) -> uint = tok % 100000u
+
+type Driver = class {
+    let result: int
+    mut fn init() {
+        this.result = 0
+    }
+    // drive the coroutine, evaluating a left-assoc +/- chain
+    mut fn eval(src: string) -> int {
+        let c = coro tokenize
+        // first token must be a number
+        let first = c(src) as uint
+        let acc = valueOf(first) as int
+        let done = false
+        while !done {
+            let opTok = c(src) as uint
+            let k = kindOf(opTok)
+            if k == 9u {
+                done = true
+            } else {
+                let numTok = c(src) as uint
+                let rhs = valueOf(numTok) as int
+                if k == 1u {
+                    acc = acc + rhs
+                } else {
+                    acc = acc - rhs
+                }
+            }
+        }
+        this.result = acc
+        return acc
+    }
+}
+
+fn t_cotok(mut rn: TestUnit) {
+    let d = new Driver()
+    rn.assertEq<int>(d.eval("10 + 20 - 5"), 25)
+    let d2 = new Driver()
+    rn.assertEq<int>(d2.eval("100 - 1 - 1 - 1"), 97)
+    let d3 = new Driver()
+    rn.assertEq<int>(d3.eval("42"), 42)
+    let d4 = new Driver()
+    rn.assertEq<int>(d4.eval("1 + 2 + 3 + 4 + 5"), 15)
+
+    // direct coroutine drive: count number tokens in "7 + 8 + 9"
+    let c = coro tokenize
+    let numCount = 0u
+    let opCount = 0u
+    let stop = false
+    while !stop {
+        let tok = c("7 + 8 + 9") as uint
+        let k = kindOf(tok)
+        if k == 9u {
+            stop = true
+        } else if k == 0u {
+            numCount = numCount + 1u
+        } else {
+            opCount = opCount + 1u
+        }
+    }
+    rn.assertEq<uint>(numCount, 3u)
+    rn.assertEq<uint>(opCount, 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_coroutine_token_source", "coroutine token stream drives parser", t_cotok)
+    let set = new UnitSet("layer2/parse_coroutine_token_source", "coroutine token source", [t1])
+    return set.run()
+}

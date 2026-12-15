@@ -1,0 +1,209 @@
+// Spec 3.7: "Storing a reference into a field or into a collection makes it reachable through that
+// storage and through every object that reaches that storage", whichever way the store was written;
+// "aliases returned through helpers retain all possibly protected origins"; "Unknown callback
+// effects cannot be assumed harmless". Spec 3.10.2: no shared reachable object is written "through
+// a different alias, helper, nested field or control-flow path".
+type St = struct { n: int }
+type Two = class {
+    let a: St[]
+    let b: St[]
+    mut fn init(mut *a: St[], mut *b: St[]) { this.a = a  this.b = b }
+    mut fn swap() -> void { let t = this.a  this.a = this.b  this.b = t }
+}
+type Runner = interface { mut fn run(mut g: fn(mut St[]) -> void) -> void }
+type RunW = class Runner { mut fn init() {}  fn run(mut g: fn(mut St[]) -> void) -> void { let xs: St[] = []  g(xs)  xs[0u].n = 1 } }
+type Putter = interface { mut fn put(mut xs: St[], *p: St) -> void }
+fn worker(xs: St[]) -> int = xs.length as int
+fn bump(mut a: St, b: St[]) -> void { a.n = b.length as int }
+
+// One object a callee made is left in two of its arguments, or in an argument and in the result.
+fn two(mut a: St[], mut b: St[]) -> void { let n: St = {n: 0}  a.push(n)  b.push(n) }
+fn apartTwo(mut a: St[], mut b: St[]) -> void { a.push({n: 0})  b.push({n: 0}) }
+fn mk(mut a: St[]) -> St { let n: St = {n: 0}  a.push(n)  return n }
+fn madeInBoth() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    two(xs, ys)
+    let h = spawn worker(xs)
+    ys.push({n: 4})                                 /// @NoError
+    ys[0u].n = 1                                    // @NoError // not certain: the written value may be another object
+    h.await()
+    ys[0u].n = 2                                    /// @NoError
+}
+fn madeApart() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    apartTwo(xs, ys)
+    let h = spawn worker(xs)
+    ys[0u].n = 1                                    /// @NoError
+    h.await()
+}
+fn madeAndGivenBack() -> void {
+    let xs: St[] = []
+    let r = mk(xs)
+    let h = spawn worker(xs)
+    r.n = 1                                         // @NoError // not certain: the written value may be another object
+    h.await()
+}
+fn madeInBothProtected() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    two(xs, ys)
+    bump(xs[0u], ys)                                // @NoWarn(TCW30802)
+}
+fn madeApartProtected() -> void {
+    let xs: St[] = []
+    let ys: St[] = []
+    apartTwo(xs, ys)
+    bump(xs[0u], ys)                                /// @NoError
+}
+
+// A result holds what a function value gave back.
+fn wrapGiven(mut g: fn() -> St) -> St[] = [g()]
+fn giveOne(mut g: fn() -> St) -> St = g()
+fn resultHoldsGiven(p: St) -> void {
+    let r = wrapGiven(fn() -> St = p)
+    r.push({n: 3})                                  /// @NoError
+    r[0u].n = 1                                     /// @Error(TCE30002)
+}
+fn resultHoldsNew(p: St) -> void {
+    let r = wrapGiven(fn() -> St = {n: 2})
+    r[0u].n = 1                                     /// @NoError
+    giveOne(fn() -> St = {n: 4}).n = 1              /// @NoError
+    giveOne(fn() -> St = p).n = 1                   // @Error(TCE30002)
+}
+fn ownFunctionGives(p: St, mut g: fn() -> St) -> void {
+    let r = wrapGiven(g)
+    r[0u].n = 1                                     // @NoWarn(TCW30802)
+}
+fn callerAnswers(mut g: fn() -> St) -> void { let r = wrapGiven(g)  r[0u].n = 1 }           /// @NoError
+fn callerGives(q: St) -> void {
+    callerAnswers(fn() -> St = {n: 1})              /// @NoError
+    callerAnswers(fn() -> St = q)                   /// @Error(TCE30002)
+}
+
+// A function value a callee made puts what it captured into a 'mut' argument.
+fn maker(*p: St) -> fn(mut St[]) -> void = fn(mut ys: St[]) -> void { ys.push(p) }
+fn makerNew() -> fn(mut St[]) -> void = fn(mut ys: St[]) -> void { ys.push({n: 7}) }
+fn runIt(mut h: fn(mut St[]) -> void, mut xs: St[]) -> void { h(xs) }
+fn madeFunctionKeeps(p: St) -> void {
+    let xs: St[] = [{n: 0}]
+    let h = maker(p)
+    xs[0u].n = 1                                    /// @NoError
+    h(xs)
+    xs.push({n: 1})                                 /// @NoError
+    xs[1u].n = 1                                    /// @Error(TCE30002)
+}
+fn madeFunctionKeepsNew(p: St) -> void {
+    let xs: St[] = []
+    let h = makerNew()
+    h(xs)
+    xs[0u].n = 1                                    /// @NoError
+}
+fn madeFunctionCalledByACallee(p: St) -> void {
+    let xs: St[] = []
+    runIt(maker(p), xs)
+    xs[0u].n = 1                                    /// @Error(TCE30002)
+}
+fn captureMayBeWritten(mut q: St) -> void { let xs: St[] = []  let h = maker(q)  h(xs)  xs[0u].n = 1 }   /// @NoError
+fn captureIsProtected(p: St) -> void {
+    captureMayBeWritten(p)                          // @Error(TCE30002)
+}
+
+// A made function value that keeps its argument, or only reads it.
+/// @Error(TCE30019)
+fn pusher(mut *xs: St[]) -> fn(*St) -> void = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+fn bumper(mut *xs: St[]) -> fn(*St) -> void = fn(x: St) -> void { xs[0u].n = x.n }   /// @Error(TCE30002) // closure capture write
+fn runWith(mut f: fn(*St) -> void, *a: St) -> void { f(a) }
+fn madeKeepsThroughACallee() -> void {
+    let seen: St = {n: 0}
+    let xs: St[] = []
+    let k = pusher(xs)
+    runWith(k, seen)
+    bump(seen, xs)                                  // @NoWarn(TCW30802)
+}
+fn madeOnlyReads() -> void {
+    let seen: St = {n: 0}
+    let xs: St[] = [{n: 0}]
+    let k = bumper(xs)
+    k(seen)
+    bump(seen, xs)                                  /// @NoError
+}
+
+// A method without a body may write what the function value it is given kept, and may keep one
+// argument in another.
+fn unseenWritesKept(p: St, mut r: Runner, mut g: fn(mut St[]) -> void) -> void {
+    r.run(g)                                        // @NoWarn(TCW30802)
+}
+fn unseenCallerAnswers(mut r: Runner, mut g: fn(mut St[]) -> void) -> void { r.run(g) }    /// @NoError
+fn unseenCallerGives(q: St, mut r: Runner) -> void {
+    unseenCallerAnswers(r, fn(mut ys: St[]) -> void { ys.push({n: 1}) })                    /// @NoError
+    unseenCallerAnswers(r, fn(mut ys: St[]) -> void { ys.push(q) })                         /// @Error(TCE30002)
+}
+fn unseenKeepsAnArgument(mut i: Putter, *p: St) -> void {
+    let xs: St[] = []
+    i.put(xs, p)                                    /// @NoError
+    xs.push({n: 1})                                 /// @NoError
+    xs[0u].n = 1                                    /// @Error(TCE30002)
+}
+
+// A write in another lambda, a callback given what another gives back, a made function value that
+// calls a lambda, and fields filled through a function result.
+fn feed(mut k: fn(*St) -> void, mut src: fn() -> St) -> void { k(src()) }
+fn bind(mut *k: fn(*St) -> void, *p: St) -> fn() -> void = fn() -> void { k(p) }
+fn mkTwo(mut *a: St[], mut *b: St[]) -> Two = new Two(a, b)
+fn mkSwapped(mut *a: St[], mut *b: St[]) -> Two { let t = new Two(a, b)  t.swap()  return t }
+fn otherLambda() -> void {
+    let xs: St[] = []
+    /// @Error(TCE30019)
+    let add = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+    let bumpIt = fn() -> void { xs[0u].n = 5 }   /// @Error(TCE30002) // closure capture write
+    add({n: 1})
+    bumpIt()
+}
+fn otherLambdaRunInside() -> void {
+    let xs: St[] = []
+    let mid = fn() -> void { xs[0u].n = 5 }   /// @Error(TCE30002) // closure capture write
+    /// @Error(TCE30019)
+    let add = fn(x: St) -> void {   /// @Error(TCE30002) // closure capture write
+        xs.push(x)   /// @Error(TCE30002) // closure capture write
+        mid()                                       // @NoWarn(TCW30802)
+    }
+    add({n: 1})                                     // @NoWarn(TCW30802)
+}
+fn fedFromAnother(p: St) -> void {
+    let xs: St[] = []
+    /// @Error(TCE30019)
+    feed(fn(x: St) -> void { xs.push(x) }, fn() -> St = p)   /// @Error(TCE30002) // closure capture write
+    xs[0u].n = 1                                    /// @Error(TCE30002)
+}
+fn boundCall(p: St) -> void {
+    let xs: St[] = []
+    /// @Error(TCE30019)
+    let add = fn(x: St) -> void { xs.push(x) }   /// @Error(TCE30002) // closure capture write
+    let h = bind(add, p)   /// @Error(TCE30002) // known returned closure writes a capture
+    h()                                             /// @NoError
+    xs[0u].n = 1                                    /// @Error(TCE30002)
+}
+fn fieldsThroughAResult(p: St) -> void {
+    let xs: St[] = []
+    let ys: St[] = [{n: 0}]
+    let t = mkTwo(xs, ys)
+    t.a.push(p)                                     /// @NoError
+    t.b[0u].n = 1                                   /// @NoError
+    xs[0u].n = 1                                    /// @Error(TCE30002)
+}
+fn oneArrayThroughAResult(p: St) -> void {
+    let xs: St[] = [{n: 0}]
+    let t = mkTwo(xs, xs)
+    t.a.push(p)
+    t.b[0u].n = 1                                   /// @Error(TCE30002)
+}
+fn tiedThroughAResult(p: St) -> void {
+    let xs: St[] = []
+    let ys: St[] = [{n: 0}]
+    let t = mkSwapped(xs, ys)
+    t.a.push(p)
+    t.b[0u].n = 1                                   /// @Error(TCE30002)
+}
+fn main() -> int { return 0 }

@@ -1,0 +1,173 @@
+// mylib.tc — a small generic interleaving / fair-scheduling toolkit.
+// Domain: merging independent data streams (e.g. packet flows, job
+// queues) into one output stream — either by strict alternation
+// (interleave / zipWith) or by fair round-robin scheduling across an
+// arbitrary number of unevenly-sized lanes (RoundRobin<T> /
+// interleaveFair). Union-constrained helpers (eqVal / addVal) let the
+// generic equality and reduction checks dispatch per concrete type,
+// since a raw operator cannot be applied directly to a union-typed T.
+
+// ---- overloaded per-type helpers (union-constraint dispatch targets) ----
+fn eqVal(a: int, b: int) -> bool = a == b
+fn eqVal(a: string, b: string) -> bool = a == b
+
+fn addVal(a: int, b: int) -> int = a + b
+fn addVal(a: f64, b: f64) -> f64 = a + b
+
+// ---- plain generics (unconstrained T) ----
+
+// Strictly alternates elements of a and b: a[0], b[0], a[1], b[1], ...
+// Once the shorter array is exhausted, the remaining tail of the longer
+// one is appended in order. Output length is always a.length + b.length.
+fn interleave<T>(*a: T[], *b: T[]) -> T[] {
+    let out: T[] = []
+    let n: uint = if a.length > b.length => a.length else b.length
+    let i: uint = 0u
+    while i < n {
+        if i < a.length { out.push(a[i]) }
+        if i < b.length { out.push(b[i]) }
+        i = i + 1u
+    }
+    return out
+}
+
+// Pairwise-combines a and b (up to the shorter length) via f. Three
+// independent type parameters: A and B may differ, R is whatever f
+// produces.
+fn zipWith<A, B, R>(a: A[], b: B[], f: fn(A, B) -> R) -> R[] {
+    let n: uint = if a.length < b.length => a.length else b.length
+    let out: R[] = []
+    let i: uint = 0u
+    while i < n {
+        out.push(f(a[i], b[i]))
+        i = i + 1u
+    }
+    return out
+}
+
+// ---- union-constrained helpers ----
+
+// Element-wise equality of two arrays sharing a union-constrained type.
+fn arraysEqual<T: int | string>(a: T[], b: T[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a {
+        if !eqVal(v, b[i]) { return false }
+    }
+    return true
+}
+
+// Sums a non-empty array via the overloaded addVal() helper.
+fn sumVal<T: int | f64>(*arr: T[]) -> T {
+    let acc: T = arr[0u]
+    let i: uint = 1u
+    while i < arr.length {
+        acc = addVal(acc, arr[i])
+        i = i + 1u
+    }
+    return acc
+}
+
+// True iff `combined` is exactly a rearrangement of the concatenation of
+// all `lanes`: same total length, and every lane element matches to
+// exactly one (as-yet-unused) slot in `combined`.
+fn isPermutationOfLanes<T: int | string>(combined: T[], lanes: T[][]) -> bool {
+    let total: uint = 0u
+    foreach lane in lanes {
+        total = total + lane.length
+    }
+    if combined.length != total { return false }
+
+    let used: bool[] = []
+    let i: uint = 0u
+    while i < combined.length {
+        used.push(false)
+        i = i + 1u
+    }
+
+    foreach lane in lanes {
+        foreach item in lane {
+            let j: uint = 0u
+            let found: bool = false
+            while j < combined.length {
+                if !used[j] && eqVal(combined[j], item) {
+                    used[j] = true
+                    found = true
+                    break
+                }
+                j = j + 1u
+            }
+            if !found { return false }
+        }
+    }
+    return true
+}
+
+// ---- generic class: fair round-robin merge over N lanes ----
+
+type RoundRobin<T> = class {
+    let lanes: T[][]
+    let cursors: uint[]
+    let laneCount: uint
+    let turn: uint
+
+    mut fn init(*lanes: T[][]) {
+        this.lanes = lanes
+        this.laneCount = lanes.length
+        let c: uint[] = []
+        let i: uint = 0u
+        while i < this.laneCount {
+            c.push(0u)
+            i = i + 1u
+        }
+        this.cursors = c
+        this.turn = 0u
+    }
+
+    // Items not yet pulled, summed across every lane.
+    mut fn totalRemaining() -> uint {
+        let total: uint = 0u
+        let i: uint = 0u
+        while i < this.laneCount {
+            total = total + (this.lanes[i].length - this.cursors[i])
+            i = i + 1u
+        }
+        return total
+    }
+
+    mut fn isDone() -> bool = this.totalRemaining() == 0u
+
+    // Pulls one item from the next non-exhausted lane, rotating fairly
+    // (skipping over already-exhausted lanes) so no lane starves.
+    mut fn *next() -> T? {
+        if this.laneCount == 0u { return null }
+        let tries: uint = 0u
+        while tries < this.laneCount {
+            let idx: uint = this.turn
+            this.turn = (this.turn + 1u) % this.laneCount
+            if this.cursors[idx] < this.lanes[idx].length {
+                let v = this.lanes[idx][this.cursors[idx]]
+                this.cursors[idx] = this.cursors[idx] + 1u
+                return v
+            }
+            tries = tries + 1u
+        }
+        return null
+    }
+
+    // Pulls every remaining item, in fair round-robin order.
+    mut fn *drainAll() -> T[] {
+        let out: T[] = []
+        while !this.isDone() {
+            let v = this.next()
+            if v != null { out.push(v!) }
+        }
+        return out
+    }
+}
+
+// Convenience wrapper: build a RoundRobin<T> over `lanes` and drain it in
+// one call.
+fn interleaveFair<T>(*lanes: T[][]) -> T[] {
+    let rr = new RoundRobin<T>(lanes)
+    return rr.drainAll()
+}

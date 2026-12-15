@@ -1,0 +1,94 @@
+// resonator.tc — RK4-integrated damped harmonic oscillator, quality-factor
+// (Q) extraction via period-synchronized energy decay.
+//
+// Model: m*x'' + c*x' + k*x = 0  (underdamped: zeta = gamma/omegaN < 1)
+//   gamma  = c / (2*m)                 -- damping rate (1/s)
+//   omegaN = sqrt(k/m)                 -- undamped natural angular frequency
+//   omegaD = sqrt(omegaN^2 - gamma^2)  -- damped angular frequency
+//   Q      = omegaN / (2*gamma)        -- quality factor
+//
+// Closed-form fact this file exploits: the continuous solution has the form
+// x(t) = A*exp(-gamma*t)*cos(omegaD*t - phi). Since omegaD*T = 2*PI for
+// T = 2*PI/omegaD, sampling (x, v) exactly one damped period T apart always
+// scales BOTH x and v by the identical factor exp(-gamma*T) — the
+// oscillatory phase is back where it started, only the exponential envelope
+// survives — so energy (which is quadratic in x, v) scales by
+// exp(-2*gamma*T) between any two period-synchronized samples, regardless
+// of where in the cycle the sampling phase sits.
+from std.math import PI, sqrt, log
+
+type System = struct { m: f64, k: f64, c: f64 }
+type State = struct { x: f64, v: f64 }
+type Sample = struct { x: f64, v: f64, energy: f64 }
+
+fn gammaOf(sys: System) -> f64 = sys.c / (2.0 * sys.m)
+fn omegaN(sys: System) -> f64 = sqrt(sys.k / sys.m)
+
+fn omegaD(sys: System) -> f64 {
+    let wn = omegaN(sys)
+    let g = gammaOf(sys)
+    return sqrt(wn * wn - g * g)
+}
+
+fn periodD(sys: System) -> f64 = 2.0 * PI / omegaD(sys)
+
+fn qualityFactor(sys: System) -> f64 = omegaN(sys) / (2.0 * gammaOf(sys))
+
+fn accel(sys: System, st: State) -> f64 = (0.0 - sys.k * st.x - sys.c * st.v) / sys.m
+
+fn deriv(sys: System, st: State) -> State = {x: st.v, v: accel(sys, st)}
+
+fn advance(base: State, slope: State, h: f64) -> State = {x: base.x + h * slope.x, v: base.v + h * slope.v}
+
+fn rk4Step(sys: System, st: State, dt: f64) -> State {
+    let k1 = deriv(sys, st)
+    let k2 = deriv(sys, advance(st, k1, dt * 0.5))
+    let k3 = deriv(sys, advance(st, k2, dt * 0.5))
+    let k4 = deriv(sys, advance(st, k3, dt))
+    let nx = st.x + (dt / 6.0) * (k1.x + 2.0 * k2.x + 2.0 * k3.x + k4.x)
+    let nv = st.v + (dt / 6.0) * (k1.v + 2.0 * k2.v + 2.0 * k3.v + k4.v)
+    return {x: nx, v: nv}
+}
+
+fn energyOf(sys: System, st: State) -> f64 = 0.5 * sys.m * st.v * st.v + 0.5 * sys.k * st.x * st.x
+
+// Advances stepsPerPeriod RK4 sub-steps of size dt (one damped period).
+fn stepOnePeriod(sys: System, st0: State, dt: f64, stepsPerPeriod: uint) -> State {
+    let st: State = {x: st0.x, v: st0.v}
+    foreach i: uint in 0u, stepsPerPeriod, 1u {
+        st = rk4Step(sys, st, dt)
+    }
+    return st
+}
+
+// Samples (x, v, energy) at t = 0, T, 2T, ..., nPeriods*T — nPeriods+1
+// entries, each exactly one damped period apart from its neighbors.
+fn samplePeriods(sys: System, st0: State, dt: f64, stepsPerPeriod: uint, nPeriods: uint) -> Sample[] {
+    let out: Sample[] = []
+    let st: State = {x: st0.x, v: st0.v}
+    out.push({x: st.x, v: st.v, energy: energyOf(sys, st)})
+    foreach i: uint in 0u, nPeriods, 1u {
+        st = stepOnePeriod(sys, st, dt, stepsPerPeriod)
+        out.push({x: st.x, v: st.v, energy: energyOf(sys, st)})
+    }
+    return out
+}
+
+// Q implied by an energy ratio measured across nPeriods period-synchronized
+// samples, each real-time periodSpan apart:
+//   E(n*T) = E(0) * exp(-2*gamma*n*periodSpan)
+//   gammaEst = log(e0/en) / (2*n*periodSpan)
+//   Qest     = omegaN / (2*gammaEst)
+fn qualityFromEnergyRatio(sys: System, e0: f64, en: f64, nPeriods: uint, periodSpan: f64) -> f64 {
+    let n = nPeriods as f64
+    let gammaEst = log(e0 / en) / (2.0 * n * periodSpan)
+    return omegaN(sys) / (2.0 * gammaEst)
+}
+
+// gamma implied directly by a single-period position ratio: x(T)/x(0) =
+// exp(-gamma*periodSpan) (holds for ANY sampling phase, not just at peaks,
+// because x and v scale by the identical factor after one full period).
+fn gammaFromPositionRatio(x0: f64, x1: f64, periodSpan: f64) -> f64 = 0.0 - log(x1 / x0) / periodSpan
+
+// gamma implied by a single-period energy ratio: E(T)/E(0) = exp(-2*gamma*periodSpan).
+fn gammaFromEnergyRatio(e0: f64, e1: f64, periodSpan: f64) -> f64 = log(e0 / e1) / (2.0 * periodSpan)

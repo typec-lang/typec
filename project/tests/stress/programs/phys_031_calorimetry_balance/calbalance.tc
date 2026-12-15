@@ -1,0 +1,147 @@
+// calbalance.tc — calorimetry energy-balance library.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+//
+// Two related calorimetry problems:
+//   1. Classic "drop a hot sample into a water calorimeter" experiment: solve
+//      the equilibrium temperature from an energy balance, then invert the
+//      same balance to recover an unknown specific heat from an observed
+//      equilibrium temperature (the textbook calorimetry technique).
+//   2. An N-body all-pairs heat-exchange simulation: several substances at
+//      different temperatures relax toward a common equilibrium through many
+//      small explicit-Euler heat-transfer steps, conserving total thermal
+//      energy at every step.
+
+type Substance = struct {
+    mass: f64,
+    c: f64,
+    temp: f64
+}
+
+// Result of a single calorimeter reading: the equilibrium temperature plus
+// the two sides of the energy-balance ledger (should match each other).
+type CalorimeterReading = struct {
+    finalTemp: f64,
+    heatReleased: f64,
+    heatAbsorbed: f64
+}
+
+fn absf(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+// Heat capacity C = m*c (extensive; units of energy per degree).
+fn heatCap(s: Substance) -> f64 = s.mass * s.c
+
+// Thermal energy Q = C*T, linear in T, so any process that only
+// redistributes heat between bodies conserves the sum.
+fn thermalEnergy(s: Substance) -> f64 = heatCap(s) * s.temp
+
+// --- Part 1: single-sample calorimeter (sample dropped into a water bath) ---
+
+// Analytic equilibrium temperature when `sample` is dropped into `water`
+// held by a calorimeter with its own effective heat capacity `calConst`
+// (cup + stirrer + thermometer, an extensive J/degree constant).
+fn calorimeterFinalTemp(sample: Substance, water: Substance, calConst: f64) -> f64 {
+    let cs = heatCap(sample)
+    let cw = heatCap(water) + calConst
+    return (cs * sample.temp + cw * water.temp) / (cs + cw)
+}
+
+// Invert the energy balance: given an observed equilibrium temperature,
+// recover the sample's specific heat. This is the actual measurement
+// technique a calorimeter is used for.
+fn solveSampleC(sample: Substance, water: Substance, calConst: f64, finalTemp: f64) -> f64 {
+    let cw = heatCap(water) + calConst
+    let heatGained = cw * (finalTemp - water.temp)
+    return heatGained / (sample.mass * (sample.temp - finalTemp))
+}
+
+fn calorimeterReading(sample: Substance, water: Substance, calConst: f64) -> CalorimeterReading {
+    let tf = calorimeterFinalTemp(sample, water, calConst)
+    let released = heatCap(sample) * (sample.temp - tf)
+    let absorbed = (heatCap(water) + calConst) * (tf - water.temp)
+    return {finalTemp: tf, heatReleased: released, heatAbsorbed: absorbed}
+}
+
+// --- Part 2: N-body all-pairs heat exchange simulation ---
+
+fn sumTemps(bodies: Substance[]) -> f64 {
+    let s = 0.0
+    foreach b in bodies {
+        s = s + b.temp
+    }
+    return s
+}
+
+// Capacity-weighted equilibrium temperature for an arbitrary number of
+// bodies — the value total energy conservation forces the system toward.
+fn weightedEquilibrium(bodies: Substance[]) -> f64 {
+    let num = 0.0
+    let den = 0.0
+    foreach b in bodies {
+        let hc = heatCap(b)
+        num = num + hc * b.temp
+        den = den + hc
+    }
+    return num / den
+}
+
+fn totalEnergyArr(bodies: Substance[]) -> f64 {
+    let sum = 0.0
+    foreach b in bodies {
+        sum = sum + thermalEnergy(b)
+    }
+    return sum
+}
+
+// Simple convergence metric: max temp minus min temp across the array.
+fn tempSpread(bodies: Substance[]) -> f64 {
+    let mn = bodies[0u].temp
+    let mx = bodies[0u].temp
+    foreach b in bodies {
+        if b.temp < mn { mn = b.temp }
+        if b.temp > mx { mx = b.temp }
+    }
+    return mx - mn
+}
+
+// One explicit-Euler step of all-pairs Newton's-law heat exchange: every
+// body exchanges heat with every other body simultaneously, proportional to
+// their temperature difference and inversely to its own heat capacity.
+// Summed over all pairs this collapses to a simple closed form per body:
+//   dT_i/dt = k * (sumT - n*T_i) / C_i
+// which conserves total energy sum(C_i * T_i) exactly (the driving terms
+// cancel pairwise when summed across all bodies).
+fn exchangeStepArr(bodies: Substance[], k: f64, dt: f64) -> Substance[] {
+    let n: uint = bodies.length
+    let nf: f64 = n as f64
+    let sumT = sumTemps(bodies)
+    let result: Substance[] = []
+    foreach b in bodies {
+        let flow = k * (sumT - nf * b.temp)
+        let c = heatCap(b)
+        let newTemp = b.temp + flow / c * dt
+        result.push({mass: b.mass, c: b.c, temp: newTemp})
+    }
+    return result
+}
+
+// Heat-balance ledger between an initial and a final snapshot of the same
+// bodies (matched by index): total heat released by bodies that cooled vs.
+// total heat absorbed by bodies that warmed. Conservation requires these two
+// sums to match exactly.
+fn heatBalanceLedger(initial: Substance[], ending: Substance[]) -> (f64, f64) {
+    let released = 0.0
+    let absorbed = 0.0
+    let n: uint = initial.length
+    foreach i: uint in 0u, n {
+        let a = initial[i]
+        let z = ending[i]
+        let hc = heatCap(a)
+        let delta = hc * (a.temp - z.temp)
+        if delta > 0.0 {
+            released = released + delta
+        } else {
+            absorbed = absorbed + (0.0 - delta)
+        }
+    }
+    return (released, absorbed)
+}

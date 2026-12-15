@@ -1,0 +1,126 @@
+//@exit 42
+// phys_048_series_parallel_resistors — series/parallel resistor combination
+// laws, Ohm's-law two-branch networks, and a resistor ladder reduced by a
+// simulation loop that folds stages toward its closed-form infinite-ladder
+// limit. Checks are algebraic/structural invariants: commutativity and
+// associativity of the combination rules, KVL/KCL current and power
+// balance, structural width subtyping of Stage literals, and the
+// fixed-point / monotone-convergence properties of the ladder reduction.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from resistors import Stage, NetworkState, BranchResult, seriesR, parallelR, seriesR3, parallelR3, minF, maxF, analyzeBranch, foldStage, reduceLadder, sqrtNewton, infiniteLadderR
+
+// Relative-ish comparison: |a - b| <= tol * (1 + max(|a|, |b|))
+fn approxEq(a: f64, b: f64, tol: f64) -> bool {
+    let d = if a > b => a - b else b - a
+    let sa = if a < 0.0 => -a else a
+    let sb = if b < 0.0 => -b else b
+    let scale = if sa > sb => sa else sb
+    return d <= tol * (1.0 + scale)
+}
+
+fn main() -> int {
+    let const as1: f64[] = [10.0, 47.0, 220.0, 1000.0]
+    let const bs1: f64[] = [22.0, 100.0, 330.0, 4700.0]
+
+    // check 1: series/parallel combination is commutative for every pair.
+    foreach i: uint in 0u, as1.length {
+        let a = as1[i]
+        let b = bs1[i]
+        if !approxEq(seriesR(a, b), seriesR(b, a), 1e-9) { return 1 }
+        if !approxEq(parallelR(a, b), parallelR(b, a), 1e-9) { return 1 }
+    }
+
+    // check 2: associativity — grouping order doesn't matter for either law.
+    foreach i: uint in 0u, as1.length {
+        let a = as1[i]
+        let b = bs1[i]
+        let c = a + b
+        if !approxEq(seriesR3(a, b, c), seriesR(a, seriesR(b, c)), 1e-9) { return 2 }
+        if !approxEq(seriesR3(a, b, c), seriesR(seriesR(a, b), c), 1e-9) { return 2 }
+        if !approxEq(parallelR3(a, b, c), parallelR(a, parallelR(b, c)), 1e-9) { return 2 }
+        if !approxEq(parallelR3(a, b, c), parallelR(parallelR(a, b), c), 1e-9) { return 2 }
+    }
+
+    // check 3: N equal resistors in parallel scale as r/N (N=2 identity).
+    foreach i: uint in 0u, as1.length {
+        let r = as1[i]
+        if !approxEq(parallelR(r, r), r / 2.0, 1e-9) { return 3 }
+    }
+
+    // check 4: physical bounds — parallel combination never exceeds the
+    // smaller resistor, series combination never undershoots the larger.
+    foreach i: uint in 0u, as1.length {
+        let a = as1[i]
+        let b = bs1[i]
+        if parallelR(a, b) > minF(a, b) { return 4 }
+        if seriesR(a, b) < maxF(a, b) { return 4 }
+    }
+
+    // check 5: Ohm's law on a series branch — the two voltage drops sum to
+    // the supply (KVL) and per-resistor power sums to the branch power.
+    let const vs = 9.0
+    foreach i: uint in 0u, as1.length {
+        let a = as1[i]
+        let b = bs1[i]
+        let br: BranchResult = analyzeBranch(vs, a, b)
+        if !approxEq(br.v1 + br.v2, vs, 1e-9) { return 5 }
+        if !approxEq(br.v1 * br.current + br.v2 * br.current, br.power, 1e-9) { return 5 }
+    }
+
+    // check 6: two series branches in parallel — total current equals the
+    // sum of branch currents (KCL) and total power equals the sum of branch
+    // powers (energy conservation), matching the network reduced to one
+    // equivalent resistor.
+    let branchA = analyzeBranch(vs, as1[0u], bs1[0u])
+    let branchB = analyzeBranch(vs, as1[1u], bs1[1u])
+    let rNet = parallelR(seriesR(as1[0u], bs1[0u]), seriesR(as1[1u], bs1[1u]))
+    let iNet = vs / rNet
+    if !approxEq(iNet, branchA.current + branchB.current, 1e-9) { return 6 }
+    if !approxEq(vs * iNet, branchA.power + branchB.power, 1e-9) { return 6 }
+
+    // check 7: structural width subtyping — a wider struct literal (extra
+    // field) still satisfies Stage's shape when folded into the ladder.
+    let const state0: NetworkState = {rEq: 0.0, stages: 0u}
+    let const exact: Stage = {rSeries: 5.0, rShunt: 20.0}
+    let const wide = {rSeries: 5.0, rShunt: 20.0, note: 99u}
+    let viaExact = foldStage(state0, exact)
+    let viaWide = foldStage(state0, wide)
+    if !approxEq(viaExact.rEq, viaWide.rEq, 1e-12) { return 7 }
+    if viaExact.stages != viaWide.stages { return 7 }
+
+    // check 8: the ladder simulation loop is monotone non-decreasing in the
+    // number of folded stages and bounded above by the infinite-ladder
+    // fixed point, with the residual to that fixed point shrinking.
+    let const rS = 5.0
+    let const rP = 20.0
+    let const rInf = infiniteLadderR(rS, rP)
+    let prevEq = 0.0
+    let prevResidual = rInf
+    // Capped below the ULP noise floor of the fold-vs-closed-form residual
+    // (residual shrinks by ~0.37x per stage here; by n=25 it is still ~9
+    // orders of magnitude above double-precision rounding noise).
+    foreach n: uint in 1u, 26u {
+        let st = reduceLadder(n, rS, rP, 0.0)
+        if st.stages != n { return 8 }
+        if st.rEq < prevEq - 1e-9 { return 8 }
+        if st.rEq > rInf + 1e-9 { return 8 }
+        let residual = rInf - st.rEq
+        if residual > prevResidual + 1e-9 { return 8 }
+        prevEq = st.rEq
+        prevResidual = residual
+    }
+
+    // check 9: the infinite-ladder closed form is genuinely a fixed point
+    // of the one-stage recurrence R = rSeries + parallel(rShunt, R).
+    if !approxEq(rInf, rS + parallelR(rP, rInf), 1e-9) { return 9 }
+
+    // check 10: sqrtNewton (used internally by infiniteLadderR) is a real
+    // square root — cross-check against known perfect squares.
+    foreach i: uint in 0u, as1.length {
+        let v = as1[i]
+        let root = sqrtNewton(v * v)
+        if !approxEq(root, v, 1e-9) { return 10 }
+    }
+
+    return 42
+}

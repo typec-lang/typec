@@ -1,0 +1,96 @@
+// chain.tc — three masses coupled in series by four springs between fixed
+// walls: |--k1--(m1)--k2--(m2)--k3--(m3)--k4--|
+//   m1*x1'' = -k1*x1 + k2*(x2-x1) - c*v1
+//   m2*x2'' = -k2*(x2-x1) + k3*(x3-x2) - c*v2
+//   m3*x3'' = -k3*(x3-x2) - k4*x3 - c*v3
+// Integrator: semi-implicit (symplectic) Euler.
+
+type Chain = struct { m1: f64, m2: f64, m3: f64, k1: f64, k2: f64, k3: f64, k4: f64, c: f64 }
+type State3 = struct { x1: f64, v1: f64, x2: f64, v2: f64, x3: f64, v3: f64 }
+type Stats = struct { last: State3, minE: f64, maxE: f64, minX1: f64, maxX1: f64, minX2: f64, maxX2: f64 }
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn energy(ch: Chain, st: State3) -> f64 {
+    let ke = 0.5 * ch.m1 * st.v1 * st.v1 + 0.5 * ch.m2 * st.v2 * st.v2 + 0.5 * ch.m3 * st.v3 * st.v3
+    let d1 = st.x1
+    let d2 = st.x2 - st.x1
+    let d3 = st.x3 - st.x2
+    let d4 = st.x3
+    let pe = 0.5 * ch.k1 * d1 * d1 + 0.5 * ch.k2 * d2 * d2 + 0.5 * ch.k3 * d3 * d3 + 0.5 * ch.k4 * d4 * d4
+    return ke + pe
+}
+
+fn step(ch: Chain, st: State3, dt: f64) -> State3 {
+    let a1 = (0.0 - ch.k1 * st.x1 + ch.k2 * (st.x2 - st.x1) - ch.c * st.v1) / ch.m1
+    let a2 = (0.0 - ch.k2 * (st.x2 - st.x1) + ch.k3 * (st.x3 - st.x2) - ch.c * st.v2) / ch.m2
+    let a3 = (0.0 - ch.k3 * (st.x3 - st.x2) - ch.k4 * st.x3 - ch.c * st.v3) / ch.m3
+    let nv1 = st.v1 + a1 * dt
+    let nv2 = st.v2 + a2 * dt
+    let nv3 = st.v3 + a3 * dt
+    let nx1 = st.x1 + nv1 * dt
+    let nx2 = st.x2 + nv2 * dt
+    let nx3 = st.x3 + nv3 * dt
+    return {x1: nx1, v1: nv1, x2: nx2, v2: nv2, x3: nx3, v3: nv3}
+}
+
+fn simulate(ch: Chain, st0: State3, dt: f64, n: uint) -> State3 {
+    let st: State3 = {x1: st0.x1, v1: st0.v1, x2: st0.x2, v2: st0.v2, x3: st0.x3, v3: st0.v3}
+    foreach i: uint in 0u, n, 1u {
+        st = step(ch, st, dt)
+    }
+    return st
+}
+
+// Full run, tracking energy + mass1/mass2 displacement extremes.
+fn analyze(ch: Chain, st0: State3, dt: f64, n: uint) -> Stats {
+    let st: State3 = {x1: st0.x1, v1: st0.v1, x2: st0.x2, v2: st0.v2, x3: st0.x3, v3: st0.v3}
+    let e0 = energy(ch, st0)
+    let loE = e0
+    let hiE = e0
+    let loX1 = st0.x1
+    let hiX1 = st0.x1
+    let loX2 = st0.x2
+    let hiX2 = st0.x2
+    foreach i: uint in 0u, n, 1u {
+        st = step(ch, st, dt)
+        let e = energy(ch, st)
+        if e < loE { loE = e }
+        if e > hiE { hiE = e }
+        if st.x1 < loX1 { loX1 = st.x1 }
+        if st.x1 > hiX1 { hiX1 = st.x1 }
+        if st.x2 < loX2 { loX2 = st.x2 }
+        if st.x2 > hiX2 { hiX2 = st.x2 }
+    }
+    return {last: st, minE: loE, maxE: hiE, minX1: loX1, maxX1: hiX1, minX2: loX2, maxX2: hiX2}
+}
+
+// Worst |x1-x3| / |v1-v3| seen over the run — should stay ~0 whenever the
+// chain is mirror-symmetric (k1=k4, k2=k3, m1=m3) and the IC is symmetric.
+fn maxAsymmetry(ch: Chain, st0: State3, dt: f64, n: uint) -> f64 {
+    let st: State3 = {x1: st0.x1, v1: st0.v1, x2: st0.x2, v2: st0.v2, x3: st0.x3, v3: st0.v3}
+    let worst = 0.0
+    foreach i: uint in 0u, n, 1u {
+        st = step(ch, st, dt)
+        let dx = fabs(st.x1 - st.x3)
+        let dv = fabs(st.v1 - st.v3)
+        if dx > worst { worst = dx }
+        if dv > worst { worst = dv }
+    }
+    return worst
+}
+
+// Worst |x2| / |v2| seen over the run — should stay ~0 for an antisymmetric
+// IC (x1=-x3, mass2 at rest) under a mirror-symmetric chain.
+fn maxMiddleExcursion(ch: Chain, st0: State3, dt: f64, n: uint) -> f64 {
+    let st: State3 = {x1: st0.x1, v1: st0.v1, x2: st0.x2, v2: st0.v2, x3: st0.x3, v3: st0.v3}
+    let worst = 0.0
+    foreach i: uint in 0u, n, 1u {
+        st = step(ch, st, dt)
+        let dx = fabs(st.x2)
+        let dv = fabs(st.v2)
+        if dx > worst { worst = dx }
+        if dv > worst { worst = dv }
+    }
+    return worst
+}

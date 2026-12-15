@@ -1,0 +1,149 @@
+// mylib.tc — integer token-bucket rate limiters for oop_086_token_bucket_ints.
+// Exercises: nominal classes implementing a structural interface (Limiter),
+// dynamic dispatch through Limiter-typed variables/arrays, per-class
+// attrs (instance counters + a class-wide shared refill pool), and one impl
+// bundle (Capped) reused verbatim by two unrelated classes (TokenBucket,
+// PoolBucket).
+
+type Limiter = interface {
+    fn available() -> uint
+    fn capacity() -> uint
+    mut fn tryConsume(cost: uint) -> bool
+    mut fn refill(amount: uint) -> void
+}
+
+// Shared "top up, capped at capacity" logic, bound positionally to a host's
+// own (tokens, cap) fields. Reused verbatim by TokenBucket and PoolBucket.
+type Capped = impl (tokens: uint, cap: uint) {
+    fn headroom() -> uint = this.cap - this.tokens
+
+    mut fn topUp(amount: uint) -> void {
+        let room = this.cap - this.tokens
+        let add = if amount < room => amount else room
+        this.tokens = this.tokens + add
+    }
+}
+
+// The running numbers kept for TokenBucket as a whole: main creates one and hands it to every TokenBucket.
+type TokenBucketStats = class {
+    let bucketsCreated: uint = 0u
+    let totalConsumed: uint = 0u
+}
+
+// Classic token bucket: starts FULL, drains on tryConsume, gains a caller
+// chosen amount each refill() call (capped at capacity).
+type TokenBucket = class Limiter {
+    let tokens: uint
+    let cap: uint
+    let name: string
+    let tokenBucketStats: TokenBucketStats
+
+    impl Capped(tokens, cap)
+
+    mut fn init(mut *tokenBucketStats: TokenBucketStats, name: string, capacity: uint) {
+        this.tokenBucketStats = tokenBucketStats
+        this.name = name
+        this.cap = capacity
+        this.tokens = capacity
+        tokenBucketStats.bucketsCreated = tokenBucketStats.bucketsCreated + 1u
+    }
+
+    fn capacity() -> uint = this.cap
+    fn available() -> uint = this.tokens
+
+    mut fn tryConsume(cost: uint) -> bool {
+        if this.tokens < cost {
+            return false
+        }
+        this.tokens = this.tokens - cost
+        this.tokenBucketStats.totalConsumed = this.tokenBucketStats.totalConsumed + cost
+        return true
+    }
+
+    mut fn refill(amount: uint) -> void {
+        this.topUp(amount)
+    }
+}
+
+// The running numbers kept for PoolBucket as a whole: main creates one and hands it to every PoolBucket.
+type PoolBucketStats = class {
+    let sharedPool: uint = 0u
+    let totalDrawn: uint = 0u
+}
+
+// Pool-fed bucket: starts EMPTY and only ever gains tokens by drawing from
+// a class-wide shared pool (a stats object shared by ALL PoolBucket
+// instances) — refill() never manufactures tokens out of nothing.
+type PoolBucket = class Limiter {
+    let tokens: uint
+    let cap: uint
+    let name: string
+    let poolBucketStats: PoolBucketStats
+
+    impl Capped(tokens, cap)
+
+    mut fn init(mut *poolBucketStats: PoolBucketStats, name: string, capacity: uint) {
+        this.poolBucketStats = poolBucketStats
+        this.name = name
+        this.cap = capacity
+        this.tokens = 0u
+    }
+
+    fn capacity() -> uint = this.cap
+    fn available() -> uint = this.tokens
+
+    mut fn tryConsume(cost: uint) -> bool {
+        if this.tokens < cost {
+            return false
+        }
+        this.tokens = this.tokens - cost
+        return true
+    }
+
+    // Draws min(requested, own headroom, sharedPool) from the class-wide
+    // pool — the pool can only shrink by exactly what a bucket actually
+    // absorbed.
+    mut fn refill(amount: uint) -> void {
+        let room = this.headroom()
+        let want = if amount < room => amount else room
+        let draw = if want < this.poolBucketStats.sharedPool => want else this.poolBucketStats.sharedPool
+        this.topUp(draw)
+        this.poolBucketStats.sharedPool = this.poolBucketStats.sharedPool - draw
+        this.poolBucketStats.totalDrawn = this.poolBucketStats.totalDrawn + draw
+    }
+
+    static fn deposit(mut poolBucketStats: PoolBucketStats, amount: uint) -> void {
+        poolBucketStats.sharedPool = poolBucketStats.sharedPool + amount
+    }
+}
+
+// -- helpers operating purely through the Limiter interface --
+
+fn totalAvailable(items: Limiter[]) -> uint {
+    let total = 0u
+    foreach it in items {
+        total = total + it.available()
+    }
+    return total
+}
+
+fn allWithinCapacity(items: Limiter[]) -> bool {
+    foreach it in items {
+        if it.available() > it.capacity() {
+            return false
+        }
+    }
+    return true
+}
+
+// Drains cost from every limiter that currently holds enough tokens;
+// returns how many limiters were actually drained.
+fn drainAll(mut items: Limiter[], cost: uint) -> uint {
+    let n = 0u
+    foreach it in items {
+        if it.tryConsume(cost) {
+            n = n + 1u
+        }
+    }
+    return n
+}

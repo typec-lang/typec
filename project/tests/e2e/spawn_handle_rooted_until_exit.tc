@@ -1,0 +1,58 @@
+// Runtime guard: a spawned process's handle must stay ROOTED for the rest of the function, even
+// when the program never reads it again.
+//
+// `spawn` allocates a tv_proc_wrapper in the PARENT's GC heap and hands back a pointer. When the
+// child finishes, tv_deliver_result writes its result, exit status and error message THROUGH that
+// pointer. typev roots wrappers from exactly one place — the parent's GC-mapped registers
+// (tvgc_mark_roots covers globals, the export table, the remembered set and the register file;
+// a live child's wrapper is in none of the first three). So the register PROC_START wrote it into
+// is the only thing keeping it alive.
+//
+// `let p = spawn producer(...)` never reads `p`, so ordinary last-use liveness killed it on the
+// instruction right after PROC_START:
+//
+//     11: PROC_START  r2        ; r2 = the wrapper
+//     12: MOV_RI      r2 d=1    ; ...recycled immediately
+//
+// The wrapper was then collected, its cell handed to the next allocation — here `acc`, which is
+// created AFTER the spawns — and the dying child wrote its result on top of `acc`, zeroing the
+// struct's `data` pointer. The next `acc.sum` read segfaulted in STRUCT_GET_I. That ordering is
+// what made this look mysterious: moving `acc` above the spawn loop made the same program pass,
+// because then it no longer landed on a freed wrapper's cell.
+//
+// Both tc_regalloc.c (physical register) and tc_tvbc.c (GC map) now pin a SPAWN dest to the end
+// of the function, via tc_ir_op_pins_dest_to_end(). The e2e harness re-runs every case under
+// TV_GC_STRESS=1, which is what actually exercises this — at default GC settings the collection
+// usually does not land in the fatal window.
+//
+//
+//@exit 42
+
+type Msg = struct { sum: int }
+type Acc = struct { sum: int, hits: int }
+
+fn producer(ch: channel<Msg>, base: int) -> void {
+    let i: int = 0
+    while i < 3 { ch.send({sum: base + i})  i = i + 1 }
+}
+
+fn main() -> int {
+    let ch = channel<Msg>(64)
+
+    // handles are bound and then never touched again — the shape that used to free the wrapper
+    let k: int = 0
+    while k < 3 { let p = spawn producer(ch, k * 100)  k = k + 1 }
+
+    // allocated AFTER the spawns, so it is the natural candidate to reuse a freed wrapper's cell
+    let acc: Acc = {sum: 0, hits: 0}
+
+    while acc.hits < 9 {
+        select { s << ch { acc = {sum: acc.sum + s.sum, hits: acc.hits + 1} } }
+    }
+
+    // (0+1+2) + (100+101+102) + (200+201+202)
+    if acc.sum != 909 { return 1 }
+    if acc.hits != 9 { return 2 }
+
+    return 42
+}

@@ -1,0 +1,236 @@
+// layers.tc — a bitmask collision-layer system for oop_047_collision_layers.
+//
+// Every collider carries a `layer` bit (what it IS) and a `mask` bitmask
+// (what it is willing to collide WITH). Two colliders only interact when
+// BOTH sides' masks admit the other's layer bit — a standard game-engine
+// filter (Unity/Godot-style layer/mask matrix) applied symmetrically.
+// `Physics` (position + velocity) and `LayerFilter` (layer/mask reads) are
+// impl bundles reused verbatim by all three concrete classes below; each
+// class also authors its own `onCollide`, which is where the mixins meet
+// class-specific reaction logic (damage, pickup collection, hit tallies).
+// All collision resolution routes through the structural `Collider`
+// interface so the geometry/filter code never mentions a concrete class.
+
+let const LAYER_PLAYER: uint = 1u
+let const LAYER_ENEMY: uint = 2u
+let const LAYER_PICKUP: uint = 4u
+
+let const MASK_PLAYER: uint = LAYER_ENEMY | LAYER_PICKUP
+let const MASK_ENEMY: uint = LAYER_PLAYER
+let const MASK_PICKUP: uint = LAYER_PLAYER
+
+type Collider = interface {
+    fn posX() -> f64
+    fn posY() -> f64
+    fn radius() -> f64
+    fn layerBits() -> uint
+    fn maskBits() -> uint
+    mut fn onCollide(mut other: Collider) -> void
+    mut fn describe() -> string
+}
+
+// Position + velocity, reused verbatim by all three classes below.
+type Physics = impl (x: f64, y: f64, vx: f64, vy: f64) {
+    mut fn step(dt: f64) -> void {
+        this.x = this.x + this.vx * dt
+        this.y = this.y + this.vy * dt
+    }
+
+    fn posX() -> f64 = this.x
+    fn posY() -> f64 = this.y
+}
+
+// Layer identity + collision mask, also reused verbatim by all three classes.
+type LayerFilter = impl (layer: uint, mask: uint) {
+    fn layerBits() -> uint = this.layer
+    fn maskBits() -> uint = this.mask
+}
+
+// -- library helpers: everything below routes through Collider only --
+
+// Two colliders interact only if EACH side's mask admits the OTHER's layer
+// bit — a symmetric AND, not an OR (an asymmetric table would let one side
+// "hit" without being "hittable" back, which this rules out by construction).
+fn layersPermit(a: Collider, b: Collider) -> bool {
+    let aHitsB = (a.maskBits() & b.layerBits()) != 0u
+    let bHitsA = (b.maskBits() & a.layerBits()) != 0u
+    return aHitsB && bHitsA
+}
+
+// Squared-distance circle overlap test (no sqrt needed).
+fn circlesOverlap(a: Collider, b: Collider) -> bool {
+    let dx = a.posX() - b.posX()
+    let dy = a.posY() - b.posY()
+    let distSq = dx * dx + dy * dy
+    let sumR = a.radius() + b.radius()
+    return distSq <= sumR * sumR
+}
+
+fn shouldCollide(a: Collider, b: Collider) -> bool = layersPermit(a, b) && circlesOverlap(a, b)
+
+// The layer/mask relation must be symmetric: if either evaluation order
+// disagrees, the layer table itself is inconsistent.
+fn maskSymmetric(a: Collider, b: Collider) -> bool = layersPermit(a, b) == layersPermit(b, a)
+
+// Sweeps every unordered pair once, firing onCollide on BOTH sides of each
+// permitted, overlapping pair, and returns the number of colliding pairs.
+fn resolveCollisions(mut colliders: Collider[]) -> uint {
+    let n: uint = colliders.length
+    let count = 0u
+    foreach i: uint in 0u, n {
+        foreach j: uint in i + 1u, n {
+            let a = colliders[i]
+            let b = colliders[j]
+            if shouldCollide(a, b) {
+                a.onCollide(b)
+                b.onCollide(a)
+                count = count + 1u
+            }
+        }
+    }
+    return count
+}
+
+// -- concrete layers --
+
+// The running numbers kept for Player as a whole: main creates one and hands it to every Player.
+type PlayerStats = class {
+    let spawnCount: uint = 0u
+    let totalHitsTaken: uint = 0u
+}
+
+type Player = class Collider {
+    let x: f64
+    let y: f64
+    let vx: f64
+    let vy: f64
+    let layer: uint
+    let mask: uint
+    let r: f64
+    let hp: int
+    let hitsTaken: uint
+    let playerStats: PlayerStats
+
+    impl Physics(x, y, vx, vy)
+    impl LayerFilter(layer, mask)
+
+    mut fn init(mut *playerStats: PlayerStats, x: f64, y: f64, r: f64, hp: int) {
+        this.playerStats = playerStats
+        this.x = x
+        this.y = y
+        this.vx = 0.0
+        this.vy = 0.0
+        this.layer = LAYER_PLAYER
+        this.mask = MASK_PLAYER
+        this.r = r
+        this.hp = hp
+        this.hitsTaken = 0u
+        playerStats.spawnCount = playerStats.spawnCount + 1u
+    }
+
+    fn radius() -> f64 = this.r
+    fn currentHp() -> int = this.hp
+    fn hitCount() -> uint = this.hitsTaken
+
+    mut fn onCollide(mut other: Collider) -> void {
+        this.hp = this.hp - 10
+        this.hitsTaken = this.hitsTaken + 1u
+        this.playerStats.totalHitsTaken = this.playerStats.totalHitsTaken + 1u
+    }
+
+    fn describe() -> string = "Player hp=" + this.hp + " hits=" + this.hitsTaken
+}
+
+// The running numbers kept for Enemy as a whole: main creates one and hands it to every Enemy.
+type EnemyStats = class {
+    let spawnCount: uint = 0u
+    let totalHitsTaken: uint = 0u
+}
+
+type Enemy = class Collider {
+    let x: f64
+    let y: f64
+    let vx: f64
+    let vy: f64
+    let layer: uint
+    let mask: uint
+    let r: f64
+    let hp: int
+    let hitsTaken: uint
+    let enemyStats: EnemyStats
+
+    impl Physics(x, y, vx, vy)
+    impl LayerFilter(layer, mask)
+
+    mut fn init(mut *enemyStats: EnemyStats, x: f64, y: f64, r: f64, hp: int) {
+        this.enemyStats = enemyStats
+        this.x = x
+        this.y = y
+        this.vx = 0.0
+        this.vy = 0.0
+        this.layer = LAYER_ENEMY
+        this.mask = MASK_ENEMY
+        this.r = r
+        this.hp = hp
+        this.hitsTaken = 0u
+        enemyStats.spawnCount = enemyStats.spawnCount + 1u
+    }
+
+    fn radius() -> f64 = this.r
+    fn currentHp() -> int = this.hp
+    fn hitCount() -> uint = this.hitsTaken
+
+    mut fn onCollide(mut other: Collider) -> void {
+        this.hp = this.hp - 5
+        this.hitsTaken = this.hitsTaken + 1u
+        this.enemyStats.totalHitsTaken = this.enemyStats.totalHitsTaken + 1u
+    }
+
+    fn describe() -> string = "Enemy hp=" + this.hp + " hits=" + this.hitsTaken
+}
+
+// The running numbers kept for Pickup as a whole: main creates one and hands it to every Pickup.
+type PickupStats = class {
+    let spawnCount: uint = 0u
+    let collectedCount: uint = 0u
+}
+
+type Pickup = class Collider {
+    let x: f64
+    let y: f64
+    let vx: f64
+    let vy: f64
+    let layer: uint
+    let mask: uint
+    let r: f64
+    let collected: bool
+    let pickupStats: PickupStats
+
+    impl Physics(x, y, vx, vy)
+    impl LayerFilter(layer, mask)
+
+    mut fn init(mut *pickupStats: PickupStats, x: f64, y: f64, r: f64, vx: f64, vy: f64) {
+        this.pickupStats = pickupStats
+        this.x = x
+        this.y = y
+        this.vx = vx
+        this.vy = vy
+        this.layer = LAYER_PICKUP
+        this.mask = MASK_PICKUP
+        this.r = r
+        this.collected = false
+        pickupStats.spawnCount = pickupStats.spawnCount + 1u
+    }
+
+    fn radius() -> f64 = this.r
+    fn isCollected() -> bool = this.collected
+
+    mut fn onCollide(mut other: Collider) -> void {
+        if !this.collected {
+            this.collected = true
+            this.pickupStats.collectedCount = this.pickupStats.collectedCount + 1u
+        }
+    }
+
+    fn describe() -> string = "Pickup collected=" + this.collected
+}

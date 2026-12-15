@@ -1,0 +1,118 @@
+//@exit 42
+// Features: variant with payload ctors (Action, Outcome), match statement
+// (tallyOutcomes), match expression (labelOutcome, effectiveDamage,
+// effectiveHeal), is-checks + as! narrowing (resolveAction and directly
+// in main), sibling import.
+// Theme: battle action resolution. Four action queues are folded over a
+// Combatant (steady attrition, guard-mitigated near-fatal hit, an already-
+// fainted combatant absorbing a whole trailing queue as no-ops, and a
+// guard that turns a would-be-fatal blow into a survivable one) plus a
+// standalone direct resolveAction probe. Every scenario is checked against
+// the algebraic invariant hpStart + totalHealing == hpFinal + totalDamage
+// (energy conservation over the resolve fold) rather than a hardcoded
+// transcript, alongside structural counts and a few representative labels.
+
+from battle import Action, Outcome, Combatant, newCombatant, isFainted, resolveAction, resolveSequence, labelOutcome, totalDamage, totalHealing, tallyOutcomes
+
+fn main() -> int {
+    let fresh = newCombatant(30u)
+    if fresh.hp != 30u || fresh.maxHp != 30u || fresh.guarding { return 1 }
+
+    // Scenario A: attack, raise guard, take a guard-halved hit, heal twice,
+    // then a piercing bomb finishes the job.
+    let startA: Combatant = {hp: 60u, maxHp: 60u, guarding: false}
+    let actionsA: Action[] = [Action.Attack(12u), Action.Guard(), Action.Attack(30u), Action.Heal(10u), Action.Item("potion", 5u), Action.Item("bomb", 1000u)]
+    let (finalA, outA) = resolveSequence(startA, actionsA)
+
+    if outA.length != 6u { return 2 }
+    if finalA.hp != 0u || !isFainted(finalA) { return 3 }
+
+    let (dNA, hNA, bNA, gNA, fNA) = tallyOutcomes(outA)
+    if dNA + hNA + bNA + gNA + fNA != outA.length { return 4 }
+    if !(dNA == 1u && hNA == 2u && bNA == 1u && gNA == 1u && fNA == 1u) { return 5 }
+
+    let dmgA = totalDamage(outA)
+    let healA = totalHealing(outA)
+    if startA.hp + healA != finalA.hp + dmgA { return 6 }
+
+    if labelOutcome(outA[0u]) != "damage:12" { return 7 }
+    if labelOutcome(outA[1u]) != "guarded" { return 8 }
+    if labelOutcome(outA[2u]) != "blocked:15" { return 9 }
+    if labelOutcome(outA[5u]) != "fainted:952" { return 10 }
+
+    if !(outA[5u] is Outcome.Fainted) { return 11 }
+    let lastA = (outA[5u] as? Outcome.Fainted)!
+    if lastA.dealt != 48u || lastA.overkill != 952u { return 12 }
+
+    // Scenario B: no guard ever raised, one heal, one dud item, straight
+    // attrition — final hp should reflect every hit and the one heal.
+    let startB: Combatant = {hp: 40u, maxHp: 50u, guarding: false}
+    let actionsB: Action[] = [Action.Attack(5u), Action.Heal(20u), Action.Attack(8u), Action.Item("unknown", 3u), Action.Attack(3u)]
+    let (finalB, outB) = resolveSequence(startB, actionsB)
+
+    if outB.length != 5u { return 13 }
+    if finalB.hp != 39u || isFainted(finalB) { return 14 }
+
+    let (dNB, hNB, bNB, gNB, fNB) = tallyOutcomes(outB)
+    if !(dNB == 3u && hNB == 2u && bNB == 0u && gNB == 0u && fNB == 0u) { return 15 }
+
+    let dmgB = totalDamage(outB)
+    let healB = totalHealing(outB)
+    if startB.hp + healB != finalB.hp + dmgB { return 16 }
+    if labelOutcome(outB[3u]) != "healed:0" { return 17 }
+
+    // Scenario C: the opening attack is exactly lethal; every action after
+    // it (including two Guards) must be absorbed as no-op Fainted echoes.
+    let startC: Combatant = {hp: 10u, maxHp: 10u, guarding: false}
+    let actionsC: Action[] = [Action.Attack(10u), Action.Attack(5u), Action.Guard(), Action.Guard(), Action.Attack(1u)]
+    let (finalC, outC) = resolveSequence(startC, actionsC)
+
+    if outC.length != 5u { return 18 }
+    if finalC.hp != 0u || !isFainted(finalC) { return 19 }
+
+    let (dNC, hNC, bNC, gNC, fNC) = tallyOutcomes(outC)
+    if !(dNC == 0u && hNC == 0u && bNC == 0u && gNC == 0u && fNC == 5u) { return 20 }
+
+    let dmgC = totalDamage(outC)
+    let healC = totalHealing(outC)
+    if startC.hp + healC != finalC.hp + dmgC { return 21 }
+
+    if !(outC[0u] is Outcome.Fainted) { return 22 }
+    let firstC = (outC[0u] as? Outcome.Fainted)!
+    if firstC.overkill != 0u { return 23 }
+    // A Guard() issued after death still absorbs as Fainted, never Guarded —
+    // proves the death check is evaluated before the action is dispatched.
+    if !(outC[2u] is Outcome.Fainted) { return 24 }
+
+    // Scenario D: raising guard first turns a would-be-fatal 36 damage hit
+    // (halved to 18) into a survivable one.
+    let startD: Combatant = {hp: 20u, maxHp: 20u, guarding: false}
+    let actionsD: Action[] = [Action.Guard(), Action.Attack(36u)]
+    let (finalD, outD) = resolveSequence(startD, actionsD)
+
+    if outD.length != 2u { return 25 }
+    if finalD.hp != 2u || isFainted(finalD) { return 26 }
+
+    let (dND, hND, bND, gND, fND) = tallyOutcomes(outD)
+    if !(dND == 0u && hND == 0u && bND == 1u && gND == 1u && fND == 0u) { return 27 }
+
+    let dmgD = totalDamage(outD)
+    let healD = totalHealing(outD)
+    if startD.hp + healD != finalD.hp + dmgD { return 28 }
+
+    if !(outD[1u] is Outcome.Blocked) { return 29 }
+    let hitD = (outD[1u] as? Outcome.Blocked)!
+    if hitD.raw != 36u || hitD.dealt != 18u { return 30 }
+
+    // Direct single-step probe, exercised straight from main: a guarded
+    // combatant takes a small hit, guard halves it (integer division) and
+    // is consumed.
+    let probeStart: Combatant = {hp: 5u, maxHp: 100u, guarding: true}
+    let (probeC, probeO) = resolveAction(probeStart, Action.Attack(3u))
+    if probeC.hp != 4u || probeC.guarding { return 31 }
+    if !(probeO is Outcome.Blocked) { return 32 }
+    let probeHit = (probeO as? Outcome.Blocked)!
+    if probeHit.raw != 3u || probeHit.dealt != 1u { return 33 }
+
+    return 42
+}

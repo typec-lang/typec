@@ -1,0 +1,74 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, ?? default-coalescing,
+// ! denull, ?. optional-chain hops (2-3 levels via retry?.policy?.maxDelayMs),
+// null checks with real logic on BOTH branches. Domain: layered config
+// merge — base/env/user layers merged field-by-field, last non-null wins,
+// ?? supplies defaults when every layer stays silent.
+
+from mylib import Layer, Merged, mergeLayers, describeRetry, retryBudgetMs,
+    classifyCoverage, manualMergeMaxConnections, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_TIMEOUT_SEC, DEFAULT_VERBOSE, DEFAULT_MAX_RETRIES,
+    DEFAULT_BACKOFF_MS, DEFAULT_MAX_DELAY_MS
+
+fn main() -> int {
+    let base: Layer = {label: "base", maxConnections: 10, timeoutSec: 30.0,
+        verbose: false, retry: {maxRetries: 3, backoffMs: 100.0,
+        policy: {maxDelayMs: 5000.0}}}
+    let env: Layer = {label: "env", maxConnections: null, timeoutSec: 45.0,
+        verbose: null, retry: {maxRetries: 5, backoffMs: null, policy: null}}
+    let user: Layer = {label: "user", maxConnections: 25, timeoutSec: null,
+        verbose: true, retry: null}
+
+    let layers: Layer[] = [base, env, user]
+    let merged: Merged = mergeLayers(layers)
+
+    if merged.maxConnections != 25 || merged.winningLabel != "user" { return 1 }
+    if merged.timeoutSec != 45.0 { return 2 }
+    if !merged.verbose { return 3 }
+    if merged.maxRetries != 5 { return 4 }
+    if merged.backoffMs != 100.0 { return 5 }
+    if merged.maxDelayMs != 5000.0 { return 6 }
+    if merged.setCount != 10 { return 7 }
+
+    // Cross-check against an independently-implemented manual merge.
+    if manualMergeMaxConnections(layers) != merged.maxConnections { return 8 }
+
+    // ?. chains composed with ?? right here in main.
+    if (env.retry?.backoffMs ?? -1.0) != -1.0 { return 9 }
+    if (base.retry?.policy?.maxDelayMs ?? -1.0) != 5000.0 { return 10 }
+    if (user.retry?.maxRetries ?? -1) != -1 { return 11 }
+
+    // Null checks on BOTH branches, at increasing nesting depth.
+    if describeRetry(base) != "retry-full" { return 12 }
+    if describeRetry(env) != "retry-basic" { return 13 }
+    if describeRetry(user) != "no-retry" { return 14 }
+
+    // Denulled arithmetic in one branch, a safe 0.0 fallback in the others.
+    if retryBudgetMs(base) != 300.0 { return 15 }
+    if retryBudgetMs(env) != 0.0 { return 16 }
+    if retryBudgetMs(user) != 0.0 { return 17 }
+
+    // Coverage classification: algebraic thresholds against the layer/field
+    // grid (3 layers x 6 mergeable fields), not hardcoded expectations.
+    let maxPossible = (layers.length as int) * 6
+    if classifyCoverage(merged.setCount, maxPossible) != "majority" { return 18 }
+    if classifyCoverage(0, maxPossible) != "none" { return 19 }
+    if classifyCoverage(maxPossible, maxPossible) != "full" { return 20 }
+
+    // All-silent stack: every layer null everywhere -> defaults apply.
+    let blank: Layer = {label: "blank", maxConnections: null, timeoutSec: null,
+        verbose: null, retry: null}
+    let baseline: Merged = mergeLayers([blank, blank])
+    if baseline.maxConnections != DEFAULT_MAX_CONNECTIONS || baseline.timeoutSec != DEFAULT_TIMEOUT_SEC || baseline.verbose != DEFAULT_VERBOSE { return 21 }
+    if baseline.maxRetries != DEFAULT_MAX_RETRIES || baseline.backoffMs != DEFAULT_BACKOFF_MS || baseline.maxDelayMs != DEFAULT_MAX_DELAY_MS { return 22 }
+    if baseline.setCount != 0 { return 23 }
+
+    // Priority order matters: reversing the stack changes the winner
+    // wherever two layers disagree on a field.
+    let reversed: Layer[] = [user, env, base]
+    let revMerged: Merged = mergeLayers(reversed)
+    if revMerged.maxConnections != 10 || revMerged.winningLabel != "base" { return 24 }
+    if revMerged.timeoutSec != 30.0 { return 25 }
+
+    return 42
+}

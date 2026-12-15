@@ -1,0 +1,187 @@
+// projection.tc — a tiny event-sourcing "projection" engine.
+//
+// An Event describes one change to an aggregate (an entity's name/score/
+// tags). Rebuilding the projection means folding the WHOLE event log, in
+// order, onto a fresh aggregate. The theme of this program: rebuilding from
+// a mid-log CHECKPOINT (a snapshot taken after some prefix of events, then
+// replaying only the remaining tail) must reach the exact same state as
+// rebuilding the full log in one pass, no matter where the checkpoint is
+// taken. That equivalence is the "projection_rebuild" invariant.
+
+type Event = variant {
+    Init(name: string, base: int),
+    Adjust(delta: int),
+    Rename(newName: string),
+    Tag(label: string),
+    Untag(label: string),
+    Reset()
+}
+
+type Projection = class {
+    let name: string
+    let score: int
+    let tags: string[]
+    let version: uint
+
+    mut fn init() {
+        this.name = "unnamed"
+        this.score = 0
+        this.tags = []
+        this.version = 0u
+    }
+}
+
+// Apply a single event to a projection IN PLACE. Match STATEMENT — every
+// constructor is covered explicitly (exhaustive, no default arm needed).
+fn applyEvent(mut p: Projection, e: Event) -> void {
+    match e {
+        Event.Init(name, base) {
+            p.name = name
+            p.score = base
+        }
+        Event.Adjust(delta) {
+            p.score = p.score + delta
+        }
+        Event.Rename(newName) {
+            p.name = newName
+        }
+        Event.Tag(label) {
+            p.tags.push(label)
+        }
+        Event.Untag(label) {
+            // Rebuild the tags array with the first matching label dropped.
+            let newTags: string[] = []
+            let i: uint = 0u
+            let removedOne = false
+            while i < p.tags.length {
+                let t = p.tags[i]
+                if t == label && !removedOne {
+                    removedOne = true
+                } else {
+                    newTags.push(t)
+                }
+                i = i + 1u
+            }
+            p.tags = newTags
+        }
+        Event.Reset() {
+            p.score = 0
+        }
+    }
+    p.version = p.version + 1u
+}
+
+// Classify an event's kind as a short tag. Match EXPRESSION — must be (and
+// is) exhaustive over all six constructors.
+fn describeEvent(e: Event) -> string {
+    return match e {
+        Event.Init(_, _) => "init",
+        Event.Adjust(_) => "adjust",
+        Event.Rename(_) => "rename",
+        Event.Tag(_) => "tag",
+        Event.Untag(_) => "untag",
+        Event.Reset() => "reset"
+    }
+}
+
+// Pull the payload out of an Adjust event, using an is-check followed by
+// as! narrowing (bound to a `let` before field access). Non-Adjust events
+// contribute 0.
+fn extractAdjustDelta(e: Event) -> int {
+    if e is Event.Adjust {
+        let a = (e as? Event.Adjust)!
+        return a.delta
+    }
+    return 0
+}
+
+// Dash-joined kind signature for a whole log, e.g. "init-adjust-tag-...".
+fn signatureOf(events: Event[]) -> string {
+    let sig = ""
+    let i: uint = 0u
+    while i < events.length {
+        if i > 0u {
+            sig = sig + "-"
+        }
+        sig = sig + describeEvent(events[i])
+        i = i + 1u
+    }
+    return sig
+}
+
+// Count how many events in the log classify as `kind`.
+fn countKind(events: Event[], kind: string) -> uint {
+    let count: uint = 0u
+    foreach e in events {
+        if describeEvent(e) == kind {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// Rebuild the projection from scratch by folding the ENTIRE log in one
+// pass. This is the ground truth every checkpointed rebuild is checked
+// against.
+fn rebuildFull(events: Event[]) -> Projection {
+    let p = new Projection()
+    foreach e in events {
+        applyEvent(p, e)
+    }
+    return p
+}
+
+// Independent snapshot: a brand new Projection with the same field values
+// (tags copied via array spread, so the snapshot never aliases the source
+// object's tags array).
+fn snapshotOf(p: Projection) -> Projection {
+    let copy = new Projection()
+    copy.name = p.name
+    copy.score = p.score
+    copy.tags = [...p.tags]
+    copy.version = p.version
+    return copy
+}
+
+// Rebuild via a CHECKPOINT: fold events[0, splitIdx) onto a fresh
+// projection, snapshot it, then continue folding events[splitIdx, end)
+// onto the snapshot. For any splitIdx in [0, events.length] this must land
+// on exactly the same state as rebuildFull(events).
+fn rebuildFromCheckpoint(events: Event[], splitIdx: uint) -> Projection {
+    let checkpoint = new Projection()
+    let i: uint = 0u
+    while i < splitIdx {
+        applyEvent(checkpoint, events[i])
+        i = i + 1u
+    }
+    let snap = snapshotOf(checkpoint)
+    let j: uint = splitIdx
+    while j < events.length {
+        applyEvent(snap, events[j])
+        j = j + 1u
+    }
+    return snap
+}
+
+// Membership through the array builtin, on an array that reached the caller
+// as a push-grown class field.
+fn tagsContain(tags: string[], label: string) -> bool = tags.contains(label)
+
+
+fn tagsEqual(a: string[], b: string[]) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+fn projectionsEqual(a: Projection, b: Projection) -> bool {
+    return a.name == b.name && a.score == b.score && a.version == b.version && tagsEqual(a.tags, b.tags)
+}

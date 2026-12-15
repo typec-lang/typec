@@ -1,0 +1,79 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` default chaining,
+// `!` denull, `?.` optional-chain hops through a nullable-STRUCT lookup,
+// null checks with real logic on BOTH branches. Domain: a priority-ordered
+// "environment" resolution chain (runtime override > local file > shared
+// file > process default), each source independently allowed to leave
+// any variable unset.
+
+from envchain import EnvLayer, resolvePort, resolveBackoff, resolveDebug,
+    countPortPins, findByName, describeDebugSource, classifyBackoff,
+    DEFAULT_PORT, DEFAULT_BACKOFF, DEFAULT_DEBUG
+
+fn main() -> int {
+    let runtimeOverride: EnvLayer = {name: "runtime", port: null, retryBackoff: null, debug: true}
+    let localFile: EnvLayer = {name: "local", port: null, retryBackoff: 0.25, debug: null}
+    let sharedFile: EnvLayer = {name: "shared", port: null, retryBackoff: null, debug: null}
+    let processDefault: EnvLayer = {name: "default", port: 9000, retryBackoff: 3.0, debug: false}
+
+    let chain: EnvLayer[] = [runtimeOverride, localFile, sharedFile, processDefault]
+
+    // Check 1: PORT falls through three silent layers to the one pinner.
+    let port = resolvePort(chain, -1)
+    if port != 9000 { return 1 }
+    // Check 2: backoff resolves at "local" (skips silent "runtime").
+    let backoff = resolveBackoff(chain, -1.0)
+    if backoff != 0.25 { return 2 }
+    // Check 3: debug resolves immediately at "runtime".
+    let debug = resolveDebug(chain, false)
+    if debug != true { return 3 }
+    // Check 4: exactly one source pins PORT explicitly.
+    if countPortPins(chain) != 1u { return 4 }
+
+    // Checks 5-7: null checks BOTH branches via name lookup + field, at
+    // every combination (exists+set, exists+silent, doesn't exist).
+    if describeDebugSource(chain, "runtime") != "source-debug-on" { return 5 }
+    if describeDebugSource(chain, "shared") != "source-silent" { return 6 }
+    if describeDebugSource(chain, "ci") != "no-such-source" { return 7 }
+
+    // Checks 8-10: classification with real bucketing logic on both branches.
+    if classifyBackoff(null) != "unset" { return 8 }
+    if classifyBackoff(0.25) != "fast" || classifyBackoff(3.0) != "slow" { return 9 }
+    if classifyBackoff(1.0) != "normal" { return 10 }
+
+    // Check 11: `?.` chain directly through a nullable-struct lookup result.
+    let localFound = findByName(chain, "local")
+    let localBackoffViaChain: f64? = localFound?.retryBackoff
+    if (localBackoffViaChain ?? -1.0) != 0.25 { return 11 }
+    // Check 12: `?.` short-circuits to null through an absent source.
+    let missing = findByName(chain, "ci")
+    let missingPort: int? = missing?.port
+    if missingPort != null { return 12 }
+    // Check 13: `!` denull directly, non-null by construction, no prior
+    // narrowing on this exact expression.
+    let guaranteedDefaultPort: int = processDefault.port!
+    if guaranteedDefaultPort != 9000 { return 13 }
+
+    // Check 14: an all-silent chain falls through every source, all the
+    // way to the caller-supplied library defaults.
+    let silent: EnvLayer = {name: "silent", port: null, retryBackoff: null, debug: null}
+    let blankChain: EnvLayer[] = [silent, silent]
+    let bp = resolvePort(blankChain, DEFAULT_PORT)
+    let bb = resolveBackoff(blankChain, DEFAULT_BACKOFF)
+    let bd = resolveDebug(blankChain, DEFAULT_DEBUG)
+    if bp != DEFAULT_PORT || bb != DEFAULT_BACKOFF || bd != DEFAULT_DEBUG { return 14 }
+
+    // Check 15: `??` ladder across three optionals, past two nulls to a
+    // real (non-default) value.
+    let a: bool? = null
+    let b: bool? = null
+    let c: bool? = false
+    let coalescedFlag = a ?? b ?? c ?? true
+    if coalescedFlag != false { return 15 }
+    // Check 16: algebraic invariant tying the resolved values together
+    // (9000 * 0.25 == 2250).
+    let total: f64 = (port as f64) * backoff - 2250.0
+    if total != 0.0 { return 16 }
+
+    return 42
+}

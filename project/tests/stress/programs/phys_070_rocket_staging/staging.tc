@@ -1,0 +1,89 @@
+// staging.tc — multi-stage rocket ascent: powered flight under thrust and
+// gravity, stage separation, and the Tsiolkovsky closed forms used to
+// cross-check the flown simulation.
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import log
+
+let const G0: f64 = 9.81
+
+type StageSpec = struct { dryMass: f64, propMass: f64, thrust: f64, isp: f64 }
+type FlightState = struct { time: f64, mass: f64, velocity: f64, altitude: f64 }
+type BurnReport = struct { state: FlightState, deltaV: f64, burnTime: f64, twr: f64 }
+
+fn exhaustVelocity(isp: f64) -> f64 = isp * G0
+fn massFlowRate(spec: StageSpec) -> f64 = spec.thrust / exhaustVelocity(spec.isp)
+fn stageBurnTime(spec: StageSpec) -> f64 = spec.propMass / massFlowRate(spec)
+fn thrustToWeight(spec: StageSpec, startMass: f64) -> f64 = spec.thrust / (startMass * G0)
+
+// ideal (vacuum, no gravity loss) delta-v for burning `spec` fully dry,
+// starting from `startMass`
+fn stageDeltaV(spec: StageSpec, startMass: f64) -> f64 {
+    let endMass = startMass - spec.propMass
+    return exhaustVelocity(spec.isp) * log(startMass / endMass)
+}
+
+// combined mass of every stage at index >= fromIndex, plus the payload
+// riding above the whole stack
+fn massAbove(stack: StageSpec[], fromIndex: uint, payload: f64) -> f64 {
+    let total = payload
+    let i = fromIndex
+    while i < stack.length {
+        total = total + stack[i].dryMass + stack[i].propMass
+        i = i + 1u
+    }
+    return total
+}
+
+fn totalStackMass(stack: StageSpec[], payload: f64) -> f64 {
+    let total = payload
+    foreach s in stack { total = total + s.dryMass + s.propMass }
+    return total
+}
+
+fn stackIdealDeltaV(stack: StageSpec[], payload: f64) -> f64 {
+    let total = 0.0
+    let i = 0u
+    while i < stack.length {
+        total = total + stageDeltaV(stack[i], massAbove(stack, i, payload))
+        i = i + 1u
+    }
+    return total
+}
+
+fn stackGravityLoss(stack: StageSpec[]) -> f64 {
+    let total = 0.0
+    foreach s in stack { total = total + G0 * stageBurnTime(s) }
+    return total
+}
+
+// Simulate powered flight through one stage's full burn, in `steps` sub-
+// intervals. Mass and velocity are sampled from the closed-form solution at
+// each sample time (no drift accumulates); altitude is the one genuinely
+// numeric quantity, accumulated by the trapezoid rule over those samples.
+fn burnStage(spec: StageSpec, start: FlightState, steps: uint) -> BurnReport {
+    let m0 = start.mass
+    let mdot = massFlowRate(spec)
+    let ve = exhaustVelocity(spec.isp)
+    let tBurn = stageBurnTime(spec)
+    let dt = tBurn / (steps as f64)
+    let velocity = start.velocity
+    let altitude = start.altitude
+    let step = 0u
+    while step < steps {
+        let elapsed = ((step + 1u) as f64) * dt
+        let mass = m0 - mdot * elapsed
+        let vNext = start.velocity + ve * log(m0 / mass) - G0 * elapsed
+        altitude = altitude + 0.5 * (velocity + vNext) * dt
+        velocity = vNext
+        step = step + 1u
+    }
+    let finalState: FlightState = {
+        time: start.time + tBurn, mass: m0 - spec.propMass, velocity: velocity, altitude: altitude
+    }
+    return { state: finalState, deltaV: stageDeltaV(spec, m0), burnTime: tBurn, twr: thrustToWeight(spec, m0) }
+}
+
+// stage separation: drop the spent stage's dry mass, carry the rest forward
+fn separateStage(state: FlightState, spec: StageSpec) -> FlightState = {
+    time: state.time, mass: state.mass - spec.dryMass, velocity: state.velocity, altitude: state.altitude
+}

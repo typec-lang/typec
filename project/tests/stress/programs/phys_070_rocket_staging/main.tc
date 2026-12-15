@@ -1,0 +1,67 @@
+//@exit 42
+// Features: structural structs of floats, struct-returning fns, simulation loops,
+//           sibling import, arrays of structs, while/foreach loops
+from staging import StageSpec, FlightState, G0, massAbove, totalStackMass, burnStage, separateStage, stackIdealDeltaV, stackGravityLoss
+from std.math import absF
+
+fn main() -> int {
+    let stage1: StageSpec = {dryMass: 2000.0, propMass: 8000.0, thrust: 200000.0, isp: 300.0}
+    let stage2: StageSpec = {dryMass: 500.0, propMass: 1500.0, thrust: 30000.0, isp: 320.0}
+    let stack: StageSpec[] = [stage1, stage2]
+    let const payload = 300.0
+    let const SIM_STEPS = 8000u
+
+    // check 1: structural invariant — the loop-computed liftoff mass matches
+    // a hand sum over the very same struct fields
+    let liftoffMass = totalStackMass(stack, payload)
+    let handMass = stage1.dryMass + stage1.propMass + stage2.dryMass + stage2.propMass + payload
+    if absF(liftoffMass - handMass) > 1e-9 { return 1 }
+
+    // fly the staged ascent: burn stage 1, separate, burn stage 2, separate
+    let state0: FlightState = {time: 0.0, mass: massAbove(stack, 0u, payload), velocity: 0.0, altitude: 0.0}
+    let report1 = burnStage(stage1, state0, SIM_STEPS)
+    let sep1 = separateStage(report1.state, stage1)
+    let report2 = burnStage(stage2, sep1, SIM_STEPS)
+    let sep2 = separateStage(report2.state, stage2)
+
+    // check 2: every stage must out-thrust what sits above it at ignition
+    if report1.twr <= 1.0 || report2.twr <= 1.0 { return 2 }
+
+    // check 3: after both separations, only the payload mass remains
+    if absF(sep2.mass - payload) > 1e-6 { return 3 }
+
+    // checks 4-7: mass strictly falls at every step of the flight
+    if report1.state.mass >= state0.mass { return 4 }
+    if sep1.mass >= report1.state.mass { return 5 }
+    if report2.state.mass >= sep1.mass { return 6 }
+    if sep2.mass >= report2.state.mass { return 7 }
+
+    // checks 8-9: altitude climbs monotonically through each burn
+    // (guaranteed since TWR > 1 held at both ignitions)
+    if report1.state.altitude <= state0.altitude { return 8 }
+    if report2.state.altitude <= report1.state.altitude { return 9 }
+
+    // checks 10-11: simulated burnout velocity matches the analytic
+    // gravity-loss formula v = idealDeltaV - g * burnTime
+    let expectedV1 = report1.deltaV - G0 * report1.burnTime
+    if absF(report1.state.velocity - expectedV1) > 1e-6 { return 10 }
+    let expectedV2 = sep1.velocity + report2.deltaV - G0 * report2.burnTime
+    if absF(report2.state.velocity - expectedV2) > 1e-6 { return 11 }
+
+    // check 12: whole-stack ideal delta-v equals the sum of the two
+    // per-stage burns actually flown
+    let stackDv = stackIdealDeltaV(stack, payload)
+    if absF(stackDv - (report1.deltaV + report2.deltaV)) > 1e-6 { return 12 }
+
+    // check 13: final velocity equals ideal stack delta-v minus total gravity loss
+    let gravityLoss = stackGravityLoss(stack)
+    if absF(report2.state.velocity - (stackDv - gravityLoss)) > 1e-6 { return 13 }
+
+    // check 14: refining the ascent simulation strictly reduces the
+    // trapezoid-rule altitude error against the higher-resolution flight
+    let coarse = burnStage(stage1, state0, 40u)
+    let medium = burnStage(stage1, state0, 400u)
+    if absF(medium.state.altitude - report1.state.altitude) >= absF(coarse.state.altitude - report1.state.altitude) { return 14 }
+
+    return 42
+}

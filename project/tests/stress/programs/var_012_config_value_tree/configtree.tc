@@ -1,0 +1,193 @@
+// configtree.tc — a small layered configuration tree: a recursive variant
+// value type, dotted-path lookup, a deep layer-merge (patch wins, base
+// passes through untouched keys, nested sections merge recursively), and a
+// match-statement-driven node tally.
+//
+// ConfigValue is recursive (CList/CSection hold ConfigValue payloads — a
+// named back-reference through the type, not an expansion).
+
+type ConfigValue = variant {
+    CNull(),
+    CBool(value: bool),
+    CInt(value: int),
+    CFloat(value: f64),
+    CStr(value: string),
+    CList(items: ConfigValue[]),
+    CSection(entries: ConfigEntry[])
+}
+
+type ConfigEntry = struct {
+    key: string,
+    value: ConfigValue
+}
+
+// -- shape query (match expression) --------------------------------------
+
+fn typeName(v: ConfigValue) -> string {
+    return match v {
+        ConfigValue.CNull() => "null",
+        ConfigValue.CBool(_) => "bool",
+        ConfigValue.CInt(_) => "int",
+        ConfigValue.CFloat(_) => "float",
+        ConfigValue.CStr(_) => "string",
+        ConfigValue.CList(_) => "list",
+        ConfigValue.CSection(_) => "section"
+    }
+}
+
+// Total node count, container nodes included (match expression, recursive).
+fn countNodes(v: ConfigValue) -> uint {
+    return match v {
+        ConfigValue.CList(items) => 1u + sumListNodes(items),
+        ConfigValue.CSection(entries) => 1u + sumSectionNodes(entries),
+        _ => 1u
+    }
+}
+
+fn sumListNodes(items: ConfigValue[]) -> uint {
+    let total = 0u
+    foreach item in items { total = total + countNodes(item) }
+    return total
+}
+
+fn sumSectionNodes(entries: ConfigEntry[]) -> uint {
+    let total = 0u
+    foreach entry in entries { total = total + countNodes(entry.value) }
+    return total
+}
+
+// -- lookup helpers --------------------------------------------------------
+
+fn lookupEntries(*entries: ConfigEntry[], key: string) -> ConfigValue? {
+    foreach entry in entries {
+        if entry.key == key { return entry.value }
+    }
+    return null
+}
+
+// Dotted-path resolution: "server.tls.enabled" walks nested sections.
+// Returns null on any missing segment, or when a middle segment isn't
+// itself a section.
+fn resolvePath(*root: ConfigValue, path: string) -> ConfigValue? {
+    let segments = path.split(".")
+    let cur = root
+    foreach seg in segments {
+        if !(cur is ConfigValue.CSection) { return null }
+        let found = lookupEntries((cur as? ConfigValue.CSection)!.entries, seg)
+        if found == null { return null }
+        cur = found!
+    }
+    return cur
+}
+
+// -- deep structural equality (match expression, is-check + as!) ----------
+
+fn listEquals(a: ConfigValue[], b: ConfigValue[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, item in a {
+        if !equals(item, b[i]) { return false }
+    }
+    return true
+}
+
+fn sectionEquals(a: ConfigEntry[], b: ConfigEntry[]) -> bool {
+    if a.length != b.length { return false }
+    foreach entry in a {
+        let found = lookupEntries(b, entry.key)
+        if found == null { return false }
+        if !equals(entry.value, found!) { return false }
+    }
+    return true
+}
+
+fn equals(a: ConfigValue, b: ConfigValue) -> bool {
+    return match a {
+        ConfigValue.CNull() => b is ConfigValue.CNull,
+        ConfigValue.CBool(av) => b is ConfigValue.CBool && av == (b as? ConfigValue.CBool)!.value,
+        ConfigValue.CInt(av) => b is ConfigValue.CInt && av == (b as? ConfigValue.CInt)!.value,
+        ConfigValue.CFloat(av) => b is ConfigValue.CFloat && av == (b as? ConfigValue.CFloat)!.value,
+        ConfigValue.CStr(av) => b is ConfigValue.CStr && av == (b as? ConfigValue.CStr)!.value,
+        ConfigValue.CList(av) => b is ConfigValue.CList && listEquals(av, (b as? ConfigValue.CList)!.items),
+        ConfigValue.CSection(av) => b is ConfigValue.CSection && sectionEquals(av, (b as? ConfigValue.CSection)!.entries)
+    }
+}
+
+// -- deep merge: override's keys win; base's untouched keys pass through;
+// nested sections merge recursively; anything else is a full replace ------
+
+fn mergeLayers(*base: ConfigValue, *patch: ConfigValue) -> ConfigValue {
+    if !(base is ConfigValue.CSection) || !(patch is ConfigValue.CSection) {
+        return patch
+    }
+    let baseEntries = (base as? ConfigValue.CSection)!.entries
+    let patchEntries = (patch as? ConfigValue.CSection)!.entries
+    let result: ConfigEntry[] = []
+    foreach entry in baseEntries {
+        let winner = lookupEntries(patchEntries, entry.key)
+        if winner == null {
+            result.push({key: entry.key, value: entry.value})
+        } else {
+            result.push({key: entry.key, value: mergeLayers(entry.value, winner!)})
+        }
+    }
+    foreach entry in patchEntries {
+        if lookupEntries(baseEntries, entry.key) == null {
+            result.push({key: entry.key, value: entry.value})
+        }
+    }
+    return ConfigValue.CSection(result)
+}
+
+// -- per-type node tally, driven by a match STATEMENT (side-effecting) ----
+
+type ConfigStats = class {
+    let nulls: uint
+    let bools: uint
+    let ints: uint
+    let floats: uint
+    let strs: uint
+    let lists: uint
+    let sections: uint
+
+    mut fn init() {
+        this.nulls = 0u
+        this.bools = 0u
+        this.ints = 0u
+        this.floats = 0u
+        this.strs = 0u
+        this.lists = 0u
+        this.sections = 0u
+    }
+
+    mut fn visit(v: ConfigValue) -> void {
+        match v {
+            ConfigValue.CNull() {
+                this.nulls = this.nulls + 1u
+            }
+            ConfigValue.CBool(_) {
+                this.bools = this.bools + 1u
+            }
+            ConfigValue.CInt(_) {
+                this.ints = this.ints + 1u
+            }
+            ConfigValue.CFloat(_) {
+                this.floats = this.floats + 1u
+            }
+            ConfigValue.CStr(_) {
+                this.strs = this.strs + 1u
+            }
+            ConfigValue.CList(items) {
+                this.lists = this.lists + 1u
+                foreach item in items { this.visit(item) }
+            }
+            ConfigValue.CSection(entries) {
+                this.sections = this.sections + 1u
+                foreach entry in entries { this.visit(entry.value) }
+            }
+        }
+    }
+
+    fn total() -> uint = this.nulls + this.bools + this.ints + this.floats + this.strs + this.lists + this.sections
+
+    fn leafCount() -> uint = this.nulls + this.bools + this.ints + this.floats + this.strs
+}

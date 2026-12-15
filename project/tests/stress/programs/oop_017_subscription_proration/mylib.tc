@@ -1,0 +1,134 @@
+// mylib.tc — subscription proration engine.
+//
+// A shared `Billable` interface lets the billing logic dispatch through an
+// interface-typed variable/parameter regardless of concrete plan type. The
+// actual proration arithmetic (cost for N of D days in a billing cycle) is
+// factored into a single `impl` bundle shared by every plan class below, so
+// the rounding rule lives in exactly one place. A per-class counter
+// and a shared ledger (BillingRegistry) track instance/charge counts.
+
+type Billable = interface {
+    fn monthlyRate() -> f64
+    fn planName() -> string
+    mut fn prorate(daysActive: uint, daysInMonth: uint) -> f64
+}
+
+// Real billing systems round proration to the nearest cent — factored out so
+// every plan (and the checks in main.tc) apply the exact same rule.
+fn roundCents(v: f64) -> f64 {
+    let cents = (v * 100.0 + 0.5) as int
+    return (cents as f64) / 100.0
+}
+
+// Shared proration math, reused by every plan class below: cost = rate *
+// daysActive / daysInMonth, rounded to the cent. `rate` is bound positionally
+// to whatever field the composing class supplies.
+type ProrationOps = impl (rate: f64) {
+    mut fn prorate(daysActive: uint, daysInMonth: uint) -> f64 {
+        return roundCents(this.rate * (daysActive as f64) / (daysInMonth as f64))
+    }
+}
+
+// The running numbers kept for BillingRegistry as a whole: main creates one and hands it to the code that uses it.
+type BillingRegistryStats = class {
+    let totalCharged: f64 = 0.0
+    let chargeCount: uint = 0u
+}
+
+// Central ledger: every charge routed through switchPlanCharge() below is
+// recorded here via stats objects shared across ALL subscriptions.
+type BillingRegistry = class {
+    static fn record(mut billingRegistryStats: BillingRegistryStats, amount: f64) -> void {
+        billingRegistryStats.totalCharged = billingRegistryStats.totalCharged + amount
+        billingRegistryStats.chargeCount = billingRegistryStats.chargeCount + 1u
+    }
+
+    static fn getTotalCharged(billingRegistryStats: BillingRegistryStats) -> f64 = billingRegistryStats.totalCharged
+    static fn getChargeCount(billingRegistryStats: BillingRegistryStats) -> uint = billingRegistryStats.chargeCount
+}
+
+// The running numbers kept for BasicPlan as a whole: main creates one and hands it to every BasicPlan.
+type BasicPlanStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Flat-rate plan.
+type BasicPlan = class Billable {
+    let rate: f64
+    impl ProrationOps(rate)
+
+    mut fn init(mut basicPlanStats: BasicPlanStats) {
+        this.rate = 9.99
+        basicPlanStats.instanceCount = basicPlanStats.instanceCount + 1u
+    }
+
+    fn monthlyRate() -> f64 = this.rate
+    fn planName() -> string = "Basic"
+    static fn getInstanceCount(basicPlanStats: BasicPlanStats) -> uint = basicPlanStats.instanceCount
+}
+
+// The running numbers kept for TeamPlan as a whole: main creates one and hands it to every TeamPlan.
+type TeamPlanStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Per-seat plan, rate scales linearly with seat count.
+type TeamPlan = class Billable {
+    let rate: f64
+    let seats: uint
+    impl ProrationOps(rate)
+
+    mut fn init(mut teamPlanStats: TeamPlanStats, seats: uint) {
+        this.seats = seats
+        this.rate = 6.0 * (seats as f64)
+        teamPlanStats.instanceCount = teamPlanStats.instanceCount + 1u
+    }
+
+    fn monthlyRate() -> f64 = this.rate
+    fn planName() -> string = "Team"
+    static fn getInstanceCount(teamPlanStats: TeamPlanStats) -> uint = teamPlanStats.instanceCount
+}
+
+// The running numbers kept for EnterprisePlan as a whole: main creates one and hands it to every EnterprisePlan.
+type EnterprisePlanStats = class {
+    let instanceCount: uint = 0u
+}
+
+// Per-seat plan with a volume discount at 50+ seats.
+type EnterprisePlan = class Billable {
+    let rate: f64
+    let seats: uint
+    impl ProrationOps(rate)
+
+    mut fn init(mut enterprisePlanStats: EnterprisePlanStats, seats: uint) {
+        this.seats = seats
+        let base = 4.5 * (seats as f64)
+        this.rate = if seats >= 50u => base * 0.85 else base
+        enterprisePlanStats.instanceCount = enterprisePlanStats.instanceCount + 1u
+    }
+
+    fn monthlyRate() -> f64 = this.rate
+    fn planName() -> string = "Enterprise"
+    static fn getInstanceCount(enterprisePlanStats: EnterprisePlanStats) -> uint = enterprisePlanStats.instanceCount
+}
+
+// Mid-cycle plan switch: `oldPlan` was active for `daysBefore` days of a
+// `daysInMonth`-day cycle, `newPlan` for the remainder. Dispatches through
+// the Billable interface (works for any pair of plan classes) and records
+// the resulting charge into BillingRegistry.
+fn switchPlanCharge(mut billingRegistryStats: BillingRegistryStats, mut oldPlan: Billable, mut newPlan: Billable, daysBefore: uint, daysInMonth: uint) -> f64 {
+    let daysAfter = daysInMonth - daysBefore
+    let total = oldPlan.prorate(daysBefore, daysInMonth) + newPlan.prorate(daysAfter, daysInMonth)
+    BillingRegistry.record(billingRegistryStats, total)
+    return total
+}
+
+// Sums monthlyRate() across a mixed array of Billable-typed subscriptions —
+// interface dispatch through every element of the array.
+fn totalMonthlyRevenue(plans: Billable[]) -> f64 {
+    let sum = 0.0
+    foreach p in plans {
+        sum = sum + p.monthlyRate()
+    }
+    return sum
+}

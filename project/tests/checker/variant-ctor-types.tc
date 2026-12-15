@@ -1,0 +1,89 @@
+// Inline: a variant CONSTRUCTOR is a type of its own, not a synonym for its variant.
+//
+// `Result.Ok<int, never>` carries the same declaration and the same generic-argument vector
+// as `Result<int, never>` and differs only by a constructor tag. The argument vector belongs
+// to the VARIANT, which is why `Ok` carries an `E` slot it never uses — and why narrowing a
+// tag must leave the arguments alone.
+//
+// The nine rules verified against the Langium reference:
+//   1 ctor -> its variant           ACCEPT      6 `let o = Result.Ok(1)` infers the ctor
+//   2 variant -> ctor               REJECT      7 as!/as? yield the ctor
+//   3 ctor -> same ctor             ACCEPT      8 `is` narrowing yields the ctor
+//   4 ctor -> different ctor        REJECT      9 ctor identity is NAME + shape, not owner
+//   5 the same rules apply to function ARGUMENTS, not just let-bindings
+//
+// Rules 8 and 9 are the ones that broke earlier attempts, so both are exercised here.
+type Result<T, E> = variant { Ok(value: T), Err(error: E) }
+type Other<T, E>  = variant { Ok(value: T), Err(error: E) }
+type Weird<A, B>  = variant { Ok(value: B), Err(error: A) }
+
+// Rule 9: same constructor name AND payload shape, different owning variant — ACCEPTED.
+// This is what the reference's variants/correct/variant-cross-assignability.tc relies on.
+fn crossOk(x: Other.Ok<int, string>) -> Result.Ok<int, string> { return x }
+
+// ...but `Weird.Ok` carries `B`, so its payload is `string` where `Result.Ok`'s is `int`.
+// Same name, different shape — REJECTED. Each side substitutes its OWN declaration's
+// generic parameters before the shapes are compared.
+/// @Error(TCE30001)
+/// @Error(TCE30001)
+fn crossBadShape(x: Weird.Ok<int, string>) -> Result.Ok<int, string> { return x }
+
+// Rule 1: a constructor value IS a variant value.
+fn widen(x: Result.Ok<int, string>) -> Result<int, string> { return x }
+
+// Rule 2: the reverse needs narrowing — an arbitrary Result is not known to be an Ok.
+/// @Error(TCE30001)
+/// @Error(TCE30001)
+fn narrowWithoutProof(x: Result<int, string>) -> Result.Ok<int, string> { return x }
+
+// Rule 4: constructors of the same variant are not interchangeable.
+/// @Error(TCE30001)
+/// @Error(TCE30001)
+fn okIsNotErr(x: Result.Ok<int, string>) -> Result.Err<int, string> { return x }
+
+fn wantsOk(x: Result.Ok<int, string>) -> int { return 0 }
+
+// The LUB of two DIFFERENT constructors is the VARIANT, not the first one. An array literal
+// mixing constructors is the everyday case, and getting it wrong made the array type
+// `Result.Ok[]` so no `fn(Result[])` would accept it — a regression introduced by giving
+// constructors their own type, caught by the stress corpus (var_035_register_machine_lite),
+// not by any test here at the time.
+fn lubOfDifferentCtors() -> void {
+    /// @Type(mixed): Result<int, string>[]
+    let mixed = [Result.Ok(1), Result.Err("e")]
+}
+
+// ...while the SAME constructor keeps its tag and LUBs its arguments.
+fn lubOfSameCtor() -> void {
+    /// @Type(same): Result.Ok<int, never>[]
+    let same = [Result.Ok(1), Result.Ok(2)]
+}
+
+fn main() -> int {
+    // Rule 6: an inferred constructor call keeps its tag. `E` is uninferrable from `Ok(200)`,
+    // so it is recorded as `never` — a type with no values, not a hole.
+    /// @Type(inferred): Result.Ok<int, never>
+    let inferred = Result.Ok(200)
+
+    // ...and `never` is why partial inference is usable at all: no value can occupy that
+    // slot, so widening it is safe.
+    let widened: Result<int, string> = inferred
+
+    let r: Result<int, string> = Result.Err("boom")
+
+    // Rule 5: argument positions are checked exactly like let-bindings.
+    /// @Error(TCE30001)
+    let bad = wantsOk(r)
+
+    // Rule 8: `is` proves the tag, and the narrowed type keeps the variant's arguments.
+    // Without that the narrowed type would be an argless `Result.Ok`, which since the
+    // is not assignable to anything parameterised (that was).
+    if r is Result.Ok {
+        let proven: Result.Ok<int, string> = r
+        return proven.value - 200
+    }
+
+    // Rule 7: the explicit escape hatch also yields the constructor type.
+    let forced: Result.Ok<int, string> = (r as? Result.Ok<int, string>)!
+    return 42
+}

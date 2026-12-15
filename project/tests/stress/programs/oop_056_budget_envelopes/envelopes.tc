@@ -1,0 +1,163 @@
+// envelopes.tc — envelope-budgeting domain library for oop_056_budget_envelopes.
+// Exercises: nominal classes implementing a structural interface with dynamic
+// dispatch through an interface-typed array, per-class counters /
+// accumulators, and an impl bundle (Capped) shared verbatim (matching field
+// names) by two distinct envelope kinds.
+
+type Envelope = interface {
+    fn label() -> string
+    fn currentBalance() -> f64
+    fn capLimit() -> f64
+    mut fn deposit(amount: f64) -> f64      // returns the amount actually credited
+    mut fn spend(amount: f64) -> bool       // true iff funds were sufficient
+}
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+// Bound to fields named EXACTLY (balance, cap) on every host below — gives a
+// per-period "room / isFull / utilization" trio without either class writing
+// it twice.
+type Capped = impl (balance: f64, cap: f64) {
+    fn room() -> f64 = this.cap - this.balance
+    fn isFull() -> bool = this.balance >= this.cap
+    mut fn utilization() -> f64 = if this.cap <= 0.0 => 1.0 else this.balance / this.cap
+}
+
+// The running numbers kept for StandardEnvelope as a whole: main creates one and hands it to every StandardEnvelope.
+type StandardEnvelopeStats = class {
+    let count: uint = 0u
+    let totalAllocated: f64 = 0.0
+}
+
+// Hard-capped envelope: deposits beyond the cap are clamped (the overflow is
+// simply not credited); spends beyond the balance fail outright and leave
+// the balance untouched.
+type StandardEnvelope = class Envelope {
+    let name: string
+    let balance: f64
+    let cap: f64
+    let standardEnvelopeStats: StandardEnvelopeStats
+
+    impl Capped(balance, cap)
+
+    mut fn init(mut *standardEnvelopeStats: StandardEnvelopeStats, name: string, cap: f64) {
+        this.standardEnvelopeStats = standardEnvelopeStats
+        this.name = name
+        this.balance = 0.0
+        this.cap = cap
+        standardEnvelopeStats.count = standardEnvelopeStats.count + 1u
+    }
+
+    fn label() -> string = this.name
+    fn currentBalance() -> f64 = this.balance
+    fn capLimit() -> f64 = this.cap
+
+    mut fn deposit(amount: f64) -> f64 {
+        let room = this.cap - this.balance
+        let credited = if amount < room => amount else room
+        this.balance = this.balance + credited
+        this.standardEnvelopeStats.totalAllocated = this.standardEnvelopeStats.totalAllocated + credited
+        return credited
+    }
+
+    mut fn spend(amount: f64) -> bool {
+        if amount > this.balance {
+            return false
+        }
+        this.balance = this.balance - amount
+        return true
+    }
+}
+
+// The running numbers kept for RolloverEnvelope as a whole: main creates one and hands it to every RolloverEnvelope.
+type RolloverEnvelopeStats = class {
+    let count: uint = 0u
+    let cyclesClosed: uint = 0u
+}
+
+// Rollover envelope: unspent (or over-cap) money is never lost — it moves
+// into `rolled` instead. Spending drains the current-cycle `balance` first,
+// then dips into `rolled`. `closeCycle` folds the whole current-cycle
+// balance into `rolled` and starts the next period at zero.
+type RolloverEnvelope = class Envelope {
+    let name: string
+    let balance: f64
+    let cap: f64
+    let rolled: f64
+    let rolloverEnvelopeStats: RolloverEnvelopeStats
+
+    impl Capped(balance, cap)
+
+    mut fn init(mut *rolloverEnvelopeStats: RolloverEnvelopeStats, name: string, cap: f64) {
+        this.rolloverEnvelopeStats = rolloverEnvelopeStats
+        this.name = name
+        this.balance = 0.0
+        this.cap = cap
+        this.rolled = 0.0
+        rolloverEnvelopeStats.count = rolloverEnvelopeStats.count + 1u
+    }
+
+    fn label() -> string = this.name
+    fn currentBalance() -> f64 = this.balance + this.rolled
+    fn capLimit() -> f64 = this.cap
+
+    mut fn deposit(amount: f64) -> f64 {
+        let room = this.cap - this.balance
+        let toBucket = if amount < room => amount else room
+        let overflow = amount - toBucket
+        this.balance = this.balance + toBucket
+        this.rolled = this.rolled + overflow
+        return amount
+    }
+
+    mut fn spend(amount: f64) -> bool {
+        let total = this.balance + this.rolled
+        if amount > total {
+            return false
+        }
+        if amount <= this.balance {
+            this.balance = this.balance - amount
+        } else {
+            let remainder = amount - this.balance
+            this.balance = 0.0
+            this.rolled = this.rolled - remainder
+        }
+        return true
+    }
+
+    mut fn closeCycle() -> void {
+        this.rolled = this.rolled + this.balance
+        this.balance = 0.0
+        this.rolloverEnvelopeStats.cyclesClosed = this.rolloverEnvelopeStats.cyclesClosed + 1u
+    }
+}
+
+// Pure dynamic-dispatch fold over an interface-typed array — no knowledge of
+// which concrete envelope kinds are involved.
+fn totalBalance(envs: Envelope[]) -> f64 {
+    let sum = 0.0
+    foreach e in envs {
+        sum = sum + e.currentBalance()
+    }
+    return sum
+}
+
+fn countUnderCap(envs: Envelope[]) -> uint {
+    let n = 0u
+    foreach e in envs {
+        if e.currentBalance() < e.capLimit() {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn indexOfLabel(envs: Envelope[], name: string) -> uint {
+    foreach idx, e in envs {
+        if e.label() == name {
+            return idx
+        }
+    }
+    return envs.length
+}

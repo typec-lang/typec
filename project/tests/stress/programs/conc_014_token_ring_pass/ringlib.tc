@@ -1,0 +1,136 @@
+// ringlib.tc -- token-ring pass simulation. A single token circulates
+// through a fixed ring of N worker processes (spawn/await), each applying
+// a deterministic per-node transform and forwarding the token to its
+// downstream neighbour over a channel (send/recv with status). Every hop
+// also deposits a tagged copy of the token onto one of two audit
+// channels (even-id senders vs odd-id senders), drained by a separate
+// monitor process that `select`s between the two -- since both totals
+// are commutative reductions, whichever arrival order select actually
+// picks never changes the final checked result. `oracle` replays the
+// exact same per-node transform sequence with zero concurrency, giving
+// main a ground truth to check every concurrent result against.
+from std.concurrent.primitives import ChannelStatus
+
+type Token = struct {
+    value: uint,
+    hop: uint
+}
+
+type NodeResult = struct {
+    checksum: uint,
+    lastValue: uint,
+    touches: uint,
+    opFailures: uint
+}
+
+type TapResult = struct {
+    evenSum: uint,
+    oddSum: uint,
+    evenCount: uint,
+    oddCount: uint
+}
+
+let const RING_MOD: uint = 1000003u
+
+// Deterministic per-node mix: a distinct multiplier/offset per node id,
+// folded through a fixed prime modulus so values stay bounded no matter
+// how many laps the token makes.
+fn transformValue(id: uint, value: uint) -> uint {
+    let mixed: uint = value * (3u * id + 5u) + (id + 1u) * 17u
+    return mixed % RING_MOD
+}
+
+// One ring worker: `laps` times, receive the token from the upstream
+// neighbour, apply this node's transform, and forward the result both
+// downstream (the ring channel) and onto this node's parity tap channel.
+fn ringNode(id: uint, inCh: receiver<Token>, outCh: sender<Token>, tapCh: sender<Token>, laps: uint) -> NodeResult {
+    let checksum: uint = 0u
+    let lastValue: uint = 0u
+    let touches: uint = 0u
+    let opFailures: uint = 0u
+
+    foreach lap: uint in 0u, laps {
+        let (tok, recvStatus) = inCh.recv()
+        if recvStatus != ChannelStatus.Ok {
+            opFailures = opFailures + 1u
+        }
+
+        if recvStatus != ChannelStatus.Ok { throw "status not Ok" }
+        let newValue: uint = transformValue(id, tok.value)
+        let outTok: Token = {value: newValue, hop: tok.hop + 1u}
+
+        let sendStatus: ChannelStatus = outCh.send(outTok)
+        if sendStatus != ChannelStatus.Ok {
+            opFailures = opFailures + 1u
+        }
+        let tapStatus: ChannelStatus = tapCh.send(outTok)
+        if tapStatus != ChannelStatus.Ok {
+            opFailures = opFailures + 1u
+        }
+
+        checksum = checksum + newValue
+        lastValue = newValue
+        touches = touches + 1u
+    }
+
+    return {checksum: checksum, lastValue: lastValue, touches: touches, opFailures: opFailures}
+}
+
+// Audit monitor: drains exactly `expectedEven + expectedOdd` tapped
+// tokens in total, `select`-ing between the two parity channels every
+// iteration. Because the ring is a single-token bucket brigade, only one
+// node is ever mid-hop at a time, so there is never a genuine race -- but
+// the accumulated sums would stay correct even if there were, since
+// addition is commutative and the loop count is fixed a priori.
+fn monitor(evenTapIn: receiver<Token>, oddTapIn: receiver<Token>, expectedEven: uint, expectedOdd: uint) -> TapResult {
+    let evenSum: uint = 0u
+    let oddSum: uint = 0u
+    let evenCount: uint = 0u
+    let oddCount: uint = 0u
+    let total: uint = expectedEven + expectedOdd
+
+    foreach i: uint in 0u, total {
+        select {
+            t << evenTapIn {
+                evenSum = evenSum + t.value
+                evenCount = evenCount + 1u
+            }
+            t << oddTapIn {
+                oddSum = oddSum + t.value
+                oddCount = oddCount + 1u
+            }
+        }
+    }
+
+    return {evenSum: evenSum, oddSum: oddSum, evenCount: evenCount, oddCount: oddCount}
+}
+
+// Purely sequential ground truth: replays the exact same n-node transform
+// chain, `laps` times around the ring, with no concurrency at all.
+// Returns (per-node running checksum, the token's true final value, the
+// sum of every value handled by an even-id node, the sum handled by an
+// odd-id node).
+fn oracle(seed: uint, n: uint, laps: uint) -> (uint[], uint, uint, uint) {
+    let perNode: uint[] = new uint[](n, 0u)
+    foreach i: uint in 0u, n {
+        perNode[i] = 0u
+    }
+
+    let value: uint = seed
+    let evenSum: uint = 0u
+    let oddSum: uint = 0u
+
+    foreach lap: uint in 0u, laps {
+        foreach id: uint in 0u, n {
+            value = transformValue(id, value)
+            perNode[id] = perNode[id] + value
+            if id % 2u == 0u {
+                evenSum = evenSum + value
+            } else {
+                oddSum = oddSum + value
+            }
+        }
+    }
+
+    return (perNode, value, evenSum, oddSum)
+}

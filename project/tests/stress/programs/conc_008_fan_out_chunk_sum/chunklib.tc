@@ -1,0 +1,112 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Aggregate statistics over a chunk of the dataset: sum, sum of squares,
+// min, max, and count. Forms a commutative, associative monoid under
+// mergeStat, so partial chunk results can be combined in any arrival order.
+type ChunkStat = struct {
+    sum: uint,
+    sumSq: uint,
+    minV: uint,
+    maxV: uint,
+    count: uint
+}
+
+// Deterministic pseudo-random dataset value in [1, 500] -- a fixed hash of
+// the index, never wall-clock or scheduler dependent.
+fn genValue(i: uint) -> uint {
+    let h: uint = (i * 1103515245u + 12345u) % 2147483648u
+    return (h % 500u) + 1u
+}
+
+// Build the full dataset of n deterministic values.
+fn buildDataset(n: uint) -> uint[] {
+    let data: uint[] = []
+    foreach i: uint in 0u, n {
+        data.push(genValue(i))
+    }
+    return data
+}
+
+// Balanced chunk boundaries: k+1 offsets into [0, n] such that chunk i
+// covers [boundaries[i], boundaries[i+1]). Sizes differ by at most 1 --
+// the first (n % k) chunks get one extra element, so every element lands
+// in exactly one chunk with no gaps or overlap.
+fn computeBoundaries(n: uint, k: uint) -> uint[] {
+    let bounds: uint[] = [0u]
+    let base: uint = n / k
+    let extra: uint = n % k
+    let pos: uint = 0u
+    foreach i: uint in 0u, k {
+        let sz: uint = if i < extra => base + 1u else base
+        pos = pos + sz
+        bounds.push(pos)
+    }
+    return bounds
+}
+
+// Aggregate a contiguous slice [start, end) of the dataset.
+fn computeChunkStat(data: uint[], start: uint, end: uint) -> ChunkStat {
+    let sum: uint = 0u
+    let sumSq: uint = 0u
+    let minV: uint = data[start]
+    let maxV: uint = data[start]
+    let count: uint = 0u
+    foreach i: uint in start, end {
+        let v: uint = data[i]
+        sum = sum + v
+        sumSq = sumSq + v * v
+        if v < minV { minV = v }
+        if v > maxV { maxV = v }
+        count = count + 1u
+    }
+    return {sum, sumSq, minV, maxV, count}
+}
+
+// XOR checksum over a contiguous slice -- commutative and associative, so
+// the combined checksum across chunks doesn't depend on fan-in arrival
+// order, only on the multiset of values covered.
+fn computeChecksum(data: uint[], start: uint, end: uint) -> uint {
+    let acc: uint = 0u
+    foreach i: uint in start, end {
+        acc = acc ^ data[i]
+    }
+    return acc
+}
+
+// Combine two chunk stats into one (associative merge). Both inputs are
+// assumed non-empty (count > 0u), which holds for every chunk this program
+// builds (computeBoundaries never emits a zero-size chunk for n >= k).
+fn mergeStat(a: ChunkStat, b: ChunkStat) -> ChunkStat {
+    let minV: uint = if a.minV < b.minV => a.minV else b.minV
+    let maxV: uint = if a.maxV > b.maxV => a.maxV else b.maxV
+    return {
+        sum: a.sum + b.sum,
+        sumSq: a.sumSq + b.sumSq,
+        minV: minV,
+        maxV: maxV,
+        count: a.count + b.count
+    }
+}
+
+// One fan-out worker: computes its chunk's stat and checksum, reports both
+// over dedicated channels, and returns its own local sum as an independent
+// cross-check reachable only via spawn/await (never via the channels).
+fn worker(data: uint[], chunkId: uint, start: uint, end: uint, statChan: sender<ChunkStat>, checksumChan: sender<uint>) -> uint {
+    let stat: ChunkStat = computeChunkStat(data, start, end)
+    let cs: uint = computeChecksum(data, start, end)
+    let localSum: uint = stat.sum
+
+    // Defensive check: a malformed chunk (should never happen given
+    // computeBoundaries's invariants) is flagged via a large sentinel
+    // rather than silently corrupting the aggregate.
+    if start >= end {
+        localSum = localSum + 1000000000u + chunkId
+    }
+
+    let st1: ChannelStatus = statChan.send(stat)
+    if st1 != ChannelStatus.Ok { localSum = localSum + 1000000000u }
+    let st2: ChannelStatus = checksumChan.send(cs)
+    if st2 != ChannelStatus.Ok { localSum = localSum + 1000000000u }
+
+    return localSum
+}

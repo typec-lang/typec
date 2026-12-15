@@ -1,0 +1,179 @@
+// ac.tc — a tiny Aho-Corasick multi-pattern automaton over lowercase
+// ASCII ('a'..'z').
+//
+// Build is the classic two-phase construction:
+//   1. addPattern() inserts each pattern into a 26-way trie (children: -1
+//      means "no edge yet").
+//   2. build() runs a BFS over the trie computing failure links, AND
+//      compresses every missing trie edge into a full goto function
+//      (children[u][c] := children[fail(u)][c] when u has no real edge for
+//      c) so that search() never needs to walk failure links to find the
+//      NEXT state — only to enumerate matches ending at the current state.
+//
+// Search walks the compressed goto function one symbol at a time; at every
+// state it walks the (uncompressed) failure-link chain up to the root to
+// report every pattern ending at that text position — the standard
+// "output" pass of Aho-Corasick.
+type Matcher = interface {
+    mut fn countOccurrences(text: string) -> uint
+    mut fn firstMatch(text: string) -> string?
+}
+
+type Node = class {
+    let children: int[]   // 26 slots, -1 = no edge (only before build())
+    let fail: uint         // failure link; root's own fail is itself (0u)
+    let depth: uint        // trie depth, used only to validate fail links
+    let patternId: int     // -1 unless a pattern ends exactly here
+
+    mut fn init(depth: uint) {
+        this.children = new int[](26u, 0)
+        let i: uint = 0u
+        while i < 26u {
+            this.children[i] = -1
+            i = i + 1u
+        }
+        this.fail = 0u
+        this.depth = depth
+        this.patternId = -1
+    }
+}
+
+type AhoCorasick = class Matcher {
+    let nodes: Node[]
+    let patterns: string[]
+    let builtFlag: bool
+
+    mut fn init() {
+        this.nodes = new Node[](1u, new Node(0u))
+        this.nodes[0u] = new Node(0u)
+        this.patterns = []
+        this.builtFlag = false
+    }
+
+    mut fn addPattern(p: string) -> void {
+        let cur: uint = 0u
+        let i: uint = 0u
+        let n: uint = p.length()
+        while i < n {
+            let idx: uint = p.charCodeAt(i) - 97u
+            let existing: int = this.nodes[cur].children[idx]
+            if existing == -1 {
+                let child = new Node(this.nodes[cur].depth + 1u)
+                this.nodes.push(child)
+                let newIdx: uint = this.nodes.length - 1u
+                this.nodes[cur].children[idx] = newIdx as int
+                cur = newIdx
+            } else {
+                cur = existing as uint
+            }
+            i = i + 1u
+        }
+        this.nodes[cur].patternId = this.patterns.length as int
+        this.patterns.push(p)
+    }
+
+    // BFS failure-link computation + goto compression. Standard invariant
+    // this relies on: fail(v) always has strictly smaller depth than v, so
+    // by the time a node is dequeued as `u`, every node its fail chain can
+    // reach has already had ALL 26 of its children fully resolved.
+    mut fn build() -> void {
+        let queue: uint[] = []
+        let a: uint = 0u
+        while a < 26u {
+            let child: int = this.nodes[0u].children[a]
+            if child == -1 {
+                this.nodes[0u].children[a] = 0
+            } else {
+                this.nodes[child as uint].fail = 0u
+                queue.push(child as uint)
+            }
+            a = a + 1u
+        }
+        let qi: uint = 0u
+        while qi < queue.length {
+            let u: uint = queue[qi]
+            qi = qi + 1u
+            let c: uint = 0u
+            while c < 26u {
+                let v: int = this.nodes[u].children[c]
+                let viaFail: int = this.nodes[this.nodes[u].fail].children[c]
+                if v == -1 {
+                    this.nodes[u].children[c] = viaFail
+                } else {
+                    this.nodes[v as uint].fail = viaFail as uint
+                    queue.push(v as uint)
+                }
+                c = c + 1u
+            }
+        }
+        this.builtFlag = true
+    }
+
+    // Total occurrences of ALL patterns in `text`, overlaps included.
+    mut fn countOccurrences(text: string) -> uint {
+        let cur: uint = 0u
+        let total: uint = 0u
+        let i: uint = 0u
+        let n: uint = text.length()
+        while i < n {
+            let idx: uint = text.charCodeAt(i) - 97u
+            cur = this.nodes[cur].children[idx] as uint
+            let t: uint = cur
+            while t != 0u {
+                if this.nodes[t].patternId != -1 {
+                    total = total + 1u
+                }
+                t = this.nodes[t].fail
+            }
+            i = i + 1u
+        }
+        return total
+    }
+
+    // Pattern text of a match ending at the earliest possible text
+    // position, or null if no pattern occurs at all. Ties at the same
+    // end position resolve to the smallest pattern id (deterministic).
+    mut fn firstMatch(text: string) -> string? {
+        let cur: uint = 0u
+        let i: uint = 0u
+        let n: uint = text.length()
+        while i < n {
+            let idx: uint = text.charCodeAt(i) - 97u
+            cur = this.nodes[cur].children[idx] as uint
+            let best: int = -1
+            let t: uint = cur
+            while t != 0u {
+                let pid: int = this.nodes[t].patternId
+                if pid != -1 && (best == -1 || pid < best) {
+                    best = pid
+                }
+                t = this.nodes[t].fail
+            }
+            if best != -1 {
+                return this.patterns[best as uint]
+            }
+            i = i + 1u
+        }
+        return null
+    }
+
+    fn patternCount() -> uint = this.patterns.length
+    fn patternAt(i: uint) -> string = this.patterns[i]
+    fn nodeCount() -> uint = this.nodes.length
+    fn isBuilt() -> bool = this.builtFlag
+
+    // Structural invariant of every Aho-Corasick automaton: every non-root
+    // node's failure link points to a strictly SHALLOWER node. True
+    // regardless of pattern insertion order.
+    mut fn validateFailLinks() -> bool {
+        let i: uint = 1u
+        while i < this.nodes.length {
+            let f: uint = this.nodes[i].fail
+            if this.nodes[f].depth >= this.nodes[i].depth {
+                return false
+            }
+            i = i + 1u
+        }
+        return true
+    }
+}

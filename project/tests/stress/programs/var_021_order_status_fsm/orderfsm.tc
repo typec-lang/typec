@@ -1,0 +1,119 @@
+// orderfsm.tc — an e-commerce order lifecycle finite state machine.
+//
+// Placed --Pay(==total)--> Paid --Ship--> Shipped --Deliver--> Delivered
+// Placed/Paid --Cancel--> Cancelled(reason, refund)   (refund = 0 before pay, total after)
+// Delivered --RequestReturn--> ReturnRequested --ApproveReturn--> Returned(items, total)
+//                                              \--RejectReturn--> Delivered   (unchanged)
+// Any event that doesn't apply to the current state is dropped (state unchanged),
+// including everything past Shipped for Cancel and everything on the two terminal
+// states — the order never crashes on an out-of-order event.
+//
+// `items` and, once paid, `total` are threaded through every transition
+// unchanged: that's the algebraic invariant main.tc checks (money and item
+// counts never drift, drop, or get invented mid-lifecycle).
+
+type OrderState = variant {
+    Placed(items: uint, total: uint),
+    Paid(items: uint, total: uint),
+    Shipped(items: uint, total: uint, trackingId: uint),
+    Delivered(items: uint, total: uint),
+    ReturnRequested(items: uint, total: uint),
+    Returned(items: uint, refundAmount: uint),
+    Cancelled(reason: string, refundAmount: uint)
+}
+
+type OrderEvent = variant {
+    Pay(amount: uint),
+    Ship(trackingId: uint),
+    Deliver(),
+    Cancel(reason: string),
+    RequestReturn(),
+    ApproveReturn(),
+    RejectReturn()
+}
+
+fn transition(*state: OrderState, event: OrderEvent) -> OrderState {
+    match state {
+        OrderState.Placed(items, total) {
+            match event {
+                OrderEvent.Pay(amount) {
+                    if amount == total { return OrderState.Paid(items, total) }
+                    return state
+                }
+                OrderEvent.Cancel(reason) { return OrderState.Cancelled(reason, 0u) }
+                _ { return state }
+            }
+        }
+        OrderState.Paid(items, total) {
+            match event {
+                OrderEvent.Ship(trackingId) { return OrderState.Shipped(items, total, trackingId) }
+                OrderEvent.Cancel(reason) { return OrderState.Cancelled(reason, total) }
+                _ { return state }
+            }
+        }
+        OrderState.Shipped(items, total, trackingId) {
+            match event {
+                OrderEvent.Deliver() { return OrderState.Delivered(items, total) }
+                _ { return state }
+            }
+        }
+        OrderState.Delivered(items, total) {
+            match event {
+                OrderEvent.RequestReturn() { return OrderState.ReturnRequested(items, total) }
+                _ { return state }
+            }
+        }
+        OrderState.ReturnRequested(items, total) {
+            match event {
+                OrderEvent.ApproveReturn() { return OrderState.Returned(items, total) }
+                OrderEvent.RejectReturn() { return OrderState.Delivered(items, total) }
+                _ { return state }
+            }
+        }
+        OrderState.Returned(items, refundAmount) { return state }
+        OrderState.Cancelled(reason, refundAmount) { return state }
+    }
+}
+
+// Match EXPRESSION form.
+fn stateName(state: OrderState) -> string {
+    return match state {
+        OrderState.Placed(_, _) => "PLACED",
+        OrderState.Paid(_, _) => "PAID",
+        OrderState.Shipped(_, _, _) => "SHIPPED",
+        OrderState.Delivered(_, _) => "DELIVERED",
+        OrderState.ReturnRequested(_, _) => "RETURN_REQUESTED",
+        OrderState.Returned(_, _) => "RETURNED",
+        OrderState.Cancelled(_, _) => "CANCELLED"
+    }
+}
+
+// Lifecycle bucket — another match EXPRESSION, groups states for reporting.
+fn phase(state: OrderState) -> string {
+    return match state {
+        OrderState.Placed(_, _) => "PRE_PAYMENT",
+        OrderState.Paid(_, _) => "FULFILLMENT",
+        OrderState.Shipped(_, _, _) => "FULFILLMENT",
+        OrderState.Delivered(_, _) => "POST_DELIVERY",
+        OrderState.ReturnRequested(_, _) => "POST_DELIVERY",
+        OrderState.Returned(_, _) => "CLOSED",
+        OrderState.Cancelled(_, _) => "CLOSED"
+    }
+}
+
+fn isClosed(state: const OrderState) -> bool = state is OrderState.Returned || state is OrderState.Cancelled
+
+type Order = class {
+    let state: OrderState
+    let history: OrderState[]
+
+    mut fn init(items: uint, total: uint) {
+        this.state = OrderState.Placed(items, total)
+        this.history = [this.state]
+    }
+
+    mut fn apply(event: OrderEvent) -> void {
+        this.state = transition(this.state, event)
+        this.history.push(this.state)
+    }
+}

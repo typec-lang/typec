@@ -1,0 +1,126 @@
+//@exit 42
+// Features: variants w/ payload ctors (Event.Deposited/Withdrawn/LimitSet/
+// Reset), match statement AND match expression, is-checks, as! narrowing,
+// sibling import.
+// Theme: event sourcing. A ledger's State is never mutated directly — it
+// only ever comes from folding an append-only Event log left-to-right via
+// applyEvent (a match statement). main() rebuilds the same arithmetic a
+// second way (is-check + as! narrowing, no match at all) and asserts the
+// two independent implementations agree — a genuine differential check,
+// not a hand-computed magic number — plus determinism, bookkeeping, and
+// per-field structural invariants of the fold.
+from ledger import Event, State, initialState, applyEvent, foldEvents, describeEvent, classify, sumDeposits, sumSuccessfulWithdrawals, simulateBalance, simulateRejected
+
+fn main() -> int {
+    // A log mixing all four constructors, including two rejected
+    // withdrawals (one over the tightened limit, one over the post-reset
+    // balance) and one rejected (negative) limit change.
+    let events: Event[] = [
+        Event.Deposited(50),
+        Event.Withdrawn(20),
+        Event.LimitSet(10),
+        Event.Withdrawn(15),
+        Event.Deposited(5),
+        Event.Withdrawn(10),
+        Event.LimitSet(-1),
+        Event.Reset(),
+        Event.Deposited(7),
+        Event.Withdrawn(100),
+        Event.Withdrawn(3)
+    ]
+
+    let s1 = foldEvents(events)
+
+    // ---- 1: bookkeeping invariant — every event is either applied or
+    // rejected, never both, never neither.
+    if s1.applied + s1.rejected != events.length { return 1 }
+
+    // ---- 2: a rejected-on-overdraft policy must keep balance >= 0.
+    if s1.balance < 0 { return 2 }
+
+    // ---- 3 & 4: differential check — simulateBalance/simulateRejected
+    // recompute the exact same fold via is-checks + as! narrowing instead
+    // of match, tracking their own local balance/limit. If applyEvent's
+    // match arms and the is!/as! arms ever disagree, one of them is wrong.
+    if simulateBalance(events) != s1.balance { return 3 }
+    if simulateRejected(events) != s1.rejected { return 4 }
+
+    // ---- 5: elementwise invariant — replaying event-by-event, the
+    // running balance must be exactly zero immediately after every
+    // Reset() event.
+    let running: State = initialState()
+    foreach ev in events {
+        running = applyEvent(running, ev)
+        if ev is Event.Reset {
+            if running.balance != 0 { return 5 }
+        }
+    }
+
+    // ---- 6: classify() (match expression) must agree with the is-check
+    // tag on every event.
+    foreach ev in events {
+        let cat = classify(ev)
+        if ev is Event.Deposited {
+            if cat != "credit" { return 6 }
+        } else if ev is Event.Withdrawn {
+            if cat != "debit" { return 6 }
+        } else {
+            if cat != "config" { return 6 }
+        }
+    }
+
+    // ---- 7: describeEvent() (match statement) must produce a non-empty,
+    // tag-appropriate description for every event.
+    foreach ev in events {
+        let desc = describeEvent(ev)
+        if desc.length() == 0u { return 7 }
+        if ev is Event.Deposited {
+            if !desc.contains("deposit") { return 7 }
+        } else if ev is Event.Withdrawn {
+            if !desc.contains("withdraw") { return 7 }
+        } else if ev is Event.LimitSet {
+            if !desc.contains("limit") { return 7 }
+        } else if ev is Event.Reset {
+            if desc != "reset" { return 7 }
+        }
+    }
+
+    // ---- 8: direct is-check + as! narrowing on a specific element.
+    let first = events[0u]
+    if !(first is Event.Deposited) { return 8 }
+    let firstDep = (first as? Event.Deposited)!
+    if firstDep.amount != 50 { return 8 }
+
+    // ---- 9: determinism — folding the same immutable log twice from the
+    // same initial state must yield identical states in every field.
+    let s2 = foldEvents(events)
+    if s1.balance != s2.balance || s1.limit != s2.limit || s1.applied != s2.applied || s1.rejected != s2.rejected { return 9 }
+
+    // ---- 10: the final limit must equal the last *valid* (non-negative)
+    // LimitSet seen in the log, computed generically by scanning — not a
+    // hand-picked constant.
+    let expectedLimit = 100
+    foreach ev in events {
+        if ev is Event.LimitSet {
+            let l = (ev as? Event.LimitSet)!
+            if l.limit >= 0 {
+                expectedLimit = l.limit
+            }
+        }
+    }
+    if s1.limit != expectedLimit { return 10 }
+
+    // ---- 11: on a log with no Reset/LimitSet, balance is exactly
+    // sumDeposits - sumSuccessfulWithdrawals (a clean algebraic identity
+    // that Reset would otherwise break).
+    let simpleEvents: Event[] = [
+        Event.Deposited(30),
+        Event.Withdrawn(10),
+        Event.Deposited(20),
+        Event.Withdrawn(5)
+    ]
+    let simpleState = foldEvents(simpleEvents)
+    if sumDeposits(simpleEvents) - sumSuccessfulWithdrawals(simpleEvents) != simpleState.balance { return 11 }
+
+    return 42
+}

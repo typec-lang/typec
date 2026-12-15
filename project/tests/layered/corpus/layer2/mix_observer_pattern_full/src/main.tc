@@ -1,0 +1,124 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_observer_pattern_full — a Subject (class) maintaining a list of Observers
+// (interface). Events carry a generic payload via a generic Event<T> wrapper.
+// Two observer impls (Counter accumulates ints, Logger counts notifications) and
+// one closure-based callback (a fn-typed field on a small adapter class) all
+// receive notifications. A notify worker process re-derives the expected
+// aggregate from the per-observer tallies (order-independent sum). Asserts each
+// observer's tally and the process-reduced cross-check.
+//
+// Features: class (Subject), interface + impls (Observer), generics (Event<T>),
+// closures (callback adapter), variant (a typed event kind), process/channel.
+
+type EventKind = variant {
+    Increment(amount: int),
+    Reset()
+}
+
+type Event<T> = class {
+    let payload: T
+    let kind: EventKind
+    mut fn init(*payload: T, *kind: EventKind) {
+        this.payload = payload
+        this.kind = kind
+    }
+    fn *get() -> T = this.payload
+}
+
+type Observer = interface {
+    mut fn notify(amount: int) -> void
+    mut fn tally() -> int
+}
+
+type SumObserver = class Observer {
+    let sum: int
+    mut fn init() { this.sum = 0 }
+    mut fn notify(amount: int) -> void { this.sum = this.sum + amount }
+    fn tally() -> int = this.sum
+}
+
+type CountObserver = class Observer {
+    let count: int
+    mut fn init() { this.count = 0 }
+    mut fn notify(amount: int) -> void { this.count = this.count + 1 }
+    fn tally() -> int = this.count
+}
+
+// closure-based observer adapter: holds a fn-typed callback and an accumulator
+type ClosureObserver = class Observer {
+    let acc: int
+    let cb: fn(int, int) -> int
+    mut fn init(*cb: fn(int, int) -> int) {
+        this.acc = 0
+        this.cb = cb
+    }
+    mut fn notify(amount: int) -> void { this.acc = this.cb(this.acc, amount) }
+    fn tally() -> int = this.acc
+}
+
+type Subject = class {
+    let observers: Observer[]
+    mut fn init() { this.observers = [] }
+    mut fn subscribe(*o: Observer) -> void { this.observers.push(o) }
+    mut fn emit<T>(ev: Event<T>) -> void {
+        // only Increment events deliver a numeric amount
+        if ev.kind is EventKind.Increment {
+            let inc = (ev.kind as? EventKind.Increment)!
+            let i: uint = 0u
+            while i < this.observers.length {
+                this.observers[i].notify(inc.amount)
+                i = i + 1u
+            }
+        }
+    }
+}
+
+// worker process: cross-check sum of observed amounts
+fn checkSum(ch: channel<int>, total: int) -> void {
+    ch.send(total)
+}
+
+fn t_observer(mut rn: TestUnit) {
+    let subj = new Subject()
+    let so = new SumObserver()
+    let co = new CountObserver()
+    // closure observer multiplies-and-accumulates: acc = acc*2 + amount (max-fold style)
+    let clo = new ClosureObserver(fn(acc: int, a: int) -> int { return acc + a * a })
+    subj.subscribe(so)
+    subj.subscribe(co)
+    subj.subscribe(clo)
+
+    // emit three Increment events with int payloads: 3, 5, 7
+    subj.emit<int>(new Event<int>(3, EventKind.Increment(3)))
+    subj.emit<int>(new Event<int>(5, EventKind.Increment(5)))
+    subj.emit<int>(new Event<int>(7, EventKind.Increment(7)))
+    // a Reset event (no numeric delivery) — observers unaffected
+    subj.emit<int>(new Event<int>(0, EventKind.Reset()))
+
+    // SumObserver: 3+5+7 = 15
+    rn.assertEq(so.tally(), 15)
+    // CountObserver: 3 increments (Reset doesn't deliver) = 3
+    rn.assertEq(co.tally(), 3)
+    // ClosureObserver: 0 + 9 + 25 + 49 = 83
+    rn.assertEq(clo.tally(), 83)
+
+    // verify the generic payload getter works for a string event too
+    let strEv = new Event<string>("hi", EventKind.Reset())
+    rn.assertEq(strEv.get(), "hi")
+
+    // worker re-derives sum of amounts (15) from the SumObserver tally
+    let ch = channel<int>(2)
+    spawn checkSum(ch, so.tally())
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 15)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-observer-pattern-full", "subject+observer iface+generic event+closure observer+process", t_observer)
+    let set = new UnitSet("layer2/mix_observer_pattern_full", "observer pattern kitchen sink", [t1])
+    return set.run()
+}

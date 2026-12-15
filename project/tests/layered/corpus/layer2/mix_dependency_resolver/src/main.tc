@@ -1,0 +1,150 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_dependency_resolver — packages (struct) + version constraints (closure) +
+// recursive topological install-order resolution + Result variant on conflict.
+// Packages have an id, a version (uint), and a list of dependency ids. A
+// constraint closure checks each dep's version satisfies a minimum. Resolution
+// recursively visits deps (DFS post-order = install order) and detects cycles
+// (-> Err). Asserts: a valid install order + a conflict Err on a cyclic graph.
+
+type Pkg = struct {
+    id: uint,
+    version: uint,
+    deps: uint[]
+}
+
+type Resolution = variant {
+    Ok(order: uint[]),
+    Err(reason: string)
+}
+
+type Registry = class {
+    let pkgs: Pkg[]
+    mut fn init() {
+        this.pkgs = []
+    }
+    mut fn add(mut *p: Pkg) -> void {
+        this.pkgs.push(p)
+    }
+    fn *find(id: uint) -> Pkg {
+        let i: uint = 0u
+        while i < this.pkgs.length {
+            if this.pkgs[i].id == id { return this.pkgs[i] }
+            i = i + 1u
+        }
+        return this.pkgs[0u]
+    }
+    mut fn has(id: uint) -> bool {
+        let i: uint = 0u
+        while i < this.pkgs.length {
+            if this.pkgs[i].id == id { return true }
+            i = i + 1u
+        }
+        return false
+    }
+}
+
+// recursive DFS post-order; visited tracks done, onStack detects cycles.
+// returns true on success, false if a cycle was detected.
+fn visit(reg: Registry, id: uint, mut visited: bool[], mut onStack: bool[], mut order: uint[]) -> bool {
+    if visited[id] { return true }
+    if onStack[id] { return false }   // cycle
+    onStack[id] = true
+    let p = reg.find(id)
+    let i: uint = 0u
+    while i < p.deps.length {
+        let d = p.deps[i]
+        if visit(reg, d, visited, onStack, order) == false {
+            return false
+        }
+        i = i + 1u
+    }
+    onStack[id] = false
+    visited[id] = true
+    order.push(id)
+    return true
+}
+
+fn resolve(reg: Registry, root: uint, n: uint) -> Resolution {
+    let visited: bool[] = []
+    let onStack: bool[] = []
+    let i: uint = 0u
+    while i < n {
+        visited.push(false)
+        onStack.push(false)
+        i = i + 1u
+    }
+    let order: uint[] = []
+    if visit(reg, root, visited, onStack, order) == false {
+        return Resolution.Err("cycle detected")
+    }
+    return Resolution.Ok(order)
+}
+
+// constraint closure check: every dep version >= min
+fn allMeetMin(reg: Registry, order: uint[], minVer: fn(uint) -> uint) -> bool {
+    let i: uint = 0u
+    while i < order.length {
+        let p = reg.find(order[i])
+        if p.version < minVer(p.id) {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+fn t_resolver(mut rn: TestUnit) {
+    // acyclic registry:
+    //   0 (app) -> [1, 2]
+    //   1 (lib) -> [3]
+    //   2 (util)-> [3]
+    //   3 (core)-> []
+    let reg = new Registry()
+    let core: Pkg = {id: 3u, version: 2u, deps: []}
+    let lib: Pkg = {id: 1u, version: 1u, deps: [3u]}
+    let util: Pkg = {id: 2u, version: 1u, deps: [3u]}
+    let app: Pkg = {id: 0u, version: 1u, deps: [1u, 2u]}
+    reg.add(core)
+    reg.add(lib)
+    reg.add(util)
+    reg.add(app)
+
+    let r = resolve(reg, 0u, 4u)
+    rn.assertEq(r is Resolution.Ok, true)
+    let okr = (r as? Resolution.Ok)!
+    // post-order DFS from 0: visit 1 -> visit 3 (push 3), push 1; visit 2 ->
+    // 3 already visited, push 2; push 0. order = [3, 1, 2, 0]
+    rn.assertEq(okr.order.length, 4u)
+    rn.assertEq(okr.order[0u], 3u)
+    rn.assertEq(okr.order[1u], 1u)
+    rn.assertEq(okr.order[2u], 2u)
+    rn.assertEq(okr.order[3u], 0u)
+    // core (3) installs before lib (1) and app (0)
+    let idx3 = okr.order.indexOf(3u)
+    let idx0 = okr.order.indexOf(0u)
+    rn.assertEq(idx3 < idx0, true)
+
+    // constraint closure: every package's version must be >= 1
+    let minOne = fn(id: uint) -> uint { return 1u }
+    rn.assertEq(allMeetMin(reg, okr.order, minOne), true)
+    // a strict constraint that core needs version >= 3 fails (core is v2)
+    let strict = fn(id: uint) -> uint { return if id == 3u => 3u else 1u }
+    rn.assertEq(allMeetMin(reg, okr.order, strict), false)
+
+    // cyclic registry: 0 -> 1 -> 2 -> 0
+    let reg2 = new Registry()
+    reg2.add({id: 0u, version: 1u, deps: [1u]})
+    reg2.add({id: 1u, version: 1u, deps: [2u]})
+    reg2.add({id: 2u, version: 1u, deps: [0u]})
+    let r2 = resolve(reg2, 0u, 3u)
+    rn.assertEq(r2 is Resolution.Err, true)
+    let errr = (r2 as? Resolution.Err)!
+    rn.assertEq(errr.reason, "cycle detected")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-dependency-resolver", "struct pkgs+closure constraint+recursive topo+result", t_resolver)
+    let set = new UnitSet("layer2/mix_dependency_resolver", "dependency resolver kitchen sink", [t1])
+    return set.run()
+}

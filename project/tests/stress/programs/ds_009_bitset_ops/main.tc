@@ -1,0 +1,168 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Phase 1: scripted construction of a Bitset64(100) — set every multiple
+// of 7 — cross-checked against an independently mirrored bool[] built
+// with the exact same edits, plus out-of-range no-op checks.
+// Phase 2: word-boundary crossing on a second, throwaway bitset (WORD_BITS
+// = 64, so index 63/64 straddles two backing words).
+// Phase 3: full test()/count() sweep against the mirror.
+// Phase 4: clearBit() a sub-pattern, re-verify.
+// Phase 5: toggle() a different pattern (partial overlap with the live
+// set), re-verify.
+// Phase 6: nullable-return edges — firstSetBit()/nextSetBit() on an empty
+// set, after one bit, after two bits, past the last set bit.
+// Phase 7: same invariants dispatched through the BitVector interface.
+// Phase 8: union/intersection/difference between two independently built
+// bitsets, cross-checked index-by-index against brute-force modulo
+// arithmetic that never calls the library.
+// Phase 9: isSubsetOf()/equalsBitset() over the Phase 8 sets and results.
+// Phase 10: mismatched-capacity operands — every set-algebra op must
+// report null/false rather than guessing.
+from bitset import BitVector, Bitset64, unionOf, intersectOf, differenceOf, isSubsetOf, equalsBitset
+
+local fn countTrue(arr: bool[]) -> uint {
+    let total: uint = 0u
+    foreach v in arr {
+        if v {
+            total = total + 1u
+        }
+    }
+    return total
+}
+
+fn main() -> int {
+    let const CAP: uint = 100u
+
+    // ---- Phase 1: construction — every multiple of 7, plus bounds checks ----
+    let bs = new Bitset64(CAP)
+    let expected: bool[] = new bool[](CAP, false)
+    foreach i: uint in 0u, CAP {
+        expected[i] = false
+    }
+    foreach i: uint in 0u, CAP {
+        if i % 7u == 0u {
+            if bs.set(i) != true { return 1 }
+            expected[i] = true
+        }
+    }
+    if bs.set(CAP) != false { return 1 }
+    if bs.test(CAP) != false { return 1 }
+    if bs.clearBit(CAP + 5u) != false { return 1 }
+    if bs.toggle(CAP * 2u) != false { return 1 }
+
+    // ---- Phase 2: word-boundary crossing on a throwaway bitset ----
+    let wb = new Bitset64(70u)
+    wb.set(63u)
+    wb.set(64u)
+    wb.set(69u)
+    if wb.count() != 3u { return 2 }
+    if !wb.test(63u) || !wb.test(64u) || !wb.test(69u) { return 2 }
+    if wb.test(65u) { return 2 }
+    wb.clearBit(63u)
+    if wb.count() != 2u { return 2 }
+    if wb.test(63u) { return 2 }
+    if wb.set(70u) != false { return 2 }
+    if wb.test(70u) != false { return 2 }
+
+    // ---- Phase 3: full sweep against the mirror ----
+    foreach i: uint in 0u, CAP {
+        if bs.test(i) != expected[i] { return 3 }
+    }
+    if bs.count() != countTrue(expected) { return 3 }
+
+    // ---- Phase 4: clearBit() every multiple of 21 (subset of the live set) ----
+    foreach i: uint in 0u, CAP {
+        if i % 21u == 0u {
+            if bs.clearBit(i) != true { return 4 }
+            expected[i] = false
+        }
+    }
+    foreach i: uint in 0u, CAP {
+        if bs.test(i) != expected[i] { return 4 }
+    }
+    if bs.count() != countTrue(expected) { return 4 }
+
+    // ---- Phase 5: toggle() every multiple of 5 (partial overlap: 35, 70) ----
+    foreach i: uint in 0u, CAP {
+        if i % 5u == 0u {
+            if bs.toggle(i) != true { return 5 }
+            expected[i] = !expected[i]
+        }
+    }
+    foreach i: uint in 0u, CAP {
+        if bs.test(i) != expected[i] { return 5 }
+    }
+    if bs.count() != countTrue(expected) { return 5 }
+
+    // ---- Phase 6: nullable-return edges ----
+    let ns = new Bitset64(CAP)
+    if ns.firstSetBit() != null { return 6 }
+    if ns.nextSetBit(0u) != null { return 6 }
+    if !ns.isEmpty() { return 6 }
+
+    ns.set(10u)
+    let fb = ns.firstSetBit()
+    if fb == null || fb! != 10u { return 6 }
+
+    ns.set(80u)
+    let nb = ns.nextSetBit(11u)
+    if nb == null || nb! != 80u { return 6 }
+    if ns.nextSetBit(81u) != null { return 6 }
+    if ns.isEmpty() { return 6 }
+
+    // ---- Phase 7: same invariants through the BitVector interface ----
+    let iface: BitVector = bs
+    if iface.count() != bs.count() { return 7 }
+    if iface.size() != bs.size() { return 7 }
+    foreach i: uint in 0u, CAP {
+        if iface.test(i) != bs.test(i) { return 7 }
+    }
+    if iface.set(CAP) != false { return 7 }
+    if iface.set(1u) != bs.set(1u) { return 7 }
+
+    // ---- Phase 8: set algebra, cross-checked against brute-force logic ----
+    let a = new Bitset64(CAP)
+    let b = new Bitset64(CAP)
+    foreach i: uint in 0u, CAP {
+        if i % 3u == 0u { a.set(i) }
+        if i % 4u == 0u { b.set(i) }
+    }
+
+    let unionResult = unionOf(a, b)
+    let interResult = intersectOf(a, b)
+    let diffResult = differenceOf(a, b)
+    if unionResult == null || interResult == null || diffResult == null { return 8 }
+
+    let u = unionResult!
+    let ix = interResult!
+    let dx = diffResult!
+    foreach i: uint in 0u, CAP {
+        let inA = (i % 3u) == 0u
+        let inB = (i % 4u) == 0u
+        if u.test(i) != (inA || inB) { return 8 }
+        if ix.test(i) != (inA && inB) { return 8 }
+        if dx.test(i) != (inA && !inB) { return 8 }
+    }
+    if ix.count() + dx.count() != a.count() { return 8 }        // A partitions into (A∩B) ⊎ (A\B)
+    if u.count() + ix.count() != a.count() + b.count() { return 8 }  // inclusion-exclusion
+
+    // ---- Phase 9: subset / equality relationships over Phase 8 sets ----
+    if isSubsetOf(ix, a) != true { return 9 }
+    if isSubsetOf(ix, b) != true { return 9 }
+    if isSubsetOf(a, u) != true { return 9 }
+    if isSubsetOf(a, b) != false { return 9 }
+    if equalsBitset(a, a) != true { return 9 }
+    if equalsBitset(a, b) != false { return 9 }
+    if equalsBitset(ix, ix) != true { return 9 }
+
+    // ---- Phase 10: mismatched capacities must fail cleanly ----
+    let other = new Bitset64(CAP + 1u)
+    if unionOf(a, other) != null { return 10 }
+    if intersectOf(a, other) != null { return 10 }
+    if differenceOf(a, other) != null { return 10 }
+    if isSubsetOf(a, other) != false { return 10 }
+    if equalsBitset(a, other) != false { return 10 }
+
+    return 42
+}

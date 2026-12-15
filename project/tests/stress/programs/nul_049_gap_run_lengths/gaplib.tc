@@ -1,0 +1,172 @@
+// gaplib.tc — run-length analysis over a sparse int? series: split the series
+// into maximal runs of consecutive present values ("data runs") and maximal
+// runs of consecutive null values ("gaps"), then derive per-run statistics
+// (nullable f64 average, nullable bool threshold classification) and expose
+// a nullable-struct wrapper to exercise `?.` chaining over run lookups.
+
+type RunInfo = struct {
+    isGap: bool,
+    start: uint,
+    length: uint,
+    sum: int?      // sum of values for a data run; null for a gap run
+}
+
+type RunWrapper = struct {
+    run: RunInfo?
+}
+
+// Splits `data` into maximal runs of consecutive-null (gap) and
+// consecutive-non-null (data) elements, in order of appearance.
+fn computeRuns(data: int?[]) -> RunInfo[] {
+    let runs: RunInfo[] = []
+    let n: uint = data.length
+    if n == 0u {
+        return runs
+    }
+
+    let curIsGap: bool = false
+    let curStart: uint = 0u
+    let curSum: int = 0
+    let curLen: uint = 0u
+
+    foreach idx, v in data {
+        let isNullVal: bool = v is null
+        if idx == 0u {
+            curIsGap = isNullVal
+            curStart = 0u
+            curLen = 1u
+            if isNullVal {
+                curSum = 0
+            } else {
+                curSum = v!
+            }
+        } else if isNullVal == curIsGap {
+            // same run type as before: extend it
+            curLen = curLen + 1u
+            if !isNullVal {
+                curSum = curSum + v!
+            }
+        } else {
+            // run type flips: close out the previous run, start a new one.
+            // An if-EXPRESSION whose taken arm is a bare `null`, assigned to a
+            // nullable PRIMITIVE. The null has to survive the branch merge: the
+            // merge used to drop the BNT null bit and the value read back as 0.
+            let closedSum: int? = if curIsGap => null else curSum
+            runs.push({isGap: curIsGap, start: curStart, length: curLen, sum: closedSum})
+            curIsGap = isNullVal
+            curStart = idx
+            curLen = 1u
+            if isNullVal {
+                curSum = 0
+            } else {
+                curSum = v!
+            }
+        }
+    }
+
+    let finalSum: int? = null
+    if !curIsGap {
+        finalSum = curSum
+    }
+    runs.push({isGap: curIsGap, start: curStart, length: curLen, sum: finalSum})
+    return runs
+}
+
+// Nullable-f64 average of a run: null for gap runs (no data to average).
+fn runAverage(run: RunInfo) -> f64? {
+    if run.sum is null {
+        return null
+    } else {
+        let s: int = run.sum!
+        return (s as f64) / (run.length as f64)
+    }
+}
+
+// Nullable-bool threshold classification: null for gap runs (no meaning),
+// true/false for data runs depending on whether the run average clears
+// `threshold`.
+fn classifyRun(run: RunInfo, threshold: f64) -> bool? {
+    if run.isGap {
+        return null
+    }
+    let avg: f64? = runAverage(run)
+    if avg == null {
+        return null
+    } else {
+        return avg! >= threshold
+    }
+}
+
+fn maxGapLength(runs: RunInfo[]) -> uint {
+    let m: uint = 0u
+    foreach r in runs {
+        if r.isGap {
+            if r.length > m {
+                m = r.length
+            }
+        }
+    }
+    return m
+}
+
+fn longestDataRun(runs: RunInfo[]) -> uint {
+    let m: uint = 0u
+    foreach r in runs {
+        if !r.isGap {
+            if r.length > m {
+                m = r.length
+            }
+        }
+    }
+    return m
+}
+
+fn totalDataSum(runs: RunInfo[]) -> int {
+    let total: int = 0
+    foreach r in runs {
+        if r.sum is null {
+            // gap run: contributes nothing
+        } else {
+            total = total + r.sum!
+        }
+    }
+    return total
+}
+
+fn countDataRuns(runs: RunInfo[]) -> uint {
+    let c: uint = 0u
+    foreach r in runs {
+        if !r.isGap {
+            c = c + 1u
+        }
+    }
+    return c
+}
+
+fn countGapRuns(runs: RunInfo[]) -> uint {
+    let c: uint = 0u
+    foreach r in runs {
+        if r.isGap {
+            c = c + 1u
+        }
+    }
+    return c
+}
+
+fn sumOfLengths(runs: RunInfo[]) -> uint {
+    let total: uint = 0u
+    foreach r in runs {
+        total = total + r.length
+    }
+    return total
+}
+
+// Wraps runs[idx] in a nullable-struct-field wrapper (null run field when
+// idx is out of range) so callers can exercise `?.` chaining.
+fn wrapRun(*runs: RunInfo[], idx: uint) -> RunWrapper {
+    let r: RunInfo? = if idx < runs.length => runs[idx] else null
+    return {run: r}
+}
+
+// `?.` chain through the nullable `run` field, `??`-defaulted to 0u.
+fn wrappedLength(w: RunWrapper) -> uint = w.run?.length ?? 0u

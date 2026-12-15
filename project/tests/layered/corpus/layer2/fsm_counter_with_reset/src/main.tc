@@ -1,0 +1,83 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A counting FSM driven by a variant event stream. Inc bumps the count, Reset zeroes
+// it (and records a reset), Add(n) adds n. Tracks max count seen. Avoids `%` on a
+// class field through interface dispatch (per known-failures). Plain class + match
+// over the variant.
+// Mix: variants (Cmd events), match, class (Ctr), recursion-free loop, tuples (snapshot).
+
+type Cmd = variant {
+    Inc(),
+    Add(n: uint),
+    Reset()
+}
+
+type Ctr = class {
+    let count: uint
+    let resets: uint
+    let maxSeen: uint
+
+    mut fn init() {
+        this.count = 0u
+        this.resets = 0u
+        this.maxSeen = 0u
+    }
+
+    mut fn apply(c: Cmd) -> void {
+        if c is Cmd.Inc {
+            this.count = this.count + 1u
+        } else if c is Cmd.Add {
+            let a = (c as? Cmd.Add)!
+            this.count = this.count + a.n
+        } else {
+            // Reset
+            this.count = 0u
+            this.resets = this.resets + 1u
+        }
+        if this.count > this.maxSeen {
+            this.maxSeen = this.count
+        }
+    }
+
+    // returns (count, resets)
+    mut fn snapshot() -> (uint, uint) = (this.count, this.resets)
+}
+
+fn t_counter(mut rn: TestUnit) {
+    let ctr = new Ctr()
+    let cmds: Cmd[] = [
+        Cmd.Inc(),        // 1
+        Cmd.Inc(),        // 2
+        Cmd.Add(5u),      // 7  (max 7)
+        Cmd.Reset(),      // 0  (reset 1)
+        Cmd.Inc(),        // 1
+        Cmd.Add(3u),      // 4
+        Cmd.Reset(),      // 0  (reset 2)
+        Cmd.Add(10u)      // 10 (max 10)
+    ]
+    let i = 0u
+    while i < cmds.length {
+        ctr.apply(cmds[i])
+        i = i + 1u
+    }
+    let (cnt, rst) = ctr.snapshot()
+    rn.assertEq(cnt, 10u)
+    rn.assertEq(rst, 2u)
+    rn.assertEq(ctr.maxSeen, 10u)
+
+    // fresh counter: just three incs
+    let c2 = new Ctr()
+    c2.apply(Cmd.Inc())
+    c2.apply(Cmd.Inc())
+    c2.apply(Cmd.Inc())
+    rn.assertEq(c2.count, 3u)
+    rn.assertEq(c2.maxSeen, 3u)
+    c2.apply(Cmd.Reset())
+    rn.assertEq(c2.count, 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("fsm-counter-with-reset", "counting FSM with reset", t_counter)
+    let set = new UnitSet("layer2/fsm_counter_with_reset", "counter-reset FSM", [t1])
+    return set.run()
+}

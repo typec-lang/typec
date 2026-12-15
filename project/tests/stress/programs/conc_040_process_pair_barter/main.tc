@@ -1,0 +1,72 @@
+//@exit 42
+// Features: spawn/await, channel send/recv with status, select (Trader
+// B's offer-vs-stop dispatch), a deterministic two-process barter
+// negotiation checked against a purely sequential oracle.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from barter import Offer, Trade, TraderResult, oracle, traderA, traderB
+
+fn main() -> int {
+    let const rounds: uint = 16u
+
+    // Independent, purely sequential ground truth -- no concurrency at all.
+    let (oracleAGrain, oracleATools, oracleBGrain, oracleBTools, oracleAccepted, oracleChecksum) = oracle(rounds)
+
+    let offersCh: channel<Offer> = channel<Offer>(1u)
+    let tradesCh: channel<Trade> = channel<Trade>(1u)
+    let ctrlCh: channel<bool> = channel<bool>(1u)
+
+    let pA = spawn traderA(rounds, offersCh.getSender(), tradesCh.getReceiver(), ctrlCh.getSender())
+    let pB = spawn traderB(rounds, offersCh.getReceiver(), tradesCh.getSender(), ctrlCh.getReceiver())
+
+    let (resultA, statusA) = pA.await()
+    let (resultB, statusB) = pB.await()
+
+    // 1: both traders completed cleanly.
+    if statusA != ProcessStatus.Ok || statusB != ProcessStatus.Ok {
+        return 1
+    }
+    // 2: no channel op on either side reported a non-Ok status.
+    if resultA.opFailures != 0u || resultB.opFailures != 0u {
+        return 2
+    }
+    // 3: both traders processed exactly `rounds` offers.
+    if resultA.trades != rounds || resultB.trades != rounds {
+        return 3
+    }
+    // 4: both agree how many offers were accepted, matching the oracle.
+    if resultA.accepted != oracleAccepted || resultB.accepted != oracleAccepted {
+        return 4
+    }
+    // 5: both traders' independent checksums match each other + the oracle.
+    if resultA.checksum != oracleChecksum || resultB.checksum != oracleChecksum {
+        return 5
+    }
+    // 6: Trader A's final balances match the oracle.
+    if resultA.grainBal != oracleAGrain || resultA.toolsBal != oracleATools {
+        return 6
+    }
+    // 7: Trader B's final balances match the oracle.
+    if resultB.grainBal != oracleBGrain || resultB.toolsBal != oracleBTools {
+        return 7
+    }
+    // 8: conservation of grain -- unchanged from the 500u endowment.
+    if resultA.grainBal + resultB.grainBal != 500u {
+        return 8
+    }
+    // 9: conservation of tools, same invariant.
+    if resultA.toolsBal + resultB.toolsBal != 500u {
+        return 9
+    }
+    // 10: both traders observed the stop handshake.
+    if !resultA.gotStop || !resultB.gotStop {
+        return 10
+    }
+    // 11: post-close recv-with-status probe on the drained control channel.
+    ctrlCh.close()
+    let (drainVal, drainStatus) = ctrlCh.recv()
+    if drainStatus != ChannelStatus.Closed {
+        return 11
+    }
+
+    return 42
+}

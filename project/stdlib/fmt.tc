@@ -1,0 +1,217 @@
+/**
+ * std.fmt — formatting beyond `.toString()` 
+ *
+ * Numeric rendering (arbitrary radix, fixed-point floats, grouped digits),
+ * padding/alignment, and a generic `show` over any `ToString`. There is
+ * deliberately no printf-style format-string parser in this first cut — rich
+ * output is composed from these helpers (and `std.text.StringBuilder`).
+ *
+ * Padding helpers wrap the native `string.padStart`/`padEnd` methods but expose
+ * the design's `(s, width, fill)` argument ordering and add `center`.
+ */
+
+from std.core import ToString
+
+// "0123456789abcdefghijklmnopqrstuvwxyz" — radix digit table (index 0..35).
+let const DIGITS: string = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// Returns the single lowercase digit character for value `d` (0..35), read out
+// of DIGITS by a one-codepoint substring.
+local fn digitChar(d: uint) -> string {
+    return DIGITS.substring(d, d + 1u)
+}
+
+// Renders the unsigned magnitude `m` in the given radix by repeatedly taking the
+// low digit and prepending it. Used by both intToStr and uintToStr so the digit
+// loop lives in one place.
+local fn renderDigits(m: uint, radix: uint) -> string {
+    if m == 0u {
+        return "0"
+    }
+    let out: string = ""
+    let n = m
+    while n > 0u {
+        let d = n % radix
+        out = digitChar(d) + out
+        n = n / radix
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Numeric formatting
+// ---------------------------------------------------------------------------
+
+// Formats a signed integer in `radix` (2..36). Negative values get a leading
+// '-'; the magnitude is rendered digit-by-digit. Radices outside 2..36 fall back
+// to base 10 rather than producing garbage.
+fn intToStr(v: int, radix: uint) -> string {
+    let r = if radix < 2u || radix > 36u => 10u else radix
+
+    if v == 0 {
+        return "0"
+    }
+
+    if v < 0 {
+        // Negate into an unsigned magnitude so the most-negative value is safe
+        // to render (its positive twin overflows a signed int).
+        let mag = (-v) as uint
+        return "-" + renderDigits(mag, r)
+    }
+
+    return renderDigits(v as uint, r)
+}
+
+// Formats an unsigned integer in `radix` (2..36). Radices outside 2..36 fall
+// back to base 10.
+fn uintToStr(v: uint, radix: uint) -> string {
+    let r = if radix < 2u || radix > 36u => 10u else radix
+    return renderDigits(v, r)
+}
+
+// Fixed-point rendering of `v` with exactly `precision` digits after the point.
+// Strategy: split off the integer part, then peel decimal digits one at a time
+// by scaling the fractional remainder by 10. The last kept digit is rounded
+// half-up. A leading '-' is emitted for negatives.
+//
+// STDLIB-TODO: floatToStr basic fixed-point; edge cases (very large/small
+// magnitudes, NaN/Inf, precision wide enough to exhaust f64 mantissa bits) not
+// handled.
+fn floatToStr(v: f64, precision: uint) -> string {
+    let neg = v < 0.0
+    let x = if neg => -v else v
+
+    // Integer part as a uint, and the fractional remainder in [0, 1).
+    let intPart = x as uint
+    let frac = x - (intPart as f64)
+
+    // Round the fractional part to `precision` digits half-up. Pull digits into
+    // a string; track carry so 0.999.. rounds up into the integer part.
+    let fracStr: string = ""
+    let rem = frac
+    let carry: uint = 0u
+
+    if precision == 0u {
+        // No decimals — round the integer part directly on the half.
+        let bumped = if rem >= 0.5 => intPart + 1u else intPart
+        let body = uintToStr(bumped, 10u)
+        return if neg => "-" + body else body
+    }
+
+    foreach _i in 0u, precision {
+        rem = rem * 10.0
+        let digit = rem as uint
+        rem = rem - (digit as f64)
+        fracStr = fracStr + uintToStr(digit, 10u)
+    }
+
+    // Half-up rounding decision on the leftover remainder.
+    if rem >= 0.5 {
+        carry = 1u
+    }
+
+    // Apply carry by re-reading fracStr as an integer, adding the carry, and
+    // re-padding to `precision` digits. If it overflows the decimal width, the
+    // overflow rolls into the integer part.
+    let intPartOut = intPart
+    if carry == 1u {
+        let fracVal = fracStr.toUInt() + 1u
+        // 10^precision as the rollover threshold.
+        let pow = pow10(precision)
+        if fracVal >= pow {
+            intPartOut = intPartOut + 1u
+            fracStr = padLeft(uintToStr(fracVal - pow, 10u), precision, "0")
+        } else {
+            fracStr = padLeft(uintToStr(fracVal, 10u), precision, "0")
+        }
+    }
+
+    let body = uintToStr(intPartOut, 10u) + "." + fracStr
+    return if neg => "-" + body else body
+}
+
+// 10^n as a uint. Local helper for floatToStr carry handling.
+local fn pow10(n: uint) -> uint {
+    let p: uint = 1u
+    foreach _i in 0u, n {
+        p = p * 10u
+    }
+    return p
+}
+
+// Renders a signed integer in base 10 with `sep` inserted between every group of
+// three digits, counting from the right (e.g. withThousands(1234567, ",") ->
+// "1,234,567"). The sign is preserved and not grouped.
+fn withThousands(v: int, sep: string) -> string {
+    let neg = v < 0
+    let digits = uintToStr(if neg => (-v) as uint else v as uint, 10u)
+
+    let n = digits.length()
+    let out: string = ""
+    let count: uint = 0u
+
+    // Walk the digits right-to-left, prepending and inserting `sep` after each
+    // run of three (but never before the first digit).
+    let i = n
+    while i > 0u {
+        i = i - 1u
+        let ch = digits.substring(i, i + 1u)
+        if count > 0u && count % 3u == 0u {
+            out = ch + sep + out
+        } else {
+            out = ch + out
+        }
+        count = count + 1u
+    }
+
+    return if neg => "-" + out else out
+}
+
+// Lowercase hexadecimal of `v`, no "0x" prefix.
+fn hex(v: uint) -> string {
+    return uintToStr(v, 16u)
+}
+
+// Binary of `v`, no "0b" prefix.
+fn bin(v: uint) -> string {
+    return uintToStr(v, 2u)
+}
+
+// ---------------------------------------------------------------------------
+// Padding / alignment
+// ---------------------------------------------------------------------------
+
+// Left-pads `s` with `fill` until it spans `width` codepoints (no-op if already
+// wide enough). Thin wrapper over native `padStart` exposing the (s, width,
+// fill) shape.
+fn padLeft(s: string, width: uint, fill: string) -> string {
+    return s.padStart(width, fill)
+}
+
+// Right-pads `s` with `fill` until it spans `width` codepoints.
+fn padRight(s: string, width: uint, fill: string) -> string {
+    return s.padEnd(width, fill)
+}
+
+// Centers `s` within `width` codepoints, padding both sides with `fill`. Extra
+// padding (when the gap is odd) goes on the right. Returns `s` unchanged if it
+// already meets or exceeds `width`.
+fn center(s: string, width: uint, fill: string) -> string {
+    let len = s.length()
+    if len >= width {
+        return s
+    }
+    let total = width - len
+    let left = total / 2u
+
+    let out = s.padStart(len + left, fill)
+    return out.padEnd(width, fill)
+}
+
+// ---------------------------------------------------------------------------
+// Render any ToString
+// ---------------------------------------------------------------------------
+
+// Renders any value that implements `ToString` by delegating to its
+// `toString()`. Generic free function with an interface constraint.
+fn show<T: ToString>(x: T) -> string = x.toString()

@@ -1,0 +1,152 @@
+// measure.tc — a small dimensional-measurement engine. A payload-carrying
+// variant for length units a metrology tool actually juggles (meters /
+// centimeters / millimeters / inches), a canonical-meter converter, a
+// unit-preserving scale, a unit-summing add (always canonicalizes to
+// Meters), a QC tolerance classifier that emits its own payload variant
+// (Pass / Warn / Fail), and two match-statement-driven tally classes.
+
+type Measurement = variant {
+    Meters(value: f64),
+    Centimeters(value: f64),
+    Millimeters(value: f64),
+    Inches(value: f64)
+}
+
+// A tolerance-band verdict for a measured reading against a target.
+// Pass carries no delta (it is "close enough"); Warn/Fail carry the
+// absolute deviation, in meters, that triggered the verdict.
+type ToleranceResult = variant {
+    Pass(measured: f64, target: f64),
+    Warn(measured: f64, target: f64, delta: f64),
+    Fail(measured: f64, target: f64, delta: f64)
+}
+
+fn absDiff(a: f64, b: f64) -> f64 {
+    let d = a - b
+    return if d < 0.0 => -d else d
+}
+
+// -- shape query (match expression) --------------------------------------
+
+fn unitName(m: Measurement) -> string {
+    return match m {
+        Measurement.Meters(_) => "m",
+        Measurement.Centimeters(_) => "cm",
+        Measurement.Millimeters(_) => "mm",
+        Measurement.Inches(_) => "in"
+    }
+}
+
+// -- convert to the canonical unit (meters) ------------------------------
+
+fn toMeters(m: Measurement) -> f64 {
+    return match m {
+        Measurement.Meters(v) => v,
+        Measurement.Centimeters(v) => v * 0.01,
+        Measurement.Millimeters(v) => v * 0.001,
+        Measurement.Inches(v) => v * 0.0254
+    }
+}
+
+// -- scale a measurement, preserving its unit (match expression, rebuilds
+// the variant from its own payload) --------------------------------------
+
+fn scale(m: Measurement, factor: f64) -> Measurement {
+    return match m {
+        Measurement.Meters(v) => Measurement.Meters(v * factor),
+        Measurement.Centimeters(v) => Measurement.Centimeters(v * factor),
+        Measurement.Millimeters(v) => Measurement.Millimeters(v * factor),
+        Measurement.Inches(v) => Measurement.Inches(v * factor)
+    }
+}
+
+// -- add two measurements of (possibly) different units; result is
+// always canonicalized to Meters ------------------------------------------
+
+fn add(a: Measurement, b: Measurement) -> Measurement = Measurement.Meters(toMeters(a) + toMeters(b))
+
+// -- mean of a batch, in meters -------------------------------------------
+
+fn averageMeters(list: Measurement[]) -> f64 {
+    let sum = 0.0
+    foreach m in list {
+        sum = sum + toMeters(m)
+    }
+    return sum / (list.length as f64)
+}
+
+// -- QC tolerance classifier: delta below warnBand is a Pass, below
+// failBand is a Warn, otherwise a Fail ------------------------------------
+
+fn classify(measured: Measurement, target: Measurement, warnBand: f64, failBand: f64) -> ToleranceResult {
+    let m = toMeters(measured)
+    let t = toMeters(target)
+    let delta = absDiff(m, t)
+    if delta < warnBand {
+        return ToleranceResult.Pass(m, t)
+    } else if delta < failBand {
+        return ToleranceResult.Warn(m, t, delta)
+    } else {
+        return ToleranceResult.Fail(m, t, delta)
+    }
+}
+
+// -- per-unit tally, driven by a match STATEMENT (side-effecting) --------
+
+type MeasurementBatch = class {
+    let meterCount: uint
+    let cmCount: uint
+    let mmCount: uint
+    let inchCount: uint
+
+    mut fn init() {
+        this.meterCount = 0u
+        this.cmCount = 0u
+        this.mmCount = 0u
+        this.inchCount = 0u
+    }
+
+    mut fn visit(m: Measurement) -> void {
+        match m {
+            Measurement.Meters(_) { this.meterCount = this.meterCount + 1u }
+            Measurement.Centimeters(_) { this.cmCount = this.cmCount + 1u }
+            Measurement.Millimeters(_) { this.mmCount = this.mmCount + 1u }
+            Measurement.Inches(_) { this.inchCount = this.inchCount + 1u }
+        }
+    }
+
+    fn total() -> uint = this.meterCount + this.cmCount + this.mmCount + this.inchCount
+}
+
+// -- QC verdict tally, also match-statement-driven, plus the worst
+// (largest) deviation seen among non-Pass verdicts -----------------------
+
+type QCLog = class {
+    let passCount: uint
+    let warnCount: uint
+    let failCount: uint
+    let maxDelta: f64
+
+    mut fn init() {
+        this.passCount = 0u
+        this.warnCount = 0u
+        this.failCount = 0u
+        this.maxDelta = 0.0
+    }
+
+    mut fn visit(r: ToleranceResult) -> void {
+        match r {
+            ToleranceResult.Pass(_, _) { this.passCount = this.passCount + 1u }
+            ToleranceResult.Warn(_, _, delta) {
+                this.warnCount = this.warnCount + 1u
+                if delta > this.maxDelta { this.maxDelta = delta }
+            }
+            ToleranceResult.Fail(_, _, delta) {
+                this.failCount = this.failCount + 1u
+                if delta > this.maxDelta { this.maxDelta = delta }
+            }
+        }
+    }
+
+    fn total() -> uint = this.passCount + this.warnCount + this.failCount
+}

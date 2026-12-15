@@ -1,0 +1,126 @@
+// Spec 3.7: a write by another route is reported only where the overlap is established, and a
+// sharing error only where it is certain. What a field holds is known exactly only while no other
+// reference can name its holder. Each function here is correct for the call `main` makes. A write
+// through storage that may hold what a parameter without `mut` gave is refused all the same
+// (`TCE30002`); the other lines get no diagnostic.
+type P = struct { x: int }
+type H = struct { p: P }
+type W = struct { h: H }
+type Q = struct { g: H }
+type Two = struct { a: P, b: P }
+type AB = struct { a: P, b: P }
+type Box = struct { xs: int[], ys: int[] }
+type Holder = struct { box: Box }
+type Outer = struct { h: Holder }
+fn read(xs: int[]) -> uint = xs.length
+fn set(mut a: P, b: P) { a.x = b.x + 1 }
+fn mk() -> P = { x: 0 }
+
+// A made object stored into an outside object has a second name: `b.h` when `a` is `b`.
+fn storedOutside(mut a: W, mut b: W, *t: P, mut *u: P) {
+    let h: H = { p: { x: 0 } }
+    a.h = h
+    h.p = t
+    b.h.p = u
+    /// @Error(TCE30002)
+    h.p.x = 1
+}
+// The same through a callee, and with a process that reads what the field held before.
+fn storedOutsideShared(mut a: Outer, mut c: Outer, mut *mine: int[]) {
+    let b: Box = { xs: [1], ys: [2] }
+    let h: Holder = { box: b }
+    a.h = h
+    b.ys = b.xs
+    c.h.box.ys = mine
+    let p = spawn read(b.xs)
+    b.ys.push(1)                                    /// @NoError // not certain: `c.h.box` may be `b`, and then `b.ys` is `mine`
+    let (n, st) = p.await()
+}
+// A made object given to code this body does not see may come back under another name.
+fn givenAway(cb: fn(*H) -> H, *c: P) {
+    let m: H = { p: { x: 0 } }
+    let r = cb(m)
+    m.p = c
+    r.p = { x: 5 }
+    /// @Error(TCE30002)
+    m.p.x = 1
+}
+// A part of a parameter names what the part held on entry: after `b.g = …` the part `a.g` may be another object.
+fn partReplaced(mut a: Q, mut b: Q, *t: P) {
+    let old = a.g
+    b.g = { p: { x: 0 } }
+    a.g.p = t
+    /// @Error(TCE30002)
+    old.p.x = 1
+}
+// A callee that stores a part of its parameter read after another store.
+fn movesPart(mut h: AB, mut g: AB, *v: P) {
+    g.b = v
+    h.a = h.b
+}
+fn calleePart(mut x: AB, *c: P) {
+    x.b = c
+    movesPart(x, x, { x: 0 })
+    /// @NoError // the aliased callee replaces the field before the later read
+    x.a.x = 1
+}
+// Two objects a callee makes at one place of a helper are two objects.
+fn fill(mut t: Two) {
+    t.a = mk()
+    t.b = mk()
+}
+fn twoFromACallee() {
+    let t: Two = { a: { x: 5 }, b: { x: 6 } }
+    fill(t)
+    /// @NoWarn(TCW30802) // not established: `t.a` and `t.b` are two objects
+    set(t.a, t.b)
+}
+fn pair() -> Two = { a: mk(), b: mk() }
+fn twoInAResult() {
+    let t = pair()
+    /// @NoWarn(TCW30802) // not established: two objects
+    set(t.a, t.b)
+}
+// An object a coroutine keeps across a yield is a new one at every resume.
+cfn fresh() -> P {
+    while true {
+        let s: P = { x: 0 }
+        yield s
+    }
+}
+fn twoResumes() {
+    let co = coro fresh
+    let a = co()
+    let b = co()
+    /// @NoWarn(TCW30802) // not established: two resumes give two objects
+    set(a, b)
+}
+// A callee stores, then runs a function value: the function value reads what the callee stored.
+fn storesThenRuns(mut h: H, mut *z: P, mut cb: fn() -> void) {
+    h.p = z
+    cb()
+}
+fn orderInACall(t: P, mut z: P) {
+    let h: H = { p: { x: 0 } }
+    h.p = t
+    /// @Error(TCE30002) // refused though correct: a function value the callee runs replaces what the field held, and the order inside the callee is not in its facts
+    storesThenRuns(h, z, fn() -> void { h.p.x = 1 })
+}
+fn main() -> int {
+    let w: W = { h: { p: { x: 0 } } }
+    let t: P = { x: 0 }
+    let u: P = { x: 0 }
+    storedOutside(w, w, t, u)
+    let o: Outer = { h: { box: { xs: [0], ys: [0] } } }
+    storedOutsideShared(o, o, [5])
+    givenAway(fn(*x: H) -> H { return x }, t)
+    let q: Q = { g: { p: { x: 0 } } }
+    partReplaced(q, q, t)
+    let ab: AB = { a: { x: 0 }, b: { x: 0 } }
+    calleePart(ab, t)
+    twoFromACallee()
+    twoInAResult()
+    twoResumes()
+    orderInACall(t, u)
+    return t.x
+}

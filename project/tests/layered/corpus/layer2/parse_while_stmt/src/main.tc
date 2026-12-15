@@ -1,0 +1,175 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Parse `while (i < N) { i = i + S }` into a While AST node carrying the loop var
+// name, the bound N, the step S, and a non-empty body flag, then interpret it to
+// count iterations + final value. Mix: variant (Stmt), struct (WhileHeader),
+// class (Parser, Env), recursion-free interpret, match-free (is/as!).
+
+type Stmt = variant {
+    Empty(),
+    While(varName: string, bound: int, step: int, hasBody: bool)
+}
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+fn isAlpha(c: uint) -> bool = (c >= 65u && c <= 90u) || (c >= 97u && c <= 122u) || c == 95u
+
+type Parser = class {
+    let src: string
+    let pos: uint
+    mut fn init(src: string) {
+        this.src = src
+        this.pos = 0u
+    }
+    mut fn skip() -> void {
+        let n = this.src.length()
+        while this.pos < n {
+            let c = this.src.charCodeAt(this.pos)
+            if c == 32u || c == 10u {
+                this.pos = this.pos + 1u
+            } else {
+                return
+            }
+        }
+    }
+    mut fn peek() -> uint {
+        this.skip()
+        if this.pos < this.src.length() {
+            return this.src.charCodeAt(this.pos)
+        }
+        return 0u
+    }
+    mut fn ident() -> string {
+        this.skip()
+        let s = this.pos
+        let n = this.src.length()
+        while this.pos < n && isAlpha(this.src.charCodeAt(this.pos)) {
+            this.pos = this.pos + 1u
+        }
+        return this.src.substring(s, this.pos)
+    }
+    mut fn number() -> int {
+        this.skip()
+        let n = this.src.length()
+        let v = 0
+        while this.pos < n && isDigit(this.src.charCodeAt(this.pos)) {
+            v = v * 10 + ((this.src.charCodeAt(this.pos) - 48u) as int)
+            this.pos = this.pos + 1u
+        }
+        return v
+    }
+    mut fn matchWord(w: string) -> bool {
+        this.skip()
+        let wn = w.length()
+        let n = this.src.length()
+        if this.pos + wn > n {
+            return false
+        }
+        if this.src.substring(this.pos, this.pos + wn) == w {
+            this.pos = this.pos + wn
+            return true
+        }
+        return false
+    }
+    // scan the body `{ i = i + S }`: find '+', read the number after it, then '}'
+    mut fn parseBodyStep() -> int {
+        let n = this.src.length()
+        let step = 1
+        // advance to the '+'
+        while this.pos < n && this.src.charCodeAt(this.pos) != 43u {
+            if this.src.charCodeAt(this.pos) == 125u {
+                // body had no '+' -> step stays default; consume '}' and return
+                this.pos = this.pos + 1u
+                return step
+            }
+            this.pos = this.pos + 1u
+        }
+        if this.pos < n && this.src.charCodeAt(this.pos) == 43u {
+            this.pos = this.pos + 1u
+            step = this.number()
+        }
+        // advance to and consume the closing '}'
+        while this.pos < n && this.src.charCodeAt(this.pos) != 125u {
+            this.pos = this.pos + 1u
+        }
+        if this.pos < n {
+            this.pos = this.pos + 1u
+        }
+        return step
+    }
+    mut fn parse() -> Stmt {
+        if !this.matchWord("while") {
+            return Stmt.Empty()
+        }
+        if this.peek() == 40u {
+            this.pos = this.pos + 1u
+        }
+        let varName = this.ident()
+        // '<'
+        if this.peek() == 60u {
+            this.pos = this.pos + 1u
+        }
+        let bound = this.number()
+        // ')'
+        if this.peek() == 41u {
+            this.pos = this.pos + 1u
+        }
+        let hasBody = this.peek() == 123u
+        // '{'
+        if hasBody {
+            this.pos = this.pos + 1u
+        }
+        let step = this.parseBodyStep()
+        return Stmt.While(varName, bound, step, hasBody)
+    }
+}
+
+// interpret a While node starting var at 0: returns iteration count
+fn iterate(s: Stmt) -> int {
+    if s is Stmt.Empty {
+        return 0
+    }
+    let w = (s as? Stmt.While)!
+    let i = 0
+    let count = 0
+    while i < w.bound {
+        i = i + w.step
+        count = count + 1
+    }
+    return count
+}
+
+fn finalValue(s: Stmt) -> int {
+    if s is Stmt.Empty {
+        return 0
+    }
+    let w = (s as? Stmt.While)!
+    let i = 0
+    while i < w.bound {
+        i = i + w.step
+    }
+    return i
+}
+
+fn t_while(mut rn: TestUnit) {
+    // while (i < 10) { i = i + 1 } -> 10 iters, final 10, has body
+    let s1 = new Parser("while (i < 10) { i = i + 1 }").parse()
+    rn.assertEq<bool>(s1 is Stmt.While, true)
+    let w1 = (s1 as? Stmt.While)!
+    rn.assertEq<string>(w1.varName, "i")
+    rn.assertEq<bool>(w1.hasBody, true)
+    rn.assertEq<int>(iterate(s1), 10)
+    rn.assertEq<int>(finalValue(s1), 10)
+
+    // while (i < 20) { i = i + 3 } -> 7 iters (0,3,6,9,12,15,18 -> next 21), final 21
+    let s2 = new Parser("while (i < 20) { i = i + 3 }").parse()
+    let w2 = (s2 as? Stmt.While)!
+    rn.assertEq<int>(w2.step, 3)
+    rn.assertEq<int>(iterate(s2), 7)
+    rn.assertEq<int>(finalValue(s2), 21)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_while_stmt", "parse while loop node", t_while)
+    let set = new UnitSet("layer2/parse_while_stmt", "while stmt", [t1])
+    return set.run()
+}

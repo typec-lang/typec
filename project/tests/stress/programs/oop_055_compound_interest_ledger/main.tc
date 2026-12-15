@@ -1,0 +1,100 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through an InterestBearing-typed
+// variable and through mixed-type InterestBearing[] arrays), per-class
+// stats objects (next-id sequence, accounts-opened, interest/penalty
+// tallies), and an impl bundle (Ledgerable) reused verbatim by two
+// nominally distinct account classes.
+from ledger import InterestBearing, SavingsAccount, FixedDepositAccount, totalBalance, accrueAll, weightedAverageRateBps, SavingsAccountStats, FixedDepositAccountStats
+
+// Independent reference implementation of the exact compounding formula
+// used by the Ledgerable impl bundle, so the checks below cross-validate
+// the library's arithmetic instead of hard-coding its results.
+local fn expectedAfter(initial: uint, rateBps: uint, periods: uint) -> uint {
+    let bal = initial
+    foreach p: uint in 0u, periods {
+        let interest = (bal * rateBps) / 10000u
+        bal = bal + interest
+    }
+    return bal
+}
+
+fn main() -> int {
+    let savingsAccountStats = new SavingsAccountStats()
+    let fixedDepositAccountStats = new FixedDepositAccountStats()
+    let sa1 = new SavingsAccount(savingsAccountStats, 100000u, 500u)   // $1000.00 @ 5.00%
+    let sa2 = new SavingsAccount(savingsAccountStats, 250000u, 300u)   // $2500.00 @ 3.00%
+
+    if savingsAccountStats.totalOpened != 2u { return 1 }
+    if sa1.accountId() != 1u { return 2 }
+    if sa2.accountId() != sa1.accountId() + 1u { return 3 }
+
+    sa1.accrue(6u)
+    sa2.accrue(4u)
+
+    if sa1.balanceCents() != expectedAfter(100000u, 500u, 6u) { return 4 }
+    if sa2.balanceCents() != expectedAfter(250000u, 300u, 4u) { return 5 }
+
+    let savingsGain = (sa1.balanceCents() - 100000u) + (sa2.balanceCents() - 250000u)
+    if savingsAccountStats.totalInterestCents != savingsGain { return 6 }
+
+    let fd1 = new FixedDepositAccount(fixedDepositAccountStats, 500000u, 400u, 12u, 200u)  // $5000 @ 4.00%, 12-period term, 2% penalty
+    let fd2 = new FixedDepositAccount(fixedDepositAccountStats, 300000u, 600u, 6u, 500u)   // $3000 @ 6.00%, 6-period term, 5% penalty
+
+    if fixedDepositAccountStats.totalOpened != 2u { return 7 }
+    if fd1.accountId() != 1u { return 8 }
+    if fd2.accountId() != fd1.accountId() + 1u { return 9 }
+
+    fd1.accrue(12u)                                // full term: matures exactly
+    if !fd1.matured() { return 10 }
+    let payout1 = fd1.settle()
+    if payout1 != expectedAfter(500000u, 400u, 12u) { return 11 }
+    if fixedDepositAccountStats.totalPenaltyCents != 0u { return 12 }   // matured -> no penalty
+
+    fd2.accrue(3u)                                  // only half the term: early withdrawal
+    if fd2.matured() { return 13 }
+    let beforeSettle2 = fd2.balanceCents()
+    let payout2 = fd2.settle()
+    let expectedPenalty2 = (beforeSettle2 * 500u) / 10000u
+    if payout2 != beforeSettle2 - expectedPenalty2 { return 14 }
+    if fixedDepositAccountStats.totalPenaltyCents != expectedPenalty2 { return 15 }
+
+    // -- interface dispatch through a single InterestBearing-typed variable --
+    let ib: InterestBearing = sa1
+    if ib.balanceCents() != sa1.balanceCents() { return 16 }
+    if ib.rateBps() != 500u { return 17 }
+    if ib.accountId() != sa1.accountId() { return 18 }
+
+    // -- interface dispatch across a mixed-type array --
+    let accounts: InterestBearing[] = [sa1, sa2, fd1, fd2]
+    let expectedTotal = sa1.balanceCents() + sa2.balanceCents() + fd1.balanceCents() + fd2.balanceCents()
+    if totalBalance(accounts) != expectedTotal { return 19 }
+
+    let pair: InterestBearing[] = [sa1, sa2]
+    let weighted = sa1.balanceCents() * 500u + sa2.balanceCents() * 300u
+    let weightTotal = sa1.balanceCents() + sa2.balanceCents()
+    if weightedAverageRateBps(pair) != weighted / weightTotal { return 20 }
+
+    // -- one more accrual round through the interface array, cross-checked
+    //    per-account against the independent reference formula --
+    let beforeSA1 = sa1.balanceCents()
+    let beforeSA2 = sa2.balanceCents()
+    let beforeFD1 = fd1.balanceCents()
+    let beforeFD2 = fd2.balanceCents()
+    let beforeSavInterest = savingsAccountStats.totalInterestCents
+    let beforeFDInterest = fixedDepositAccountStats.totalInterestCents
+
+    accrueAll(accounts, 1u)
+
+    if sa1.balanceCents() != expectedAfter(beforeSA1, 500u, 1u) { return 21 }
+    if sa2.balanceCents() != expectedAfter(beforeSA2, 300u, 1u) { return 22 }
+    if fd1.balanceCents() != expectedAfter(beforeFD1, 400u, 1u) { return 23 }
+    if fd2.balanceCents() != expectedAfter(beforeFD2, 600u, 1u) { return 24 }
+
+    let savGain2 = (sa1.balanceCents() - beforeSA1) + (sa2.balanceCents() - beforeSA2)
+    if savingsAccountStats.totalInterestCents != beforeSavInterest + savGain2 { return 25 }
+
+    let fdGain2 = (fd1.balanceCents() - beforeFD1) + (fd2.balanceCents() - beforeFD2)
+    if fixedDepositAccountStats.totalInterestCents != beforeFDInterest + fdGain2 { return 26 }
+
+    return 42
+}

@@ -1,0 +1,163 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_simulation_clock — a discrete-event simulation. Events are scheduled in a
+// min-heap keyed by timestamp. Actors (interface) react to events and may
+// schedule follow-ups. Events are a variant (Arrive/Depart/Tick). A coroutine
+// produces periodic timer events. A driver process echoes the final clock value.
+// Asserts the exact final clock, processed-event count, and an actor's state.
+//
+// Features: variant, interface + impl (actor), generic heap, coroutine (timers),
+// classes, processes/channel, recursion (heapify loops), match-via-is.
+
+type Event = variant {
+    Arrive(time: uint, who: uint),
+    Depart(time: uint, who: uint),
+    Tick(time: uint)
+}
+
+fn evTime(e: Event) -> uint {
+    if e is Event.Arrive { return (e as? Event.Arrive)!.time }
+    if e is Event.Depart { return (e as? Event.Depart)!.time }
+    return (e as? Event.Tick)!.time
+}
+
+// min-heap of events keyed by time
+type EventHeap = class {
+    let data: Event[]
+    mut fn init() { this.data = [] }
+    fn size() -> uint = this.data.length
+    mut fn push(*e: Event) -> void {
+        this.data.push(e)
+        let i = this.data.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            if evTime(this.data[i]) < evTime(this.data[parent]) {
+                let tmp = this.data[i]
+                this.data[i] = this.data[parent]
+                this.data[parent] = tmp
+                i = parent
+            } else { break }
+        }
+    }
+    mut fn *pop() -> Event {
+        let top = this.data[0u]
+        let last = this.data.length - 1u
+        this.data[0u] = this.data[last]
+        this.data.resize(last)
+        let n = this.data.length
+        let i: uint = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let s = i
+            if l < n {
+                if evTime(this.data[l]) < evTime(this.data[s]) { s = l }
+            }
+            if r < n {
+                if evTime(this.data[r]) < evTime(this.data[s]) { s = r }
+            }
+            if s == i { break }
+            let tmp = this.data[i]
+            this.data[i] = this.data[s]
+            this.data[s] = tmp
+            i = s
+        }
+        return top
+    }
+}
+
+// actor interface
+type Actor = interface {
+    mut fn onEvent(e: Event) -> void
+    mut fn occupancy() -> int
+}
+
+// a queue actor tracking how many are "in the system"
+type QueueActor = class Actor {
+    let inSystem: int
+    let totalArrivals: uint
+    mut fn init() {
+        this.inSystem = 0
+        this.totalArrivals = 0u
+    }
+    mut fn onEvent(e: Event) -> void {
+        if e is Event.Arrive {
+            this.inSystem = this.inSystem + 1
+            this.totalArrivals = this.totalArrivals + 1u
+        } else if e is Event.Depart {
+            this.inSystem = this.inSystem - 1
+        }
+    }
+    fn occupancy() -> int = this.inSystem
+}
+
+// coroutine timer: yields tick timestamps 2,4,6
+cfn timerGen() -> uint {
+    yield 2u
+    yield 4u
+    return 6u
+}
+
+// driver process: echo final clock (flat scalar)
+fn echoClock(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_clock(mut rn: TestUnit) {
+    let heap = new EventHeap()
+    // schedule arrivals/departures
+    heap.push(Event.Arrive(1u, 100u))
+    heap.push(Event.Arrive(3u, 101u))
+    heap.push(Event.Depart(5u, 100u))
+    heap.push(Event.Arrive(5u, 102u))   // tie at t=5 with the depart above
+    heap.push(Event.Depart(7u, 101u))
+
+    // coroutine injects 3 tick events (t=2,4,6)
+    let timer = coro timerGen
+    let i = 0u
+    while i < 3u {
+        let t = timer()
+        heap.push(Event.Tick(t))
+        i = i + 1u
+    }
+
+    let actor: Actor = new QueueActor()
+    let clock = 0u
+    let processed = 0u
+
+    // process events in time order
+    while heap.size() > 0u {
+        let e = heap.pop()
+        let t = evTime(e)
+        if t > clock { clock = t }
+        actor.onEvent(e)
+        processed = processed + 1u
+    }
+
+    // Hand trace of occupancy (arrivals +1, departs -1):
+    //  events by time: Arrive@1 (+1=1), Tick@2, Arrive@3 (+1=2), Tick@4,
+    //  Depart@5/Arrive@5 (net 0 -> stays 2), Tick@6, Depart@7 (-1=1).
+    // final inSystem = 1 ; total arrivals = 3 ; final clock = 7 ; processed = 8.
+    rn.assertEq(clock, 7u)
+    rn.assertEq(processed, 8u)        // 5 scheduled + 3 ticks
+    rn.assertEq(actor.occupancy(), 1)
+
+    // check the QueueActor's arrival count via downcast
+    let qa = (actor as? QueueActor)!
+    rn.assertEq(qa.totalArrivals, 3u)
+
+    // driver process echoes final clock
+    let ch = channel<uint>(1)
+    spawn echoClock(ch, clock)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 7u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-simulation-clock", "event heap+actor iface+variant events+coroutine timer+process", t_clock)
+    let set = new UnitSet("layer2/mix_simulation_clock", "simulation clock kitchen sink", [t1])
+    return set.run()
+}

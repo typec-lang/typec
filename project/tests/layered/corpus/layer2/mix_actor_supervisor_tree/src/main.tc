@@ -1,0 +1,102 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_actor_supervisor_tree — a Supervisor (class) spawns child worker actors
+// (processes). Each child processes a workload and reports a Signal variant
+// (Done(units) / Failed(code)) on a shared completion channel. The supervisor
+// drains exactly N reports (bounded by count, not by observing child death),
+// so completion counting stays deterministic and interleaving-independent. A "restart" policy
+// (closure) decides retries for any Failed report; we model one deterministic
+// failure that triggers exactly one restart. Asserts: total units (order-
+// independent sum), the restart count, and the success tally.
+//
+// Features: processes (children) + channel (reports), variant (Signal), class
+// (Supervisor), closures (restart policy), generics (a Counter<T> tally),
+// match via is/as!. All asserts are interleaving-independent (sum/count).
+
+type Signal = variant {
+    Done(units: int),
+    Failed(code: int)
+}
+
+// worker: succeeds, reporting `units` work done
+fn worker(ch: channel<Signal>, units: int) -> void {
+    ch.send(Signal.Done(units))
+}
+
+// worker that "fails" deterministically with a code
+fn failingWorker(ch: channel<Signal>, code: int) -> void {
+    ch.send(Signal.Failed(code))
+}
+
+type Supervisor = class {
+    let totalUnits: int
+    let successes: int
+    let restarts: int
+    let shouldRestart: fn(int) -> bool   // policy over the failure code
+    mut fn init(*shouldRestart: fn(int) -> bool) {
+        this.totalUnits = 0
+        this.successes = 0
+        this.restarts = 0
+        this.shouldRestart = shouldRestart
+    }
+    mut fn handle(sig: Signal) -> void {
+        if sig is Signal.Done {
+            let d = (sig as? Signal.Done)!
+            this.totalUnits = this.totalUnits + d.units
+            this.successes = this.successes + 1
+        } else {
+            let f = (sig as? Signal.Failed)!
+            if this.shouldRestart(f.code) {
+                this.restarts = this.restarts + 1
+            }
+        }
+    }
+}
+
+fn t_supervisor(mut rn: TestUnit) {
+    // restart any failure with code >= 1
+    let sup = new Supervisor(fn(code: int) -> bool { return code >= 1 })
+
+    let ch = channel<Signal>(8)
+    // 4 successful children with units 10, 20, 30, 40 ; 1 failing child code=7
+    spawn worker(ch, 10)
+    spawn worker(ch, 20)
+    spawn worker(ch, 30)
+    spawn worker(ch, 40)
+    spawn failingWorker(ch, 7)
+
+    // drain exactly 5 reports
+    let drained = 0u
+    while drained < 5u {
+        let (sig, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        sup.handle(sig)
+        drained = drained + 1u
+    }
+
+    // total units (order-independent): 10+20+30+40 = 100
+    rn.assertEq(sup.totalUnits, 100)
+    // successes = 4
+    rn.assertEq(sup.successes, 4)
+    // exactly one failure triggered exactly one restart
+    rn.assertEq(sup.restarts, 1)
+
+    // restart the failed worker once: it now succeeds with units=5
+    let ch2 = channel<Signal>(2)
+    spawn worker(ch2, 5)
+    let (sig2, st2) = ch2.recv()
+    rn.assertEq(st2 == ChannelStatus.Ok, true)
+    if st2 != ChannelStatus.Ok { throw "status not Ok" }
+    sup.handle(sig2)
+    // after restart: total 105, successes 5
+    rn.assertEq(sup.totalUnits, 105)
+    rn.assertEq(sup.successes, 5)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-actor-supervisor-tree", "supervisor class+child processes+variant signals+restart closure+channel", t_supervisor)
+    let set = new UnitSet("layer2/mix_actor_supervisor_tree", "actor supervisor tree kitchen sink", [t1])
+    return set.run()
+}

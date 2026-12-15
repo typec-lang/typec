@@ -1,0 +1,109 @@
+//@exit 42
+// Features: classes (Matrix, DiagMatrix with distinct internal storage),
+// interfaces (Tensor, dispatched through a Tensor[] array holding both
+// concrete classes), stats objects (independent per-class `created`
+// counters), and an impl bundle (OpLog, reused by both classes under host
+// field names that differ from the bundle's own parameter names).
+from matrixlib import Tensor, Matrix, DiagMatrix, identity, fromRowMajor, approxEq, totalElementSum, totalOps, scaleAll, describeAll, MatrixStats, DiagMatrixStats
+
+fn main() -> int {
+    let matrixStats = new MatrixStats()
+    let diagMatrixStats = new DiagMatrixStats()
+    let const EPS: f64 = 0.0000001
+
+    // -- construction + stats objects: two Matrix instances so far --
+    let m1 = fromRowMajor(matrixStats, 2u, 3u, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let m2 = fromRowMajor(matrixStats, 3u, 2u, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+    if matrixStats.created != 2u { return 1 }
+
+    // -- matrix multiply, dimension-checked via a nullable return --
+    let prod = m1.mul(m2)
+    if prod == null { return 2 }
+    if !approxEq(prod!.get(0u, 0u), 58.0, EPS) { return 3 }
+    if !approxEq(prod!.get(0u, 1u), 64.0, EPS) { return 4 }
+    if !approxEq(prod!.get(1u, 0u), 139.0, EPS) { return 5 }
+    if !approxEq(prod!.get(1u, 1u), 154.0, EPS) { return 6 }
+    if !approxEq(prod!.trace(), 212.0, EPS) { return 7 }
+
+    // Inner-dimension mismatch (2x3 * 2x3) must fail cleanly, not crash.
+    if m1.mul(m1) != null { return 8 }
+
+    // -- transpose is its own involution --
+    let t = m1.transpose()
+    let tt = t.transpose()
+    foreach i: uint in 0u, m1.rows() {
+        foreach j: uint in 0u, m1.cols() {
+            if !approxEq(tt.get(i, j), m1.get(i, j), EPS) { return 9 }
+        }
+    }
+
+    // -- identity is the multiplicative neutral element --
+    let idI = identity(matrixStats, 3u)
+    let mIdentity = m1.mul(idI)
+    if mIdentity == null { return 10 }
+    foreach i: uint in 0u, m1.rows() {
+        foreach j: uint in 0u, m1.cols() {
+            if !approxEq(mIdentity!.get(i, j), m1.get(i, j), EPS) { return 11 }
+        }
+    }
+
+    // -- addInPlace: shape-checked, must not mutate on a failed call --
+    let ac = fromRowMajor(matrixStats, 2u, 3u, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let a2 = fromRowMajor(matrixStats, 2u, 3u, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    if !ac.addInPlace(a2) { return 12 }
+    if !approxEq(ac.get(0u, 0u), 2.0, EPS) { return 13 }
+    if !approxEq(ac.get(1u, 2u), 12.0, EPS) { return 14 }
+
+    if ac.addInPlace(m2) { return 15 }                    // 2x3 vs 3x2 -> must reject
+    if !approxEq(ac.get(0u, 0u), 2.0, EPS) { return 16 }  // rejected call must not mutate
+
+    // -- OpLog bundle on Matrix (bound to fields opCount / lastFactor) --
+    if ac.opsPerformed() != 0u { return 17 }
+    ac.scaleInPlace(0.5)
+    if !approxEq(ac.get(0u, 0u), 1.0, EPS) { return 18 }
+    if !approxEq(ac.get(1u, 2u), 6.0, EPS) { return 19 }
+    if ac.opsPerformed() != 1u { return 20 }
+    if !approxEq(ac.lastOpFactor(), 0.5, EPS) { return 21 }
+
+    // -- DiagMatrix: different storage, same Tensor contract --
+    let d1 = new DiagMatrix(matrixStats, diagMatrixStats, 3u)
+    d1.set(0u, 2.0)
+    d1.set(1u, 5.0)
+    d1.set(2u, 7.0)
+    if !approxEq(d1.sum(), 14.0, EPS) { return 22 }
+    if !approxEq(d1.trace(), d1.sum(), EPS) { return 23 }
+
+    let dm = d1.toMatrix()
+    if !approxEq(dm.get(0u, 0u), 2.0, EPS) { return 24 }
+    if !approxEq(dm.get(1u, 1u), 5.0, EPS) { return 25 }
+    if !approxEq(dm.get(2u, 2u), 7.0, EPS) { return 26 }
+    if !approxEq(dm.get(0u, 1u), 0.0, EPS) { return 27 }
+    if !approxEq(dm.trace(), d1.trace(), EPS) { return 28 }
+
+    // -- OpLog bundle on DiagMatrix (bound to fields scaleCount / recentFactor) --
+    d1.scaleInPlace(2.0)
+    if !approxEq(d1.sum(), 28.0, EPS) { return 29 }
+    if d1.opsPerformed() != 1u { return 30 }
+    if !approxEq(d1.lastOpFactor(), 2.0, EPS) { return 31 }
+
+    // -- interface dispatch through a Tensor[] array mixing both classes --
+    let tensors: Tensor[] = [m1, d1]
+    if !approxEq(totalElementSum(tensors), 49.0, EPS) { return 32 }  // 21 (m1) + 28 (d1)
+    if totalOps(tensors) != 1u { return 33 }                          // m1 never scaled; d1 once
+
+    scaleAll(tensors, 2.0)
+    if !approxEq(m1.sum(), 42.0, EPS) { return 34 }
+    if !approxEq(d1.sum(), 56.0, EPS) { return 35 }
+    if totalOps(tensors) != 3u { return 36 }                          // m1:1, d1:2
+
+    let desc = describeAll(tensors)
+    if !desc.contains("Matrix(2x3)") { return 37 }
+    if !desc.contains("DiagMatrix(3x3)") { return 38 }
+
+    // -- stats objects stay correct after every Matrix-allocating call above:
+    //    m1, m2, prod, t, tt, idI, mIdentity, ac, a2, dm = 10 instances --
+    if matrixStats.created != 10u { return 39 }
+    if diagMatrixStats.created != 1u { return 40 }
+
+    return 42
+}

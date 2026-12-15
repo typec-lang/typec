@@ -1,0 +1,101 @@
+//@exit 42
+// Features: variant with payload ctors (RetryState, Outcome), match
+// statement (tally), match expression (labelState), is-checks + as!
+// narrowing (lastFailureReason, resultValue, finalAttemptCount,
+// delayAtAttempt, isTerminal), sibling import.
+// Theme: retry-with-exponential-backoff modeled as an explicit state
+// variant. Four operations probe every terminal shape (immediate success,
+// success after two failures, exhaustion at a capped delay, exhaustion on
+// a single-attempt budget); checks verify the recorded history against
+// algebraic invariants (state counts, backoff doubling, terminal shape)
+// rather than hardcoded transcripts.
+from retry import Outcome, Operation, RetryState, initialState, computeDelay, runRetry, lastFailureReason, labelState, tally, isTerminal, resultValue, finalAttemptCount, delayAtAttempt
+
+// helper: exactly the final entry of a history is terminal, none before it
+fn checkOnlyLastTerminal(history: RetryState[]) -> bool {
+    let i: uint = 0u
+    while i < history.length {
+        let terminal = isTerminal(history[i])
+        let isLast = i == history.length - 1u
+        if terminal != isLast { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+fn main() -> int {
+    let opFast: Operation = {name: "fast", outcomes: [Outcome.Ok(10)]}
+    let opFlaky: Operation = {name: "flaky", outcomes: [Outcome.Fail("timeout"), Outcome.Fail("timeout"), Outcome.Ok(7)]}
+    let opBroken: Operation = {name: "broken", outcomes: [Outcome.Fail("conn refused"), Outcome.Fail("conn refused"), Outcome.Fail("conn refused")]}
+    let opOnce: Operation = {name: "onlyone", outcomes: [Outcome.Fail("nope")]}
+
+    // idle state, pre-run: never terminal, labeled "idle"
+    let idle = initialState()
+    if isTerminal(idle) { return 1 }
+    if labelState(idle) != "idle" { return 2 }
+
+    let hFast = runRetry(opFast, 3u, 5u, 1000u)
+    let hFlaky = runRetry(opFlaky, 5u, 10u, 1000u)
+    let hBroken = runRetry(opBroken, 3u, 100u, 300u)
+    let hOnce = runRetry(opOnce, 1u, 50u, 50u)
+
+    // algebraic invariant: a success terminates after 2*attempt entries
+    // (one Attempting + one terminal per attempt); an exhaustion after
+    // 2*attempts + 1 (the trailing Exhausted marker).
+    if hFast.length != 2u * finalAttemptCount(hFast) { return 3 }
+    if hFlaky.length != 2u * finalAttemptCount(hFlaky) { return 4 }
+    if hBroken.length != 2u * finalAttemptCount(hBroken) + 1u { return 5 }
+    if hOnce.length != 2u * finalAttemptCount(hOnce) + 1u { return 6 }
+
+    // terminal shape: exactly the last entry is terminal, no entry before it
+    if !checkOnlyLastTerminal(hFast) { return 7 }
+    if !checkOnlyLastTerminal(hFlaky) { return 8 }
+    if !checkOnlyLastTerminal(hBroken) { return 9 }
+    if !checkOnlyLastTerminal(hOnce) { return 10 }
+
+    // match-statement tally: idle + attempting + succeeded + failed + exhausted == length
+    let (i1, a1, s1, f1, e1) = tally(hFast)
+    let (i2, a2, s2, f2, e2) = tally(hFlaky)
+    let (i3, a3, s3, f3, e3) = tally(hBroken)
+    let (i4, a4, s4, f4, e4) = tally(hOnce)
+    if i1 + a1 + s1 + f1 + e1 != hFast.length { return 11 }
+    if i2 + a2 + s2 + f2 + e2 != hFlaky.length { return 12 }
+    if i3 + a3 + s3 + f3 + e3 != hBroken.length { return 13 }
+    if i4 + a4 + s4 + f4 + e4 != hOnce.length { return 14 }
+
+    // per-op expected transition mix
+    if !(a1 == 1u && s1 == 1u && f1 == 0u && e1 == 0u) { return 15 }
+    if !(a2 == 3u && s2 == 1u && f2 == 2u && e2 == 0u) { return 16 }
+    if !(a3 == 3u && s3 == 0u && f3 == 3u && e3 == 1u) { return 17 }
+    if !(a4 == 1u && s4 == 0u && f4 == 1u && e4 == 1u) { return 18 }
+
+    // is-check + as! narrowing: success payload survives the chain
+    if resultValue(hFast) != 10 { return 19 }
+    if resultValue(hFlaky) != 7 { return 20 }
+    if resultValue(hBroken) != -1 { return 21 }
+    if resultValue(hOnce) != -1 { return 22 }
+
+    // is-check + as! narrowing: last failure reason echoes into Exhausted
+    if lastFailureReason(hBroken) != "conn refused" { return 23 }
+    if lastFailureReason(hOnce) != "nope" { return 24 }
+
+    // exponential backoff doubles each attempt, capped for the broken op
+    if delayAtAttempt(hFlaky, 1u) != 10u { return 25 }
+    if delayAtAttempt(hFlaky, 2u) != 20u { return 26 }
+    if delayAtAttempt(hFlaky, 3u) != 40u { return 27 }
+    if delayAtAttempt(hBroken, 1u) != 100u { return 28 }
+    if delayAtAttempt(hBroken, 2u) != 200u { return 29 }
+    if delayAtAttempt(hBroken, 3u) != 300u { return 30 }   // 400 would-be, capped to 300
+
+    // match-expression rendering of first/last hops
+    if labelState(hFast[0u]) != "attempt:1:5" { return 31 }
+    if labelState(hFast[1u]) != "ok:1:10" { return 32 }
+    if labelState(hBroken[hBroken.length - 1u]) != "exhausted:3:conn refused" { return 33 }
+    if labelState(hOnce[hOnce.length - 1u]) != "exhausted:1:nope" { return 34 }
+
+    // computeDelay agrees with the recorded history directly, no cap in play
+    if computeDelay(1u, 10u, 1000u) != 10u { return 35 }
+    if computeDelay(4u, 10u, 1000u) != 80u { return 36 }
+
+    return 42
+}

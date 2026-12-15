@@ -1,0 +1,208 @@
+// shipping.tc — shipping-option quoting engine.
+//
+// Two variant families:
+//   Zone            — where the package is going (payload carries distance
+//                      and, for International, a flat customs fee).
+//   ShippingMethod   — a carrier product (payload carries its own capacity
+//                      limits and pricing knobs; every constructor has a
+//                      different arity/shape).
+//
+// quoteFor() walks a ShippingMethod against a Package (match STATEMENT,
+// per-constructor cost/eligibility math), then layers on oversize/insurance/
+// customs surcharges that depend on the Zone (match EXPRESSION helpers).
+// Eligibility is a capacity check (weight vs. maxWeight, pallets vs.
+// maxPallets) — a method that can't carry the package is still priced, just
+// flagged ineligible, so callers can compare "what would it cost" against
+// "can it actually go".
+
+type Zone = variant {
+    Local(distanceKm: uint),
+    Regional(distanceKm: uint),
+    National(distanceKm: uint),
+    International(distanceKm: uint, customsFee: uint)
+}
+
+type ShippingMethod = variant {
+    Ground(maxWeightKg: uint, baseDays: uint, ratePerKg: uint),
+    Air(maxWeightKg: uint, baseDays: uint, ratePerKg: uint, priorityFee: uint),
+    Freight(maxPallets: uint, baseDays: uint, ratePerPallet: uint),
+    Locker(maxWeightKg: uint, baseDays: uint, flatFee: uint)
+}
+
+type Package = struct {
+    weightKg: uint,
+    dimSumCm: uint,
+    declaredValue: uint,
+    zone: Zone
+}
+
+type Quote = struct {
+    method: ShippingMethod,
+    eligible: bool,
+    cost: uint,
+    days: uint
+}
+
+// ---- Zone helpers (match EXPRESSION form) --------------------------------
+
+fn zoneExtraDays(zone: Zone) -> uint {
+    return match zone {
+        Zone.Local(_) => 0u,
+        Zone.Regional(_) => 1u,
+        Zone.National(_) => 2u,
+        Zone.International(_, _) => 4u
+    }
+}
+
+fn zoneDistance(zone: Zone) -> uint {
+    return match zone {
+        Zone.Local(d) => d,
+        Zone.Regional(d) => d,
+        Zone.National(d) => d,
+        Zone.International(d, _) => d
+    }
+}
+
+fn internationalFee(zone: Zone) -> uint {
+    return match zone {
+        Zone.International(_, customsFee) => customsFee,
+        _ => 0u
+    }
+}
+
+fn isInternational(zone: Zone) -> bool = zone is Zone.International
+fn isLocal(zone: Zone) -> bool = zone is Zone.Local
+
+// ---- ShippingMethod helpers ------------------------------------------------
+
+fn methodName(method: ShippingMethod) -> string {
+    return match method {
+        ShippingMethod.Ground(_, _, _) => "GROUND",
+        ShippingMethod.Air(_, _, _, _) => "AIR",
+        ShippingMethod.Freight(_, _, _) => "FREIGHT",
+        ShippingMethod.Locker(_, _, _) => "LOCKER"
+    }
+}
+
+fn isGround(method: ShippingMethod) -> bool = method is ShippingMethod.Ground
+fn isAir(method: ShippingMethod) -> bool = method is ShippingMethod.Air
+fn isFreight(method: ShippingMethod) -> bool = method is ShippingMethod.Freight
+fn isLocker(method: ShippingMethod) -> bool = method is ShippingMethod.Locker
+
+// Freight prices per pallet; every other method has no such notion (0u).
+// `is` check first, THEN bind the narrowed value to a let before touching
+// a field — never `(expr as! Ctor).field` inline.
+fn freightRatePerPallet(method: ShippingMethod) -> uint {
+    if method is ShippingMethod.Freight {
+        let f = (method as? ShippingMethod.Freight)!
+        return f.ratePerPallet
+    }
+    return 0u
+}
+
+// Ceil-divide weight into 10kg pallets.
+fn palletsNeeded(weightKg: uint) -> uint {
+    return (weightKg + 9u) / 10u
+}
+
+fn insuranceFee(pkg: Package) -> uint = pkg.declaredValue / 100u
+
+// Oversize surcharge applies to every method except Freight (already
+// palletized, so a few extra centimeters don't matter).
+fn oversizeSurcharge(pkg: Package, method: ShippingMethod) -> uint {
+    if pkg.dimSumCm > 150u && !isFreight(method) {
+        return 25u
+    }
+    return 0u
+}
+
+// ---- Core pricing (match STATEMENT form) ----------------------------------
+
+fn quoteFor(*method: ShippingMethod, pkg: Package) -> Quote {
+    let eligible: bool = true
+    let baseCost: uint = 0u
+    let days: uint = 0u
+
+    match method {
+        ShippingMethod.Ground(maxWeightKg, baseDays, ratePerKg) {
+            if pkg.weightKg > maxWeightKg {
+                eligible = false
+            }
+            baseCost = pkg.weightKg * ratePerKg
+            days = baseDays
+        }
+        ShippingMethod.Air(maxWeightKg, baseDays, ratePerKg, priorityFee) {
+            if pkg.weightKg > maxWeightKg {
+                eligible = false
+            }
+            baseCost = pkg.weightKg * ratePerKg + priorityFee
+            days = baseDays
+        }
+        ShippingMethod.Freight(maxPallets, baseDays, ratePerPallet) {
+            let pallets: uint = palletsNeeded(pkg.weightKg)
+            if pallets > maxPallets {
+                eligible = false
+            }
+            baseCost = pallets * ratePerPallet
+            days = baseDays
+        }
+        ShippingMethod.Locker(maxWeightKg, baseDays, flatFee) {
+            if pkg.weightKg > maxWeightKg {
+                eligible = false
+            }
+            baseCost = flatFee
+            days = baseDays
+        }
+    }
+
+    let cost: uint = baseCost + oversizeSurcharge(pkg, method) + insuranceFee(pkg)
+    let zoneFee: uint = if isInternational(pkg.zone) => internationalFee(pkg.zone) else 0u
+    let totalCost: uint = cost + zoneFee
+    let totalDays: uint = days + zoneExtraDays(pkg.zone)
+
+    return { method: method, eligible: eligible, cost: totalCost, days: totalDays }
+}
+
+fn standardCatalog() -> ShippingMethod[] {
+    return [
+        ShippingMethod.Ground(50u, 5u, 2u),
+        ShippingMethod.Air(30u, 2u, 5u, 20u),
+        ShippingMethod.Freight(10u, 7u, 150u),
+        ShippingMethod.Locker(5u, 3u, 15u)
+    ]
+}
+
+fn quoteAll(pkg: Package) -> Quote[] {
+    let catalog: ShippingMethod[] = standardCatalog()
+    let quotes: Quote[] = []
+    foreach m in catalog {
+        quotes.push(quoteFor(m, pkg))
+    }
+    return quotes
+}
+
+fn countEligible(quotes: Quote[]) -> uint {
+    let count: uint = 0u
+    foreach q in quotes {
+        if q.eligible {
+            count = count + 1u
+        }
+    }
+    return count
+}
+
+// Cheapest eligible quote that still meets the day deadline. Sentinel index
+// `quotes.length` means "nothing qualifies" (mirrors indexOf's convention).
+fn pickCheapestIndex(quotes: Quote[], maxDays: uint) -> uint {
+    let bestIdx: uint = quotes.length
+    let bestCost: uint = 0u
+    foreach idx, q in quotes {
+        if q.eligible && q.days <= maxDays {
+            if bestIdx == quotes.length || q.cost < bestCost {
+                bestIdx = idx
+                bestCost = q.cost
+            }
+        }
+    }
+    return bestIdx
+}

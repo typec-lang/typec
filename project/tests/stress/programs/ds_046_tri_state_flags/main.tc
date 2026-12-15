@@ -1,0 +1,128 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n)
+// preallocation. Theme: tri-state feature flags. TriState (Unset/Off/On)
+// forms a monoid under mergeState — Unset is the two-sided identity and
+// mergeState is associative and idempotent, checked exhaustively over the
+// 3-element universe. On top of that algebra, a `base` (ops defaults) and
+// `overlay` (per-environment) FlagRegistry are merged, resolved to bools,
+// and cross-checked between two independently-written resolution paths —
+// self-checks are structural/algebraic, not hand-picked magic values.
+
+from triflags import TriState, TriFlagSet, FlagRegistry, mergeState,
+    mergeRegistries, resolvedValue, resolveAll, boolArraysEqual
+
+fn main() -> int {
+    let const names: string[] = ["debug", "verboseLogging", "cache", "betaUI",
+        "telemetry", "strictMode"]
+    let const universe: TriState[] = [TriState.Unset, TriState.Off, TriState.On]
+
+    // --- Monoid laws for mergeState, exhaustive over the tri-state universe.
+    foreach a in universe {
+        if mergeState(TriState.Unset, a) != a { return 1 }
+        if mergeState(a, TriState.Unset) != a { return 1 }
+        if mergeState(a, a) != a { return 2 }
+    }
+    foreach x in universe {
+        foreach y in universe {
+            foreach z in universe {
+                let lhs = mergeState(mergeState(x, y), z)
+                let rhs = mergeState(x, mergeState(y, z))
+                if lhs != rhs { return 3 }
+            }
+        }
+    }
+
+    // --- Build base + overlay registries over the same flag universe.
+    let base = new FlagRegistry(names)
+    let overlay = new FlagRegistry(names)
+    if base.flagCount() != names.length || overlay.flagCount() != names.length { return 4 }
+
+    // Freshly constructed registries: every flag starts Unset.
+    foreach i: uint in 0u, names.length {
+        if base.stateAt(i) != TriState.Unset || overlay.stateAt(i) != TriState.Unset { return 5 }
+    }
+
+    // base (ops defaults) — betaUI and strictMode intentionally left Unset.
+    if !base.setFlag("debug", false) { return 6 }
+    if !base.setFlag("verboseLogging", false) { return 6 }
+    if !base.setFlag("cache", true) { return 6 }
+    if !base.setFlag("telemetry", true) { return 6 }
+
+    // overlay (per-environment) — only two flags overridden.
+    if !overlay.setFlag("debug", true) { return 7 }
+    if !overlay.setFlag("betaUI", true) { return 7 }
+
+    // Unknown-name operations must fail cleanly and never corrupt state.
+    if base.setFlag("doesNotExist", true) { return 8 }
+    if base.clearFlag("doesNotExist") { return 8 }
+    if base.isKnown("doesNotExist") { return 8 }
+    if base.state("doesNotExist") != TriState.Unset { return 8 }
+
+    foreach i: uint in 0u, names.length {
+        if !base.isKnown(names[i]) || !overlay.isKnown(names[i]) { return 9 }
+    }
+
+    // --- Merge, verified pointwise against the algebra (independent of
+    // mergeRegistries' own internal implementation).
+    let merged = mergeRegistries(base, overlay)
+    if merged.flagCount() != names.length { return 10 }
+
+    foreach i: uint in 0u, names.length {
+        let expected = mergeState(base.stateAt(i), overlay.stateAt(i))
+        if merged.stateAt(i) != expected { return 11 }
+        if merged.state(names[i]) != expected { return 11 }
+    }
+
+    // Spot-check the three provenance cases actually exercised above.
+    if merged.state("debug") != TriState.On { return 12 }             // overlay wins
+    if merged.state("betaUI") != TriState.On { return 12 }            // overlay-only
+    if merged.state("cache") != TriState.On { return 13 }             // base survives
+    if merged.state("verboseLogging") != TriState.Off { return 13 }   // base survives
+    if merged.state("telemetry") != TriState.On { return 13 }         // base survives
+    if merged.state("strictMode") != TriState.Unset { return 14 }     // still unresolved
+
+    // --- resolvedValue (per-flag) vs resolveAll (batch): two independent
+    // implementations must agree, for both fallback polarities.
+    let fallbacks: bool[] = [false, true]
+    foreach fi: uint in 0u, fallbacks.length {
+        let fb = fallbacks[fi]
+        let batch = resolveAll(merged, fb)
+        if batch.length != names.length { return 15 }
+        foreach i: uint in 0u, names.length {
+            if batch[i] != resolvedValue(merged, names[i], fb) { return 16 }
+        }
+    }
+
+    // strictMode is the only flag left Unset end-to-end, so it's the only
+    // one whose resolution actually depends on the fallback.
+    if resolvedValue(merged, "strictMode", false) != false { return 17 }
+    if resolvedValue(merged, "strictMode", true) != true { return 17 }
+    foreach i: uint in 0u, names.length {
+        if names[i] == "strictMode" { continue }
+        if resolvedValue(merged, names[i], false) != resolvedValue(merged, names[i], true) { return 18 }
+    }
+
+    // --- Interface polymorphism: dispatch through TriFlagSet, not the
+    // concrete class.
+    let iface: TriFlagSet = merged
+    if iface.state("debug") != TriState.On { return 19 }
+    if iface.isKnown("nope") { return 19 }
+    if !iface.isKnown("cache") { return 19 }
+
+    // --- clearFlag round-trip composes correctly with merge: clearing an
+    // overlay override falls back to whatever base has for that flag.
+    if !overlay.clearFlag("debug") { return 20 }
+    let remerged = mergeRegistries(base, overlay)
+    if remerged.state("debug") != base.state("debug") { return 20 }
+    if remerged.state("debug") != TriState.Off { return 20 }
+
+    // boolArraysEqual: reflexive, and sensitive to the real difference
+    // clearing "debug" just introduced (On -> Off under fallback=false).
+    let snapA = resolveAll(merged, false)
+    let snapB = resolveAll(merged, false)
+    if !boolArraysEqual(snapA, snapB) { return 21 }
+    let snapC = resolveAll(remerged, false)
+    if boolArraysEqual(snapA, snapC) { return 22 }
+
+    return 42
+}

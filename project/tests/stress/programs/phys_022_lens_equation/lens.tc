@@ -1,0 +1,97 @@
+// lens.tc — paraxial (Gaussian) optics: the thin-lens equation, applied
+// both as a closed-form formula and as two-ray geometric tracing through a
+// system of thin lenses, so the two independent methods can be
+// cross-checked against each other.
+//
+// Sign convention: everything lives on one absolute position axis (not
+// distances relative to a lens). A ray is height `y` and paraxial slope
+// `u` (small-angle tan(theta) ~= theta) evaluated at absolute position
+// `pos`. Free-space propagation is height += u * distance (a straight
+// line); an ideal thin lens of focal length `f` bends the slope by
+// `-y / f` and leaves `y` and `pos` unchanged (the thin-lens
+// approximation — no physical thickness).
+
+from std.math import absF
+
+type Lens = struct { f: f64, pos: f64 }
+type Ray = struct { pos: f64, y: f64, u: f64 }
+type ImagePoint = struct { pos: f64, height: f64, mag: f64 }
+
+// Thin-lens equation 1/do + 1/di = 1/f, solved for the image distance.
+fn imageDistance(objDist: f64, f: f64) -> f64 = 1.0 / (1.0 / f - 1.0 / objDist)
+
+fn magnification(objDist: f64, imgDist: f64) -> f64 = 0.0 - imgDist / objDist
+
+// Image formed by a single thin lens, given an object at absolute
+// position `objPos` with height `objHeight`.
+fn thinLensImage(objPos: f64, objHeight: f64, lens: Lens) -> ImagePoint {
+    let objDist = lens.pos - objPos
+    let imgDist = imageDistance(objDist, lens.f)
+    let mag = magnification(objDist, imgDist)
+    return {pos: lens.pos + imgDist, height: objHeight * mag, mag: mag}
+}
+
+// Sequential closed-form imaging through an ordered lens array: each
+// lens's object is the previous stage's image. A negative effective
+// object distance (image forms past the next lens) falls straight out of
+// the reciprocal formula with no special-casing needed.
+fn sequentialSystemImage(objPos: f64, objHeight: f64, lenses: Lens[]) -> ImagePoint {
+    let curPos = objPos
+    let curHeight = objHeight
+    let totalMag = 1.0
+    let i: uint = 0u
+    while i < lenses.length {
+        let img = thinLensImage(curPos, curHeight, lenses[i])
+        curPos = img.pos
+        curHeight = img.height
+        totalMag = totalMag * img.mag
+        i = i + 1u
+    }
+    return {pos: curPos, height: curHeight, mag: totalMag}
+}
+
+// -- Two-ray geometric tracing (independent of the formula above) --
+
+fn propagateRay(ray: Ray, toPos: f64) -> Ray {
+    let d = toPos - ray.pos
+    return {pos: toPos, y: ray.y + d * ray.u, u: ray.u}
+}
+
+fn refractRay(ray: Ray, lens: Lens) -> Ray = {pos: ray.pos, y: ray.y, u: ray.u - ray.y / lens.f}
+
+// March one ray through every lens of the system, in order: travel to
+// the lens, then bend.
+fn traceRay(startRay: Ray, lenses: Lens[]) -> Ray {
+    let ray = { ...startRay }      // explicit shallow copy: startRay is an immutable
+                                // parameter (TCE195 forbids aliasing it into a
+                                // mutable binding), and this loop reassigns `ray`
+                                // on every iteration
+    let i: uint = 0u
+    while i < lenses.length {
+        ray = propagateRay(ray, lenses[i].pos)
+        ray = refractRay(ray, lenses[i])
+        i = i + 1u
+    }
+    return ray
+}
+
+// Where two straight output rays cross (or their backward extensions
+// would cross, for a virtual image) — found purely geometrically, with
+// no reference to focal lengths at all. Two rays leaving the same object
+// point always reconverge at the image plane, however many lenses stood
+// between.
+fn intersectRays(a: Ray, b: Ray) -> ImagePoint {
+    let x = (b.y - b.u * b.pos - a.y + a.u * a.pos) / (a.u - b.u)
+    let h = a.y + a.u * (x - a.pos)
+    return {pos: x, height: h, mag: 0.0}
+}
+
+// Fire two rays of differing slope from the same object point through
+// the whole system and report where they reconverge.
+fn imageBySystemTrace(objPos: f64, objHeight: f64, slope1: f64, slope2: f64, lenses: Lens[]) -> ImagePoint {
+    let ray1: Ray = {pos: objPos, y: objHeight, u: slope1}
+    let ray2: Ray = {pos: objPos, y: objHeight, u: slope2}
+    let out1 = traceRay(ray1, lenses)
+    let out2 = traceRay(ray2, lenses)
+    return intersectRays(out1, out2)
+}

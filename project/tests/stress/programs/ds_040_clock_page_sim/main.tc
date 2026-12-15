@@ -1,0 +1,143 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// Drives a 4-frame ClockCache through a hand-traced access sequence and
+// checks the exact CLOCK (second-chance) eviction outcomes at each step —
+// a real algorithmic invariant (when every resident page's reference bit
+// is set, CLOCK degenerates to FIFO, so the oldest-loaded page is always
+// the victim), not a value mirrored back from the code under test. Half
+// the calls route through the structural `PageReplacer` interface instead
+// of the concrete class, and a capacity-1 cache exercises the degenerate
+// "every miss evicts the sole resident" edge case.
+from clock import PageEntry, PageReplacer, ClockCache
+
+// Forces dispatch via the interface rather than the concrete ClockCache.
+local fn accessVia(mut *pr: PageReplacer, pageId: int) -> PageEntry? {
+    return pr.access(pageId)
+}
+
+local fn evictedIdIs(e: PageEntry?, expected: int) -> bool {
+    if e == null { return false }
+    return e!.pageId == expected
+}
+
+fn main() -> int {
+    let clk = new ClockCache(4u)
+    let pr: PageReplacer = clk
+
+    // 1. fresh-cache invariants
+    if clk.occupied() != 0u { return 1 }
+    if clk.hitCount() != 0u { return 2 }
+    if clk.missCount() != 0u { return 3 }
+    if clk.evictionCount() != 0u { return 4 }
+    if clk.capacity() != 4u { return 5 }
+
+    // 2. fill all 4 frames with distinct pages — free frames, so no
+    //    eviction is possible; every call must come back null
+    let r1 = clk.access(100)
+    if r1 != null { return 6 }
+    let r2 = clk.access(101)
+    if r2 != null { return 7 }
+    let r3 = accessVia(pr, 102)
+    if r3 != null { return 8 }
+    let r4 = accessVia(pr, 103)
+    if r4 != null { return 9 }
+
+    if clk.occupied() != 4u { return 10 }
+    if clk.missCount() != 4u { return 11 }
+    if clk.hitCount() != 0u { return 12 }
+    if clk.evictionCount() != 0u { return 13 }
+
+    // 3. re-touch all 4 resident pages: all hits, no eviction, and every
+    //    reference bit is (re)set to true
+    let r5 = clk.access(100)
+    if r5 != null { return 14 }
+    let r6 = accessVia(pr, 101)
+    if r6 != null { return 15 }
+    let r7 = clk.access(102)
+    if r7 != null { return 16 }
+    let r8 = accessVia(pr, 103)
+    if r8 != null { return 17 }
+
+    if clk.hitCount() != 4u { return 18 }
+    if clk.missCount() != 4u { return 19 }
+    if clk.evictionCount() != 0u { return 20 }
+    if clk.occupied() != 4u { return 21 }
+
+    // 4. every bit is set -> CLOCK degenerates to FIFO: the sweep clears
+    //    all 4 bits once around, then evicts the frame it started at,
+    //    which holds the FIRST page ever loaded (100, frame 0)
+    let r9 = clk.access(104)
+    if r9 == null { return 22 }
+    if !evictedIdIs(r9, 100) { return 23 }
+    if clk.missCount() != 5u { return 24 }
+    if clk.evictionCount() != 1u { return 25 }
+    if clk.occupied() != 4u { return 26 }
+
+    // 5. touch page 101 (still resident) — a hit, its bit goes back to
+    //    true, no eviction
+    let r10 = accessVia(pr, 101)
+    if r10 != null { return 27 }
+    if clk.hitCount() != 5u { return 28 }
+
+    // 6. next miss: sweep resumes where the hand was left. 101's bit was
+    //    just set, 102/103 are still clear from step 4's sweep, so the
+    //    very next clear bit it finds (102) is the victim
+    let r11 = clk.access(105)
+    if r11 == null { return 29 }
+    if !evictedIdIs(r11, 102) { return 30 }
+    if clk.missCount() != 6u { return 31 }
+    if clk.evictionCount() != 2u { return 32 }
+
+    // 7. touch page 103 (still resident) — hit, bit set true again
+    let r12 = clk.access(103)
+    if r12 != null { return 33 }
+    if clk.hitCount() != 6u { return 34 }
+
+    // 8. next miss: 103 and 104 have set bits (104 untouched since load,
+    //    103 just touched), 101 is clear (untouched since step 5) — the
+    //    sweep clears 103 and 104's bits in turn and then evicts 101
+    let r13 = accessVia(pr, 106)
+    if r13 == null { return 35 }
+    if !evictedIdIs(r13, 101) { return 36 }
+    if clk.missCount() != 7u { return 37 }
+    if clk.evictionCount() != 3u { return 38 }
+    if clk.occupied() != 4u { return 39 }
+
+    // 9. algebraic cross-check: every access() call was counted as
+    //    exactly one hit or one miss (4 + 4 + 1 + 1 + 1 + 1 + 1 = 13)
+    if clk.hitCount() + clk.missCount() != 13u { return 40 }
+
+    // 10. degenerate capacity-1 cache: with a single frame, every miss
+    //     must evict the sole resident page (no second chance possible —
+    //     the hand comes right back around to the frame it just set)
+    let tiny = new ClockCache(1u)
+    if tiny.capacity() != 1u { return 43 }
+
+    let t1 = tiny.access(200)
+    if t1 != null { return 44 }
+    if tiny.occupied() != 1u { return 45 }
+
+    let t2 = tiny.access(200)
+    if t2 != null { return 46 }
+    if tiny.hitCount() != 1u { return 47 }
+
+    let t3 = tiny.access(201)
+    if t3 == null { return 48 }
+    if !evictedIdIs(t3, 200) { return 49 }
+    if tiny.evictionCount() != 1u { return 50 }
+    if tiny.occupied() != 1u { return 51 }
+
+    let t4 = tiny.access(202)
+    if t4 == null { return 52 }
+    if !evictedIdIs(t4, 201) { return 53 }
+    if tiny.evictionCount() != 2u { return 54 }
+    if tiny.missCount() != 3u { return 55 }
+    if tiny.hitCount() != 1u { return 56 }
+
+    // 11. cross-cache algebraic check, independent of either cache's
+    //     internal counters: total evictions across both simulations
+    if clk.evictionCount() + tiny.evictionCount() != 5u { return 57 }
+
+    return 42
+}

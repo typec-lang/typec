@@ -1,0 +1,168 @@
+// cms.tc — Count-Min Sketch: approximate frequency counter backed by a
+// flat depth*width counter table (one preallocated array, row-major).
+// Each of `depth` hash functions maps an item to a column per row; add()
+// bumps one cell per row, estimate() takes the MIN across those cells —
+// collisions can only inflate the estimate, never deflate it below the
+// true count. ExactRegistry is a dumb ground-truth side table (linear
+// list, grown with push) main.tc uses to check that guarantee.
+
+type FrequencyEstimator = interface {
+    mut fn add(item: string, count: uint) -> void
+    mut fn estimate(item: string) -> uint
+}
+
+type CountMinSketch = class FrequencyEstimator {
+    let width: uint
+    let depth: uint
+    let table: uint[]        // row-major, size width * depth, preallocated
+    let seeds: uint[]        // one per-row hash seed, preallocated
+    let total: uint
+    let peakName: string?
+    let peakEstimate: uint
+
+    mut fn init(width: uint, depth: uint) {
+        let w = if width == 0u => 1u else width
+        let d = if depth == 0u => 1u else depth
+        this.width = w
+        this.depth = d
+        this.table = new uint[](w * d, 0u)
+        this.seeds = new uint[](d, 0u)
+        let i = 0u
+        while i < d {
+            this.seeds[i] = (i + 1u) * 2654435761u
+            i = i + 1u
+        }
+        this.total = 0u
+        this.peakName = null
+        this.peakEstimate = 0u
+    }
+
+    // djb2-style rolling hash, salted per row, folded into [0, width).
+    mut fn hashRow(row: uint, item: string) -> uint {
+        let h = this.seeds[row]
+        let len = item.length()
+        foreach i: uint in 0u, len {
+            h = (h * 33u) + item.charCodeAt(i)
+        }
+        return h % this.width
+    }
+
+    mut fn add(item: string, count: uint) -> void {
+        let row = 0u
+        while row < this.depth {
+            let idx = row * this.width + this.hashRow(row, item)
+            this.table[idx] = this.table[idx] + count
+            row = row + 1u
+        }
+        this.total = this.total + count
+        let est = this.estimate(item)
+        if this.peakName == null || est > this.peakEstimate {
+            this.peakName = item
+            this.peakEstimate = est
+        }
+    }
+
+    mut fn estimate(item: string) -> uint {
+        let row = 0u
+        let best = 0u
+        let first = true
+        while row < this.depth {
+            let v = this.table[row * this.width + this.hashRow(row, item)]
+            if first || v < best {
+                best = v
+                first = false
+            }
+            row = row + 1u
+        }
+        return best
+    }
+
+    // Sum of one row's counters always equals `total` (every add() touches
+    // exactly one cell per row), independent of where collisions land.
+    mut fn rowSum(row: uint) -> uint {
+        let s = 0u
+        let c = 0u
+        while c < this.width {
+            s = s + this.table[row * this.width + c]
+            c = c + 1u
+        }
+        return s
+    }
+
+    fn totalAdded() -> uint = this.total
+    fn heaviestSeen() -> string? = this.peakName
+
+    // Elementwise-sums another same-shaped sketch's table into this one;
+    // rejects (false, no mutation) on a shape mismatch.
+    mut fn merge(other: CountMinSketch) -> bool {
+        if other.width != this.width || other.depth != this.depth {
+            return false
+        }
+        let n = this.width * this.depth
+        let i = 0u
+        while i < n {
+            this.table[i] = this.table[i] + other.table[i]
+            i = i + 1u
+        }
+        this.total = this.total + other.total
+        return true
+    }
+}
+
+type RegEntry = class {
+    let name: string
+    let count: uint
+
+    mut fn init(name: string, count: uint) {
+        this.name = name
+        this.count = count
+    }
+}
+
+// Ground-truth exact counter: linear list of (name, count), grown with
+// push, O(n) lookup — exists only to check the sketch, not compete with it.
+type ExactRegistry = class {
+    let entries: RegEntry[]
+
+    mut fn init() {
+        this.entries = []
+    }
+
+    fn *find(name: string) -> RegEntry? {
+        let i = 0u
+        while i < this.entries.length {
+            let e = this.entries[i]
+            if e.name == name { return e }
+            i = i + 1u
+        }
+        return null
+    }
+
+    mut fn record(name: string, count: uint) -> void {
+        let existing = this.find(name)
+        if existing == null {
+            this.entries.push(new RegEntry(name, count))
+        } else {
+            let e = existing!
+            e.count = e.count + count
+        }
+    }
+
+    mut fn countOf(name: string) -> uint {
+        let e = this.find(name)
+        if e == null { return 0u }
+        return e!.count
+    }
+
+    fn size() -> uint = this.entries.length
+
+    mut fn totalCount() -> uint {
+        let s = 0u
+        let i = 0u
+        while i < this.entries.length {
+            s = s + this.entries[i].count
+            i = i + 1u
+        }
+        return s
+    }
+}

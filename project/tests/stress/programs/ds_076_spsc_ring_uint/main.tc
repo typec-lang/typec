@@ -1,0 +1,97 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+from mylib import SpscRing, Producer, Consumer, produceRun, consumeRun
+
+// Closed-form sum of the inclusive range [a, b] (a <= b) — used to check
+// batches of sequential payload values without hardcoding totals.
+local fn sumRange(a: uint, b: uint) -> uint = (a + b) * (b - a + 1u) / 2u
+
+fn main() -> int {
+    let cap: uint = 5u
+    let ring = new SpscRing(cap)
+
+    // --- Phase A: fresh-buffer invariants ---
+    if ring.capacity() != cap { return 1 }
+    if ring.available() != 0u { return 2 }
+    if ring.produced() != 0u { return 3 }
+    if ring.consumed() != 0u { return 4 }
+    if ring.dropped() != 0u { return 5 }
+    if ring.poll() != null { return 6 }              // nullable return on empty ring
+    if ring.highWaterMark() != 0u { return 7 }
+
+    // --- Phase B: fill to capacity via the raw offer/poll API, confirm
+    //     overflow is refused rather than silently accepted ---
+    foreach i: uint in 0u, cap {
+        if !ring.offer(i + 1u) { return 8 }
+    }
+    if ring.available() != cap { return 9 }
+    if ring.offer(999u) { return 10 }                 // must be refused: ring is full
+    if ring.dropped() != 1u { return 11 }
+
+    foreach i: uint in 0u, cap {
+        let v = ring.poll()
+        if v is null { return 12 }
+        if v! != i + 1u { return 12 }                 // strict FIFO order
+    }
+    if ring.available() != 0u { return 13 }
+    if ring.produced() != cap { return 14 }
+    if ring.consumed() != cap { return 15 }
+
+    // Cross-check through both narrow interface views of the SAME object
+    // (proves structural dispatch reaches shared state, not a copy).
+    let p: Producer = ring
+    let c: Consumer = ring
+    if p.produced() != c.consumed() { return 16 }
+    if ring.highWaterMark() != cap { return 17 }
+
+    // --- Phase C: many small produce/drain laps, forcing head and tail to
+    //     wrap around the backing array several times over ---
+    let batchSize: uint = 3u
+    let laps: uint = 6u
+    let phaseCStart: uint = 7u
+    let nextValue: uint = phaseCStart
+    let runningSum: uint = 0u
+
+    foreach lap: uint in 0u, laps {
+        let accepted = produceRun(ring, nextValue, batchSize)
+        if accepted != batchSize { return 18 }
+
+        let drained = consumeRun(ring, batchSize)
+        if drained.length != batchSize { return 19 }
+
+        foreach j: uint in 0u, batchSize {
+            if drained[j] != nextValue + j { return 20 }
+            runningSum = runningSum + drained[j]
+        }
+        nextValue = nextValue + batchSize
+    }
+
+    let totalPhaseC: uint = laps * batchSize
+    let expectedSumPhaseC = sumRange(phaseCStart, phaseCStart + totalPhaseC - 1u)
+    if runningSum != expectedSumPhaseC { return 21 }
+    if ring.available() != 0u { return 22 }
+
+    // --- Phase D: a single bulk produce run larger than capacity, offered
+    //     to an empty ring in one shot — must accept exactly `cap` items
+    //     and drop the rest (no interleaved drain to save it) ---
+    let dropsBefore = ring.dropped()
+    let bigCount: uint = 2u * cap + 2u
+    let accepted2 = produceRun(ring, nextValue, bigCount)
+    if accepted2 != cap { return 23 }
+    if ring.dropped() != dropsBefore + (bigCount - accepted2) { return 24 }
+
+    let drainedBig = consumeRun(ring, cap)
+    if drainedBig.length != cap { return 25 }
+    foreach j: uint in 0u, cap {
+        if drainedBig[j] != nextValue + j { return 26 }
+    }
+    if ring.available() != 0u { return 27 }
+
+    // --- Final global invariant: `dropped()` counts failed attempts that
+    //     never became a stored item, so it does not add into produced();
+    //     every item that *was* accepted (produced) has now been consumed,
+    //     since the ring is empty (available() == 0) at this point.
+    if ring.produced() != ring.consumed() { return 28 }
+
+    return 42
+}

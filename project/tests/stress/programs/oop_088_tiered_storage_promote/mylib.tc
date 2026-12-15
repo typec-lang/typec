@@ -1,0 +1,235 @@
+// mylib.tc — a three-tier storage manager (Hot/Warm/Cold) for
+// oop_088_tiered_storage_promote. Items live in exactly one tier at a
+// time; frequently-accessed items get PROMOTED into a hotter (smaller,
+// capacity-limited) tier. A promotion that would overflow the destination
+// tier is rolled back atomically — the item stays where it was and no
+// bytes are lost. All three tier classes share the same record-keeping
+// logic via one impl bundle but keep fully independent counters.
+
+type StorageTier = interface {
+    fn name() -> string
+    fn itemCount() -> uint
+    fn usedBytes() -> uint
+    fn capacityBytes() -> uint
+    fn contains(id: uint) -> bool
+    mut fn insert(id: uint, size: uint) -> bool
+    mut fn remove(id: uint) -> uint
+}
+
+// Shared record-keeping: parallel (ids, sizes) arrays plus a running
+// used-byte total, bound against a fixed capacity. Every concrete tier
+// binds this against ITS OWN fields of the same names.
+type Ledger = impl (ids: uint[], sizes: uint[], used: uint, cap: uint) {
+    fn has(id: uint) -> bool = this.ids.contains(id)
+    fn hasRoom(size: uint) -> bool = this.used + size <= this.cap
+
+    mut fn addRecord(id: uint, size: uint) -> void {
+        this.ids.push(id)
+        this.sizes.push(size)
+        this.used = this.used + size
+    }
+
+    // Returns (found, size); size is 0u when the id wasn't present.
+    mut fn dropRecord(id: uint) -> (bool, uint) {
+        if !this.ids.contains(id) { return (false, 0u) }
+        let slot = this.ids.indexOf(id)
+        let sz = this.sizes[slot]
+        this.ids.remove(slot)
+        this.sizes.remove(slot)
+        this.used = this.used - sz
+        return (true, sz)
+    }
+}
+
+// The running numbers kept for HotTier as a whole: main creates one and hands it to every HotTier.
+type HotTierStats = class {
+    let totalInserted: uint = 0u
+    let totalRemoved: uint = 0u
+    let peakUsed: uint = 0u
+}
+
+type HotTier = class StorageTier {
+    let ids: uint[]
+    let sizes: uint[]
+    let used: uint
+    let cap: uint
+    let hotTierStats: HotTierStats
+    impl Ledger(ids, sizes, used, cap)
+
+    mut fn init(mut *hotTierStats: HotTierStats, capacity: uint) {
+        this.hotTierStats = hotTierStats
+        this.ids = []
+        this.sizes = []
+        this.used = 0u
+        this.cap = capacity
+    }
+
+    fn name() -> string = "hot"
+    fn itemCount() -> uint = this.ids.length
+    fn usedBytes() -> uint = this.used
+    fn capacityBytes() -> uint = this.cap
+    fn contains(id: uint) -> bool = this.has(id)
+
+    mut fn insert(id: uint, size: uint) -> bool {
+        if this.has(id) || !this.hasRoom(size) { return false }
+        this.addRecord(id, size)
+        this.hotTierStats.totalInserted = this.hotTierStats.totalInserted + 1u
+        if this.used > this.hotTierStats.peakUsed { this.hotTierStats.peakUsed = this.used }
+        return true
+    }
+
+    mut fn remove(id: uint) -> uint {
+        let (found, sz) = this.dropRecord(id)
+        if found { this.hotTierStats.totalRemoved = this.hotTierStats.totalRemoved + 1u }
+        return sz
+    }
+}
+
+// The running numbers kept for WarmTier as a whole: main creates one and hands it to every WarmTier.
+type WarmTierStats = class {
+    let totalInserted: uint = 0u
+    let totalRemoved: uint = 0u
+    let peakUsed: uint = 0u
+}
+
+type WarmTier = class StorageTier {
+    let ids: uint[]
+    let sizes: uint[]
+    let used: uint
+    let cap: uint
+    let warmTierStats: WarmTierStats
+    impl Ledger(ids, sizes, used, cap)
+
+    mut fn init(mut *warmTierStats: WarmTierStats, capacity: uint) {
+        this.warmTierStats = warmTierStats
+        this.ids = []
+        this.sizes = []
+        this.used = 0u
+        this.cap = capacity
+    }
+
+    fn name() -> string = "warm"
+    fn itemCount() -> uint = this.ids.length
+    fn usedBytes() -> uint = this.used
+    fn capacityBytes() -> uint = this.cap
+    fn contains(id: uint) -> bool = this.has(id)
+
+    mut fn insert(id: uint, size: uint) -> bool {
+        if this.has(id) || !this.hasRoom(size) { return false }
+        this.addRecord(id, size)
+        this.warmTierStats.totalInserted = this.warmTierStats.totalInserted + 1u
+        if this.used > this.warmTierStats.peakUsed { this.warmTierStats.peakUsed = this.used }
+        return true
+    }
+
+    mut fn remove(id: uint) -> uint {
+        let (found, sz) = this.dropRecord(id)
+        if found { this.warmTierStats.totalRemoved = this.warmTierStats.totalRemoved + 1u }
+        return sz
+    }
+}
+
+// The running numbers kept for ColdTier as a whole: main creates one and hands it to every ColdTier.
+type ColdTierStats = class {
+    let totalInserted: uint = 0u
+    let totalRemoved: uint = 0u
+    let peakUsed: uint = 0u
+}
+
+type ColdTier = class StorageTier {
+    let ids: uint[]
+    let sizes: uint[]
+    let used: uint
+    let cap: uint
+    let coldTierStats: ColdTierStats
+    impl Ledger(ids, sizes, used, cap)
+
+    mut fn init(mut *coldTierStats: ColdTierStats, capacity: uint) {
+        this.coldTierStats = coldTierStats
+        this.ids = []
+        this.sizes = []
+        this.used = 0u
+        this.cap = capacity
+    }
+
+    fn name() -> string = "cold"
+    fn itemCount() -> uint = this.ids.length
+    fn usedBytes() -> uint = this.used
+    fn capacityBytes() -> uint = this.cap
+    fn contains(id: uint) -> bool = this.has(id)
+
+    mut fn insert(id: uint, size: uint) -> bool {
+        if this.has(id) || !this.hasRoom(size) { return false }
+        this.addRecord(id, size)
+        this.coldTierStats.totalInserted = this.coldTierStats.totalInserted + 1u
+        if this.used > this.coldTierStats.peakUsed { this.coldTierStats.peakUsed = this.used }
+        return true
+    }
+
+    mut fn remove(id: uint) -> uint {
+        let (found, sz) = this.dropRecord(id)
+        if found { this.coldTierStats.totalRemoved = this.coldTierStats.totalRemoved + 1u }
+        return sz
+    }
+}
+
+let const WARM_PROMOTE_THRESHOLD: uint = 3u
+let const HOT_PROMOTE_THRESHOLD: uint = 6u
+
+// Moves `id` from `from` into `to`, entirely through the StorageTier
+// interface. If `to` has no room the move is rolled back — `from` gets
+// the item back and no bytes are lost. Returns true iff the move stuck.
+fn promoteItem(mut from: StorageTier, mut to: StorageTier, id: uint) -> bool {
+    if !from.contains(id) { return false }
+    let size = from.remove(id)
+    if to.insert(id, size) { return true }
+    from.insert(id, size)
+    return false
+}
+
+// Replays an access trace against (cold, warm, hot), promoting an item out
+// of cold once it has been hit WARM_PROMOTE_THRESHOLD times, and out of
+// warm once it has been hit HOT_PROMOTE_THRESHOLD times. Returns the
+// per-item hit counts (index i corresponds to item id (i + 1u)).
+fn runWorkload(mut cold: StorageTier, mut warm: StorageTier, mut hot: StorageTier, trace: uint[], itemCount: uint) -> uint[] {
+    let hits: uint[] = []
+    foreach i: uint in 0u, itemCount {
+        hits.push(0u)
+    }
+    foreach id in trace {
+        let idx = id - 1u
+        hits[idx] = hits[idx] + 1u
+        if hits[idx] == WARM_PROMOTE_THRESHOLD && cold.contains(id) {
+            promoteItem(cold, warm, id)
+        } else if hits[idx] == HOT_PROMOTE_THRESHOLD && warm.contains(id) {
+            promoteItem(warm, hot, id)
+        }
+    }
+    return hits
+}
+
+// Pure aggregate helpers dispatched purely through the StorageTier
+// interface array — no knowledge of which concrete class backs each slot.
+fn totalItems(tiers: StorageTier[]) -> uint {
+    let n = 0u
+    foreach t in tiers {
+        n = n + t.itemCount()
+    }
+    return n
+}
+
+fn totalBytesUsed(tiers: StorageTier[]) -> uint {
+    let n = 0u
+    foreach t in tiers {
+        n = n + t.usedBytes()
+    }
+    return n
+}
+
+// Index of the tier holding `id` within `tiers`, or tiers.length if none does.
+fn tierIndexOf(id: uint, tiers: StorageTier[]) -> uint {
+    foreach idx, t in tiers {
+        if t.contains(id) { return idx }
+    }
+    return tiers.length
+}

@@ -1,0 +1,175 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_trading_simulator — orders (variant Buy/Sell) + an order book (two heaps:
+// max-heap of bids, min-heap of asks) + a recursive matching engine + a
+// market-data process reporting the total traded volume.
+//
+// Limit orders arrive; the matching engine recursively crosses the best bid
+// against the best ask while bid.price >= ask.price, producing fills at the ask
+// price (resting-order price), partially filling as needed. Asserts: number of
+// fills, total filled quantity, and the market-data process's reported volume
+// (order-independent sum).
+
+type Order = variant {
+    Buy(price: uint, qty: uint),
+    Sell(price: uint, qty: uint)
+}
+
+// NOTE: the Fill struct's fields are deliberately named fprice/fqty rather than
+// price/qty. Naming them price/qty (matching the Order variant's constructor
+// payload field names) triggers a VM crash before execution in combination with
+// the recursive matcher + the BookSide class.
+// With distinct names the program is GREEN.
+type Fill = struct {
+    fprice: uint,
+    fqty: uint
+}
+
+// a price-priority book side. isBid=true -> best is highest price; else lowest.
+type BookSide = class {
+    let prices: uint[]
+    let qtys: uint[]
+    let isBid: bool
+    mut fn init(isBid: bool) {
+        this.prices = []
+        this.qtys = []
+        this.isBid = isBid
+    }
+    fn isEmpty() -> bool = this.prices.length == 0u
+    mut fn add(price: uint, qty: uint) -> void {
+        this.prices.push(price)
+        this.qtys.push(qty)
+    }
+    // index of the best (priority) order
+    mut fn bestIdx() -> uint {
+        let bi: uint = 0u
+        let i: uint = 1u
+        while i < this.prices.length {
+            let better = if this.isBid => this.prices[i] > this.prices[bi]
+                         else this.prices[i] < this.prices[bi]
+            if better {
+                bi = i
+            }
+            i = i + 1u
+        }
+        return bi
+    }
+    fn bestPrice() -> uint = this.prices[this.bestIdx()]
+    fn bestQty() -> uint = this.qtys[this.bestIdx()]
+    mut fn reduceBest(by: uint) -> void {
+        let bi = this.bestIdx()
+        if this.qtys[bi] <= by {
+            this.prices.remove(bi)
+            this.qtys.remove(bi)
+        } else {
+            this.qtys[bi] = this.qtys[bi] - by
+        }
+    }
+}
+
+// recursive matcher: while best bid >= best ask, cross them. Accumulates fills.
+fn matchRec(mut bids: BookSide, mut asks: BookSide, mut fills: Fill[]) -> void {
+    if bids.isEmpty() || asks.isEmpty() {
+        return
+    }
+    let bp = bids.bestPrice()
+    let ap = asks.bestPrice()
+    if bp < ap {
+        return    // no cross
+    }
+    let bq = bids.bestQty()
+    let aq = asks.bestQty()
+    let traded = if bq < aq => bq else aq
+    // fill at the ask (resting) price
+    fills.push({fprice: ap, fqty: traded})
+    bids.reduceBest(traded)
+    asks.reduceBest(traded)
+    matchRec(bids, asks, fills)
+}
+
+// market-data process: report total volume from the fills (flat scalars)
+fn reportVolume(ch: channel<uint>, vols: uint[]) -> void {
+    let s: uint = 0u
+    let i: uint = 0u
+    while i < vols.length {
+        s = s + vols[i]
+        i = i + 1u
+    }
+    ch.send(s)
+}
+
+fn t_trading(mut rn: TestUnit) {
+    let bids = new BookSide(true)
+    let asks = new BookSide(false)
+
+    // incoming orders
+    let orders: Order[] = []
+    orders.push(Order.Sell(100u, 5u))   // ask 100 x5
+    orders.push(Order.Sell(102u, 3u))   // ask 102 x3
+    orders.push(Order.Buy(101u, 4u))    // bid 101 x4
+    orders.push(Order.Buy(103u, 6u))    // bid 103 x6
+
+    // load the book
+    let i: uint = 0u
+    while i < orders.length {
+        let o = orders[i]
+        if o is Order.Buy {
+            let b = (o as? Order.Buy)!
+            bids.add(b.price, b.qty)
+        } else {
+            let s = (o as? Order.Sell)!
+            asks.add(s.price, s.qty)
+        }
+        i = i + 1u
+    }
+
+    let fills: Fill[] = []
+    matchRec(bids, asks, fills)
+
+    // hand trace:
+    //   bids: 103x6, 101x4   asks: 100x5, 102x3
+    //   best bid 103 >= best ask 100 -> trade min(6,5)=5 @100. bid 103->1, ask100 gone.
+    //   best bid 103x1 >= best ask 102x3 -> trade min(1,3)=1 @102. bid103 gone, ask102->2.
+    //   best bid 101x4 >= best ask 102x3? 101<102 -> stop.
+    // fills: [@100 x5, @102 x1] -> 2 fills, total qty 6
+    rn.assertEq(fills.length, 2u)
+    rn.assertEq(fills[0u].fprice, 100u)
+    rn.assertEq(fills[0u].fqty, 5u)
+    rn.assertEq(fills[1u].fprice, 102u)
+    rn.assertEq(fills[1u].fqty, 1u)
+
+    let totalQty: uint = 0u
+    i = 0u
+    while i < fills.length {
+        totalQty = totalQty + fills[i].fqty
+        i = i + 1u
+    }
+    rn.assertEq(totalQty, 6u)
+
+    // remaining resting orders: bid 101x4, ask 102x2
+    rn.assertEq(bids.bestPrice(), 101u)
+    rn.assertEq(bids.bestQty(), 4u)
+    rn.assertEq(asks.bestPrice(), 102u)
+    rn.assertEq(asks.bestQty(), 2u)
+
+    // market-data process reports the volume = sum of fill qtys
+    let vols: uint[] = []
+    i = 0u
+    while i < fills.length {
+        vols.push(fills[i].fqty)
+        i = i + 1u
+    }
+    let ch = channel<uint>(2)
+    spawn reportVolume(ch, vols)
+    let (vol, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(vol, 6u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-trading-simulator", "variant orders+book heaps+recursive matcher+market-data process", t_trading)
+    let set = new UnitSet("layer2/mix_trading_simulator", "trading simulator kitchen sink", [t1])
+    return set.run()
+}

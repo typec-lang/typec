@@ -1,0 +1,127 @@
+// circuit.tc — an overcurrent circuit breaker as an explicit state variant.
+// Events (load readings, surges, manual trips, resets) drive a deterministic
+// transition function; runCircuit replays a fixed event sequence, recording
+// every resulting state.
+
+type Event = variant {
+    Load(amps: f64),
+    Surge(amps: f64),
+    ManualTrip(reason: string),
+    Reset()
+}
+
+type BreakerState = variant {
+    Closed(amps: f64),
+    Tripped(reason: string, amps: f64),
+    Fault(code: uint)
+}
+
+let const RATED_MAX: f64 = 20.0
+let const SURGE_MAX: f64 = 35.0
+
+fn initialState() -> BreakerState = BreakerState.Closed(0.0)
+
+// Once Tripped/Fault, only Reset() has any effect.
+fn applyEvent(*state: BreakerState, ev: Event) -> BreakerState {
+    if state is BreakerState.Tripped || state is BreakerState.Fault {
+        if ev is Event.Reset { return BreakerState.Closed(0.0) }
+        return state
+    }
+    // state is guaranteed Closed past this point (only 3 ctors total)
+    if ev is Event.Load {
+        let e = (ev as? Event.Load)!
+        if e.amps < 0.0 { return BreakerState.Fault(1u) }
+        if e.amps > RATED_MAX { return BreakerState.Tripped("overcurrent", e.amps) }
+        return BreakerState.Closed(e.amps)
+    }
+    if ev is Event.Surge {
+        let e = (ev as? Event.Surge)!
+        if e.amps < 0.0 { return BreakerState.Fault(1u) }
+        if e.amps > SURGE_MAX { return BreakerState.Tripped("surge", e.amps) }
+        if e.amps > RATED_MAX { return BreakerState.Tripped("overcurrent", e.amps) }
+        return BreakerState.Closed(e.amps)
+    }
+    if ev is Event.ManualTrip {
+        let e = (ev as? Event.ManualTrip)!
+        let c = (state as? BreakerState.Closed)!
+        return BreakerState.Tripped(e.reason, c.amps)
+    }
+    return state   // Reset() while healthy: no-op
+}
+
+fn runCircuit(events: Event[]) -> BreakerState[] {
+    let history: BreakerState[] = []
+    let state = initialState()
+    foreach ev in events {
+        state = applyEvent(state, ev)
+        history.push(state)
+    }
+    return history
+}
+
+// match expression — exhaustive classification of a single state.
+fn labelState(state: BreakerState) -> string {
+    return match state {
+        BreakerState.Closed(amps) => "closed",
+        BreakerState.Tripped(reason, amps) => "tripped:" + reason,
+        BreakerState.Fault(code) => "fault:" + code
+    }
+}
+
+// match statement — side-effecting tally over the full history.
+fn tally(history: BreakerState[]) -> (uint, uint, uint) {
+    let closedN: uint = 0u
+    let trippedN: uint = 0u
+    let faultN: uint = 0u
+    foreach s in history {
+        match s {
+            BreakerState.Closed(amps) { closedN = closedN + 1u }
+            BreakerState.Tripped(reason, amps) { trippedN = trippedN + 1u }
+            BreakerState.Fault(code) { faultN = faultN + 1u }
+        }
+    }
+    return (closedN, trippedN, faultN)
+}
+
+fn isTripped(state: BreakerState) -> bool = state is BreakerState.Tripped
+
+// match statement + is/as! narrowing: one pass distilling the whole
+// history into (last trip reason, last trip amps, fault code, final
+// Closed amps or -1.0 if the history didn't end Closed).
+fn analyze(history: BreakerState[]) -> (string, f64, uint, f64) {
+    let reason = "none"
+    let tripAmps = -1.0
+    let code: uint = 0u
+    foreach s in history {
+        match s {
+            BreakerState.Closed(amps) { }
+            BreakerState.Tripped(r, amps) {
+                reason = r
+                tripAmps = amps
+            }
+            BreakerState.Fault(c) { code = c }
+        }
+    }
+    let finalAmps = -1.0
+    if history.length > 0u {
+        let last = history[history.length - 1u]
+        if last is BreakerState.Closed {
+            let c = (last as? BreakerState.Closed)!
+            finalAmps = c.amps
+        }
+    }
+    return (reason, tripAmps, code, finalAmps)
+}
+
+// Count of direct (Tripped|Fault) -> Closed transitions (reset recoveries).
+fn recoveredCount(history: BreakerState[]) -> uint {
+    let n: uint = 0u
+    let i: uint = 1u
+    while i < history.length {
+        let prevDown = history[i - 1u] is BreakerState.Tripped || history[i - 1u] is BreakerState.Fault
+        let curUp = history[i] is BreakerState.Closed
+        if prevDown && curUp { n = n + 1u }
+        i = i + 1u
+    }
+    return n
+}

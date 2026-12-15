@@ -1,0 +1,73 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from graph import Graph, LinkState, effectiveCost
+from dijkstra import dijkstra
+from table import RoutingTable
+
+// mix3_routing_modules — cross-file: graph.tc (Graph class + Edge struct +
+// LinkState variant), dijkstra.tc (shortest paths), table.tc (RoutingTable
+// class). A worker process computes the route cost to a target. The graph is
+// fixed, so all costs are hand-derived.
+//
+// Features mixed: classes (Graph/RoutingTable) + structs (Edge) + variants
+// (LinkState) + processes + cross-file linking. Determinism: Dijkstra on a
+// fixed weighted DAG-ish graph yields a unique distance vector.
+
+// build the canonical test network (5 nodes).
+fn buildNetwork() -> Graph {
+    let g = new Graph(5u)
+    g.addEdge(0u, 1u, 4u)
+    g.addEdge(0u, 2u, 1u)
+    g.addEdge(2u, 1u, 2u)
+    g.addEdge(2u, 3u, 5u)
+    g.addEdge(1u, 3u, 1u)
+    g.addEdge(3u, 4u, 3u)
+    return g
+}
+
+// worker process: rebuild the network and return cost from src to dst (flat scalar).
+fn routeWorker(src: uint, dst: uint) -> uint {
+    let g = buildNetwork()
+    let dist = dijkstra(g, src)
+    return dist[dst]
+}
+
+fn t_routing(mut rn: TestUnit) {
+    let g = buildNetwork()
+    let rt = new RoutingTable(g, 0u)
+    rn.assertEq<uint>(rt.entries(), 5u)
+
+    // hand-computed distances from 0:
+    //   0:0  2:1  1:3 (via 0->2->1)  3:4 (via ...->1->3)  4:7 (via ...->3->4)
+    rn.assertEq<uint>(rt.costTo(0u), 0u)
+    rn.assertEq<uint>(rt.costTo(1u), 3u)
+    rn.assertEq<uint>(rt.costTo(2u), 1u)
+    rn.assertEq<uint>(rt.costTo(3u), 4u)
+    rn.assertEq<uint>(rt.costTo(4u), 7u)
+
+    // worker process recomputes the cost to node 4 -> 7
+    let p = spawn routeWorker(0u, 4u)
+    let (cost, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(cost, 7u)
+
+    // a second worker for a different target (node 1 -> 3)
+    let p2 = spawn routeWorker(0u, 1u)
+    let (cost2, st2) = p2.await()
+    rn.assertEq(st2 == ProcessStatus.Ok, true)
+    if st2 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(cost2, 3u)
+}
+
+fn t_linkstate(mut rn: TestUnit) {
+    rn.assertEq<uint>(effectiveCost(LinkState.Up(42u)), 42u)
+    rn.assertEq<uint>(effectiveCost(LinkState.Down()), 1000000u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("routing", "dijkstra routing table + worker process", t_routing)
+    let t2 = new TestUnit("linkstate", "link state effective cost", t_linkstate)
+    let set = new UnitSet("layer3/mix3_routing_modules", "cross-file routing", [t1, t2])
+    return set.run()
+}

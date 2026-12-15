@@ -1,0 +1,78 @@
+//@exit 0
+// std.json serializes through a byte writer: compact and pretty output must be
+// byte-identical to the former string-building serializer, and writeTo must
+// append at an offset into a buffer that grows.
+from std.json import stringify, writeTo, JsonValue, JsonEntry, JsonWriter
+from std._ffi.string import __str
+
+fn main() -> int {
+    let none: JsonValue[] = []
+    let noEntries: JsonEntry[] = []
+    let tags: JsonValue[] = [JsonValue.Str("a"), JsonValue.Str("b\"c\\d\n\te"), JsonValue.Int(-5), JsonValue.Float(1.5), JsonValue.Bool(false), JsonValue.Null()]
+    let entries: JsonEntry[] = [
+        {key: "id", value: JsonValue.Uint(7u)},
+        {key: "na\"me", value: JsonValue.Str("x")},
+        {key: "tags", value: JsonValue.Array(tags)},
+        {key: "empty", value: JsonValue.Array(none)},
+        {key: "obj", value: JsonValue.Object(noEntries)}
+    ]
+    let v = JsonValue.Object(entries)
+    let c = stringify(v)
+    let expectC = "{\"id\":7,\"na\\\"me\":\"x\",\"tags\":[\"a\",\"b\\\"c\\\\d\\n\\te\",-5,1.5,false,null],\"empty\":[],\"obj\":{}}"
+    if c != expectC { return 1 }
+    let p = stringify(v, true)
+    let expectP = "{\n    \"id\": 7,\n    \"na\\\"me\": \"x\",\n    \"tags\": [\n        \"a\",\n        \"b\\\"c\\\\d\\n\\te\",\n        -5,\n        1.5,\n        false,\n        null\n    ],\n    \"empty\": [],\n    \"obj\": {}\n}"
+    if p != expectP { return 2 }
+    let buf: byte[] = []
+    buf.resize(4u, 0)
+    buf[0] = 0x58u as byte
+    let n = writeTo(v, buf, 1u)
+    if __str.from_bytes(buf, n) != "X" + expectC { return 3 }
+    if stringify(JsonValue.Str("")) != "\"\"" { return 4 }
+    if stringify(JsonValue.Uint(18446744073709551615u)) != "18446744073709551615" { return 5 }
+    // the streaming writer places the commas and matches the tree's text
+    let wb: byte[] = []
+    wb.resize(8u, 0)
+    let w = new JsonWriter(wb, 0u)
+    w.beginObject().key("id").uint(7u).key("na\"me").str("x").key("tags").beginArray()
+        .str("a").str("b\"c\\d\n\te").int(-5).float(1.5).bool(false).null().endArray()
+        .key("empty").beginArray().endArray().key("obj").beginObject().endObject().endObject()
+    if w.toString() != expectC { return 6 }
+    w.reset(0u)
+    w.beginArray().value(v).uint(1u).endArray()
+    if w.toString() != "[" + expectC + ",1]" { return 7 }
+    // escapes: the two-letter forms, control bytes as \u00xx, non-ASCII as itself
+    let ctl: byte[] = []
+    ctl.resize(5u, 0)
+    ctl[0] = 120u as byte
+    ctl[1] = 1u as byte
+    ctl[2] = 121u as byte
+    ctl[3] = 31u as byte
+    ctl[4] = 122u as byte
+    if stringify(JsonValue.Str(__str.from_bytes(ctl, 5u))) != "\"x\\u0001y\\u001fz\"" { return 8 }
+    if stringify(JsonValue.Str("a\u{8}b\u{C}c\rd")) != "\"a\\bb\\fc\\rd\"" { return 9 }
+    if stringify(JsonValue.Str("é 日本 😀")) != "\"é 日本 😀\"" { return 10 }
+    // numbers: the smallest int, a fraction, negative zero, and the non-finite values as null
+    if stringify(JsonValue.Int(-9223372036854775808)) != "-9223372036854775808" { return 11 }
+    if stringify(JsonValue.Float(0.1)) != "0.1" { return 12 }
+    if stringify(JsonValue.Float(-0.0)) != "-0.0" { return 13 }
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    if stringify(JsonValue.Float(nan)) != "null" { return 14 }
+    if stringify(JsonValue.Float(inf)) != "null" { return 15 }
+    if stringify(JsonValue.Float(0.0 - inf)) != "null" { return 16 }
+    // exponent form carries a digit before the exponent, with or without a fraction
+    if stringify(JsonValue.Float(1e21)) != "1e21" { return 18 }
+    if stringify(JsonValue.Float(1e-7)) != "1e-7" { return 19 }
+    if stringify(JsonValue.Float(1e300)) != "1e300" { return 20 }
+    if stringify(JsonValue.Float(1.5e21)) != "1.5e21" { return 21 }
+    if ("" + 1e-7) != "1e-7" { return 22 }
+    // pretty output indents every nesting level by four spaces
+    let l0: JsonValue[] = [JsonValue.Int(1)]
+    let l1: JsonValue[] = [JsonValue.Array(l0)]
+    let l2: JsonValue[] = [JsonValue.Array(l1)]
+    let deepEntries: JsonEntry[] = [{key: "k", value: JsonValue.Array(l2)}]
+    let deep = stringify(JsonValue.Object(deepEntries), true)
+    if deep != "{\n    \"k\": [\n        [\n            [\n                1\n            ]\n        ]\n    ]\n}" { return 17 }
+    return 0
+}

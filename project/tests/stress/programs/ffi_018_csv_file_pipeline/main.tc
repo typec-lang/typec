@@ -1,0 +1,166 @@
+//@exit 42
+// ffi_018_csv_file_pipeline — a deterministic CSV file pipeline: generate a
+// ledger batch in memory, write it to disk as quoted CSV, read + parse it
+// back, filter + aggregate by category (pure, no disk), write the aggregate
+// as a second CSV, read + parse THAT back too, and cross-check every stage
+// against an independently (no-disk) computed reference. Cleans up both
+// files regardless of which check (if any) fails.
+//
+// Features: std.fs (writeText/readText via csvlib, fs.exists/fs.remove),
+// std.os (env.getOr, os.cwd), std.time (Instant, fromSecs/diffDays/millis/
+// secs, ISO-8601 stamping + round trip), sibling library import,
+// RFC4180-lite CSV quoting, Result/Status variants, tuple-free struct
+// literals, array aggregation.
+from std.common import Result, Status
+from std.fs.fs import fs
+from std.os import os, env
+from std.time import Instant, NANOS_PER_SEC, fromSecs, diffDays, millis, secs
+from csvlib import Row, CategoryTotal, genBatch, writeRows, readRows,
+    writeTotals, readTotals, readGeneratedAt, aggregateByCategory,
+    sumAmounts, sumTotals, sumCounts, rowsEqual, totalsEqual
+
+fn main() -> int {
+    let const seed: uint = 314159265u
+    let const count: uint = 12u
+    let const t0: Instant = {nanos: 1700000000u * NANOS_PER_SEC}
+
+    let prefix = env.getOr("TCCC_STRESS_FFI018_PREFIX", "tccc_csv_pipeline")
+    let inputPath = "./" + prefix + "_input.csv"
+    let totalsPath = "./" + prefix + "_totals.csv"
+
+    let failCode = 0
+
+    // 1. Clean slate: neither file should already exist.
+    if fs.exists(inputPath) || fs.exists(totalsPath) {
+        failCode = 1
+    }
+
+    // 2. Generate the batch purely in memory (no disk, no randomness).
+    let batch = genBatch(count, seed)
+    if failCode == 0 && batch.length != count {
+        failCode = 2
+    }
+
+    // 3. Write the batch to disk as CSV.
+    if failCode == 0 {
+        match writeRows(inputPath, batch, t0) {
+            Status.Failed(_) { failCode = 3 }
+            Status.Done() { }
+        }
+    }
+
+    // 4. Read + quote-aware-parse it back; must equal the in-memory batch
+    //    exactly (a real write/read round trip through the OS).
+    let roundTripped: Row[] = []
+    if failCode == 0 {
+        match readRows(inputPath) {
+            Result.Ok(rows) { roundTripped = rows }
+            Result.Err(_) { failCode = 4 }
+        }
+    }
+    if failCode == 0 && !rowsEqual(batch, roundTripped) {
+        failCode = 5
+    }
+
+    // 5. The generated_at stamp written into input.csv must round trip
+    //    through ISO-8601 parsing back to the exact instant it was made from.
+    if failCode == 0 {
+        match readGeneratedAt(inputPath) {
+            Result.Ok(inst) { if inst.nanos != t0.nanos { failCode = 6 } }
+            Result.Err(_) { failCode = 6 }
+        }
+    }
+
+    // 6. Filter (pure, no disk) to the disk-round-tripped rows with a
+    //    positive amount, then aggregate by category.
+    let positives: Row[] = []
+    if failCode == 0 {
+        foreach r in roundTripped {
+            if r.amount > 0 { positives.push(r) }
+        }
+    }
+    let totals = aggregateByCategory(positives)
+
+    // 7. Algebraic cross-check: the per-category totals must sum to exactly
+    //    the same amount as summing the filtered rows directly.
+    if failCode == 0 && sumTotals(totals) != sumAmounts(positives) {
+        failCode = 7
+    }
+
+    // 8. Algebraic cross-check: the per-category counts must sum to exactly
+    //    the number of filtered rows.
+    if failCode == 0 && sumCounts(totals) != positives.length {
+        failCode = 8
+    }
+
+    // 9. Write the aggregate to a second CSV file.
+    if failCode == 0 {
+        match writeTotals(totalsPath, totals, t0) {
+            Status.Failed(_) { failCode = 9 }
+            Status.Done() { }
+        }
+    }
+
+    // 10. Read + parse the totals file back; must equal the in-memory
+    //     aggregate exactly (a second, independent round trip).
+    let totalsBack: CategoryTotal[] = []
+    if failCode == 0 {
+        match readTotals(totalsPath) {
+            Result.Ok(ts) { totalsBack = ts }
+            Result.Err(_) { failCode = 10 }
+        }
+    }
+    if failCode == 0 && !totalsEqual(totals, totalsBack) {
+        failCode = 11
+    }
+
+    // 11. Same ISO-8601 stamp round trip, this time on totals.csv.
+    if failCode == 0 {
+        match readGeneratedAt(totalsPath) {
+            Result.Ok(inst) { if inst.nanos != t0.nanos { failCode = 12 } }
+            Result.Err(_) { failCode = 12 }
+        }
+    }
+
+    // 12. std.time arithmetic: a fixed "1 minute per row" processing window
+    //     starting at t0 must stay inside the same UTC day, and Duration's
+    //     unit conversions must agree with each other.
+    if failCode == 0 {
+        let window = fromSecs(count * 60u)
+        let t1: Instant = {nanos: t0.nanos + window.nanos}
+        if diffDays(t0, t1) != 0 { failCode = 13 }
+        else if millis(window) != count * 60u * 1000u { failCode = 13 }
+        else if secs(window) != (count * 60u) as f64 { failCode = 13 }
+    }
+
+    // 13. std.os sanity — the relative "./..." paths above resolve against
+    //     a real, non-empty working directory.
+    if failCode == 0 && os.cwd().length() == 0u {
+        failCode = 14
+    }
+
+    // ---- Cleanup: always runs, regardless of what failed above, so no
+    // temp files are ever left behind. ----
+    let removedInput = fs.remove(inputPath)
+    let removedTotals = fs.remove(totalsPath)
+    if failCode == 0 {
+        match removedInput {
+            Status.Failed(_) { failCode = 15 }
+            Status.Done() { }
+        }
+    }
+    if failCode == 0 {
+        match removedTotals {
+            Status.Failed(_) { failCode = 16 }
+            Status.Done() { }
+        }
+    }
+    if failCode == 0 && (fs.exists(inputPath) || fs.exists(totalsPath)) {
+        failCode = 17
+    }
+
+    if failCode != 0 {
+        return failCode
+    }
+    return 42
+}

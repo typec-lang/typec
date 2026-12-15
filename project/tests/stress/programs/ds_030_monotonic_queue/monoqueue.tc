@@ -1,0 +1,164 @@
+// monoqueue.tc — MonotonicQueue: an index/value monotonic queue backed by
+// two preallocated parallel arrays (`new uint[](n)` / `new int[](n)`).
+// Values are kept in strictly increasing order front-to-back: pushBack
+// evicts from the BACK whenever the incoming value would break the
+// invariant, so the front is always the minimum of everything currently
+// queued. popFront removes from the FRONT (used once an index falls out
+// of a window, or once a running condition on the front is satisfied).
+// This is the textbook engine behind two different algorithms below:
+// slidingWindowMin (index-window eviction) and shortestSubarraySumAtLeastK
+// (condition-driven eviction over prefix sums, LeetCode 862 — needs a
+// monotonic deque specifically because the array may hold negatives, so a
+// plain two-pointer window does not work).
+
+type MonoQueue = interface {
+    mut fn pushBack(idx: uint, val: int) -> bool
+    mut fn popFront() -> uint?
+    mut fn peekFrontIdx() -> uint?
+    mut fn peekFrontVal() -> int?
+    mut fn peekBackVal() -> int?
+    mut fn size() -> uint
+    mut fn isEmpty() -> bool
+}
+
+type MonotonicQueue = class MonoQueue {
+    let idxBuf: uint[]
+    let valBuf: int[]
+    let cap: uint
+    let head: uint
+    let count: uint
+
+    mut fn init(capacity: uint) {
+        let c = if capacity == 0u => 1u else capacity
+        this.cap = c
+        this.idxBuf = new uint[](c, 0u)
+        this.valBuf = new int[](c, 0)
+        this.head = 0u
+        this.count = 0u
+    }
+
+    fn size() -> uint = this.count
+    fn isEmpty() -> bool = this.count == 0u
+    fn isFull() -> bool = this.count == this.cap
+
+    // Physical slot for the element `i` positions from the logical front.
+    mut fn physIndex(i: uint) -> uint = (this.head + i) % this.cap
+
+    // Drop the back element (invariant maintenance only — never called
+    // when the queue is empty, callers always check peekBackVal first).
+    mut fn dropBack() -> void {
+        this.count = this.count - 1u
+    }
+
+    // Evict from the back while the incoming value would break strict
+    // monotonicity, then append. Returns false only if physically full
+    // after eviction (shouldn't happen for the capacity bounds used by
+    // the algorithms below, but is checked honestly rather than assumed).
+    mut fn pushBack(idx: uint, val: int) -> bool {
+        while !this.isEmpty() {
+            let backVal = this.peekBackVal()
+            if backVal! >= val {
+                this.dropBack()
+            } else {
+                break
+            }
+        }
+        if this.isFull() { return false }
+        let slot = this.physIndex(this.count)
+        this.idxBuf[slot] = idx
+        this.valBuf[slot] = val
+        this.count = this.count + 1u
+        return true
+    }
+
+    mut fn popFront() -> uint? {
+        if this.isEmpty() { return null }
+        let i = this.idxBuf[this.head]
+        this.head = (this.head + 1u) % this.cap
+        this.count = this.count - 1u
+        return i
+    }
+
+    mut fn peekFrontIdx() -> uint? {
+        if this.isEmpty() { return null }
+        return this.idxBuf[this.head]
+    }
+
+    mut fn peekFrontVal() -> int? {
+        if this.isEmpty() { return null }
+        return this.valBuf[this.head]
+    }
+
+    mut fn peekBackVal() -> int? {
+        if this.isEmpty() { return null }
+        return this.valBuf[this.physIndex(this.count - 1u)]
+    }
+}
+
+// Classic monotonic-queue sliding-window-minimum. Returns the min of every
+// contiguous window of width `w` in `arr`, in order. Empty result if the
+// window doesn't fit (w == 0 or w > arr.length).
+fn slidingWindowMin(arr: int[], w: uint) -> int[] {
+    let n = arr.length
+    if w == 0u || w > n {
+        return []
+    }
+    let result: int[] = new int[](n - w + 1u, 0)
+    let q = new MonotonicQueue(n)
+    let i = 0u
+    while i < n {
+        q.pushBack(i, arr[i])
+        let frontIdx = q.peekFrontIdx()
+        if frontIdx! + w <= i {
+            q.popFront()
+        }
+        if i + 1u >= w {
+            let fv = q.peekFrontVal()
+            result[i + 1u - w] = fv!
+        }
+        i = i + 1u
+    }
+    return result
+}
+
+// LeetCode-862-style: shortest contiguous subarray whose sum is >= k.
+// Elements may be negative, which is exactly why a two-pointer sliding
+// window does not work here (the window sum is not monotone as the left
+// edge advances) — a monotonic deque over the PREFIX SUMS is the standard
+// fix. prefix[i] = sum(arr[0..i)). For each right edge i, pop from the
+// front while prefix[i] - prefix[front] >= k (a candidate answer, and the
+// front can never help a later, larger i since prefix[i] only grows the
+// gap), then push i itself (which internally evicts back entries whose
+// prefix sum is >= prefix[i], since a smaller prefix at a later index
+// dominates them for every future right edge).
+// Returns -1 if no such subarray exists.
+fn shortestSubarraySumAtLeastK(arr: int[], k: int) -> int {
+    let n = arr.length
+    let prefix: int[] = new int[](n + 1u, 0)
+    let j = 0u
+    while j < n {
+        prefix[j + 1u] = prefix[j] + arr[j]
+        j = j + 1u
+    }
+
+    let q = new MonotonicQueue(n + 1u)
+    let best: uint = n + 1u   // sentinel: strictly larger than any valid length
+    let i = 0u
+    while i <= n {
+        while !q.isEmpty() {
+            let frontVal = q.peekFrontVal()
+            if prefix[i] - frontVal! >= k {
+                let frontIdx = q.peekFrontIdx()
+                let len = i - frontIdx!
+                if len < best { best = len }
+                q.popFront()
+            } else {
+                break
+            }
+        }
+        q.pushBack(i, prefix[i])
+        i = i + 1u
+    }
+
+    return if best > n => -1 else best as int
+}

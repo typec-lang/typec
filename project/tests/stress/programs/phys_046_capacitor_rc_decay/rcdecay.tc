@@ -1,0 +1,85 @@
+// rcdecay.tc — capacitor discharge (RC decay) library.
+// A charged capacitor discharging through a resistor, no source: dv/dt = -v/(R*C).
+// Features: structural structs of f64, struct-returning fns, forward-Euler
+//           simulation loop, series/parallel capacitance combination.
+
+from std.math import exp
+
+type CapParams = struct {
+    r: f64,     // discharge resistance (ohm)
+    c: f64      // capacitance (farad)
+}
+
+type DecayState = struct {
+    t: f64,     // elapsed time (s)
+    v: f64,     // capacitor voltage (V)
+    i: f64,     // discharge current (A), i = v / r
+    q: f64      // stored charge (C), q = c * v
+}
+
+type SimSummary = struct {
+    finalState: DecayState,
+    energyDissipated: f64,   // trapezoidal accumulation of i^2 * r over the run
+    monotoneOk: bool,        // v strictly decreasing every step
+    ohmOk: bool,              // i == v / r held every step
+    chargeOk: bool            // q == c * v held every step
+}
+
+fn timeConstant(p: CapParams) -> f64 = p.r * p.c
+
+fn seriesCapacitance(c1: f64, c2: f64) -> f64 = (c1 * c2) / (c1 + c2)
+fn parallelCapacitance(c1: f64, c2: f64) -> f64 = c1 + c2
+
+// Combine two capacitors sharing discharge resistor `a.r` into one CapParams.
+fn seriesCombine(a: CapParams, b: CapParams) -> CapParams = {r: a.r, c: seriesCapacitance(a.c, b.c)}
+fn parallelCombine(a: CapParams, b: CapParams) -> CapParams = {r: a.r, c: parallelCapacitance(a.c, b.c)}
+
+fn storedEnergy(p: CapParams, v: f64) -> f64 = 0.5 * p.c * v * v
+
+fn initialState(p: CapParams, v0: f64) -> DecayState = {t: 0.0, v: v0, i: v0 / p.r, q: p.c * v0}
+
+// One forward-Euler step of dv/dt = -v / (R*C). i and q are recomputed from v,
+// so i == v/r and q == c*v hold exactly at every returned state.
+fn step(p: CapParams, s: DecayState, dt: f64) -> DecayState {
+    let dv = (0.0 - s.v / p.r) / p.c * dt
+    let v2 = s.v + dv
+    return {t: s.t + dt, v: v2, i: v2 / p.r, q: p.c * v2}
+}
+
+fn simulate(p: CapParams, v0: f64, dt: f64, steps: uint) -> DecayState {
+    let s = initialState(p, v0)
+    foreach k in 0u, steps {
+        s = step(p, s, dt)
+    }
+    return s
+}
+
+// Closed-form solution: v(t) = v0 * e^(-t / (R*C)).
+fn analyticV(p: CapParams, v0: f64, t: f64) -> f64 = v0 * exp(0.0 - t / timeConstant(p))
+
+// Run `steps` Euler steps, checking three structural invariants at every step
+// and accumulating dissipated energy via the trapezoidal rule on P = i^2 * r.
+fn simulateWithChecks(p: CapParams, v0: f64, dt: f64, steps: uint) -> SimSummary {
+    let s = initialState(p, v0)
+    let prevV = s.v
+    let prevPower = s.i * s.i * p.r
+    let energyDissipated = 0.0
+    let monotoneOk = true
+    let ohmOk = true
+    let chargeOk = true
+    foreach k in 0u, steps {
+        s = step(p, s, dt)
+        if s.v >= prevV { monotoneOk = false }
+        prevV = s.v
+        let iExpected = s.v / p.r
+        let diffI = if s.i > iExpected => s.i - iExpected else iExpected - s.i
+        if diffI > 1e-9 { ohmOk = false }
+        let qExpected = p.c * s.v
+        let diffQ = if s.q > qExpected => s.q - qExpected else qExpected - s.q
+        if diffQ > 1e-15 { chargeOk = false }
+        let power = s.i * s.i * p.r
+        energyDissipated = energyDissipated + (power + prevPower) * 0.5 * dt
+        prevPower = power
+    }
+    return {finalState: s, energyDissipated: energyDissipated, monotoneOk: monotoneOk, ohmOk: ohmOk, chargeOk: chargeOk}
+}

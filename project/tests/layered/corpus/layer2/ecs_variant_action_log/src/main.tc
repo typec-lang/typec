@@ -1,0 +1,118 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Actions on an entity are recorded as a variant log; replaying the log from a fresh
+// initial state must reconstruct the exact final state produced by applying the
+// actions live. Mix: variant (Action with several arities), classes (EntityState +
+// a replay engine), match (apply dispatch), recursion-free replay loop, closures (a
+// checksum reducer over the log). Deterministic: same actions => same state.
+
+type Action = variant {
+    Move(dx: int, dy: int),
+    Damage(amount: int),
+    Heal(amount: int),
+    Rename(name: string),
+    Kill()
+}
+
+type EntityState = class {
+    let x: int
+    let y: int
+    let hp: int
+    let name: string
+    let alive: bool
+    mut fn init() {
+        this.x = 0
+        this.y = 0
+        this.hp = 100
+        this.name = "unit"
+        this.alive = true
+    }
+}
+
+fn applyAction(mut s: EntityState, a: Action) -> void {
+    match a {
+        Action.Move(dx, dy) {
+            s.x += dx
+            s.y += dy
+        }
+        Action.Damage(amount) {
+            s.hp -= amount
+            if s.hp <= 0 {
+                s.alive = false
+            }
+        }
+        Action.Heal(amount) {
+            if s.alive {
+                s.hp += amount
+            }
+        }
+        Action.Rename(name) {
+            s.name = name
+        }
+        Action.Kill() {
+            s.alive = false
+            s.hp = 0
+        }
+    }
+}
+
+fn replay(log: Action[]) -> EntityState {
+    let s = new EntityState()
+    for let i: uint = 0; i < log.length; i += 1 {
+        applyAction(s, log[i])
+    }
+    return s
+}
+
+fn t_action_log(mut rn: TestUnit) {
+    // build a live entity, apply actions while recording them
+    let log: Action[] = []
+    let live = new EntityState()
+
+    let record = fn(mut entries: Action[], mut state: EntityState, *a: Action) -> void {
+        entries.push(a)
+        applyAction(state, a)
+    }
+
+    record(log, live, Action.Move(3, 4))
+    record(log, live, Action.Damage(30))
+    record(log, live, Action.Heal(10))
+    record(log, live, Action.Rename("hero"))
+    record(log, live, Action.Move(-1, 2))
+    record(log, live, Action.Damage(5))
+
+    // live final state (hand-derived):
+    // x: 0+3-1 = 2 ; y: 0+4+2 = 6 ; hp: 100-30+10-5 = 75 ; name "hero" ; alive true
+    rn.assertEq(live.x, 2)
+    rn.assertEq(live.y, 6)
+    rn.assertEq(live.hp, 75)
+    rn.assertEq(live.name, "hero")
+    rn.assertEq(live.alive, true)
+
+    // replay from scratch must reconstruct the identical state
+    let rebuilt = replay(log)
+    rn.assertEq(rebuilt.x, live.x)
+    rn.assertEq(rebuilt.y, live.y)
+    rn.assertEq(rebuilt.hp, live.hp)
+    rn.assertEq(rebuilt.name, live.name)
+    rn.assertEq(rebuilt.alive, live.alive)
+
+    // closure checksum: count how many actions were Damage in the log
+    let countDamage = fn() -> int {
+        let n: int = 0
+        for let i: uint = 0; i < log.length; i += 1 {
+            if log[i] is Action.Damage {
+                n += 1
+            }
+        }
+        return n
+    }
+    rn.assertEq(countDamage(), 2)
+    rn.assertEq(log.length, 6u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_variant_action_log", "variant action log replay", t_action_log)
+    let set = new UnitSet("layer2/ecs_variant_action_log", "ECS variant action log", [t1])
+    return set.run()
+}

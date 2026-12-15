@@ -1,0 +1,115 @@
+type Point = struct { x: uint }
+type Box<T> = class {
+    let value: T
+    mut fn init(mut *value: T) { this.value = value }
+    fn *get() -> T = this.value
+    fn pass(mut *other: T) -> T = other
+}
+fn fresh() -> Point = { x: 0u }
+fn first(*xs: Point[]) -> Point = xs[0u]
+fn same(*p: Point) -> Point = p
+fn pick(c: bool, *p: Point) -> Point = if c => p else fresh()
+
+// receiver-derived results and independent arguments
+fn originExample() -> void {
+    let point: Point = { x: 1u }
+    let box: const Box<Point> = new Box<Point>({ x: 0u })
+    let fromBox: const Point = box.get()                                /// @NoError
+    let fromArgument: Point = box.pass(point)                           /// @NoError
+    fromArgument.x = 2u                                                 /// @NoError
+    /// @Error(TCE30002)
+    fromBox.x = 3u
+}
+
+// the result follows the caller's argument
+fn mutableActual() { let p: Point = { x: 1u }  let q = same(p)  q.x = 2u }    /// @NoError
+fn constActual(c: const Point) {
+    let q = same(c)
+    /// @Error(TCE30002)
+    q.x = 2u
+}
+fn constThroughHelper(c: const Point) {
+    let q = same(same(c))
+    /// @Error(TCE30002)
+    q.x = 2u
+}
+fn twoOrigins(f: bool, c: const Point) {
+    let q = pick(f, c)
+    /// @Error(TCE30002)
+    q.x = 2u
+}
+fn intoMutableLocal(f: bool, c: const Point) {
+    /// @Error(TCE30004)
+    let q: Point = pick(f, c)
+}
+fn intoConstLocal(f: bool, c: const Point) { let q: const Point = pick(f, c) }  /// @NoError
+fn freshResult(c: const Point) { let q = fresh()  q.x = 1u }            /// @NoError
+fn fieldOfResult(c: const (Point[])) {
+    let q = first(c)
+    /// @Error(TCE30002)
+    q.x = 2u
+}
+fn writeMutResult(c: const Point) {
+    let q = same(c)
+    /// @Error(TCE30003)
+    takes(q)
+}
+fn takes(mut p: Point) { p.x = 1u }
+fn leak(*c: const Point) -> Point {
+    /// @Error(TCE30004)
+    return same(c)
+}
+fn keepConst(*c: const Point) -> const Point = same(c)                   /// @NoError
+
+// retained references keep the source's restrictions
+type Keeper = class {
+    let held: Point
+    mut fn init() { this.held = fresh() }
+    mut fn store(*p: Point) { this.held = p }
+}
+fn retainResult(mut k: Keeper, c: const Point) {
+    /// @Error(TCE30004)
+    k.store(same(c))
+}
+fn retainDirect(mut k: Keeper, c: const Point) {
+    /// @Error(TCE30004)
+    k.held = same(c)
+}
+fn inArray(c: const Point) {
+    let e = [same(c)]
+    let q = e[0u]
+    /// @Error(TCE30002)
+    q.x = 1u
+}
+fn genericId<T>(*x: T) -> T = x
+fn genericConst(c: const Point) {
+    let q = genericId(c)
+    /// @Error(TCE30002)
+    q.x = 1u
+}
+fn genericMut() { let p: Point = { x: 1u }  genericId(p).x = 1u }       /// @NoError
+
+// closures read through const data
+type Counter = struct { value: int }
+type Actions = struct { run: fn() -> void, read: fn() -> int }
+fn example() -> void {
+    let counter: Counter = { value: 0 }
+    let actions: Actions = {
+        run: fn() { counter.value = counter.value + 1 },   /// @Error(TCE30002) // closure capture write
+        read: fn() -> int = counter.value
+    }
+    actions.run()                                                       /// @NoError
+    let const view = actions
+    let n = view.read()                                                 /// @NoError
+    /// @Error(TCE30002)
+    view.run()
+    let saved = view.run
+    /// @Error(TCE30002)
+    saved()
+    let reader = view.read
+    let m = reader()                                                    /// @NoError
+}
+fn unrelatedEffect() -> void {
+    let const t: Actions = { run: fn() { }, read: fn() -> int = 1 }
+    t.run()                                                             /// @NoError
+}

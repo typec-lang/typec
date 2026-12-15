@@ -1,0 +1,269 @@
+// Inline: a generic struct (`Box<T>`) and a recursive struct field (`next: Node?`) are nominals
+// over a struct declaration, and follow the plain-struct rules: a non-`mut` parameter or a
+// `let const` is immutable all the way down (TCE191 on a write), and a struct read out of it
+// binds only with `let const` (TCE195). Destructuring one gives the fields their real types.
+type Inner = struct { x: int }
+type Box<T> = struct { v: T, inner: Inner, all: T[] }
+type Pair<A, B> = struct { a: A, b: B }
+type P = struct { x: int, inner: Inner }
+type Node = struct { v: int, next: Node? }
+
+fn mkBox(v: int) -> Box<int> = { v: v, inner: { x: v }, all: [v] }
+
+// --- writes -------------------------------------------------------------------
+fn writeConcrete(b: Box<int>) -> void {
+    /// @Error(TCE30002)
+    b.v = 3
+    /// @Error(TCE30002)
+    b.inner.x = 1
+    /// @Error(TCE30002)
+    b.all[0] = 1
+    /// @Error(TCE30002)
+    b.v += 1
+}
+
+fn writeNullable(b: Box<P>?) -> void {
+    /// @Error(TCE30002)
+    b!.v.x = 1
+    /// @Error(TCE30002)
+    b!.inner.x = 1
+}
+
+fn writeGeneric<T>(b: Box<T>?, *t: T) -> void {
+    /// @Error(TCE30002)
+    b!.v = t
+    /// @Error(TCE30002)
+    b!.inner.x = 2
+}
+
+fn writeNested(p: Pair<Box<int>, P>) -> void {
+    /// @Error(TCE30002)
+    p.a.inner.x = 1
+    /// @Error(TCE30002)
+    p.b.x = 1
+}
+
+fn writeConstLocal() -> void {
+    let const b: Box<int> = mkBox(1)
+    /// @Error(TCE30002)
+    b.v = 2
+}
+
+fn writeRecursive(n: Node) -> void {
+    /// @Error(TCE30002)
+    n.next!.v = 1
+    /// @Error(TCE30002)
+    n.next!.next!.v = 2
+}
+
+fn writeInferred(b: Box<int>) {
+    /// @Error(TCE30002)
+    b.v = 9
+}
+
+// --- binding to a mutable `let` -------------------------------------------------
+fn bindWhole(b: Box<int>) -> void {
+    let q = b
+}
+
+fn bindDenull<T>(b: Box<T>?) -> void {
+    let q = b!
+}
+
+fn bindTypeArgField(b: Box<P>?) -> void {
+    let q = b!.v
+}
+
+fn bindElement(b: Box<P>) -> void {
+    let q = b.all[0]
+}
+
+fn bindPairSide(p: Pair<P, int>) -> void {
+    let q = p.a
+}
+
+fn bindRecursive(n: Node) -> void {
+    let q = n.next!
+}
+
+fn bindCoalesce(b: Box<int>?, d: Box<int>) -> void {
+    let q = b ?? d
+}
+
+fn bindDestructure(b: Box<int>) -> void {
+    let {inner} = b
+}
+
+// --- inside classes, generic classes, lambdas, loops, match -------------------
+type Shelf<T> = class {
+    let t: T
+    mut fn init(*t: T, b: Box<T>?) {
+        this.t = t
+        let q = b!
+    }
+    fn *fill(b: Box<T>, k: int) -> T {
+        let i = 0
+        while i < k {
+            /// @Error(TCE30002)
+            b.inner.x = i
+            i = i + 1
+        }
+        match k {
+            0 {
+                let q = b.inner
+            }
+            _ { }
+        }
+        let run = fn(c: Box<T>?) -> void {
+            /// @Error(TCE30002)
+            c!.inner.x = 1
+        }
+        return this.t
+    }
+}
+
+// --- @NoError guards: the same shapes, written the allowed way ----------------
+/// @NoError
+fn okMut(mut b: Box<int>) -> int {
+    b.v = 3
+    b.inner.x = 1
+    b.all[0] = 1
+    let q = b
+    q.inner.x = 2
+    let {inner} = b
+    inner.x = 3
+    return b.v
+}
+
+/// @NoError
+fn okMutGeneric<T>(mut b: Box<T>?, *t: T) -> void {
+    b!.v = t
+    let q = b!
+    q.inner.x = 4
+}
+
+/// @NoError
+fn okConst(b: Box<P>?, n: Node) -> int {
+    let const q = b!
+    let const w = q.v
+    let const r = n.next!
+    let {v} = mkBox(5)
+    let x = b!.v.x
+    x = x + 1
+    return w.x + r.v + v + x
+}
+
+/// @NoError
+fn okLocal() -> int {
+    let b = mkBox(1)
+    b.v = 2
+    let q = b
+    q.inner.x = 3
+    let n: Node = { v: 1, next: { v: 2, next: null } }
+    n.next!.v = 5
+    return b.v + n.next!.v
+}
+
+/// @NoError
+fn okDestructTypes(b: Box<int>) -> int {
+    let {v} = b
+    let s: string = "n" + v
+    return v
+}
+
+type OkShelf<T> = class {
+    let t: T
+    mut fn init(*t: T, mut b: Box<T>?) {
+        this.t = t
+        let q = b!
+        q.inner.x = 1
+    }
+    /// @NoError
+    mut fn read(b: Box<T>) -> int {
+        let const q = b.inner
+        let run = fn(mut c: Box<T>?) -> void { c!.inner.x = q.x }
+        return q.x
+    }
+}
+
+// --- `...rest` on a generic struct: judged by the fields it collects --------------
+fn restWithStruct(b: Box<int>) -> void {
+    let {v, ...rest} = b
+}
+
+/// @NoError
+fn okRestScalars(p: Pair<int, string>) -> int {
+    let {a, ...rest} = p
+    return a
+}
+
+// --- inside `if`, after narrowing ------------------------------------------------
+fn inIf(b: Box<int>?) -> void {
+    if b != null {
+        /// @Error(TCE30002)
+        b.v = 1
+        let q = b
+    }
+}
+
+fn afterReturn(b: Box<int>?) -> void {
+    if b == null { return }
+    /// @Error(TCE30002)
+    b.inner.x = 1
+}
+
+// --- `mut` guards for the error shapes above -----------------------------------
+/// @NoError
+fn okMutNullableTypeArg(mut b: Box<P>?) -> void {
+    b!.v.x = 1
+    b!.inner.x = 1
+    let q = b!.v
+}
+
+/// @NoError
+fn okMutPair(mut p: Pair<Box<int>, P>, mut r: Pair<P, int>) -> void {
+    p.a.inner.x = 1
+    p.b.x = 1
+    let q = r.a
+}
+
+/// @NoError
+fn okMutRecursive(mut n: Node) -> void {
+    n.next!.v = 1
+    n.next!.next!.v = 2
+    let q = n.next!
+}
+
+/// @NoError
+fn okMutElementCoalesce(mut b: Box<P>, mut c: Box<int>?, mut d: Box<int>) -> void {
+    let q = b.all[0]
+    let r = c ?? d
+    d.v += 1
+}
+
+/// @NoError
+fn okMutIf(mut b: Box<int>?) -> void {
+    if b != null {
+        b.v = 1
+        let q = b
+    }
+}
+
+type OkFill<T> = class {
+    let t: T
+    mut fn init(*t: T) { this.t = t }
+    /// @NoError
+    fn fill(mut b: Box<T>, k: int) -> void {
+        let i = 0
+        while i < k {
+            b.inner.x = i
+            i = i + 1
+        }
+        match k {
+            0 { let q = b.inner }
+            _ { }
+        }
+    }
+}
+
+fn main() -> int { return 0 }

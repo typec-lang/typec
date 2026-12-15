@@ -1,0 +1,41 @@
+// Runtime guard: `c(args)` on a coroutine RESUMES it, its arguments reaching the suspended yield
+// through the parameter slots (CORO_SET_ARG / CORO_SET_ARG_NB per argument, then CORO_CALL).
+//
+// The resume lowering emitted CORO_CALL alone — the arguments were never lowered — so a coroutine
+// over `cfn pick(xs: uint[])` resumed with `c([7u, 11u])` read a null `xs` (layered corpus: cor_*,
+// 9 programs). Arguments are typed against the coroutine's declared fn signature: a `null` into a
+// nullable-scalar parameter travels as a BNT null; the NB discipline mirrors plain calls.
+//
+// Also: the parameter slots are rewritten by EVERY resume, so the register allocator keeps them
+// reserved for the whole body — `seeded` copies its seeds into locals once and must keep counting
+// while each resume delivers (2u, 3u).
+//@exit 42
+
+cfn pick(*xs: uint[]) -> uint { yield xs[0u]  yield xs[1u]  return xs[2u] }
+cfn add(a: int, b: int) -> int { yield a + b  return a * b }
+cfn maybe(x: int?) -> int { let n = yield x ?? -1  return n ?? -2 }
+fn mk() -> coro(*uint[]) -> uint = coro pick
+cfn seeded(a: uint, b: uint) -> uint {
+    let x = a  let y = b
+    while true { yield x  let next = x + y  x = y  y = next }
+}
+
+fn main() -> int {
+    let c = coro pick
+    if (c([7u, 11u, 19u]) as uint) != 7u { return 1 }        // array argument, first resume
+    if (c([7u, 11u, 19u]) as uint) != 11u { return 2 }       // and every later resume
+    if (c([7u, 11u, 19u]) as uint) != 19u { return 3 }
+    let s = coro add
+    if (s(4, 5) as int) != 9 { return 4 }                    // two scalar args
+    if (s(4, 5) as int) != 20 { return 5 }
+    let m = coro maybe
+    if (m(null) as int) != -1 { return 6 }                   // null into a nullable-scalar param
+    if (m(7) as int) != 7 { return 7 }                       // delivered 7 arrives NON-null (its bit is definite, not a
+                                                             // stale copy from the previous resume's register: -2 was the bug)
+    if (mk()([1u, 2u, 3u]) as uint) != 1u { return 8 }       // expression callee (coroutine-valued call)
+    let g = coro seeded
+    let sum = 0u
+    for let i = 0u; i < 6u; i += 1u { sum += g(2u, 3u) as uint }
+    if sum != 52u { return 9 }                                // 2+3+5+8+13+21: locals survive re-delivered args
+    return 42
+}

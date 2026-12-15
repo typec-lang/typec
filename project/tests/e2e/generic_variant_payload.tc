@@ -1,0 +1,57 @@
+// Runtime guard: a variant stored in a GENERIC variant's payload keeps its tag.
+//
+// `b.value` through a `Box<Inner>` receiver used to type as the raw generic parameter `T` —
+// the constructor's payload type was never substituted with the variant's type arguments.
+// Codegen then lowered `v is Inner.Some` with NO tag comparison at all, just an unconditional
+// jump past the true branch, so every `is` on the payload was silently false and the value
+// matched NEITHER constructor. Type-checked clean the whole way, which is why this is an e2e
+// test.
+//
+// The Langium reference still fails this program (exits 255), so there is no golden bytecode
+// to diff against — `tests/tools/bytecode-diff.sh` would mislead here.
+//@exit 42
+type Inner   = variant { Some(value: int), None }
+type Box<T>  = variant { Ok(value: T), Err(e: string) }
+type Pair<A, B> = variant { Both(a: A, b: B), Neither }
+
+fn mk() -> Box<Inner> {
+    let i: Inner = Inner.Some(42)
+    return Box.Ok(i)
+}
+
+// the payload is itself generic, so substitution has to compose
+fn nested() -> Box<Box<Inner>> { return Box.Ok(mk()) }
+
+// two parameters, and the payload picks the SECOND one — a positional substitution bug
+// would silently hand back the first
+fn pair() -> Pair<int, Inner> { return Pair.Both(7, Inner.Some(9)) }
+
+fn main() -> int {
+    let b = mk()
+    if !(b is Box.Ok) { return 1 }
+    let v = b.value
+    if v is Inner.None { return 2 }              // must not match
+    if !(v is Inner.Some) { return 3 }           // must match
+    if (v as? Inner.Some)!.value != 42 { return 4 }
+
+    let n = nested()
+    if !(n is Box.Ok) { return 5 }
+    let inner = n.value                          // Box<Inner>, one level down
+    if !(inner is Box.Ok) { return 6 }
+    let deep = inner.value                       // Inner, two levels down
+    if !(deep is Inner.Some) { return 7 }
+    if (deep as? Inner.Some)!.value != 42 { return 8 }
+
+    let p = pair()
+    if !(p is Pair.Both) { return 9 }
+    if p.a != 7 { return 10 }                    // first parameter
+    let second = p.b                             // SECOND parameter — Inner, not int
+    if !(second is Inner.Some) { return 11 }
+    if (second as? Inner.Some)!.value != 9 { return 12 }
+
+    // a non-generic variant in the same program must be unaffected
+    let plain: Inner = Inner.None()
+    if plain is Inner.Some { return 13 }
+
+    return 42
+}

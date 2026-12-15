@@ -1,0 +1,127 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json, JsonObjectIterator
+
+// Soak test: two distinct concerns combined into one program.
+//
+// Part 1 (loop-parse): parse + walk N docs in a tight loop. This
+// proves peak heap stays bounded — every parse's
+// wrapper handle, doc, and iter handles must be reclaimable. If any
+// finalizer is missing or any cycle is held, the process bloats and
+// eventually OOMs on a long enough N. We can't introspect peak heap
+// from Type-C, so the proxy is "completes in finite time".
+//
+// Part 2 (iter under allocation pressure): build one iter, then in
+// the foreach body allocate large throwaway arrays to trigger the GC
+// mid-walk. Iterator anchoring (parent: Json field) must keep the
+// yyjson_doc alive across collections; if the doc were freed, the
+// next obj_iter_step would UAF.
+
+fn loop_parse(rounds: uint) -> uint {
+    let total: uint = 0
+    foreach r: uint in 0, rounds, 1 {
+        let payload = "{\"id\":42,\"name\":\"alice\",\"tags\":[\"a\",\"b\",\"c\",\"d\"],\"meta\":{\"k\":1}}"
+        match parse(payload) {
+            ParseResult.Ok(j) {
+                // Force a full walk so the iter+inner Json allocations
+                // are exercised. This is what would leak if anchoring / iter
+                // finalizer / wrapper finalizer were broken.
+                let oit = j.entries()
+                if oit != null {
+                    foreach k, v in oit! {
+                        total = total + 1
+                    }
+                }
+                let arrJ = j.get("tags")
+                if arrJ != null {
+                    let ait = arrJ!.values()
+                    if ait != null {
+                        foreach i, v in ait! {
+                            total = total + 1
+                        }
+                    }
+                }
+            }
+            ParseResult.Err(e) {
+                println("FAIL: loop_parse: " + e.message)
+                return 0
+            }
+            ParseResult.OutOfMemory {
+                println("FAIL: loop_parse: OOM")
+                return 0
+            }
+        }
+    }
+    return total
+}
+
+// Helper that returns an iter whose source Json reference goes out of
+// scope on return. Same anchoring pattern as elsewhere, except here
+// the foreach body actively triggers GC pressure to expose the
+// anchoring failure mode if it existed.
+fn build_iter() -> JsonObjectIterator? {
+    match parse("{\"x\":10,\"y\":20,\"z\":30,\"w\":40,\"v\":50}") {
+        ParseResult.Ok(j) { return j.entries() }
+        ParseResult.Err(e) { return null }
+        ParseResult.OutOfMemory { return null }
+    }
+}
+
+fn iter_under_pressure() -> uint {
+    let it = build_iter()
+    if it == null {
+        println("FAIL: iter setup")
+        return 1
+    }
+    let count: uint = 0
+    let sum: int = 0
+    foreach k, v in it! {
+        // Allocate substantial throwaway data per iteration so the GC
+        // gets exercised across the walk. If anchoring were broken,
+        // the doc would be freed during one of these collections and
+        // the next obj_iter_step would UAF.
+        let scratch: uint[] = []
+        scratch.resize(256, 0u)
+        foreach j: uint in 0, 256, 1 { scratch[j] = j * count }
+        let s = "tag-" + count + "-" + k
+        // Read the actual JSON value to confirm the doc is live.
+        let n = v.asInt()
+        if n == null {
+            println("FAIL: pressure: non-int at " + k)
+            return 1
+        }
+        sum = sum + n!
+        count = count + 1
+    }
+    println("pressure: count=" + count + " sum=" + sum)
+    return 0
+}
+
+fn run() -> uint {
+    // Loop-parse: 2000 rounds × 5 entries × ~3 nested walks should
+    // trigger GC many times without exceeding the BNT 30s timeout.
+    let total = loop_parse(2000)
+    if total == 0 {
+        // 0 means a FAIL was printed and we returned early.
+        return 1
+    }
+    println("loop_parse.total=" + total)
+
+    // Iter survival under allocation pressure.
+    let r2 = iter_under_pressure()
+    if r2 != 0 { return r2 }
+
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("gc-pressure", "json-v2 gc-pressure", t_run)
+    let set = new UnitSet("layer2/json_v2_gc_pressure", "json-v2 gc-pressure", [t1])
+    return set.run()
+}

@@ -1,0 +1,150 @@
+//@exit 42
+// Features: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//           structural invariants over magic constants.
+//
+// Builds a chain of modular exponentiations (each step's base folds in the
+// previous step's result), then validates it purely structurally: the
+// algebraic laws of modular exponentiation (identity/additive/tower/
+// distributive), an independent f64 floating-point cross-check, an
+// int/uint-mixing exponent-clamp identity, and an f32-averaged ratio bound.
+// No hardcoded expected numeric answers anywhere.
+
+from std.io import println
+from modmath import modPow, chainStep, runChain, adjustExponent, floatCrossCheck, ratioSpread, lawIdentity, lawAdditive, lawTower, lawDistributive
+
+// checkChainBounds verifies every produced chain state stays strictly below
+// its own modulus — the defining structural property of "mod m".
+fn checkChainBounds(states: uint[], mods: uint[]) -> bool {
+    let n: uint = mods.length
+    foreach i: uint in 0u, n {
+        if states[i + 1u] >= mods[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// checkChainMatchesStep independently recomputes each link of the chain
+// from scratch and confirms it agrees with what runChain produced.
+fn checkChainMatchesStep(bases: uint[], exps: uint[], mods: uint[], states: uint[]) -> bool {
+    let n: uint = bases.length
+    foreach i: uint in 0u, n {
+        let expected: uint = chainStep(states[i], bases[i], exps[i], mods[i])
+        if expected != states[i + 1u] {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() -> int {
+    // --- Build the chain input tables ---
+    let bases: uint[] = [3u, 5u, 7u, 11u, 13u, 17u]
+    let exps: uint[] = [4u, 6u, 3u, 5u, 2u, 7u]
+    let mods: uint[] = [97u, 101u, 103u, 89u, 79u, 61u]
+    let seed: uint = 2u
+    let n: uint = bases.length
+
+    let states: uint[] = runChain(seed, bases, exps, mods)
+
+    // check 1: chain has exactly one more element than the input tables
+    if states.length != n + 1u {
+        println("check1 fail: chain length mismatch")
+        return 1
+    }
+
+    // check 2: every produced state stays inside its modulus
+    if !checkChainBounds(states, mods) {
+        println("check2 fail: chain state out of range")
+        return 2
+    }
+
+    // check 3: recomputing each step independently agrees with the chain
+    if !checkChainMatchesStep(bases, exps, mods, states) {
+        println("check3 fail: chain step mismatch")
+        return 3
+    }
+
+    // check 4: additive law of exponents, swept over the chain's own tables
+    foreach i: uint in 0u, n {
+        let a: uint = bases[i]
+        let m: uint = mods[i]
+        let e1: uint = exps[i]
+        let e2: uint = i + 1u
+        if !lawAdditive(a, e1, e2, m) {
+            println("check4 fail: additive law broken")
+            return 4
+        }
+    }
+
+    // check 5: tower law of exponents
+    foreach i: uint in 0u, n {
+        let a: uint = bases[i]
+        let m: uint = mods[i]
+        let e2: uint = exps[i]
+        if !lawTower(a, 2u, e2, m) {
+            println("check5 fail: tower law broken")
+            return 5
+        }
+    }
+
+    // check 6: distributive law over multiplication of two bases
+    foreach i: uint in 0u, n {
+        let a: uint = bases[i]
+        let b: uint = bases[(i + 1u) % n]
+        let m: uint = mods[i]
+        let e: uint = exps[i]
+        if !lawDistributive(a, b, e, m) {
+            println("check6 fail: distributive law broken")
+            return 6
+        }
+    }
+
+    // check 7: identity law, a^0 == 1 mod m
+    foreach i: uint in 0u, n {
+        if !lawIdentity(bases[i], mods[i]) {
+            println("check7 fail: identity law broken")
+            return 7
+        }
+    }
+
+    // check 8: int/uint mixing — adjustExponent clamps negative deltas to
+    // zero, and otherwise matches plain signed addition exactly.
+    let deltas: int[] = [-10, -1, 0, 1, 10]
+    let smallExp: uint = 3u
+    foreach d in deltas {
+        let adjusted: uint = adjustExponent(smallExp, d)
+        let signedExpected: int = (smallExp as int) + d
+        let matchesClampedZero: bool = signedExpected <= 0 && adjusted == 0u
+        let matchesExact: bool = signedExpected > 0 && (adjusted as int) == signedExpected
+        if !(matchesClampedZero || matchesExact) {
+            println("check8 fail: adjustExponent mismatch")
+            return 8
+        }
+    }
+
+    // check 9: independent f64 floating-point cross-check against modPow,
+    // for exponents small enough to stay exact in f64.
+    let smallBases: uint[] = [2u, 3u, 5u, 6u]
+    let smallExps: uint[] = [8u, 6u, 5u, 4u]
+    let smallMods: uint[] = [97u, 101u, 89u, 61u]
+    let sn: uint = smallBases.length
+    foreach i: uint in 0u, sn {
+        let viaInt: uint = modPow(smallBases[i], smallExps[i], smallMods[i])
+        let viaFloat: uint = floatCrossCheck(smallBases[i], smallExps[i], smallMods[i])
+        if viaInt != viaFloat {
+            println("check9 fail: float cross-check mismatch")
+            return 9
+        }
+    }
+
+    // check 10: f32-averaged ratio of chain results to moduli must land in
+    // the structural bound [0.0f, 1.0f) — every states[i+1] < mods[i].
+    let spread: f32 = ratioSpread(states, mods)
+    if spread < 0.0f || spread >= 1.0f {
+        println("check10 fail: ratio spread out of bounds")
+        return 10
+    }
+
+    return 42
+}

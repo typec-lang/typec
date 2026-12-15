@@ -1,0 +1,154 @@
+// timeline.tc — monotonic-clock event capture, k-way merge, and a tiny
+// pipe-delimited log codec, backing ffi_003_time_monotonic_order.
+//
+// The only clock read anywhere in this program is time.monotonic(): a
+// process-local counter the platform guarantees is non-decreasing across
+// calls. Every check built on top of it uses *relative order*, never
+// absolute nanosecond values, so results stay deterministic however fast
+// or slow the host clock actually ticks.
+
+from std.common import Result
+from std.time import time, Instant, fromMillis, millis
+
+type Event = struct {
+    seq: uint,
+    source: uint,
+    t: Instant
+}
+
+let const EVENT_COUNT: uint = 24u
+let const SOURCE_COUNT: uint = 3u
+
+// Capture `count` events in strict sequence order, round-robin tagging each
+// with a source id in [0, sources). Timestamps come from the real monotonic
+// clock; their magnitudes are unpredictable, but the clock's non-decreasing
+// contract is exactly what the rest of this file exercises.
+fn captureEvents(count: uint, sources: uint) -> Event[] {
+    let events: Event[] = []
+    foreach i: uint in 0u, count {
+        let t = time.monotonic()
+        events.push({seq: i, source: i % sources, t: t})
+    }
+    return events
+}
+
+// The core invariant under test: successive monotonic reads never regress.
+fn isNonDecreasing(events: Event[]) -> bool {
+    foreach idx, ev in events {
+        if idx > 0u && ev.t.nanos < events[idx - 1u].t.nanos { return false }
+    }
+    return true
+}
+
+// Splits a globally-ordered event stream into 3 per-source sub-streams,
+// preserving relative order. Each sub-stream is therefore individually
+// sorted by (t.nanos, seq), same as the source list.
+fn splitBySource(*events: Event[], sources: uint) -> (Event[], Event[], Event[]) {
+    let a: Event[] = []
+    let b: Event[] = []
+    let c: Event[] = []
+    foreach ev in events {
+        if ev.source == 0u { a.push(ev) }
+        else if ev.source == 1u { b.push(ev) }
+        else { c.push(ev) }
+    }
+    return (a, b, c)
+}
+
+local fn before(x: Event, y: Event) -> bool {
+    if x.t.nanos != y.t.nanos { return x.t.nanos < y.t.nanos }
+    return x.seq < y.seq
+}
+
+// Which of the 3 heads (a[i], b[j], c[k]) sorts first; 3u means "none left".
+local fn pickNext(a: Event[], i: uint, b: Event[], j: uint, c: Event[], k: uint) -> uint {
+    let hasA = i < a.length
+    let hasB = j < b.length
+    let hasC = k < c.length
+    let bestIdx: uint = 3u
+    let bestEvent: Event = {seq: 0u, source: 0u, t: {nanos: 0u}}
+    if hasA {
+        bestIdx = 0u
+        bestEvent = a[i]
+    }
+    if hasB && (bestIdx == 3u || before(b[j], bestEvent)) {
+        bestIdx = 1u
+        bestEvent = b[j]
+    }
+    if hasC && (bestIdx == 3u || before(c[k], bestEvent)) {
+        bestIdx = 2u
+        bestEvent = c[k]
+    }
+    return bestIdx
+}
+
+// Standard 3-way merge of pre-sorted streams. Because the original capture
+// order was already non-decreasing in time, this must reproduce the exact
+// original seq sequence 0..count-1 — the structural check main.tc performs.
+fn merge3(*a: Event[], *b: Event[], *c: Event[]) -> Event[] {
+    let merged: Event[] = []
+    let i: uint = 0u
+    let j: uint = 0u
+    let k: uint = 0u
+    while i < a.length || j < b.length || k < c.length {
+        match pickNext(a, i, b, j, c, k) {
+            0u {
+                merged.push(a[i])
+                i = i + 1u
+            }
+            1u {
+                merged.push(b[j])
+                j = j + 1u
+            }
+            _ {
+                merged.push(c[k])
+                k = k + 1u
+            }
+        }
+    }
+    return merged
+}
+
+// Pipe-delimited encode/decode — a minimal deterministic on-disk format.
+fn encodeLog(events: Event[]) -> string {
+    let out = ""
+    foreach ev in events {
+        out = out + ev.seq + "|" + ev.source + "|" + ev.t.nanos + "\n"
+    }
+    return out
+}
+
+fn decodeLog(content: string) -> Result<Event[], string> {
+    let events: Event[] = []
+    let lines = content.split("\n")
+    foreach line in lines {
+        if line.length() == 0u { continue }
+        let parts = line.split("|")
+        if parts.length != 3u { return Result.Err("malformed log line: " + line) }
+        let seq = parts[0u].toInt() as uint
+        let source = parts[1u].toInt() as uint
+        let nanos = parts[2u].toInt() as uint
+        events.push({seq: seq, source: source, t: {nanos: nanos}})
+    }
+    return Result.Ok(events)
+}
+
+// A cheap structural checksum over (seq, source, nanos) — used to compare
+// two event lists (e.g. pre- and post-merge) without a field-by-field loop.
+fn logChecksum(events: Event[]) -> uint {
+    let acc: uint = 0u
+    foreach ev in events {
+        acc = (acc * 1000003u) + ev.seq * 7u + ev.source * 13u + ev.t.nanos
+    }
+    return acc
+}
+
+// A clock-free sanity check on Duration unit conversions, unrelated to any
+// live clock read.
+fn durationRoundTripHolds() -> bool {
+    let d = fromMillis(2500u)
+    if millis(d) != 2500u { return false }
+    let bigger = fromMillis(EVENT_COUNT * 1000u)
+    if millis(bigger) != EVENT_COUNT * 1000u { return false }
+    return true
+}

@@ -1,0 +1,151 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_lru_with_class_nodes — an LRU cache built on an explicit doubly-linked list of
+// node CLASS instances (not parallel arrays). head = MRU, tail = LRU. A nullable
+// (Node?) prev/next chain is walked with `if x == null` narrowing. Features:
+// classes (Node + LRU), nullable BNT (Node? links), recursion-free list surgery,
+// deterministic order-after-accesses assert.
+
+type Node = class {
+    let key: uint
+    let val: int
+    let prev: Node?
+    let next: Node?
+    mut fn init(key: uint, val: int) {
+        this.key = key
+        this.val = val
+        this.prev = null
+        this.next = null
+    }
+}
+
+type LRU = class {
+    let cap: uint
+    let head: Node?   // MRU
+    let tail: Node?   // LRU
+    let count: uint
+    let lastEvicted: int   // -1 if none
+    mut fn init(cap: uint) {
+        this.cap = cap
+        this.head = null
+        this.tail = null
+        this.count = 0u
+        this.lastEvicted = -1
+    }
+    // detach a node from the list (assumes it's in the list)
+    mut fn detach(mut *n: Node) -> void {
+        let p = n.prev
+        let nx = n.next
+        if p == null {
+            // n was head
+            this.head = nx
+        } else {
+            p.next = nx
+        }
+        if nx == null {
+            // n was tail
+            this.tail = p
+        } else {
+            nx.prev = p
+        }
+        n.prev = null
+        n.next = null
+    }
+    // push n to front (MRU)
+    mut fn *pushFront(mut *n: Node) -> void {
+        n.prev = null
+        n.next = this.head
+        let h = this.head
+        if h == null {
+            this.tail = n
+        } else {
+            h.prev = n
+        }
+        this.head = n
+    }
+    fn *find(k: uint) -> Node? {
+        let cur = this.head
+        while cur != null {
+            if cur.key == k {
+                return cur
+            }
+            cur = cur.next
+        }
+        return null
+    }
+    mut fn get(k: uint) -> int {
+        let n = this.find(k)
+        if n == null {
+            return -1
+        }
+        this.detach(n)
+        this.pushFront(n)
+        return n.val
+    }
+    mut fn put(k: uint, v: int) -> void {
+        let existing = this.find(k)
+        if existing != null {
+            existing.val = v
+            this.detach(existing)
+            this.pushFront(existing)
+            return
+        }
+        if this.count >= this.cap {
+            // evict tail (LRU)
+            let t = this.tail
+            if t != null {
+                this.lastEvicted = t.key as int
+                this.detach(t)
+                this.count = this.count - 1u
+            }
+        }
+        let fresh = new Node(k, v)
+        this.pushFront(fresh)
+        this.count = this.count + 1u
+    }
+    // collect keys head->tail (MRU first) into a uint[]
+    fn order() -> uint[] {
+        let out: uint[] = []
+        let cur = this.head
+        while cur != null {
+            out.push(cur.key)
+            cur = cur.next
+        }
+        return out
+    }
+}
+
+fn t_lru_nodes(mut rn: TestUnit) {
+    let c = new LRU(3u)
+    c.put(1u, 10)
+    c.put(2u, 20)
+    c.put(3u, 30)
+    // order MRU->LRU: [3,2,1]
+    let o1 = c.order()
+    rn.assertEq(o1.length, 3u)
+    rn.assertEq(o1[0], 3u)
+    rn.assertEq(o1[2], 1u)
+
+    // access 1 -> MRU; order [1,3,2]
+    rn.assertEq(c.get(1u), 10)
+    let o2 = c.order()
+    rn.assertEq(o2[0], 1u)
+    rn.assertEq(o2[1], 3u)
+    rn.assertEq(o2[2], 2u)
+
+    // insert 4 -> evict LRU (tail=2); order [4,1,3]
+    c.put(4u, 40)
+    rn.assertEq(c.lastEvicted, 2)
+    rn.assertEq(c.get(2u), -1)
+    let o3 = c.order()
+    rn.assertEq(o3.length, 3u)
+    rn.assertEq(o3[0], 4u)
+    rn.assertEq(o3[1], 1u)
+    rn.assertEq(o3[2], 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-lru-with-class-nodes", "LRU via doubly-linked node class list", t_lru_nodes)
+    let set = new UnitSet("layer2/db_lru_with_class_nodes", "LRU with class nodes", [t1])
+    return set.run()
+}

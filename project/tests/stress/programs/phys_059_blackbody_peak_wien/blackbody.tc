@@ -1,0 +1,100 @@
+// blackbody.tc — Planck's law and the Wien displacement peak.
+//
+// B(lambda, T) = (2 h c^2 / lambda^5) / (exp(h c / (lambda k T)) - 1)
+//
+// dB/dlambda = 0 reduces to x = 5*(1 - e^-x) for x = h c / (lambda k T).
+// The root x* is found by fixed-point iteration (no hardcoded Wien
+// constant); lambda_peak = h c / (k x* T) falls out algebraically.
+
+from std.math import exp
+
+let const H: f64 = 6.62607015e-34    // Planck constant, J*s
+let const C: f64 = 2.99792458e8      // speed of light, m/s
+let const K: f64 = 1.380649e-23      // Boltzmann constant, J/K
+
+type Sample = struct {
+    wavelength: f64,
+    radiance: f64
+}
+
+type PeakResult = struct {
+    wavelength: f64,
+    radiance: f64,
+    temperature: f64
+}
+
+fn planckRadiance(wavelength: f64, temperature: f64) -> f64 {
+    let numerator = 2.0 * H * C * C
+    let x = (H * C) / (wavelength * K * temperature)
+    let lambda5 = wavelength * wavelength * wavelength * wavelength * wavelength
+    return numerator / (lambda5 * (exp(x) - 1.0))
+}
+
+fn wienFixedPointStep(x: f64) -> f64 = 5.0 * (1.0 - exp(0.0 - x))
+
+// Contracts fast (RHS derivative ~0.035 near the root) regardless of x0.
+fn wienXRoot(iterations: uint) -> f64 {
+    let x = 5.0
+    foreach i: uint in 0u, iterations {
+        x = wienFixedPointStep(x)
+    }
+    return x
+}
+
+fn wienPeakWavelength(temperature: f64, xRoot: f64) -> f64 = (H * C) / (K * xRoot * temperature)
+
+fn buildSpectrum(temperature: f64, lambdaLo: f64, lambdaHi: f64, steps: uint) -> Sample[] {
+    let out: Sample[] = []
+    let stepSize = (lambdaHi - lambdaLo) / (steps as f64)
+    foreach i: uint in 0u, steps + 1u {
+        let wl = lambdaLo + stepSize * (i as f64)
+        out.push({wavelength: wl, radiance: planckRadiance(wl, temperature)})
+    }
+    return out
+}
+
+// Single-pass coarse scan: best of steps+1 evenly spaced samples.
+fn scanPeak(temperature: f64, lambdaLo: f64, lambdaHi: f64, steps: uint) -> PeakResult {
+    let stepSize = (lambdaHi - lambdaLo) / (steps as f64)
+    let bestWavelength = lambdaLo
+    let bestRadiance = planckRadiance(lambdaLo, temperature)
+    foreach i: uint in 0u, steps + 1u {
+        let wl = lambdaLo + stepSize * (i as f64)
+        let rad = planckRadiance(wl, temperature)
+        if rad > bestRadiance {
+            bestRadiance = rad
+            bestWavelength = wl
+        }
+    }
+    return {wavelength: bestWavelength, radiance: bestRadiance, temperature: temperature}
+}
+
+// Coarse-to-fine search: each pass scans the current window, then narrows
+// to +/- one coarse step around the best point, clamped to the original
+// bounds — every pass strictly sharper than the last.
+fn refinePeak(temperature: f64, lambdaLo: f64, lambdaHi: f64, passes: uint, stepsPerPass: uint) -> PeakResult {
+    let lo = lambdaLo
+    let hi = lambdaHi
+    let bestWavelength = lambdaLo
+    let bestRadiance = planckRadiance(lambdaLo, temperature)
+
+    foreach p: uint in 0u, passes {
+        let stepSize = (hi - lo) / (stepsPerPass as f64)
+        bestRadiance = planckRadiance(lo, temperature)
+        bestWavelength = lo
+        foreach i: uint in 0u, stepsPerPass + 1u {
+            let wl = lo + stepSize * (i as f64)
+            let rad = planckRadiance(wl, temperature)
+            if rad > bestRadiance {
+                bestRadiance = rad
+                bestWavelength = wl
+            }
+        }
+        let newLo = bestWavelength - stepSize
+        let newHi = bestWavelength + stepSize
+        lo = if newLo < lambdaLo => lambdaLo else newLo
+        hi = if newHi > lambdaHi => lambdaHi else newHi
+    }
+
+    return {wavelength: bestWavelength, radiance: bestRadiance, temperature: temperature}
+}

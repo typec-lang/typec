@@ -1,0 +1,125 @@
+//@exit 42
+// Features: generic functions (mapArr<T,U>, filterArr<T>, filterMap<T,U>,
+// countMatches<T>, aggregate<T>, newAggregator<T>) exercised with BOTH
+// explicit and inferred type-argument instantiation, a union-constrained
+// generic class (Aggregator<T: int | f64>) instantiated both directly
+// (`new Aggregator<int>()`) and indirectly through generic factory
+// functions, and filterMap's U? unification inferring U through a nullable
+// function-type parameter. Domain: parsing a raw sensor log (strings) into
+// validated Celsius int readings via filterMap, converting to Fahrenheit
+// f64 readings via mapArr, and cross-checking both series against
+// independently folded Aggregator<int> / Aggregator<f64> statistics.
+from mylib import mapArr, filterArr, filterMap, countMatches, Aggregator, newAggregator, aggregate, parseReading, celsiusToFahrenheit, isHot, isNonNegative
+
+fn main() -> int {
+    // Raw log: valid in-range readings, non-numeric junk, and out-of-range
+    // ("sensor fault") numeric tokens all mixed together.
+    let tokens: string[] = ["72", "abc", "-15", "205", "18", "-999", "0", "99", "xyz", "-5", "150", "44"]
+    let expectedReadings: int[] = [72, -15, 18, 0, 99, -5, 44]
+
+    // Checks 1-3: filterMap<T,U> explicit vs. inferred instantiation must
+    // agree exactly with each other and with the hand-derived reference.
+    let parsedExplicit = filterMap<string, int>(tokens, parseReading)
+    let parsedInferred = filterMap(tokens, parseReading)
+    if parsedExplicit.length != expectedReadings.length { return 1 }
+    if parsedInferred.length != parsedExplicit.length { return 2 }
+    let pi: uint = 0u
+    while pi < parsedExplicit.length {
+        if parsedExplicit[pi] != expectedReadings[pi] { return 3 }
+        if parsedInferred[pi] != expectedReadings[pi] { return 3 }
+        pi = pi + 1u
+    }
+
+    // Checks 4-5: mapArr<T,U> explicit vs. inferred instantiation must
+    // agree element-for-element.
+    let fahrenheit = mapArr(parsedExplicit, celsiusToFahrenheit)
+    let fahrenheitExplicit = mapArr<int, f64>(parsedExplicit, celsiusToFahrenheit)
+    if fahrenheit.length != parsedExplicit.length { return 4 }
+    let fi: uint = 0u
+    while fi < fahrenheit.length {
+        if fahrenheit[fi] != fahrenheitExplicit[fi] { return 5 }
+        fi = fi + 1u
+    }
+
+    // Checks 6-8: filterArr<T> explicit vs. inferred instantiation, plus
+    // countMatches<T> as an independent (non-allocating) cross-check.
+    let hotExplicit = filterArr<f64>(fahrenheit, isHot)
+    let hotInferred = filterArr(fahrenheit, isHot)
+    let hotCount = countMatches(fahrenheit, isHot)
+    if hotExplicit.length != hotInferred.length { return 6 }
+    if hotCount != hotExplicit.length { return 7 }
+    let hi: uint = 0u
+    while hi < hotExplicit.length {
+        if hotExplicit[hi] != hotInferred[hi] { return 8 }
+        hi = hi + 1u
+    }
+
+    // Checks 9-10: countMatches<T> explicit vs. filterArr<T> inferred agree
+    // on how many parsed readings are non-negative.
+    let nonNegExplicit = countMatches<int>(parsedExplicit, isNonNegative)
+    let nonNegFiltered = filterArr(parsedExplicit, isNonNegative)
+    if nonNegExplicit != nonNegFiltered.length { return 9 }
+    if nonNegExplicit != 5u { return 10 }
+
+    // Checks 11-14: Aggregator<int> built via the explicit-instantiation
+    // factory newAggregator<T>(), folded manually over parsedExplicit.
+    let aggC = newAggregator<int>()
+    foreach v in parsedExplicit {
+        aggC.push(v)
+    }
+    if aggC.count != parsedExplicit.length { return 11 }
+    if aggC.sum() != 213 { return 12 }
+    if aggC.min() != -15 { return 13 }
+    if aggC.max() != 99 { return 14 }
+
+    // Checks 15-18: Aggregator<f64> built via aggregate<T>() with T
+    // inferred from the fahrenheit array. Its running sum must be
+    // bit-identical to an independently-ordered manual fold (both start
+    // additions from an exact value: 0.0+v0 is exact in IEEE754, so the
+    // two accumulation paths never diverge).
+    let aggF = aggregate(fahrenheit)
+    if aggF.count != fahrenheit.length { return 15 }
+    let manualSumF: f64 = 0.0
+    let msi: uint = 0u
+    while msi < fahrenheit.length {
+        manualSumF = manualSumF + fahrenheit[msi]
+        msi = msi + 1u
+    }
+    if aggF.sum() != manualSumF { return 16 }
+    // The Celsius->Fahrenheit map is strictly increasing, so min/max of one
+    // series must map onto min/max of the other under the exact same
+    // formula used to build `fahrenheit` in the first place.
+    if aggF.min() != celsiusToFahrenheit(aggC.min()) { return 17 }
+    if aggF.max() != celsiusToFahrenheit(aggC.max()) { return 18 }
+
+    // Check 19-20: mean lies within [min, max] for both aggregators
+    // (structural invariant, no magic constant).
+    if aggC.mean() < (aggC.min() as f64) || aggC.mean() > (aggC.max() as f64) { return 19 }
+    if aggF.mean() < aggF.min() || aggF.mean() > aggF.max() { return 20 }
+
+    // Check 21: independent monomorphizations of Aggregator<T> don't
+    // cross-contaminate — building/using aggF left aggC untouched.
+    if aggC.sum() != 213 { return 21 }
+
+    // Checks 22-25: direct explicit class instantiation (`new
+    // Aggregator<int>()`, bypassing the factory entirely) over a fresh,
+    // independently verifiable arithmetic series (1..5).
+    let manualAgg = new Aggregator<int>()
+    manualAgg.push(1)
+    manualAgg.push(2)
+    manualAgg.push(3)
+    manualAgg.push(4)
+    manualAgg.push(5)
+    if manualAgg.sum() != 15 { return 22 }
+    if manualAgg.min() != 1 { return 23 }
+    if manualAgg.max() != 5 { return 24 }
+    if manualAgg.mean() != 3.0 { return 25 }
+
+    // Check 26: structural invariant — every parsed reading lies within
+    // [aggC.min(), aggC.max()] by construction.
+    foreach v in parsedExplicit {
+        if v < aggC.min() || v > aggC.max() { return 26 }
+    }
+
+    return 42
+}

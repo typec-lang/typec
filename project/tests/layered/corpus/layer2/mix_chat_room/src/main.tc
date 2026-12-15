@@ -1,0 +1,117 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_chat_room — users + messages (variant) + a broadcast channel (single
+// coordinator) + history class. Several spawned user processes each send one
+// message onto a shared channel; the single coordinator (main) drains them into
+// a History class. Aggregate (count + sum of payload lengths) is order-
+// independent; last message is deterministic because we sort history by user id.
+
+type Message = variant {
+    Text(user: uint, body: string),
+    Join(user: uint),
+    Leave(user: uint)
+}
+
+type Envelope = struct {
+    user: uint,
+    kind: uint,   // 0=Text 1=Join 2=Leave
+    body: string
+}
+
+type History = class {
+    let items: Envelope[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn record(mut *e: Envelope) -> void {
+        this.items.push(e)
+    }
+    fn count() -> uint = this.items.length
+    // deterministic: sort by user id ascending (selection sort), return last body
+    mut fn lastByUser() -> string {
+        let n = this.items.length
+        let i: uint = 0u
+        while i < n {
+            let minIdx = i
+            let j = i + 1u
+            while j < n {
+                if this.items[j].user < this.items[minIdx].user {
+                    minIdx = j
+                }
+                j = j + 1u
+            }
+            let tmp = this.items[i]
+            this.items[i] = this.items[minIdx]
+            this.items[minIdx] = tmp
+            i = i + 1u
+        }
+        return this.items[-1].body
+    }
+}
+
+fn kindOf(m: Message) -> uint {
+    if m is Message.Text { return 0u }
+    if m is Message.Join { return 1u }
+    return 2u
+}
+
+fn toEnvelope(m: Message) -> Envelope {
+    if m is Message.Text {
+        let t = (m as? Message.Text)!
+        return {user: t.user, kind: 0u, body: t.body}
+    }
+    if m is Message.Join {
+        let j = (m as? Message.Join)!
+        return {user: j.user, kind: 1u, body: "<join>"}
+    }
+    let l = (m as? Message.Leave)!
+    return {user: l.user, kind: 2u, body: "<leave>"}
+}
+
+// user process: emit one Text envelope onto the broadcast channel
+fn userProc(ch: channel<Envelope>, user: uint, body: string) -> void {
+    let m: Message = Message.Text(user, body)
+    ch.send(toEnvelope(m))
+}
+
+fn t_chat(mut rn: TestUnit) {
+    let hist = new History()
+    let ch = channel<Envelope>(8)
+
+    // user ids 1..4 with distinct bodies
+    spawn userProc(ch, 1u, "alpha")
+    spawn userProc(ch, 2u, "bravo")
+    spawn userProc(ch, 3u, "charlie")
+    spawn userProc(ch, 4u, "delta")
+
+    let n: uint = 4u
+    let received: uint = 0u
+    let lenSum: uint = 0u
+    while received < n {
+        let (e, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        hist.record(e)
+        lenSum = lenSum + e.body.length()
+        received = received + 1u
+    }
+
+    rn.assertEq(hist.count(), 4u)
+    // alpha(5)+bravo(5)+charlie(7)+delta(5) = 22 (order-independent)
+    rn.assertEq(lenSum, 22u)
+    // sorted by user id, last is user 4 = "delta"
+    rn.assertEq(hist.lastByUser(), "delta")
+
+    // exercise the other variant arms locally (deterministic)
+    let j: Message = Message.Join(9u)
+    let lv: Message = Message.Leave(9u)
+    rn.assertEq(kindOf(j), 1u)
+    rn.assertEq(kindOf(lv), 2u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-chat-room", "users+variant msgs+broadcast channel+history", t_chat)
+    let set = new UnitSet("layer2/mix_chat_room", "chat room kitchen sink", [t1])
+    return set.run()
+}

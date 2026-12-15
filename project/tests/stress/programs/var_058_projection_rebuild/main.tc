@@ -1,0 +1,94 @@
+//@exit 42
+// Theme: projection_rebuild
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, sibling import.
+//
+// Rebuilds an event-sourced "Projection" two ways: a single full replay of
+// the whole event log, and a checkpoint+snapshot+tail replay taken at EVERY
+// possible split point. Both must always converge to the exact same state
+// — that equivalence is the "projection_rebuild" invariant this program
+// stresses. main() also independently re-derives the final score straight
+// from the event log (via is/as! narrowing) rather than trusting the
+// library's own fold, so a bug in either implementation would surface as a
+// disagreement rather than being masked by a shared bug.
+from projection import Event, extractAdjustDelta, signatureOf, countKind, rebuildFull, snapshotOf, rebuildFromCheckpoint, projectionsEqual, tagsContain
+
+fn main() -> int {
+    let events: Event[] = [
+        Event.Init("alice", 100),
+        Event.Adjust(10),
+        Event.Tag("vip"),
+        Event.Adjust(-5),
+        Event.Rename("alice2"),
+        Event.Tag("beta"),
+        Event.Adjust(20),
+        Event.Untag("vip"),
+        Event.Adjust(-25),
+        Event.Tag("gamma"),
+        Event.Reset(),
+        Event.Adjust(50)
+    ]
+
+    let full = rebuildFull(events)
+
+    // Ground state after folding the whole 12-event log once.
+    if full.version != events.length { return 1 }
+    if full.name != "alice2" { return 2 }
+    if full.score != 50 { return 3 }
+    if full.tags.length != 2u { return 4 }
+    if !(tagsContain(full.tags, "beta") && tagsContain(full.tags, "gamma")) { return 5 }
+    if tagsContain(full.tags, "vip") { return 6 }
+
+    // Every event classifies into exactly one kind bucket (match
+    // expression via describeEvent), and the buckets partition the log.
+    let nInit = countKind(events, "init")
+    let nAdjust = countKind(events, "adjust")
+    let nRename = countKind(events, "rename")
+    let nTag = countKind(events, "tag")
+    let nUntag = countKind(events, "untag")
+    let nReset = countKind(events, "reset")
+    if nInit + nAdjust + nRename + nTag + nUntag + nReset != events.length { return 7 }
+    if !(nInit == 1u && nAdjust == 5u && nRename == 1u && nTag == 3u && nUntag == 1u && nReset == 1u) { return 8 }
+
+    // Match-expression signature, in log order.
+    if signatureOf(events) != "init-adjust-tag-adjust-rename-tag-adjust-untag-adjust-tag-reset-adjust" { return 9 }
+
+    // Independent score re-derivation: walk the log with is-checks and
+    // as! narrowing directly in main, NOT by calling applyEvent/rebuildFull
+    // again. Disagreement here would mean the library's fold and this
+    // hand-rolled fold read the events differently.
+    let acc = 0
+    foreach e in events {
+        if e is Event.Init {
+            let ini = (e as? Event.Init)!
+            acc = ini.base
+        } else if e is Event.Adjust {
+            acc = acc + extractAdjustDelta(e)
+        } else if e is Event.Reset {
+            acc = 0
+        }
+    }
+    if acc != full.score { return 10 }
+
+    // The core invariant: a checkpoint taken at ANY split point in
+    // [0, events.length], snapshotted, then tail-replayed, reaches exactly
+    // the same projection as the single full replay.
+    let allSplitsMatch = true
+    foreach split: uint in 0u, events.length + 1u {
+        let rebuilt = rebuildFromCheckpoint(events, split)
+        if !projectionsEqual(rebuilt, full) {
+            allSplitsMatch = false
+        }
+    }
+    if !allSplitsMatch { return 11 }
+
+    // Snapshots are independent objects: mutating one after the fact must
+    // not perturb the other (no accidental tags-array aliasing through the
+    // spread copy).
+    let snap = snapshotOf(full)
+    snap.tags.push("temporary")
+    if full.tags.length != 2u { return 12 }
+    if snap.tags.length != 3u { return 13 }
+
+    return 42
+}

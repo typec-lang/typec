@@ -1,0 +1,142 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_turing_machine — a single-tape Turing machine that increments a binary
+// number (LSB on the right). The transition table is a list of rules (variant
+// Rule). The machine (class) runs to the halt state. A closure picks the matching
+// rule. A worker process echoes the number of steps taken (deterministic). We
+// assert the exact final tape contents for "0111" -> "1000".
+//
+// Features: variant (rules + direction), class (TM), closures (rule match),
+// enum (states), processes/channel, recursion (none; bounded run loop), match.
+
+type Dir = enum {
+    Left,
+    Right,
+    Stay
+}
+
+type Rule = variant {
+    // (state, read) -> (write, move, nextState)
+    Trans(state: uint, read: uint, write: uint, move: Dir, next: uint)
+}
+
+// states: 0 = scan-right-to-LSB, 1 = add-one (carry), 2 = halt
+type TM = class {
+    let tape: uint[]
+    let head: int
+    let state: uint
+    let rules: Rule[]
+    let steps: uint
+    mut fn init(*tape: uint[]) {
+        this.tape = tape
+        this.head = 0
+        this.state = 0u
+        this.rules = []
+        this.steps = 0u
+    }
+    mut fn addRule(state: uint, read: uint, write: uint, move: Dir, next: uint) -> void {
+        this.rules.push(Rule.Trans(state, read, write, move, next))
+    }
+    mut fn readCell() -> uint {
+        if this.head < 0 { return 0u }
+        let u = this.head as uint
+        if u >= this.tape.length { return 0u }
+        return this.tape[u]
+    }
+    mut fn writeCell(v: uint) -> void {
+        if this.head >= 0 {
+            let u = this.head as uint
+            if u < this.tape.length { this.tape[u] = v }
+        }
+    }
+    fn findRule(state: uint, read: uint, matches: fn(uint, uint, uint, uint) -> bool) -> int {
+        let i: uint = 0u
+        while i < this.rules.length {
+            let r = (this.rules[i] as? Rule.Trans)!
+            if matches(r.state, r.read, state, read) { return i as int }
+            i = i + 1u
+        }
+        return -1
+    }
+    mut fn run() -> void {
+        let same = fn(rs: uint, rr: uint, s: uint, r: uint) -> bool { return rs == s && rr == r }
+        let guard = 0u
+        while this.state != 2u && guard < 1000u {
+            let cur = this.readCell()
+            let ri = this.findRule(this.state, cur, same)
+            if ri < 0 { break }
+            let r = (this.rules[ri as uint] as? Rule.Trans)!
+            this.writeCell(r.write)
+            if r.move == Dir.Left { this.head = this.head - 1 }
+            else if r.move == Dir.Right { this.head = this.head + 1 }
+            this.state = r.next
+            this.steps = this.steps + 1u
+            guard = guard + 1u
+        }
+    }
+    mut fn tapeString() -> string {
+        let s = ""
+        let i: uint = 0u
+        while i < this.tape.length {
+            s = s + this.tape[i]
+            i = i + 1u
+        }
+        return s
+    }
+}
+
+// worker process: echo step count (flat scalar)
+fn echoSteps(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_tm(mut rn: TestUnit) {
+    // binary increment of "0111" (= 7) -> "1000" (= 8). Tape has a leading 0 so
+    // the carry has room. LSB is rightmost.
+    let tape: uint[] = [0u, 1u, 1u, 1u]
+    let tm = new TM(tape)
+
+    // State 0: walk right to the rightmost cell (the LSB). When we read past end
+    // (cell value via index), we go left into add state. We encode: in state 0,
+    // on read 0 or 1, move Right staying in state 0 until head passes the end;
+    // we instead position head at last cell first, then add.
+    //
+    // Simpler encoding: state 0 = move head to last index, then state 1 = add-carry
+    // moving left. We seed head at last index directly and only model the add phase.
+    // Add phase (state 1): read 1 -> write 0, move Left, stay state 1 (carry).
+    //                       read 0 -> write 1, Stay, state 2 (halt).
+    tm.head = 3   // point at LSB
+    tm.state = 1u
+    tm.addRule(1u, 1u, 0u, Dir.Left, 1u)   // 1 + carry -> 0, carry continues
+    tm.addRule(1u, 0u, 1u, Dir.Stay, 2u)   // 0 + carry -> 1, halt
+
+    tm.run()
+
+    // 0111 + 1 = 1000
+    rn.assertEq(tm.tapeString(), "1000")
+    rn.assertEq(tm.state, 2u)   // halted
+    // steps: read pos3 '1'->0 (left), pos2 '1'->0 (left), pos1 '1'->0 (left),
+    //        pos0 '0'->1 (halt). 4 steps.
+    rn.assertEq(tm.steps, 4u)
+
+    // verify individual cells
+    rn.assertEq(tm.tape[0u], 1u)
+    rn.assertEq(tm.tape[1u], 0u)
+    rn.assertEq(tm.tape[2u], 0u)
+    rn.assertEq(tm.tape[3u], 0u)
+
+    // worker echoes the step count
+    let ch = channel<uint>(1)
+    spawn echoSteps(ch, tm.steps)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-turing-machine", "tape array+rule variant+enum dir+state machine+process", t_tm)
+    let set = new UnitSet("layer2/mix_turing_machine", "turing machine kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,134 @@
+//@exit 42
+// phys_058_bohr_radius_levels — Bohr model quantized orbits for
+// hydrogen-like atoms (nucleus charge Z, one electron). A simulation sweep
+// over the principal quantum number n is checked against the model's own
+// power-law invariants (r_n ~ n^2, E_n ~ 1/n^2, v_n ~ 1/n, angular momentum
+// v_n*r_n ~ n) rather than magic constants — see per-check comments below.
+// Features: structural structs of floats, struct-returning fns, simulation
+//           loops, sibling import.
+from bohr import Atom, Level, Transition, BOHR_RADIUS_M, RYDBERG_EV, PLANCK_EV_S, LIGHT_SPEED_MS, levelAt, sweepLevels, transitionEnergy
+from std.math import absF
+
+fn main() -> int {
+    let const tol = 0.000001
+    let const relTol = 0.000001
+
+    let const hydrogen: Atom = {z: 1u}
+    let const heIon: Atom = {z: 2u}
+    let const maxN: uint = 12u
+
+    let levelsH = sweepLevels(hydrogen, maxN)
+    let levelsHe = sweepLevels(heIon, maxN)
+
+    // 1: the sweep covers exactly n = 1..maxN for both atoms.
+    if levelsH.length != maxN { return 1 }
+    if levelsHe.length != maxN { return 2 }
+
+    // 2: the ground-state (n=1) radius of hydrogen (Z=1) IS the Bohr
+    //    radius, to within floating-point round-off.
+    let ground = levelsH[0u]
+    if ground.n != 1u { return 3 }
+    if absF((ground.radiusM - BOHR_RADIUS_M) / BOHR_RADIUS_M) > relTol { return 4 }
+
+    // 3: scaling laws hold at every level: r_n/r_1 == n^2, E_n*n^2 == E_1,
+    //    v_n*n == v_1, and the angular-momentum proxy v_n*r_n is exactly
+    //    proportional to n (quantization) — and every level is bound
+    //    (negative energy).
+    let idx: uint = 0u
+    while idx < levelsH.length {
+        let lvl = levelsH[idx]
+        let nf: f64 = lvl.n as f64
+        let radiusRatio = lvl.radiusM / ground.radiusM
+        if absF(radiusRatio - nf * nf) > tol { return 5 }
+        let energyProduct = lvl.energyEV * nf * nf
+        if absF(energyProduct - ground.energyEV) > tol { return 6 }
+        let velocityProduct = lvl.velocityMS * nf
+        if absF((velocityProduct - ground.velocityMS) / ground.velocityMS) > relTol { return 7 }
+        let angularRatio = (lvl.velocityMS * lvl.radiusM) / (ground.velocityMS * ground.radiusM)
+        if absF(angularRatio - nf) > tol { return 8 }
+        if lvl.energyEV >= 0.0 { return 9 }
+        idx = idx + 1u
+    }
+
+    // 4: strict monotonicity in n — radius up, binding energy up (toward
+    //    zero), orbital speed down.
+    let i: uint = 1u
+    while i < levelsH.length {
+        if levelsH[i].radiusM <= levelsH[i - 1u].radiusM { return 10 }
+        if levelsH[i].energyEV <= levelsH[i - 1u].energyEV { return 11 }
+        if levelsH[i].velocityMS >= levelsH[i - 1u].velocityMS { return 12 }
+        i = i + 1u
+    }
+
+    // 5: as n grows, binding energy shrinks toward — but never reaches —
+    //    the zero-energy ionization limit.
+    let top = levelsH[levelsH.length - 1u]
+    if absF(top.energyEV) >= absF(ground.energyEV) { return 13 }
+    if absF(top.energyEV) > absF(ground.energyEV) * 0.01 { return 14 }
+
+    // 6: doubling the nuclear charge halves every radius, quadruples every
+    //    binding energy, and doubles every orbital speed, at fixed n.
+    let j: uint = 0u
+    while j < levelsH.length {
+        let h = levelsH[j]
+        let he = levelsHe[j]
+        if he.n != h.n { return 15 }
+        if absF((he.radiusM - h.radiusM / 2.0) / h.radiusM) > relTol { return 16 }
+        if absF(he.energyEV - h.energyEV * 4.0) > tol { return 17 }
+        if absF((he.velocityMS - h.velocityMS * 2.0) / h.velocityMS) > relTol { return 18 }
+        j = j + 1u
+    }
+
+    // 7: a transition's energy, via the library helper, matches a direct
+    //    lookup of its two endpoint levels' own energies exactly.
+    let lyman = transitionEnergy(hydrogen, 1u, 2u)
+    let expectedDelta = levelsH[1u].energyEV - levelsH[0u].energyEV
+    if absF(lyman.deltaEEV - expectedDelta) > tol { return 19 }
+    if lyman.deltaEEV <= 0.0 { return 20 }
+    if lyman.wavelengthM <= 0.0 { return 21 }
+
+    // 8: excitation energy from the ground state grows with the target
+    //    level but never reaches — let alone exceeds — the Z=1 ionization
+    //    energy (the Rydberg energy), since E_n -> 0 as n -> infinity.
+    let toMid = transitionEnergy(hydrogen, 1u, 6u)
+    let toTop = transitionEnergy(hydrogen, 1u, maxN)
+    if toTop.deltaEEV <= toMid.deltaEEV { return 22 }
+    if toTop.deltaEEV >= RYDBERG_EV { return 23 }
+    if absF(toTop.deltaEEV - RYDBERG_EV) > RYDBERG_EV * 0.01 { return 24 }
+
+    // 9: energy-wavelength consistency — re-deriving the wavelength from
+    //    the transition's own energy (E = h*c/lambda) lands back on the
+    //    library's own wavelength.
+    let rederivedWavelength = (PLANCK_EV_S * LIGHT_SPEED_MS) / lyman.deltaEEV
+    if absF((rederivedWavelength - lyman.wavelengthM) / lyman.wavelengthM) > relTol { return 25 }
+
+    // 10: an independently-written sweep loop over the same domain
+    //     reproduces sweepLevels()'s own numbers, level by level and in
+    //     aggregate (sum of energies, sum of radii).
+    let manualEnergySum = 0.0
+    let manualRadiusSum = 0.0
+    let n: uint = 1u
+    while n <= maxN {
+        let manualLevel = levelAt(hydrogen, n)
+        let swept = levelsH[n - 1u]
+        if manualLevel.n != swept.n { return 26 }
+        if absF(manualLevel.energyEV - swept.energyEV) > tol { return 27 }
+        if absF((manualLevel.radiusM - swept.radiusM) / swept.radiusM) > relTol { return 28 }
+        manualEnergySum = manualEnergySum + manualLevel.energyEV
+        manualRadiusSum = manualRadiusSum + manualLevel.radiusM
+        n = n + 1u
+    }
+
+    let sweptEnergySum = 0.0
+    let sweptRadiusSum = 0.0
+    let k: uint = 0u
+    while k < levelsH.length {
+        sweptEnergySum = sweptEnergySum + levelsH[k].energyEV
+        sweptRadiusSum = sweptRadiusSum + levelsH[k].radiusM
+        k = k + 1u
+    }
+    if absF(manualEnergySum - sweptEnergySum) > tol { return 29 }
+    if absF((manualRadiusSum - sweptRadiusSum) / sweptRadiusSum) > relTol { return 30 }
+
+    return 42
+}

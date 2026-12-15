@@ -1,0 +1,201 @@
+// rangelib.tc — nullable-bounded ranges. A null bound means "unbounded on
+// that side" rather than an error, so every comparison has to treat the
+// int?/f64? bound as a genuine tristate (missing / present) rather than
+// coalescing it away too early.
+
+type IntRange = struct {
+    lo: int?,       // null => unbounded below
+    hi: int?,       // null => unbounded above
+    strict: bool?   // null/false => inclusive bounds, true => exclusive bounds
+}
+
+type FloatRange = struct {
+    lo: f64?,
+    hi: f64?
+}
+
+// A gauge's calibration range is itself optional, on top of the range's
+// own optional bounds — a genuine two-level ?. chain target.
+type Gauge = struct {
+    name: string,
+    range: IntRange?
+}
+
+// Clamp v into [lo, hi], treating a null side as unbounded. Clipping
+// always lands ON the boundary when out of range, regardless of `strict`
+// (strict only affects containment, not where a clip lands).
+fn clipInt(v: int, r: IntRange) -> int {
+    let out = v
+    if r.lo is null {
+        // no lower bound
+    } else {
+        let lo = r.lo!
+        if out < lo {
+            out = lo
+        }
+    }
+    if r.hi is null {
+        // no upper bound
+    } else {
+        let hi = r.hi!
+        if out > hi {
+            out = hi
+        }
+    }
+    return out
+}
+
+fn clipFloat(v: f64, r: FloatRange) -> f64 {
+    let out = v
+    if r.lo is null {
+        // no lower bound
+    } else {
+        let lo = r.lo!
+        if out < lo {
+            out = lo
+        }
+    }
+    if r.hi is null {
+        // no upper bound
+    } else {
+        let hi = r.hi!
+        if out > hi {
+            out = hi
+        }
+    }
+    return out
+}
+
+// Containment respects the tristate `strict` flag: null defaults to
+// inclusive (same as explicit false), true excludes the boundary itself.
+fn containsInt(v: int, r: IntRange) -> bool {
+    let strict = r.strict ?? false
+
+    if r.lo is null {
+        // unrestricted below
+    } else {
+        let lo = r.lo!
+        if strict {
+            if v <= lo {
+                return false
+            }
+        } else {
+            if v < lo {
+                return false
+            }
+        }
+    }
+
+    if r.hi is null {
+        // unrestricted above
+    } else {
+        let hi = r.hi!
+        if strict {
+            if v >= hi {
+                return false
+            }
+        } else {
+            if v > hi {
+                return false
+            }
+        }
+    }
+
+    return true
+}
+
+fn containsFloat(v: f64, r: FloatRange) -> bool {
+    if r.lo is null {
+        // unrestricted below
+    } else {
+        if v < r.lo! {
+            return false
+        }
+    }
+    if r.hi is null {
+        // unrestricted above
+    } else {
+        if v > r.hi! {
+            return false
+        }
+    }
+    return true
+}
+
+// Width is defined only when BOTH bounds are present; an unbounded range
+// has no finite width.
+fn widthInt(r: IntRange) -> int? {
+    if r.lo is null {
+        return null
+    }
+    if r.hi is null {
+        return null
+    }
+    return r.hi! - r.lo!
+}
+
+// Tighter-lower-bound merge: an absent side yields the other side
+// unchanged; when both are present, take the larger (tighter) one.
+local fn mergeLo(a: int?, b: int?) -> int? {
+    if a is null {
+        return b
+    }
+    if b is null {
+        return a
+    }
+    let av = a!
+    let bv = b!
+    return if av > bv => av else bv
+}
+
+// Tighter-upper-bound merge: mirror of mergeLo with the comparison
+// flipped.
+local fn mergeHi(a: int?, b: int?) -> int? {
+    if a is null {
+        return b
+    }
+    if b is null {
+        return a
+    }
+    let av = a!
+    let bv = b!
+    return if av < bv => av else bv
+}
+
+// Intersection of two ranges. Returns null when the merged bounds cross
+// (an empty range), otherwise the tightened range. `strict` is combined
+// with `??`: the left range's flag wins when set, else the right's.
+fn intersectInt(a: IntRange, b: IntRange) -> IntRange? {
+    let lo = mergeLo(a.lo, b.lo)
+    let hi = mergeHi(a.hi, b.hi)
+
+    if lo is null {
+        // unbounded below -> can't cross
+    } else {
+        if hi is null {
+            // unbounded above -> can't cross
+        } else {
+            if lo! > hi! {
+                return null
+            }
+        }
+    }
+
+    let strict = a.strict ?? b.strict
+    return {lo, hi, strict}
+}
+
+// Two-level optional chain (Gauge? -> IntRange? -> int?) collapsed to a
+// single midpoint, or null if the gauge, its range, or either bound is
+// missing.
+fn gaugeMidpoint(g: Gauge?) -> f64? {
+    let lo = g?.range?.lo
+    let hi = g?.range?.hi
+    if lo is null {
+        return null
+    }
+    if hi is null {
+        return null
+    }
+    return (lo! as f64 + hi! as f64) / 2.0
+}

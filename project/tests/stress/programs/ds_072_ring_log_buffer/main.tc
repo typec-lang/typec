@@ -1,0 +1,95 @@
+//@exit 42
+// Stress: ds_072_ring_log_buffer
+// Features: class-init, interface, nullable-return, preallocated-array (new T[](n))
+
+from mylib import RingLogBuffer, SumSink
+
+fn main() -> int {
+    let buf = new RingLogBuffer(5u)
+
+    // 1: freshly-initialized empty ring
+    if buf.size != 0u { return 1 }
+    if buf.isFull() { return 1 }
+    if buf.get(0u) != null { return 1 }
+    if buf.latest() != null { return 1 }
+
+    // 2: partial fill (below capacity) preserves insertion order
+    buf.push("info", "boot")
+    buf.push("warn", "low battery")
+    buf.push("info", "ready")
+
+    if buf.size != 3u { return 2 }
+    if buf.isFull() { return 2 }
+
+    let e0 = buf.get(0u)
+    if e0 == null { return 2 }
+    if e0.seq != 0u { return 2 }
+    if e0.message != "boot" { return 2 }
+
+    let mid = buf.latest()
+    if mid == null { return 2 }
+    if mid.seq != 2u { return 2 }
+
+    // 3: drive past capacity to force wraparound overwrite
+    buf.push("error", "disk fail")     // seq 3
+    buf.push("info", "retry")          // seq 4
+    buf.push("warn", "cpu high")       // seq 5
+    buf.push("error", "network down")  // seq 6
+    buf.push("info", "recovered")      // seq 7
+
+    if buf.size != buf.capacity { return 3 }
+    if !buf.isFull() { return 3 }
+
+    // 4: structural invariant — oldest surviving seq == nextSeq - size,
+    //    newest surviving seq == nextSeq - 1
+    let oldest = buf.get(0u)
+    let newest = buf.latest()
+    if oldest == null { return 4 }
+    if newest == null { return 4 }
+    if oldest.seq != buf.nextSeq - buf.size { return 4 }
+    if newest.seq != buf.nextSeq - 1u { return 4 }
+
+    // 5: out-of-range logical indices stay null
+    if buf.get(buf.size) != null { return 5 }
+    if buf.get(999u) != null { return 5 }
+
+    // 6: cross-check countLevel() against a raw scan of the backing array,
+    //    bypassing get() entirely (buffer is confirmed full here, so the
+    //    oldest slot is exactly `head`)
+    let rawErrorCount: uint = 0u
+    let rawSum: uint = 0u
+    foreach i: uint in 0u, buf.size {
+        let pos: uint = (buf.head + i) % buf.capacity
+        let raw = buf.entries[pos]
+        if raw.level == "error" {
+            rawErrorCount = rawErrorCount + 1u
+        }
+        rawSum = rawSum + raw.seq
+    }
+    if rawErrorCount != 2u { return 6 }
+    if buf.countLevel("error") != rawErrorCount { return 6 }
+
+    // 7: surviving seqs are a contiguous run of `size` integers ending at
+    //    nextSeq-1 — the closed-form sum must equal the raw scan's sum
+    let n: uint = buf.size
+    let expectedSum: uint = n * (oldest.seq + newest.seq) / 2u
+    if rawSum != expectedSum { return 7 }
+
+    // 8: interface dispatch — drain through LogSink, cross-check against
+    //    the independently-computed raw sum/count
+    let sink = new SumSink()
+    let drained = buf.drainToSink(sink)
+    if drained != buf.size { return 8 }
+    if sink.count != buf.size { return 8 }
+    if sink.seqSum != rawSum { return 8 }
+
+    // 9: pushing after a drain still evicts the true oldest slot
+    buf.push("warn", "post-drain")   // seq 8
+    if buf.size != buf.capacity { return 9 }
+    let oldest2 = buf.get(0u)
+    if oldest2 == null { return 9 }
+    if oldest2.seq != buf.nextSeq - buf.size { return 9 }
+    if oldest2.seq != 4u { return 9 }
+
+    return 42
+}

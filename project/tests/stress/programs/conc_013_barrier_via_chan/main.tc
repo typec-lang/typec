@@ -1,0 +1,72 @@
+//@exit 42
+// Features: spawn/await (barrier-synchronized workers across multiple
+// rounds), channel send/recv with status (an arrive/release channel pair
+// implementing a barrier primitive from scratch -- acquire=arrive-then-
+// block, release=coordinator broadcast), select (fan-in of two trace
+// channels each round) -- a deterministic multi-round synchronized
+// consensus computation cross-checked against a purely sequential oracle.
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from barrierlib import Arrival, Trace, genValue, barrierRound, traceRound, worker
+
+fn main() -> int {
+    let const workerCount: uint = 5u
+    let const rounds: uint = 3u
+
+    // Sequential oracle: the identical update rule (val += roundSum),
+    // advanced one round at a time in lockstep with the barrier-
+    // synchronized workers below, with no concurrency involved at all.
+    let oracleVal: uint[] = []
+    foreach id: uint in 0u, workerCount {
+        oracleVal.push(genValue(id))
+    }
+
+    let arrive: channel<Arrival> = channel<Arrival>(workerCount)
+    let release: channel<uint> = channel<uint>(workerCount)
+    let traceA: channel<Trace> = channel<Trace>(workerCount)
+    let traceB: channel<Trace> = channel<Trace>(workerCount)
+
+    let arriveRx: receiver<Arrival> = arrive.getReceiver()
+    let releaseTx: sender<uint> = release.getSender()
+    let traceARx: receiver<Trace> = traceA.getReceiver()
+    let traceBRx: receiver<Trace> = traceB.getReceiver()
+
+    let workers: process<uint>[] = []
+    foreach id: uint in 0u, workerCount {
+        let dest: sender<Trace> = if id % 2u == 0u => traceA.getSender() else traceB.getSender()
+        workers.push(spawn worker(id, rounds, arrive.getSender(), release.getReceiver(), dest))
+    }
+
+    foreach r: uint in 0u, rounds {
+        let (sum, arrivalsOk) = barrierRound(workerCount, r, arriveRx, releaseTx, oracleVal)
+        if !arrivalsOk { return 1 }
+
+        foreach id: uint in 0u, workerCount {
+            oracleVal[id] = oracleVal[id] + sum
+        }
+
+        if !traceRound(workerCount, r, traceARx, traceBRx, oracleVal) { return 2 }
+    }
+
+    // The barrier guarantees every worker observed the SAME per-round sum,
+    // so each worker's final value must land exactly on the sequential
+    // oracle's -- any premature release, dropped arrival, or mismatched
+    // broadcast would desync at least one of them.
+    let seenAwait: bool[] = []
+    foreach k: uint in 0u, workerCount { seenAwait.push(false) }
+
+    foreach id: uint in 0u, workerCount {
+        let (val, status) = workers[id].await()
+        if status != ProcessStatus.Ok { return 3 }
+        if seenAwait[id] { return 4 }
+        seenAwait[id] = true
+        if val != oracleVal[id] { return 5 }
+    }
+
+    // Barrier channels are fully drained: nothing left in flight.
+    let (_, emptyArrive) = arrive.tryRecv()
+    if emptyArrive != ChannelStatus.Empty { return 6 }
+    let (_, emptyRelease) = release.tryRecv()
+    if emptyRelease != ChannelStatus.Empty { return 7 }
+
+    return 42
+}

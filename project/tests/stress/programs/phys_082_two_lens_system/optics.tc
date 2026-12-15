@@ -1,0 +1,99 @@
+// optics.tc — paraxial (thin-lens) two-lens imaging system, verified two
+// independent ways: the classical thin-lens equation / magnification
+// formula, and 2x2 ray-transfer (ABCD) matrix propagation. A bisection
+// simulation loop locates the image plane purely from ray optics (where
+// the system matrix's B element vanishes) and is cross-checked against
+// the closed-form thin-lens image distance.
+from std.math import absF
+
+type Ray = struct {
+    y: f64,        // height above the optical axis
+    theta: f64      // paraxial angle (radians, small-angle approx)
+}
+
+type Mat2 = struct {
+    a: f64, b: f64,
+    c: f64, d: f64
+}
+
+type LensSystem = struct {
+    f1: f64,   // focal length of lens 1
+    gap: f64,  // separation between lens 1 and lens 2
+    f2: f64    // focal length of lens 2
+}
+
+// Free-space propagation over `dist`.
+fn matPropagate(dist: f64) -> Mat2 = {a: 1.0, b: dist, c: 0.0, d: 1.0}
+
+// Thin lens of focal length f.
+fn matThinLens(f: f64) -> Mat2 = {a: 1.0, b: 0.0, c: 0.0 - (1.0 / f), d: 1.0}
+
+// m1 . m2  (a ray goes through m2 first, then m1)
+fn matMul(m1: Mat2, m2: Mat2) -> Mat2 {
+    return {
+        a: m1.a * m2.a + m1.b * m2.c,
+        b: m1.a * m2.b + m1.b * m2.d,
+        c: m1.c * m2.a + m1.d * m2.c,
+        d: m1.c * m2.b + m1.d * m2.d
+    }
+}
+
+fn applyMat(m: Mat2, r: Ray) -> Ray {
+    return {
+        y: m.a * r.y + m.b * r.theta,
+        theta: m.c * r.y + m.d * r.theta
+    }
+}
+
+// Closed-form thin lens equation: 1/f = 1/do + 1/di  =>  di = f*do/(do-f)
+fn thinLensImageDist(objDist: f64, focal: f64) -> f64 = (focal * objDist) / (objDist - focal)
+
+fn magnification(objDist: f64, imgDist: f64) -> f64 = (0.0 - imgDist) / objDist
+
+// Full system matrix from the object plane to a candidate image plane at
+// `imgDist` past lens 2:
+//   propagate(imgDist) . lens2 . propagate(gap) . lens1 . propagate(objDist)
+fn systemMatrix(sys: LensSystem, objDist: f64, imgDist: f64) -> Mat2 {
+    let m0 = matPropagate(objDist)
+    let l1 = matThinLens(sys.f1)
+    let mg = matPropagate(sys.gap)
+    let l2 = matThinLens(sys.f2)
+    let mi = matPropagate(imgDist)
+    let step1 = matMul(l1, m0)
+    let step2 = matMul(mg, step1)
+    let step3 = matMul(l2, step2)
+    return matMul(mi, step3)
+}
+
+// Bisection search (purely from ray optics, no closed form) for the image
+// distance where the system matrix's B element vanishes — the imaging
+// condition (every ray from a point on the object plane converges to one
+// point on the image plane, independent of its launch angle).
+fn findImagePlaneBisect(sys: LensSystem, objDist: f64, lo: f64, hi: f64, iterations: uint) -> f64 {
+    let a = lo
+    let b = hi
+    let signLo = if systemMatrix(sys, objDist, a).b > 0.0 => 1 else -1
+    let i: uint = 0u
+    while i < iterations {
+        let mid = (a + b) / 2.0
+        let bm = systemMatrix(sys, objDist, mid).b
+        let signMid = if bm > 0.0 => 1 else -1
+        if signMid == signLo {
+            a = mid
+        } else {
+            b = mid
+        }
+        i = i + 1u
+    }
+    return (a + b) / 2.0
+}
+
+// Trace a single ray of height y0 and angle theta from the object plane
+// through the whole system to a given image-plane distance.
+fn traceRay(sys: LensSystem, objDist: f64, imgDist: f64, y0: f64, theta: f64) -> Ray {
+    let m = systemMatrix(sys, objDist, imgDist)
+    let r: Ray = {y: y0, theta: theta}
+    return applyMat(m, r)
+}
+
+fn absDiff(x: f64, y: f64) -> f64 = absF(x - y)

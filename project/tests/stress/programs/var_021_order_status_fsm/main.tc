@@ -1,0 +1,91 @@
+//@exit 42
+// Features: variants w/ payload ctors, match statement, match expression,
+// is-checks, as! narrowing, classes, sibling import.
+// Theme: order lifecycle FSM. Drives a happy-path fulfillment + approved-return
+// cycle, a short-payment retry, pre-pay and post-pay cancellations with correct
+// refund amounts, a late cancel dropped after shipping, and a rejected return
+// bouncing back to Delivered — checking algebraic invariants (item counts,
+// refund totals, history length) rather than eyeballing labels.
+from orderfsm import OrderState, OrderEvent, Order, stateName, phase, isClosed
+
+fn countMatching(history: OrderState[], pred: fn(const OrderState) -> bool) -> uint {
+    let count: uint = 0u
+    foreach s in history {
+        if pred(s) { count = count + 1u }
+    }
+    return count
+}
+
+fn isPaid(s: const OrderState) -> bool = s is OrderState.Paid
+
+fn main() -> int {
+    // ---- happy path: pay in full -> ship -> deliver -> return approved ----
+    let o1 = new Order(3u, 300u)
+    o1.apply(OrderEvent.Pay(300u))
+    if !(o1.state is OrderState.Paid) { return 1 }
+    if phase(o1.state) != "FULFILLMENT" { return 2 }
+
+    o1.apply(OrderEvent.Ship(555u))
+    if !(o1.state is OrderState.Shipped) { return 3 }
+    let shipped = (o1.state as? OrderState.Shipped)!
+    if shipped.trackingId != 555u || shipped.total != 300u { return 4 }
+
+    o1.apply(OrderEvent.Deliver())
+    if stateName(o1.state) != "DELIVERED" { return 5 }
+    let delivered1 = (o1.state as? OrderState.Delivered)!
+    if delivered1.items != 3u { return 6 }
+
+    o1.apply(OrderEvent.RequestReturn())
+    if phase(o1.state) != "POST_DELIVERY" { return 7 }
+    o1.apply(OrderEvent.ApproveReturn())
+    if !isClosed(o1.state) { return 8 }
+    let returned = (o1.state as? OrderState.Returned)!
+    if returned.items != 3u || returned.refundAmount != 300u { return 9 }
+    if o1.history.length != 6u { return 10 }
+    if countMatching(o1.history, isPaid) != 1u { return 11 }
+
+    // ---- short payment is ignored; correct amount then succeeds ----
+    let o2 = new Order(2u, 100u)
+    o2.apply(OrderEvent.Pay(40u))
+    if !(o2.state is OrderState.Placed) { return 12 }
+    o2.apply(OrderEvent.Pay(100u))
+    if !(o2.state is OrderState.Paid) { return 13 }
+
+    // ---- cancel before payment: no refund owed; terminal drops later events ----
+    let o3 = new Order(5u, 500u)
+    o3.apply(OrderEvent.Cancel("changed mind"))
+    if stateName(o3.state) != "CANCELLED" { return 14 }
+    let cancelledEarly = (o3.state as? OrderState.Cancelled)!
+    if cancelledEarly.refundAmount != 0u || cancelledEarly.reason != "changed mind" { return 15 }
+    o3.apply(OrderEvent.Pay(500u))
+    if !isClosed(o3.state) { return 16 }
+
+    // ---- cancel after payment: full refund ----
+    let o4 = new Order(1u, 999u)
+    o4.apply(OrderEvent.Pay(999u))
+    o4.apply(OrderEvent.Cancel("duplicate order"))
+    let cancelledLate = (o4.state as? OrderState.Cancelled)!
+    if cancelledLate.refundAmount != 999u { return 17 }
+
+    // ---- once shipped, cancel is dropped: the order keeps moving ----
+    let o5 = new Order(4u, 400u)
+    o5.apply(OrderEvent.Pay(400u))
+    o5.apply(OrderEvent.Ship(777u))
+    o5.apply(OrderEvent.Cancel("too late"))
+    let stillShipped = (o5.state as? OrderState.Shipped)!
+    if stillShipped.trackingId != 777u { return 18 }
+
+    // ---- rejected return bounces back to Delivered, unchanged ----
+    let o6 = new Order(6u, 600u)
+    o6.apply(OrderEvent.Pay(600u))
+    o6.apply(OrderEvent.Ship(222u))
+    o6.apply(OrderEvent.Deliver())
+    o6.apply(OrderEvent.RequestReturn())
+    o6.apply(OrderEvent.RejectReturn())
+    if !(o6.state is OrderState.Delivered) { return 19 }
+    let backToDelivered = (o6.state as? OrderState.Delivered)!
+    if backToDelivered.items != 6u || backToDelivered.total != 600u { return 20 }
+    if countMatching(o6.history, isClosed) != 0u { return 21 }
+
+    return 42
+}

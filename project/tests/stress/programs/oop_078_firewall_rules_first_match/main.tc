@@ -1,0 +1,101 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through Rule-typed values and a
+// Rule[] array), stats objects (class-wide tallies on FirewallEngine), and
+// a reused impl bundle (Describable) shared verbatim across four unrelated
+// rule classes.
+from firewall import Rule, PortRule, ProtocolRule, RangeRule, CatchAllRule, FirewallEngine, FirewallEngineStats
+
+// Independent "ground truth" oracle: mirrors the engine's exact rule set
+// and ordering as a flat if-cascade (no objects, no interface dispatch),
+// so first-match semantics can be cross-checked structurally instead of
+// against hardcoded magic outputs.
+fn oracleDecide(proto: string, port: uint) -> string {
+    if proto == "tcp" && port == 22u {
+        return "DENY"
+    }
+    if proto == "tcp" && port >= 1024u && port <= 65535u {
+        return "ALLOW"
+    }
+    if proto == "icmp" {
+        return "DENY"
+    }
+    if proto == "tcp" && port == 80u {
+        return "ALLOW"
+    }
+    if proto == "tcp" && port >= 8000u && port <= 8100u {
+        return "ALLOW"
+    }
+    return "DENY"
+}
+
+fn main() -> int {
+    let firewallEngineStats = new FirewallEngineStats()
+    // -- direct interface-typed dispatch, outside the engine --
+    let sample: Rule = new PortRule("sample", 443u, "ALLOW")
+    if sample.matches("tcp", 443u) != true { return 1 }
+    if sample.matches("udp", 443u) != false { return 2 }
+    if sample.action() != "ALLOW" { return 3 }
+    if sample.describe() != "Rule[sample]" { return 4 }
+
+    let engine = new FirewallEngine(firewallEngineStats)
+
+    engine.addRule(new PortRule("block-ssh", 22u, "DENY"))
+    engine.addRule(new RangeRule("allow-ephemeral", 1024u, 65535u, "ALLOW"))
+    engine.addRule(new ProtocolRule("block-icmp", "icmp", "DENY"))
+    engine.addRule(new PortRule("allow-http", 80u, "ALLOW"))
+    engine.addRule(new RangeRule("allow-web-alt", 8000u, 8100u, "ALLOW"))
+    engine.addRule(new CatchAllRule("default-deny", "DENY"))
+
+    // -- stats objects: instance-tracked rule count must agree with the
+    //    class-creation tally --
+    if engine.ruleCount() != firewallEngineStats.totalRulesCreated { return 5 }
+    if firewallEngineStats.totalRulesCreated != 6u { return 6 }
+
+    let protocols: string[] = ["tcp", "tcp", "icmp", "tcp", "tcp", "udp", "tcp", "tcp", "tcp"]
+    let ports: uint[] = [22u, 2048u, 5u, 80u, 8050u, 53u, 100000u, 1024u, 65535u]
+
+    let mismatchFound = false
+    foreach idx, proto in protocols {
+        let port = ports[idx]
+        let got = engine.evaluate(proto, port)
+        let want = oracleDecide(proto, port)
+        if got != want {
+            mismatchFound = true
+        }
+    }
+    if mismatchFound { return 7 }
+
+    // -- first-match shadowing: allow-web-alt (rule 5, ports 8000-8100)
+    //    never actually fires because allow-ephemeral (rule 2, ports
+    //    1024-65535) already covers its whole range and comes first --
+    if engine.evaluate("tcp", 8050u) != "ALLOW" { return 8 }
+
+    // -- explicit fallthrough to the catch-all: matches no specific rule
+    //    (not port 22, below the ephemeral range, not icmp, not port 80,
+    //    below the web-alt range) --
+    if engine.evaluate("tcp", 21u) != "DENY" { return 9 }
+    if oracleDecide("tcp", 21u) != "DENY" { return 10 }
+
+    // -- stats objects: evaluation tally must equal the number of
+    //    evaluate() calls actually made (9 from the loop + 2 direct) --
+    if firewallEngineStats.totalEvaluations != 11u { return 11 }
+
+    // -- impl bundle reused identically across four unrelated rule
+    //    classes, verified via interface-typed dispatch --
+    let labels: Rule[] = [
+        new PortRule("p", 1u, "ALLOW"),
+        new ProtocolRule("q", "udp", "DENY"),
+        new RangeRule("r", 1u, 2u, "ALLOW"),
+        new CatchAllRule("s", "DENY")
+    ]
+    let expectedLabels: string[] = ["Rule[p]", "Rule[q]", "Rule[r]", "Rule[s]"]
+    let labelMismatch = false
+    foreach idx, rule in labels {
+        if rule.describe() != expectedLabels[idx] {
+            labelMismatch = true
+        }
+    }
+    if labelMismatch { return 12 }
+
+    return 42
+}

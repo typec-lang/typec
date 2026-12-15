@@ -1,0 +1,65 @@
+from std.testing.test import TestUnit, UnitSet
+
+// A buffer larger than an eighth of the arena is not an arena block at all --
+// it goes down the huge-block path, which keeps its own mark flag and its own
+// sweep. That is a third place an array's buffer can live, reached by a
+// different branch of the mark path from the other two, and a buffer marked
+// on one path is not marked on the others.
+//
+// Arenas are 64 KB here, so the threshold is 8 KB: an array of 1024 uints is
+// comfortably past it. Half the population is replaced each round so the huge
+// sweep runs with both survivors and garbage in its list.
+
+fn wide(seed: uint, n: uint) -> uint[] {
+    let a: uint[] = []
+    a.resize(n, 0u)
+    foreach i: uint in 0u, n, 1u {
+        a[i] = seed + i
+    }
+    return a
+}
+
+fn t_huge(mut rn: TestUnit) {
+    let const SLOTS: uint = 24u
+    let const WIDE: uint = 2048u      // 16 KB of uints -- past the 8 KB threshold
+    let const ROUNDS: uint = 60u
+
+    let live: uint[][] = []
+    foreach i: uint in 0u, SLOTS, 1u {
+        live.push(wide(i, WIDE))
+    }
+
+    let acc: uint = 0u
+    foreach r: uint in 0u, ROUNDS, 1u {
+        foreach i: uint in 0u, SLOTS, 2u {
+            // Replace: the previous huge buffer becomes garbage for the huge sweep.
+            live[i] = wide(r + i, WIDE)
+        }
+        // Touch the survivors so a reclaimed buffer is read, not merely leaked.
+        foreach i: uint in 1u, SLOTS, 2u {
+            acc = acc + live[i][0u] + live[i][WIDE - 1u]
+        }
+    }
+
+    let sum: uint = 0u
+    foreach i: uint in 0u, SLOTS, 1u {
+        let a = live[i]
+        sum = sum + a[0u] + a[WIDE / 2u] + a[WIDE - 1u]
+    }
+
+    rn.assertEq(acc, 1491120u)
+    rn.assertEq(sum, 76656u)
+}
+
+// The expected values are taken from the collector as it stood BEFORE array
+// buffers moved into the block allocator (41607fc12), so this asserts agreement
+// with known-good behaviour rather than with itself.
+// COVERAGE, verified by re-breaking the code: with the SSB's owned-data call
+// removed, the heap verifier fires here with "live array's element buffer at
+// cell N is not an allocated block". Sanitizer build only, as above.
+//
+fn main() -> uint {
+    let t1 = new TestUnit("huge-buffers", "huge element buffers are marked and swept", t_huge)
+    let set = new UnitSet("layer2/gc_array_buffer_huge_blocks", "huge array buffers", [t1])
+    return set.run()
+}

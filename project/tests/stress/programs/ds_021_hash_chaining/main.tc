@@ -1,0 +1,96 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Drives ChainMap (separate-chaining hashmap) through inserts that force
+// resizes, an in-place update, a batch removal, and dispatch through the
+// structural Store interface — checked via algebraic invariants (size,
+// live-node count, value sum), not fixed magic numbers.
+from chainmap import ChainMap, Store
+
+fn keyFor(i: uint) -> string = "item" + i
+
+// sum_{k=0}^{n-1} k*k, closed form.
+fn sumSquares(n: uint) -> int {
+    let m = n as int
+    return (m * (m - 1) * (2 * m - 1)) / 6
+}
+
+// Round-trips one extra key through the Store interface (not the concrete
+// class), so put/get/remove dispatch structurally, not nominally.
+fn checkViaStore(mut s: Store, base: uint) -> int {
+    let k = keyFor(base)
+    s.put(k, 12345)
+    let v = s.get(k)
+    if v == null { return 1 }
+    if v! != 12345 { return 2 }
+    if !s.remove(k) { return 3 }
+    if s.get(k) != null { return 4 }
+    return 0
+}
+
+fn main() -> int {
+    let n = 50u
+    let m = new ChainMap(8u)
+
+    foreach i: uint in 0u, n {
+        m.put(keyFor(i), (i * i) as int)
+    }
+
+    let expectedSum = sumSquares(n)
+    let (nodes0, sum0) = m.chainStats()
+    if m.size() != n { return 1 }
+    if nodes0 != n { return 2 }
+    if sum0 != expectedSum { return 3 }
+    // 50 keys at 3/4 load factor from an initial cap of 8 cannot fit
+    // without at least one resize.
+    if m.bucketCount() == 8u { return 4 }
+
+    // Spot-check entries survive resize/rehash, reading insertion order.
+    foreach i: uint in 0u, n, 7u {
+        let got = m.get(keyFor(i))
+        if got == null { return 5 }
+        if got! != (i * i) as int { return 6 }
+    }
+
+    // In-place update of a key NOT in the later removal set: size stays
+    // put, value changes, and the delta must show up in the sum.
+    let sizeBefore = m.size()
+    let oldEleven = m.get(keyFor(11u))
+    if oldEleven == null { return 7 }
+    m.put(keyFor(11u), -42)
+    if m.size() != sizeBefore { return 8 }
+    if m.get(keyFor(11u))! != -42 { return 9 }
+    let delta = -42 - oldEleven!
+
+    // Remove every 5th key (0, 5, ..., 45 -> 10 keys), tallying their live
+    // values so the post-removal sum is predictable algebraically.
+    let removedSum = 0
+    foreach i: uint in 0u, n, 5u {
+        let v = m.get(keyFor(i))
+        if v == null { return 10 }
+        removedSum = removedSum + v!
+        if !m.remove(keyFor(i)) { return 11 }
+    }
+
+    let expectedRemaining = n - 10u
+    let (nodes1, sum1) = m.chainStats()
+    if m.size() != expectedRemaining { return 12 }
+    if nodes1 != expectedRemaining { return 13 }
+    if sum1 != expectedSum + delta - removedSum { return 14 }
+
+    // Removed keys are gone; survivors keep their (possibly updated) value.
+    foreach i: uint in 0u, n, 5u {
+        if m.get(keyFor(i)) != null { return 15 }
+    }
+    foreach i: uint in 0u, n {
+        if i % 5u == 0u { continue }
+        let expect = if i == 11u => -42 else (i * i) as int
+        if m.get(keyFor(i))! != expect { return 16 }
+    }
+
+    let rc = checkViaStore(m, 999u)
+    if rc != 0 { return 17 }
+    let (nodes2, _) = m.chainStats()
+    if nodes2 != expectedRemaining { return 18 }
+
+    return 42
+}

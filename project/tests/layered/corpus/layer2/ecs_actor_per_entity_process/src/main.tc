@@ -1,0 +1,109 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Actor-per-entity: a small fixed set of entity "actors" each run as a process that
+// simulates the entity for a number of ticks and returns its final score (a flat
+// scalar). Each process is awaited individually, so per-entity asserts are fully
+// deterministic; the aggregate (sum / max) is also asserted. Mix: processes/await
+// (the spine), struct (the spawn config passed via separate scalar args), classes
+// (a Roster collecting awaited results), match over ProcessStatus, closures (the
+// aggregate reducer). Each awaited return is a flat scalar (no nested tuples).
+
+// entity actor: starts at `start`, applies `gain` per tick for `ticks` ticks,
+// returns the final score = start + gain*ticks
+fn entityActor(start: int, gain: int, ticks: int) -> int {
+    let score: int = start
+    let t: int = 0
+    while t < ticks {
+        score += gain
+        t += 1
+    }
+    return score
+}
+
+type Roster = class {
+    let scores: int[]
+    mut fn init() {
+        this.scores = []
+    }
+    mut fn record(s: int) -> void {
+        this.scores.push(s)
+    }
+    mut fn total() -> int {
+        let s: int = 0
+        for let i: uint = 0; i < this.scores.length; i += 1 {
+            s += this.scores[i]
+        }
+        return s
+    }
+    mut fn max() -> int {
+        let m: int = this.scores[0u]
+        for let i: uint = 1u; i < this.scores.length; i += 1 {
+            if this.scores[i] > m {
+                m = this.scores[i]
+            }
+        }
+        return m
+    }
+}
+
+fn t_actors(mut rn: TestUnit) {
+    // four entity actors with distinct deterministic configs:
+    // e0: 10 + 2*5 = 20
+    // e1:  0 + 3*4 = 12
+    // e2:  5 + 1*10 = 15
+    // e3: 100 - 4*5 = 80   (negative gain)
+    let p0 = spawn entityActor(10, 2, 5)
+    let p1 = spawn entityActor(0, 3, 4)
+    let p2 = spawn entityActor(5, 1, 10)
+    let p3 = spawn entityActor(100, -4, 5)
+
+    let roster = new Roster()
+
+    let (v0, s0) = p0.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v0, 20)
+    roster.record(v0)
+
+    let (v1, s1) = p1.await()
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v1, 12)
+    roster.record(v1)
+
+    let (v2, s2) = p2.await()
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v2, 15)
+    roster.record(v2)
+
+    let (v3, s3) = p3.await()
+    rn.assertEq(s3 == ProcessStatus.Ok, true)
+    if s3 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v3, 80)
+    roster.record(v3)
+
+    // aggregate: total 20+12+15+80 = 127 ; max 80
+    rn.assertEq(roster.scores.length, 4u)
+    rn.assertEq(roster.total(), 127)
+    rn.assertEq(roster.max(), 80)
+
+    // closure reducer: count actors scoring > 14
+    let highScorers = fn() -> int {
+        let n: int = 0
+        for let i: uint = 0; i < roster.scores.length; i += 1 {
+            if roster.scores[i] > 14 {
+                n += 1
+            }
+        }
+        return n
+    }
+    rn.assertEq(highScorers(), 3)   // 20, 15, 80
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_actor_per_entity_process", "actor-per-entity processes awaited", t_actors)
+    let set = new UnitSet("layer2/ecs_actor_per_entity_process", "ECS actor per entity process", [t1])
+    return set.run()
+}

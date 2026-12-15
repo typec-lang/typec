@@ -1,0 +1,137 @@
+// mylib.tc — a generic multiset-diff toolkit.
+//
+// diffLists<T>(oldList, newList, eq) computes a three-way multiset diff
+// between two arrays of any element type T, given a caller-supplied
+// equality function (Type-C has no generic `==` for an unconstrained T,
+// so equality is threaded through explicitly, like a comparator).
+// Matching is multiplicity-aware: each old element consumes at most one
+// equal new element, so duplicates are handled correctly (this is a real
+// multiset diff, not a naive set-membership check).
+//
+// DiffResult<T> is a generic class holding the three output buckets
+// (removed / added / common) plus derived counts.
+//
+// diffNumeric<T: int | uint> demonstrates a union-constrained generic on
+// top of the same engine: it normalizes either an int[] or a uint[] list
+// down to a common int[] key space via a plain numeric cast (`as int`,
+// never a raw operator on T) and reuses diffLists for the actual work.
+
+type DiffResult<T> = class {
+    let removed: T[]
+    let added: T[]
+    let common: T[]
+
+    mut fn init(*removed: T[], *added: T[], *common: T[]) {
+        this.removed = removed
+        this.added = added
+        this.common = common
+    }
+
+    fn removedCount() -> uint = this.removed.length
+    fn addedCount() -> uint = this.added.length
+    fn commonCount() -> uint = this.common.length
+
+    // Net size change implied by this diff: |added| - |removed|.
+    // Always equals newList.length - oldList.length (checked in main).
+    mut fn netChange() -> int = (this.added.length as int) - (this.removed.length as int)
+}
+
+// Finds the index of the first UNCONSUMED element of `arr` equal (per eq)
+// to `item`. Returns arr.length as the "not found" sentinel, matching the
+// convention of the built-in array.indexOf.
+local fn findUnconsumedMatch<T>(arr: T[], consumed: bool[], item: T, eq: fn(const T, const T) -> bool) -> uint {
+    let i: uint = 0u
+    while i < arr.length {
+        if !consumed[i] && eq(item, arr[i]) {
+            return i
+        }
+        i = i + 1u
+    }
+    return arr.length
+}
+
+// Multiset diff: walks oldList, greedily pairing each element with the
+// first still-unconsumed equal element of newList (-> common); anything
+// left unpaired on the old side is `removed`, anything left unconsumed on
+// the new side is `added`.
+fn diffLists<T>(*oldList: T[], *newList: T[], eq: fn(const T, const T) -> bool) -> DiffResult<T> {
+    let consumed: bool[] = new bool[](newList.length, false)
+    let ci: uint = 0u
+    while ci < newList.length {
+        consumed[ci] = false
+        ci = ci + 1u
+    }
+
+    let removed: T[] = []
+    let common: T[] = []
+    let oi: uint = 0u
+    while oi < oldList.length {
+        let item = oldList[oi]
+        let matchIdx = findUnconsumedMatch(newList, consumed, item, eq)
+        if matchIdx < newList.length {
+            consumed[matchIdx] = true
+            common.push(item)
+        } else {
+            removed.push(item)
+        }
+        oi = oi + 1u
+    }
+
+    let added: T[] = []
+    let ni: uint = 0u
+    while ni < newList.length {
+        if !consumed[ni] {
+            added.push(newList[ni])
+        }
+        ni = ni + 1u
+    }
+
+    return new DiffResult<T>(removed, added, common)
+}
+
+// Explicit-vs-inferred class-instantiation demo point: builds a
+// DiffResult<T> directly from three already-computed buckets, letting T
+// be inferred from the argument arrays at call sites that don't spell out
+// the type argument.
+fn makeDiffResult<T>(*removed: T[], *added: T[], *common: T[]) -> DiffResult<T> {
+    return new DiffResult<T>(removed, added, common)
+}
+
+fn intEq(a: int, b: int) -> bool = a == b
+fn strEq(a: string, b: string) -> bool = a == b
+
+// Elementwise array equality under a caller-supplied comparator — used to
+// cross-check that two independently-computed diffs agree bucket-by-bucket.
+fn arraysEqual<T>(a: T[], b: T[], eq: fn(const T, const T) -> bool) -> bool {
+    if a.length != b.length {
+        return false
+    }
+    let i: uint = 0u
+    while i < a.length {
+        if !eq(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// Union-constrained cast (never a raw operator on T): normalizes any
+// int-or-uint array down to int keys.
+fn toIntKeys<T: int | uint>(arr: T[]) -> int[] {
+    let out: int[] = []
+    let i: uint = 0u
+    while i < arr.length {
+        out.push(arr[i] as int)
+        i = i + 1u
+    }
+    return out
+}
+
+// Union-constrained generic entry point: works for T = int or T = uint,
+// reusing the same diffLists<int> engine underneath via key normalization.
+fn diffNumeric<T: int | uint>(oldList: T[], newList: T[]) -> DiffResult<int> {
+    let oldKeys = toIntKeys(oldList)
+    let newKeys = toIntKeys(newList)
+    return diffLists(oldKeys, newKeys, intEq)
+}

@@ -1,0 +1,149 @@
+from std.testing.test import TestUnit, UnitSet
+
+// HPP lattice-gas automaton. Each cell holds up to 4 particles, one per
+// direction (N,E,S,W) as bools. One CA step = collision then streaming.
+//   Collision: a head-on pair occupies (N&S) with E,W empty -> rotate to (E,W).
+//              symmetric: (E&W) with N,S empty -> rotate to (N,S).
+//   Streaming: each particle moves one cell in its direction (bounded; particles
+//              that would leave the grid are reflected back into the same cell,
+//              keeping particle count conserved).
+// We assert: total particle count is conserved across the full step, and the
+// post-step occupancy of specific directions for a hand-traced configuration.
+// Mix: class (Lattice), struct (Node 4-dir), 2D-flattened grid, BNT.
+
+type Node = struct {
+    nN: bool,
+    nE: bool,
+    nS: bool,
+    nW: bool
+}
+
+fn emptyNode() -> Node {
+    return {nN: false, nE: false, nS: false, nW: false}
+}
+
+fn nodeCount(x: Node) -> uint {
+    let c: uint = 0
+    if x.nN { c += 1u }
+    if x.nE { c += 1u }
+    if x.nS { c += 1u }
+    if x.nW { c += 1u }
+    return c
+}
+
+type Lattice = class {
+    let n: uint
+    let cells: Node[]
+
+    mut fn init(n: uint) {
+        this.n = n
+        this.cells = []
+        this.cells.resize(n * n, {nN: false, nE: false, nS: false, nW: false})
+        for let i: uint = 0; i < n * n; i += 1 { this.cells[i] = emptyNode() }
+    }
+
+    mut fn idx(r: uint, c: uint) -> uint = r * this.n + c
+    fn *get(r: uint, c: uint) -> Node = this.cells[this.idx(r, c)]
+    mut fn put(r: uint, c: uint, mut *v: Node) -> void { this.cells[this.idx(r, c)] = v }
+
+    mut fn collide() -> void {
+        for let i: uint = 0; i < this.n * this.n; i += 1 {
+            let x = this.cells[i]
+            // N&S head-on with E,W empty -> E&W
+            if x.nN && x.nS && !x.nE && !x.nW {
+                this.cells[i] = {nN: false, nE: true, nS: false, nW: true}
+            } else if x.nE && x.nW && !x.nN && !x.nS {
+                this.cells[i] = {nN: true, nE: false, nS: true, nW: false}
+            }
+        }
+    }
+
+    mut fn stream() -> void {
+        let next: Node[] = []
+        next.resize(this.n * this.n, {nN: false, nE: false, nS: false, nW: false})
+        for let i: uint = 0; i < this.n * this.n; i += 1 { next[i] = emptyNode() }
+        let ni: int = this.n as int
+        for let r: uint = 0; r < this.n; r += 1 {
+            for let c: uint = 0; c < this.n; c += 1 {
+                let x = this.get(r, c)
+                let ri: int = r as int
+                let ci: int = c as int
+                // N moves to (r-1,c) keeping dir N; reflect if out of bounds
+                if x.nN { this.deposit(next, ri - 1, ci, r, c, 0u) }
+                if x.nE { this.deposit(next, ri, ci + 1, r, c, 1u) }
+                if x.nS { this.deposit(next, ri + 1, ci, r, c, 2u) }
+                if x.nW { this.deposit(next, ri, ci - 1, r, c, 3u) }
+            }
+        }
+        this.cells = next
+    }
+
+    // place a particle of direction dir into target (tr,tc); if OOB reflect into
+    // the source (sr,sc) with the same direction (count-conserving wall bounce).
+    fn deposit(mut buf: Node[], tr: int, tc: int, sr: uint, sc: uint, dir: uint) -> void {
+        let ni: int = this.n as int
+        let r: uint = sr
+        let c: uint = sc
+        if tr >= 0 && tr < ni && tc >= 0 && tc < ni {
+            r = tr as uint
+            c = tc as uint
+        }
+        let pos = this.idx(r, c)
+        let cur = buf[pos]
+        let upd: Node = {
+            nN: if dir == 0u => true else cur.nN,
+            nE: if dir == 1u => true else cur.nE,
+            nS: if dir == 2u => true else cur.nS,
+            nW: if dir == 3u => true else cur.nW
+        }
+        buf[pos] = upd
+    }
+
+    mut fn totalParticles() -> uint {
+        let t: uint = 0
+        for let i: uint = 0; i < this.n * this.n; i += 1 {
+            t += nodeCount(this.cells[i])
+        }
+        return t
+    }
+}
+
+fn t_hpp(mut rn: TestUnit) {
+    let anchor: uint? = 4
+    rn.assertEq(anchor ?? 0, 4u)
+
+    let lat = new Lattice(4u)
+    // place a head-on N&S pair at (2,2)
+    lat.put(2u, 2u, {nN: true, nE: false, nS: true, nW: false})
+    // place a lone E particle at (1,1)
+    lat.put(1u, 1u, {nN: false, nE: true, nS: false, nW: false})
+
+    let before = lat.totalParticles()
+    rn.assertEq(before, 3u)
+
+    lat.collide()
+    // (2,2) N&S head-on -> E&W ; (1,1) lone E unchanged
+    let after = lat.get(2u, 2u)
+    rn.assertEq(after.nE, true)
+    rn.assertEq(after.nW, true)
+    rn.assertEq(after.nN, false)
+    rn.assertEq(lat.totalParticles(), 3u)   // collision conserves count
+
+    lat.stream()
+    rn.assertEq(lat.totalParticles(), 3u)   // streaming conserves count
+
+    // after streaming: the E particle from (2,2) goes to (2,3); the W to (2,1).
+    let r23 = lat.get(2u, 3u)
+    rn.assertEq(r23.nE, true)
+    let r21 = lat.get(2u, 1u)
+    rn.assertEq(r21.nW, true)
+    // the lone E at (1,1) streams to (1,2)
+    let r12 = lat.get(1u, 2u)
+    rn.assertEq(r12.nE, true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-lattice-gas-hpp", "HPP lattice gas step", t_hpp)
+    let set = new UnitSet("layer2/sim_lattice_gas_hpp", "HPP lattice gas", [t1])
+    return set.run()
+}

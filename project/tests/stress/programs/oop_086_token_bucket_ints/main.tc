@@ -1,0 +1,112 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through Limiter-typed variables
+// and a Limiter[] array), per-class stats objects (instance counters + a
+// class-wide shared refill pool), and a reused impl bundle (Capped) shared
+// verbatim by two unrelated classes (TokenBucket, PoolBucket).
+from mylib import Limiter, TokenBucket, PoolBucket, totalAvailable, allWithinCapacity, drainAll, TokenBucketStats, PoolBucketStats
+
+fn main() -> int {
+    let tokenBucketStats = new TokenBucketStats()
+    let poolBucketStats = new PoolBucketStats()
+    let a = new TokenBucket(tokenBucketStats, "A", 10u)
+    let b = new TokenBucket(tokenBucketStats, "B", 20u)
+
+    // -- stats objects: per-class instance counter --
+    if tokenBucketStats.bucketsCreated != 2u { return 1 }
+
+    let c = new PoolBucket(poolBucketStats, "C", 15u)
+    let d = new PoolBucket(poolBucketStats, "D", 8u)
+
+    // TokenBucket instances start full; PoolBucket instances start empty.
+    if a.available() != 10u { return 2 }
+    if b.available() != 20u { return 3 }
+    if c.available() != 0u { return 4 }
+    if d.available() != 0u { return 5 }
+
+    let limiters: Limiter[] = [a, b, c, d]
+
+    if !allWithinCapacity(limiters) { return 6 }
+    if totalAvailable(limiters) != 30u { return 7 }   // 10 + 20 + 0 + 0
+
+    // -- consume/refill cycles on TokenBuckets, tracking expected totals
+    //    by hand and cross-checking against the class-wide counter --
+    let costsA: uint[] = [4u, 3u, 6u, 2u, 5u]
+    let costsB: uint[] = [7u, 8u, 5u, 10u, 4u]
+    let expectedConsumedA = 0u
+    let expectedConsumedB = 0u
+
+    let i = 0u
+    while i < costsA.length {
+        if a.tryConsume(costsA[i]) {
+            expectedConsumedA = expectedConsumedA + costsA[i]
+        }
+        a.refill(3u)
+        i = i + 1u
+    }
+
+    i = 0u
+    while i < costsB.length {
+        if b.tryConsume(costsB[i]) {
+            expectedConsumedB = expectedConsumedB + costsB[i]
+        }
+        b.refill(5u)
+        i = i + 1u
+    }
+
+    if tokenBucketStats.totalConsumed != expectedConsumedA + expectedConsumedB { return 8 }
+    if a.available() > a.capacity() { return 9 }
+    if b.available() > b.capacity() { return 10 }
+
+    // -- PoolBucket: the shared refill budget is a conserved quantity --
+    PoolBucket.deposit(poolBucketStats, 12u)
+    let poolBefore = poolBucketStats.sharedPool
+
+    let requestsC: uint[] = [5u, 4u, 6u]
+    let requestsD: uint[] = [3u, 7u, 2u]
+
+    i = 0u
+    while i < requestsC.length {
+        c.refill(requestsC[i])
+        i = i + 1u
+    }
+    i = 0u
+    while i < requestsD.length {
+        d.refill(requestsD[i])
+        i = i + 1u
+    }
+
+    // Whatever left the pool must equal whatever the two buckets gained.
+    if poolBefore - poolBucketStats.sharedPool != poolBucketStats.totalDrawn { return 11 }
+    if c.available() + d.available() != poolBucketStats.totalDrawn { return 12 }
+    if c.available() > c.capacity() { return 13 }
+    if d.available() > d.capacity() { return 14 }
+
+    // A PoolBucket can never exceed its own capacity, even after a
+    // deliberately oversized deposit + refill request.
+    let overRequest = c.capacity() * 5u
+    PoolBucket.deposit(poolBucketStats, overRequest)
+    c.refill(overRequest)
+    if c.available() != c.capacity() { return 15 }
+
+    // -- interface array dispatch: drainAll operates purely through Limiter --
+    let totalBeforeDrain = totalAvailable(limiters)
+    let const drainCost = 2u
+    let expectedDrainable = 0u
+    foreach lim in limiters {
+        if lim.available() >= drainCost { expectedDrainable = expectedDrainable + 1u }
+    }
+    let drained = drainAll(limiters, drainCost)
+    if drained != expectedDrainable { return 16 }
+
+    // Conservation: total tokens must have dropped by exactly drained*cost.
+    let totalAfterDrain = totalAvailable(limiters)
+    if totalBeforeDrain - totalAfterDrain != drained * drainCost { return 17 }
+
+    // Draining more than any single bucket's own capacity can ever hold
+    // must drain nobody (each bucket's tokens are always <= its capacity).
+    let hugeCost = a.capacity() + b.capacity() + c.capacity() + d.capacity()
+    let drainedHuge = drainAll(limiters, hugeCost)
+    if drainedHuge != 0u { return 18 }
+
+    return 42
+}

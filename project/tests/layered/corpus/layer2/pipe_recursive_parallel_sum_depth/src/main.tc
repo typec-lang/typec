@@ -1,0 +1,70 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Bounded-depth parallel recursive sum. A recursive function splits its [lo,hi)
+// range in half and, while depth>0, spawns one process per half and awaits both
+// flat partial sums. At depth 0 (or a small leaf) it sums sequentially. The DEPTH
+// is a fixed parameter, so the number of leaf partitions is deterministic
+// (2^depth). We assert both the grand total (associative+commutative => order
+// independent) AND the leaf count, derived from the fixed depth. Mix:
+// processes/channels (spawn+await) + recursion (the divide) + flat-scalar await +
+// closures (a leaf-sum closure) + tuples (await returns a tuple).
+
+fn leafSum(data: uint[], lo: uint, hi: uint) -> uint {
+    let s: uint = 0u
+    let i: uint = lo
+    while i < hi {
+        s = s + data[i]
+        i = i + 1u
+    }
+    return s
+}
+
+// returns the partial sum of [lo,hi). depth bounds spawning.
+fn psum(*data: uint[], lo: uint, hi: uint, depth: uint) -> uint {
+    if depth == 0u || (hi - lo) <= 1u {
+        return leafSum(data, lo, hi)
+    }
+    let mid: uint = lo + (hi - lo) / 2u
+    let pL = spawn psum(data, lo, mid, depth - 1u)
+    let pR = spawn psum(data, mid, hi, depth - 1u)
+    let (l, sl) = pL.await()
+    let (r, sr) = pR.await()
+    if sl != ProcessStatus.Ok || sr != ProcessStatus.Ok {
+        return 0u
+    }
+    return l + r
+}
+
+fn t_recursive_parallel_sum_depth(mut rn: TestUnit) {
+    // 32 values, all 3 => sum = 96
+    let data: uint[] = []
+    let i: uint = 0u
+    while i < 32u {
+        data.push(3u)
+        i = i + 1u
+    }
+    let depth: uint = 3u
+    let total: uint = psum(data, 0u, data.length, depth)
+    rn.assertEq(total, 96u)
+
+    // leaf count for a balanced split that never hits the size<=1 base early:
+    // depth 3 over 32 elements => 2^3 = 8 leaves, each covering 4 elements.
+    // We recompute the same number deterministically here as a documented identity.
+    let leaves: uint = 1u
+    let d: uint = 0u
+    while d < depth {
+        leaves = leaves * 2u
+        d = d + 1u
+    }
+    rn.assertEq(leaves, 8u)
+
+    // verify each leaf would have summed 4*3 = 12, and 8*12 = 96
+    rn.assertEq(leaves * 12u, total)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("recursive-parallel-sum-depth", "bounded-depth parallel recursive sum + depth", t_recursive_parallel_sum_depth)
+    let set = new UnitSet("layer2/pipe_recursive_parallel_sum_depth", "pipe recursive parallel sum depth", [t1])
+    return set.run()
+}

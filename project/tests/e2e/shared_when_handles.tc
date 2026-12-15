@@ -1,0 +1,98 @@
+// `when` expressions whose result is not a number: a string, a null and a present nullable
+// string, an enum, a process handle, a channel end and another shared handle all come back
+// through the VM reply, each the way a channel send carries it. Four askers take strings at
+// once, and an asker whose string body is queued behind a failing one fails instead of waiting.
+//@exit 42
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from std.time import time
+
+type Color = enum { Red, Green, Blue }
+
+type Reg = class {
+    let names: string[]
+    let worker: process<int>
+    let mailbox: channel<int>
+    let other: shared<int[]>
+    mut fn init(*w: process<int>, *c: channel<int>, *o: shared<int[]>) {
+        this.names = ["ab", "cde"]
+        this.worker = w
+        this.mailbox = c
+        this.other = o
+    }
+}
+
+fn job() -> int = 7
+fn newCell() -> int[] = [5]
+fn newReg(*w: process<int>, *c: channel<int>, *o: shared<int[]>) -> Reg = new Reg(w, c, o)
+fn newNames() -> string[] = ["x"]
+
+fn reader(s: shared<Reg>, n: int) -> int {
+    let i = 0
+    let total = 0
+    while i < n {
+        let name = when s as r => r.names[(i % 2) as uint]
+        total = total + (name.length() as int)
+        i = i + 1
+    }
+    return total
+}
+
+fn askLate(s: shared<string[]>) -> int {
+    let v = when s as xs => xs[0u] + "!"
+    return v.length() as int
+}
+
+fn main() -> int {
+    let w = spawn job()
+    let c = channel<int>(4u)
+    let o = shared spawn newCell()
+    let s = shared spawn newReg(w, c, o)
+
+    let name = when s as r => r.names[1u] + "f"
+    if name != "cdef" { return 1 }
+    let none = when s as r => do { let x: string? = null  return x }
+    if none != null { return 2 }
+    let some = when s as r => do { let x: string? = r.names[0u]  return x }
+    if some == null || some != "ab" { return 3 }
+    let col = when s as r => if r.names.length == 2u => Color.Blue else Color.Red
+    if col != Color.Blue { return 4 }
+    let p = when s as r => r.worker
+    let (pv, ps) = p.await()
+    if ps != ProcessStatus.Ok { throw "status not Ok" }
+    if pv != 7 { return 5 }
+    let ch = when s as r => r.mailbox
+    let q = ch.send(9)
+    let (cv, cs) = c.recv()
+    if cs != ChannelStatus.Ok { throw "status not Ok" }
+    if cv != 9 { return 6 }
+    let h = when s as r => r.other
+    let five = when h as xs => xs[0u]
+    if five != 5 { return 7 }
+
+    let r1 = spawn reader(s, 20000)
+    let r2 = spawn reader(s, 20000)
+    let r3 = spawn reader(s, 20000)
+    let r4 = spawn reader(s, 20000)
+    let (t1, a1) = r1.await()
+    let (t2, a2) = r2.await()
+    let (t3, a3) = r3.await()
+    let (t4, a4) = r4.await()
+    if a4 != ProcessStatus.Ok { throw "status not Ok" }
+    if a3 != ProcessStatus.Ok { throw "status not Ok" }
+    if a2 != ProcessStatus.Ok { throw "status not Ok" }
+    if a1 != ProcessStatus.Ok { throw "status not Ok" }
+    if t1 != 50000 || t2 != 50000 || t3 != 50000 || t4 != 50000 { return 8 }
+
+    let f = shared spawn newNames()
+    when f as xs {
+        let until = time.monotonic().nanos + 200000000u
+        while time.monotonic().nanos < until { }
+        xs[10u] = "y"
+    }
+    let late = spawn askLate(f)
+    let (lv, ls) = late.await()
+    if ls != ProcessStatus.Crashed { return 9 }
+    let (code, msg) = late.getError()
+    if msg != "when: the owner ended before answering" { return 10 }
+    return 42
+}

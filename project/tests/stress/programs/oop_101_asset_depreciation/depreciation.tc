@@ -1,0 +1,139 @@
+// depreciation.tc — shared depreciation library.
+//
+// A `Depreciable` interface lets callers query book value / annual write-off
+// / original cost / label uniformly, regardless of which concrete valuation
+// model an asset uses. Two `impl` bundles hold the actual math — straight
+// -line (equal yearly write-off) for `Vehicle`, double-declining-balance
+// (constant fraction of the remaining book value each year) for
+// `Equipment` — both bound to identically-named fields on their host class.
+// A shared `AssetLedger` tallies every asset ever constructed across
+// BOTH classes, and each class also keeps its own instance counter.
+
+type Depreciable = interface {
+    mut fn bookValue(yearsElapsed: uint) -> f64
+    mut fn annualDepreciation() -> f64
+    mut fn originalCost() -> f64
+    mut fn label() -> string
+}
+
+// Straight-line depreciation: an equal slice of (cost - salvage) is written
+// off every year, floored at salvage.
+type StraightLineOps = impl (cost: f64, salvage: f64, lifeYears: uint) {
+    mut fn slAnnual() -> f64 = (this.cost - this.salvage) / (this.lifeYears as f64)
+
+    mut fn slValue(years: uint) -> f64 {
+        let dep = this.slAnnual() * (years as f64)
+        let v = this.cost - dep
+        return if v > this.salvage => v else this.salvage
+    }
+}
+
+// Double-declining-balance depreciation: each year, a constant fraction
+// (2 / lifeYears) of the CURRENT book value is written off, floored at
+// salvage. Computed iteratively since the model has no closed form once the
+// salvage floor can clip any given year.
+type DoubleDecliningOps = impl (cost: f64, salvage: f64, lifeYears: uint) {
+    mut fn ddValue(years: uint) -> f64 {
+        let rate = 2.0 / (this.lifeYears as f64)
+        let v = this.cost
+        foreach i: uint in 0u, years {
+            v = v * (1.0 - rate)
+            if v < this.salvage {
+                v = this.salvage
+            }
+        }
+        return v
+    }
+}
+
+// The running numbers kept for AssetLedger as a whole: main creates one and hands it to the code that uses it.
+type AssetLedgerStats = class {
+    let totalAssetsCreated: uint = 0u
+    let totalOriginalCost: f64 = 0.0
+}
+
+// Central ledger: every asset constructed by any class below is tallied
+// here, independent of which concrete class it is.
+type AssetLedger = class {
+    static fn record(mut assetLedgerStats: AssetLedgerStats, cost: f64) -> void {
+        assetLedgerStats.totalAssetsCreated = assetLedgerStats.totalAssetsCreated + 1u
+        assetLedgerStats.totalOriginalCost = assetLedgerStats.totalOriginalCost + cost
+    }
+
+    static fn getTotalAssetsCreated(assetLedgerStats: AssetLedgerStats) -> uint = assetLedgerStats.totalAssetsCreated
+    static fn getTotalOriginalCost(assetLedgerStats: AssetLedgerStats) -> f64 = assetLedgerStats.totalOriginalCost
+}
+
+// The running numbers kept for Vehicle as a whole: main creates one and hands it to every Vehicle.
+type VehicleStats = class {
+    let instanceCount: uint = 0u
+}
+
+type Vehicle = class Depreciable {
+    let cost: f64
+    let salvage: f64
+    let lifeYears: uint
+    let name: string
+
+    impl StraightLineOps(cost, salvage, lifeYears)
+
+    mut fn init(mut assetLedgerStats: AssetLedgerStats, mut vehicleStats: VehicleStats, name: string, cost: f64, salvage: f64, lifeYears: uint) {
+        this.name = name
+        this.cost = cost
+        this.salvage = salvage
+        this.lifeYears = lifeYears
+        vehicleStats.instanceCount = vehicleStats.instanceCount + 1u
+        AssetLedger.record(assetLedgerStats, cost)
+    }
+
+    mut fn bookValue(yearsElapsed: uint) -> f64 = this.slValue(yearsElapsed)
+    mut fn annualDepreciation() -> f64 = this.slAnnual()
+    fn originalCost() -> f64 = this.cost
+    fn label() -> string = "Vehicle:" + this.name
+
+    static fn getInstanceCount(vehicleStats: VehicleStats) -> uint = vehicleStats.instanceCount
+}
+
+// The running numbers kept for Equipment as a whole: main creates one and hands it to every Equipment.
+type EquipmentStats = class {
+    let instanceCount: uint = 0u
+}
+
+type Equipment = class Depreciable {
+    let cost: f64
+    let salvage: f64
+    let lifeYears: uint
+    let name: string
+
+    impl DoubleDecliningOps(cost, salvage, lifeYears)
+
+    mut fn init(mut assetLedgerStats: AssetLedgerStats, mut equipmentStats: EquipmentStats, name: string, cost: f64, salvage: f64, lifeYears: uint) {
+        this.name = name
+        this.cost = cost
+        this.salvage = salvage
+        this.lifeYears = lifeYears
+        equipmentStats.instanceCount = equipmentStats.instanceCount + 1u
+        AssetLedger.record(assetLedgerStats, cost)
+    }
+
+    mut fn bookValue(yearsElapsed: uint) -> f64 = this.ddValue(yearsElapsed)
+    mut fn annualDepreciation() -> f64 {
+        let v0 = this.ddValue(0u)
+        let v1 = this.ddValue(1u)
+        return v0 - v1
+    }
+    fn originalCost() -> f64 = this.cost
+    fn label() -> string = "Equipment:" + this.name
+
+    static fn getInstanceCount(equipmentStats: EquipmentStats) -> uint = equipmentStats.instanceCount
+}
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn sumBookValue(mut assets: Depreciable[], years: uint) -> f64 {
+    let total = 0.0
+    foreach asset in assets {
+        total = total + asset.bookValue(years)
+    }
+    return total
+}

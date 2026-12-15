@@ -1,0 +1,151 @@
+from std.concurrent.primitives import ChannelStatus
+
+// Two coroutine-driven lanes (Left/Right) evolve a coupled sequence: each
+// round both lanes send their CURRENT state to the partner over a channel,
+// receive the partner's current state back (the "swap"), resume their own
+// private coroutine for this round's local increment, and fold everything
+// into a new state. Deterministic constants -- no randomness, no clock.
+let const ROUNDS: uint = 6u
+let const SEED_L: uint = 3u
+let const WEIGHT_L: uint = 2u
+let const SEED_R: uint = 5u
+let const WEIGHT_R: uint = 3u
+let const INIT_L: uint = 10u
+let const INIT_R: uint = 20u
+let const LANE_L: uint = 0u
+let const LANE_R: uint = 1u
+
+// Left lane's local increment sequence: SEED_L + i*WEIGHT_L for i in
+// 0..ROUNDS-1, then a terminating sentinel yield (every cfn path must end
+// in return, never fall off the end).
+cfn laneIncGenL() -> uint {
+    foreach i: uint in 0u, ROUNDS {
+        yield SEED_L + i * WEIGHT_L
+    }
+    return 0u
+}
+
+// Right lane's local increment sequence, same shape, different constants.
+cfn laneIncGenR() -> uint {
+    foreach i: uint in 0u, ROUNDS {
+        yield SEED_R + i * WEIGHT_R
+    }
+    return 0u
+}
+
+// Closed-form sum of an arithmetic progression seed, seed+weight,
+// seed+2*weight, ... (count terms) -- independent of the coroutine, used
+// to check what laneIncGenL/R actually produced.
+fn arithSum(seed: uint, weight: uint, count: uint) -> uint {
+    if count == 0u {
+        return 0u
+    }
+    return count * seed + weight * (count * (count - 1u) / 2u)
+}
+
+// One streamed round result from a lane worker.
+type RoundMsg = struct {
+    lane: uint,
+    round: uint,
+    state: uint
+}
+
+// What a lane worker hands back through await().
+type LaneSummary = struct {
+    finalState: uint,
+    roundsSent: uint,
+    sendFailures: uint,
+    gotGo: bool
+}
+
+// Purely serial (no processes, no channels, no coroutines) computation of
+// the SAME coupled recurrence -- ground truth the concurrent, coroutine-fed
+// version is checked against:
+//   L' = L + incL(i) + R      R' = R + incR(i) + L
+// (both updates use the OLD L and R of that round -- a genuine "swap").
+fn coupledSerial() -> (uint, uint) {
+    let l: uint = INIT_L
+    let r: uint = INIT_R
+    foreach i: uint in 0u, ROUNDS {
+        let incL: uint = SEED_L + i * WEIGHT_L
+        let incR: uint = SEED_R + i * WEIGHT_R
+        let newL: uint = l + incL + r
+        let newR: uint = r + incR + l
+        l = newL
+        r = newR
+    }
+    return (l, r)
+}
+
+// The Left lane worker: waits for a start gate, then for ROUNDS rounds
+// sends its current state to the partner over `toPartner`, receives the
+// partner's current state over `fromPartner` (the round's swap), resumes
+// its private coroutine for the round's local increment, folds a new
+// state, and streams a RoundMsg back to main over `out`.
+fn laneWorkerL(out: sender<RoundMsg>, toPartner: sender<uint>, fromPartner: receiver<uint>, ctrl: receiver<bool>) -> LaneSummary {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let gen = coro laneIncGenL
+    let state: uint = INIT_L
+    let sendFailures: uint = 0u
+    let roundsSent: uint = 0u
+
+    foreach i: uint in 0u, ROUNDS {
+        let swapStatus: ChannelStatus = toPartner.send(state)
+        if swapStatus != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+        let (partnerState, recvStatus) = fromPartner.recv()
+        if recvStatus != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+        let inc: uint = gen()
+        if recvStatus != ChannelStatus.Ok { throw "status not Ok" }
+        state = state + inc + partnerState
+
+        let msgStatus: ChannelStatus = out.send({lane: LANE_L, round: i, state: state})
+        if msgStatus != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        } else {
+            roundsSent = roundsSent + 1u
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {finalState: state, roundsSent: roundsSent, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}
+
+// The Right lane worker -- mirror image of laneWorkerL with its own
+// constants and coroutine.
+fn laneWorkerR(out: sender<RoundMsg>, toPartner: sender<uint>, fromPartner: receiver<uint>, ctrl: receiver<bool>) -> LaneSummary {
+    let (go, ctrlStatus) = ctrl.recv()
+
+    let gen = coro laneIncGenR
+    let state: uint = INIT_R
+    let sendFailures: uint = 0u
+    let roundsSent: uint = 0u
+
+    foreach i: uint in 0u, ROUNDS {
+        let swapStatus: ChannelStatus = toPartner.send(state)
+        if swapStatus != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+        let (partnerState, recvStatus) = fromPartner.recv()
+        if recvStatus != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        }
+        let inc: uint = gen()
+        if recvStatus != ChannelStatus.Ok { throw "status not Ok" }
+        state = state + inc + partnerState
+
+        let msgStatus: ChannelStatus = out.send({lane: LANE_R, round: i, state: state})
+        if msgStatus != ChannelStatus.Ok {
+            sendFailures = sendFailures + 1u
+        } else {
+            roundsSent = roundsSent + 1u
+        }
+    }
+
+    if ctrlStatus != ChannelStatus.Ok { throw "status not Ok" }
+    return {finalState: state, roundsSent: roundsSent, sendFailures: sendFailures, gotGo: go && ctrlStatus == ChannelStatus.Ok}
+}

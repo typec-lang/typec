@@ -1,0 +1,89 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from grid import Grid
+from rules import conwayRule
+from world import World
+
+// mix3_simulation_modules — cross-file: grid.tc (generic Grid<T>), rules.tc
+// (closure life rule + neighbor count), world.tc (World class stepping with an
+// injected closure). A horizontal blinker oscillates with period 2; two region
+// worker processes count live cells in disjoint row bands and the sum is the
+// population (order-independent reduction).
+//
+// Features mixed: generics (Grid<bool>) + closures (rule) + classes (World) +
+// processes (region counters) + cross-file linking + monomorphization.
+
+// region worker: count true cells in a flat bool slice.
+fn countLive(cells: bool[]) -> uint {
+    let p = 0u
+    let i = 0u
+    while i < cells.length {
+        if cells[i] { p = p + 1u }
+        i = i + 1u
+    }
+    return p
+}
+
+// extract a flat bool[] for rows [r0, r1) of the world's grid
+fn extractBand(w: World, r0: uint, r1: uint, cols: uint) -> bool[] {
+    let out: bool[] = []
+    let r = r0
+    while r < r1 {
+        let c = 0u
+        while c < cols {
+            out.push(w.alive(r, c))
+            c = c + 1u
+        }
+        r = r + 1u
+    }
+    return out
+}
+
+fn t_blinker(mut rn: TestUnit) {
+    // 5x5 grid, horizontal blinker at row 2, cols 1,2,3
+    let g = new Grid<bool>(5u, 5u, false)
+    g.set(2u, 1u, true)
+    g.set(2u, 2u, true)
+    g.set(2u, 3u, true)
+    let w = new World(g, conwayRule())
+
+    rn.assertEq<uint>(w.population(), 3u)
+    rn.assertEq(w.alive(2u, 1u), true)
+
+    // step once -> vertical blinker at col 2, rows 1,2,3
+    w.step()
+    rn.assertEq<uint>(w.population(), 3u)
+    rn.assertEq(w.alive(1u, 2u), true)
+    rn.assertEq(w.alive(2u, 2u), true)
+    rn.assertEq(w.alive(3u, 2u), true)
+    rn.assertEq(w.alive(2u, 1u), false)   // ends died
+    rn.assertEq(w.alive(2u, 3u), false)
+
+    // region workers count population over disjoint row bands [0,3) and [3,5)
+    let bandTop = extractBand(w, 0u, 3u, 5u)     // contains (1,2),(2,2) -> 2
+    let bandBot = extractBand(w, 3u, 5u, 5u)     // contains (3,2)       -> 1
+    let pTop = spawn countLive(bandTop)
+    let pBot = spawn countLive(bandBot)
+    let (top, s0) = pTop.await()
+    let (bot, s1) = pBot.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(top, 2u)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(bot, 1u)
+    rn.assertEq<uint>(top + bot, 3u)            // reduced population
+
+    // step again -> back to horizontal blinker (period 2)
+    w.step()
+    rn.assertEq<uint>(w.population(), 3u)
+    rn.assertEq(w.alive(2u, 1u), true)
+    rn.assertEq(w.alive(2u, 2u), true)
+    rn.assertEq(w.alive(2u, 3u), true)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("blinker", "Conway blinker period 2 + region worker reduce", t_blinker)
+    let set = new UnitSet("layer3/mix3_simulation_modules", "cross-file life simulation", [t1])
+    return set.run()
+}

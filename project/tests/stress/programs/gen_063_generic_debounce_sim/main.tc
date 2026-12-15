@@ -1,0 +1,124 @@
+//@exit 42
+// Features: a generic class (Debouncer<T>, plain — "last value wins")
+// instantiated both EXPLICITLY (Debouncer<int>) and INFERRED (Debouncer
+// from its seed arg, T=string), a union-constrained generic class
+// (SumDebouncer<T: int | uint> — "accumulate") also instantiated both
+// explicitly (SumDebouncer<uint>) and inferred (T=int), plain generic
+// functions (runDebounce, lastPerBurst) and a union-constrained generic
+// function (total, T: int | uint) each called both explicitly and
+// inferred, `+` applied directly to the union-constrained T (no per-type
+// overloaded-helper indirection — see debounce.tc). Domain: a debounce
+// simulator over four event streams (scroll deltas, search keystrokes,
+// page-view pings, temperature deltas); checks are algebraic invariants
+// (burst-count oracle agreement, suppressed+emitted == fed, sum
+// conservation, an independent batch oracle) rather than magic constants.
+from debounce import Debouncer, SumDebouncer, runDebounce, runSumDebounce, total, lastPerBurst
+
+fn addU(a: uint, b: uint) -> uint = a + b
+fn addI(a: int, b: int) -> int = a + b
+
+// Independent oracle: groups timestamps into bursts with the same
+// "gap >= quietPeriod starts a new burst" rule the streaming classes use,
+// but as a single pass over `times` alone (no state machine, no values).
+local fn expectedBurstCount(times: uint[], quietPeriod: uint) -> uint {
+    if times.length == 0u {
+        return 0u
+    }
+    let bursts: uint = 1u
+    let i: uint = 1u
+    while i < times.length {
+        if (times[i] - times[i - 1u]) >= quietPeriod {
+            bursts = bursts + 1u
+        }
+        i = i + 1u
+    }
+    return bursts
+}
+
+local fn arraysEqualInt(a: int[], b: int[]) -> bool {
+    if a.length != b.length { return false }
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+local fn arraysEqualStr(a: string[], b: string[]) -> bool {
+    if a.length != b.length { return false }
+    let i: uint = 0u
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+local fn isNonDecreasing(arr: uint[]) -> bool {
+    let i: uint = 1u
+    while i < arr.length {
+        if arr[i] < arr[i - 1u] { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+fn main() -> int {
+    // ---- Scenario A: scroll deltas, Debouncer<int>, EXPLICIT ----
+    let scrollTimes: uint[] = [0u, 1u, 2u, 6u, 7u, 15u, 16u, 16u, 30u]
+    let scrollDeltas: int[] = [1, -1, 1, 2, -2, 5, -1, 3, -4]
+    let quietA: uint = 4u
+    let scrollDeb = new Debouncer<int>(quietA, 0)
+    runDebounce<int>(scrollDeb, scrollTimes, scrollDeltas, 40u)
+    let expBurstsA = expectedBurstCount(scrollTimes, quietA)
+
+    if scrollDeb.emittedCount() != expBurstsA { return 1 }
+    if scrollDeb.suppressedCount() + scrollDeb.emittedCount() != scrollTimes.length { return 2 }
+    if scrollDeb.isPending() { return 3 }
+    if !isNonDecreasing(scrollDeb.getEmitTimes()) { return 4 }
+    if !arraysEqualInt(scrollDeb.getEmitted(), lastPerBurst(scrollTimes, scrollDeltas, quietA)) { return 5 }
+
+    // ---- Scenario B: search keystrokes, Debouncer<string>, INFERRED ----
+    let queryTimes: uint[] = [0u, 1u, 5u, 6u, 7u, 12u]
+    let queries: string[] = ["a", "ab", "abc", "xyz", "xy", "z"]
+    let quietB: uint = 2u
+    let searchDeb = new Debouncer(quietB, "")
+    runDebounce(searchDeb, queryTimes, queries, 20u)
+    let expBurstsB = expectedBurstCount(queryTimes, quietB)
+
+    if searchDeb.emittedCount() != expBurstsB { return 6 }
+    if searchDeb.suppressedCount() + searchDeb.emittedCount() != queryTimes.length { return 7 }
+    if searchDeb.isPending() { return 8 }
+    if !arraysEqualStr(searchDeb.getEmitted(), lastPerBurst(queryTimes, queries, quietB)) { return 9 }
+
+    // ---- Scenario C: page-view pings, SumDebouncer<uint>, EXPLICIT ----
+    let viewTimes: uint[] = [0u, 2u, 3u, 10u, 11u, 11u, 25u]
+    let viewCounts: uint[] = [1u, 1u, 2u, 3u, 1u, 1u, 5u]
+    let quietC: uint = 5u
+    let viewDeb = new SumDebouncer<uint>(quietC, 0u)
+    runSumDebounce<uint>(viewDeb, viewTimes, viewCounts, 50u)
+    let expBurstsC = expectedBurstCount(viewTimes, quietC)
+
+    if viewDeb.emittedCount() != expBurstsC { return 10 }
+    if viewDeb.suppressedCount() + viewDeb.emittedCount() != viewTimes.length { return 11 }
+    if total(viewDeb.getEmitted(), addU) != total<uint>(viewCounts, addU) { return 12 }
+
+    // ---- Scenario D: temperature deltas, SumDebouncer<int>, INFERRED ----
+    let tempTimes: uint[] = [0u, 1u, 8u, 9u, 9u, 20u, 21u]
+    let tempDeltas: int[] = [3, -1, 2, -2, 4, -5, 1]
+    let quietD: uint = 3u
+    let tempDeb = new SumDebouncer(quietD, 0)
+    runSumDebounce(tempDeb, tempTimes, tempDeltas, 40u)
+    let expBurstsD = expectedBurstCount(tempTimes, quietD)
+
+    if tempDeb.emittedCount() != expBurstsD { return 13 }
+    if tempDeb.suppressedCount() + tempDeb.emittedCount() != tempTimes.length { return 14 }
+    if total(tempDeb.getEmitted(), addI) != total(tempDeltas, addI) { return 15 }
+
+    // ---- Structural bounds: burst count is always within [1, n] ----
+    if expBurstsA < 1u || expBurstsA > scrollTimes.length { return 16 }
+    if expBurstsC < 1u || expBurstsC > viewTimes.length { return 17 }
+
+    return 42
+}

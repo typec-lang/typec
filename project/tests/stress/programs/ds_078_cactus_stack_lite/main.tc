@@ -1,0 +1,113 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+//
+// A "cactus stack" is a tree of stack frames where several live branches
+// share common ancestor frames instead of one linear stack — the pattern
+// used to chain lexical scopes / continuations in language runtimes. This
+// builds such a tree, verifies scoped lookups walk the shared ancestor
+// chain correctly, and verifies branches stay isolated from each other
+// while still sharing their common root.
+
+from cactus import CactusStack, Scope
+
+fn main() -> int {
+    let cs = new CactusStack()
+
+    // --- root frame (depth 0) ---
+    cs.pushFrame(4u)
+    if !cs.defineHere(100) { return 1 }
+    if !cs.defineHere(200) { return 2 }
+
+    let rootSnap = cs.snapshot()
+    if rootSnap == null { return 3 }
+
+    // --- branch A: a child frame of root ---
+    cs.pushFrame(3u)
+    if !cs.defineHere(1) { return 4 }
+    if !cs.defineHere(2) { return 5 }
+    if !cs.defineHere(3) { return 6 }
+    if cs.defineHere(999) { return 7 }   // capacity of 3 is full -> must fail
+
+    if cs.currentDepth() != 1u { return 8 }
+
+    let aSnap = cs.snapshot()
+    if aSnap == null { return 9 }
+
+    // resolve within branch A's own frame (depth 0 = current frame)
+    let r0 = cs.resolveAt(0u, 0u)
+    if r0 == null { return 10 }
+    if r0! != 1 { return 11 }
+
+    // resolve one level up into the shared root ancestor
+    let r1 = cs.resolveAt(1u, 0u)
+    if r1 == null { return 12 }
+    if r1! != 100 { return 13 }
+
+    let r1b = cs.resolveAt(1u, 1u)
+    if r1b == null { return 14 }
+    if r1b! != 200 { return 15 }
+
+    // walking further up than the chain is long must fail cleanly
+    let r2 = cs.resolveAt(2u, 0u)
+    if r2 != null { return 16 }
+
+    // an out-of-range ancestor lookup must return null, not a bogus frame
+    let ghost = cs.findFrame(50u)
+    if ghost != null { return 17 }
+
+    // --- return to root, then fork a sibling branch B off the SAME root ---
+    if !cs.popFrame() { return 18 }
+    if cs.currentDepth() != 0u { return 19 }
+
+    cs.pushFrame(2u)
+    if !cs.defineHere(500) { return 20 }
+
+    let bSnap = cs.snapshot()
+    if bSnap == null { return 21 }
+
+    let aFrame = aSnap!
+    let bFrame = bSnap!
+    if bFrame.getId() == aFrame.getId() { return 22 }
+    if bFrame.getDepth() != aFrame.getDepth() { return 23 }
+
+    // branch B sees its own local slot ...
+    let rb0 = cs.resolveAt(0u, 0u)
+    if rb0 == null { return 24 }
+    if rb0! != 500 { return 25 }
+
+    // ... and still shares the same root ancestor branch A shared
+    let rb1 = cs.resolveAt(1u, 0u)
+    if rb1 == null { return 26 }
+    if rb1! != 100 { return 27 }
+
+    // structural sharing: jump back into branch A via the saved handle —
+    // it must still be intact even though branch B was built afterward
+    cs.restoreTo(aSnap)
+    let backToA = cs.resolveAt(0u, 0u)
+    if backToA == null { return 28 }
+    if backToA! != 1 { return 29 }
+    let backToA2 = cs.resolveAt(0u, 2u)
+    if backToA2 == null { return 30 }
+    if backToA2! != 3 { return 31 }
+
+    // jump into branch B just as easily
+    cs.restoreTo(bSnap)
+    let backToB = cs.resolveAt(0u, 0u)
+    if backToB == null { return 32 }
+    if backToB! != 500 { return 33 }
+
+    // exercise the interface handle explicitly (structural dispatch)
+    let scope: Scope = bFrame
+    if scope.localSize() != 1u { return 34 }
+    if scope.get(0u) != 500 { return 35 }
+    if scope.getDepth() != 1u { return 36 }
+
+    // unwind fully: two pops from branch B must reach an empty stack
+    cs.restoreTo(bSnap)
+    if !cs.popFrame() { return 37 }   // B -> root
+    if cs.currentDepth() != 0u { return 38 }
+    if !cs.popFrame() { return 39 }   // root -> empty
+    if cs.popFrame() { return 40 }    // already empty, must report false
+
+    return 42
+}

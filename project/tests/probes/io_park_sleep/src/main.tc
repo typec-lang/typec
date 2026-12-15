@@ -1,0 +1,53 @@
+from std.concurrent.primitives import ProcessStatus
+from std.time import time, fromMillis
+from std.io import println
+
+// Same shape as io_park_wake, but with a QUIET I/O backend.
+//
+// io_park_wake shows wakes being dropped and yet costs nothing measurable: its
+// leaves hammer the filesystem, so completions arrive constantly and the backend
+// drain returns almost immediately whether or not the worker was signalled. The
+// dropped wake is real but its cost is hidden.
+//
+// Here each leaf sleeps instead. time.sleep goes through the same I/O path as a
+// timer, so the worker holds pending I/O with nothing else completing — a dropped
+// wake then costs the whole TV_IO_PARK_TIMEOUT_MS rather than the microseconds
+// until the next unrelated completion.
+//
+// Two spawns before either await, as before, so the pair stays out of the runawait
+// fusion and a parent really does block on a child running elsewhere.
+fn leaf(id: uint, rounds: uint) -> uint {
+    foreach r: uint in 0, rounds, 1 {
+        time.sleep(fromMillis(2u))
+    }
+    return rounds
+}
+
+fn parent(id: uint, rounds: uint) -> uint {
+    let a = spawn leaf(id, rounds)
+    let b = spawn leaf(id + 1000u, rounds)
+    let (va, sa) = a.await()
+    let (vb, sb) = b.await()
+    if sb != ProcessStatus.Ok { throw "status not Ok" }
+    if sa != ProcessStatus.Ok { throw "status not Ok" }
+    return va + vb
+}
+
+fn main() -> uint {
+    let n: uint = 8
+    let procs: process<uint>[] = []
+
+    foreach i: uint in 0, n, 1 {
+        procs.push(spawn parent(i, 25u))
+    }
+
+    let total: uint = 0
+    foreach i: uint in 0, n, 1 {
+        let (val, status) = procs[i].await()
+        if status != ProcessStatus.Ok { throw "status not Ok" }
+        total = total + val
+    }
+
+    println("done " + total)
+    return 0
+}

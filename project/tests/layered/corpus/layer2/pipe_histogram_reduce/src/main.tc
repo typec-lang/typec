@@ -1,0 +1,73 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Each worker scans a slice of values and builds a local histogram over a fixed
+// number of buckets (value mod NBUCKETS). It ships the local histogram as a
+// struct payload on a results channel. The coordinator reduces (element-wise adds)
+// all local histograms into a global one. Bucket totals are order-independent.
+// Mix: processes/channels + structs (Hist payload) + arrays + classes (none) ->
+// we keep buckets in a fixed-width struct of 4 uints.
+
+type Hist = {
+    b0: uint,
+    b1: uint,
+    b2: uint,
+    b3: uint,
+}
+
+fn bucketWorker(out: channel<Hist>, data: uint[], start: uint, end: uint) -> void {
+    let h: Hist = {b0: 0u, b1: 0u, b2: 0u, b3: 0u}
+    let i: uint = start
+    while i < end {
+        let b: uint = data[i] % 4u
+        if b == 0u {
+            h.b0 = h.b0 + 1u
+        } else if b == 1u {
+            h.b1 = h.b1 + 1u
+        } else if b == 2u {
+            h.b2 = h.b2 + 1u
+        } else {
+            h.b3 = h.b3 + 1u
+        }
+        i = i + 1u
+    }
+    out.send(h)
+}
+
+fn t_histogram_reduce(mut rn: TestUnit) {
+    // values 0..23: mod 4 distribution is exactly 6 each (0,4,8,..;1,5,9,..;...)
+    let data: uint[] = []
+    let k: uint = 0u
+    while k < 24u {
+        data.push(k)
+        k = k + 1u
+    }
+    let out = channel<Hist>(8)
+    spawn bucketWorker(out, data, 0u, 8u)
+    spawn bucketWorker(out, data, 8u, 16u)
+    spawn bucketWorker(out, data, 16u, 24u)
+
+    let g: Hist = {b0: 0u, b1: 0u, b2: 0u, b3: 0u}
+    let got: uint = 0u
+    while got < 3u {
+        let (h, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        g.b0 = g.b0 + h.b0
+        g.b1 = g.b1 + h.b1
+        g.b2 = g.b2 + h.b2
+        g.b3 = g.b3 + h.b3
+        got = got + 1u
+    }
+    rn.assertEq(g.b0, 6u)
+    rn.assertEq(g.b1, 6u)
+    rn.assertEq(g.b2, 6u)
+    rn.assertEq(g.b3, 6u)
+    rn.assertEq(g.b0 + g.b1 + g.b2 + g.b3, 24u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("histogram-reduce", "workers build local histograms, reduce element-wise", t_histogram_reduce)
+    let set = new UnitSet("layer2/pipe_histogram_reduce", "pipe histogram reduce", [t1])
+    return set.run()
+}

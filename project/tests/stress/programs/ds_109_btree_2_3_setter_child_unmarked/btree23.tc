@@ -1,0 +1,221 @@
+// btree23.tc — a 2-3 tree (a B-tree of order 3): every node holds 1 or 2
+// keys and, if internal, exactly count+1 children (2 or 3). Insertion
+// descends to a leaf, inserts, and lets overflow (3 keys) bubble up as at
+// most one split per level -- the standard bottom-up B-tree algorithm,
+// which is why every root-to-leaf path ends up the same length.
+//
+// Each node's key/value/child arrays are preallocated with headroom for the
+// transient 3-key / 4-child overflow state (`new int[](3)`, `new Node?[](4)`)
+// so a split never needs a freshly-allocated scratch buffer -- it just reads
+// and clears slots inside the node's own storage.
+//
+// A node's child slots are written through the method `Node.setKid` when a
+// node is split or takes a new child: a node keeps children of another node
+// through a method.
+
+type Container = interface {
+    mut fn insert(key: int, value: int) -> void
+    mut fn find(key: int) -> int?
+    mut fn size() -> uint
+}
+
+type Node = class {
+    let leaf: bool
+    let count: uint     // live keys: 1 or 2 normally, 3 only transiently
+    let keys: int[]      // capacity 3
+    let vals: int[]      // capacity 3
+    let kids: Node?[]    // capacity 4; unused/leaf slots stay null
+
+    mut fn init(leaf: bool, k0: int, v0: int) {
+        this.leaf = leaf
+        this.count = 1u
+        this.keys = new int[](3, 0)
+        this.vals = new int[](3, 0)
+        this.kids = new Node?[](4, null)
+        this.keys[0u] = k0
+        this.vals[0u] = v0
+    }
+
+    // The one place a child slot is written.
+    mut fn setKid(i: uint, *k: Node?) { this.kids[i] = k }
+}
+
+// What a subtree insert reports to its caller: either it absorbed the key
+// with no structural change, or it overflowed and split in place -- the
+// promoted (key, value) plus the freshly-made right sibling must be spliced
+// into the parent.
+type SplitResult = variant {
+    NoSplit(),
+    Split(key: int, value: int, right: Node)
+}
+
+// Inserts (key, value) at sorted position `pos` inside `node`, shifting
+// existing keys/vals (and, for internal nodes, children) one slot right.
+// `right` becomes the child immediately after the inserted key -- null for
+// leaf inserts, since leaves have no children.
+local fn insertKeyAt(mut node: Node, pos: uint, key: int, value: int, *right: Node?) -> void {
+    let n = node
+    let cnt = n.count
+    let i = cnt
+    while i > pos {
+        n.keys[i] = n.keys[i - 1u]
+        n.vals[i] = n.vals[i - 1u]
+        i = i - 1u
+    }
+    n.keys[pos] = key
+    n.vals[pos] = value
+    if !n.leaf {
+        let j = cnt + 1u
+        while j > pos + 1u {
+            n.setKid(j, n.kids[j - 1u])
+            j = j - 1u
+        }
+        n.setKid(pos + 1u, right)
+    }
+    n.count = cnt + 1u
+}
+
+// If `node` overflowed to 3 keys, splits it in place: the low key stays put,
+// the high key moves into a brand-new right sibling, and the middle
+// key/value is promoted for the caller to splice into the parent.
+local fn splitIfNeeded(mut *node: Node) -> SplitResult {
+    let n = node
+    if n.count < 3u { return SplitResult.NoSplit() }
+    let midKey = n.keys[1u]
+    let midVal = n.vals[1u]
+    let right = new Node(n.leaf, n.keys[2u], n.vals[2u])
+    if !n.leaf {
+        right.setKid(0u, n.kids[2u])
+        right.setKid(1u, n.kids[3u])
+    }
+    n.count = 1u
+    return SplitResult.Split(midKey, midVal, right)
+}
+
+// Bottom-up B-tree insert: descend to the right leaf, insert, and let
+// overflow bubble up as (at most) one split per level. An existing key is
+// updated in place with no structural change.
+local fn insertInto(mut *node: Node, key: int, value: int) -> SplitResult {
+    let n = node
+    let pos = 0u
+    while pos < n.count && key > n.keys[pos] { pos = pos + 1u }
+    if pos < n.count && n.keys[pos] == key {
+        n.vals[pos] = value
+        return SplitResult.NoSplit()
+    }
+    if n.leaf {
+        insertKeyAt(n, pos, key, value, null)
+        return splitIfNeeded(n)
+    }
+    let child = n.kids[pos]!
+    let childResult = insertInto(child, key, value)
+    if childResult is SplitResult.NoSplit {
+        return SplitResult.NoSplit()
+    }
+    let promoted = (childResult as? SplitResult.Split)!
+    insertKeyAt(n, pos, promoted.key, promoted.value, promoted.right)
+    return splitIfNeeded(n)
+}
+
+local fn findIn(node: Node?, key: int) -> int? {
+    if node == null { return null }
+    let n = node!
+    let pos = 0u
+    while pos < n.count && key > n.keys[pos] { pos = pos + 1u }
+    if pos < n.count && n.keys[pos] == key { return n.vals[pos] }
+    if n.leaf { return null }
+    return findIn(n.kids[pos], key)
+}
+
+// Fills `out` with an inorder walk starting at logical index `idx`, returns
+// the next free index. Leaves have every `kids[i]` null, so the recursive
+// descents into children are no-ops there -- no separate leaf/internal case
+// needed.
+local fn inorderInto(node: Node?, mut out: int[], idx: uint) -> uint {
+    if node == null { return idx }
+    let n = node!
+    let cur = idx
+    let i = 0u
+    while i < n.count {
+        cur = inorderInto(n.kids[i], out, cur)
+        out[cur] = n.keys[i]
+        cur = cur + 1u
+        i = i + 1u
+    }
+    return inorderInto(n.kids[n.count], out, cur)
+}
+
+// Structural check: every node has 1-2 sorted keys inside the open interval
+// (lo, hi) handed down from its parent, an internal node has exactly
+// count+1 non-null children, and every leaf sits at the same depth -- the
+// defining B-tree balance invariant. Returns (valid, leafDepth); leafDepth
+// is meaningless when !valid.
+local fn checkNode(node: Node, lo: int?, hi: int?) -> (bool, uint) {
+    if node.count < 1u || node.count > 2u { return (false, 0u) }
+    if node.count == 2u && node.keys[0u] >= node.keys[1u] { return (false, 0u) }
+    if lo != null && node.keys[0u] <= lo! { return (false, 0u) }
+    let topKey = node.keys[node.count - 1u]
+    if hi != null && topKey >= hi! { return (false, 0u) }
+
+    if node.leaf { return (true, 1u) }
+
+    let childCount = node.count + 1u
+    let firstHeight = 0u
+    let i = 0u
+    while i < childCount {
+        let child = node.kids[i]
+        if child == null { return (false, 0u) }
+        let childLo: int? = null
+        if i > 0u { childLo = node.keys[i - 1u] } else { childLo = lo }
+        let childHi: int? = null
+        if i < node.count { childHi = node.keys[i] } else { childHi = hi }
+        let (ok, h) = checkNode(child!, childLo, childHi)
+        if !ok { return (false, 0u) }
+        if i == 0u { firstHeight = h } else if h != firstHeight { return (false, 0u) }
+        i = i + 1u
+    }
+    return (true, firstHeight + 1u)
+}
+
+type BTree23 = class Container {
+    let root: Node?
+    let count: uint
+
+    mut fn init() {
+        this.root = null
+        this.count = 0u
+    }
+
+    mut fn insert(key: int, value: int) -> void {
+        if this.root == null {
+            this.root = new Node(true, key, value)
+            this.count = 1u
+            return
+        }
+        let existed = this.find(key) != null
+        let result = insertInto(this.root!, key, value)
+        if result is SplitResult.Split {
+            let promoted = (result as? SplitResult.Split)!
+            let newRoot = new Node(false, promoted.key, promoted.value)
+            newRoot.setKid(0u, this.root)
+            newRoot.setKid(1u, promoted.right)
+            this.root = newRoot
+        }
+        if !existed { this.count = this.count + 1u }
+    }
+
+    mut fn find(key: int) -> int? = findIn(this.root, key)
+    fn size() -> uint = this.count
+
+    // Preallocate the exact result size (no growth) and fill in one walk.
+    fn inorderKeys() -> int[] {
+        let out = new int[](this.count, 0)
+        inorderInto(this.root, out, 0u)
+        return out
+    }
+
+    mut fn validate() -> (bool, uint) {
+        if this.root == null { return (this.count == 0u, 0u) }
+        return checkNode(this.root!, null, null)
+    }
+}

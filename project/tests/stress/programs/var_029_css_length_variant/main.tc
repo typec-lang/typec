@@ -1,0 +1,118 @@
+//@exit 42
+// Features: variant with payload ctors (CssLength), match statement AND
+// match expression, is-checks, as! narrowing, sibling import.
+// Theme: a tiny CSS length-resolution engine. Resolves px/em/percent
+// against a context, verifies scale() is a unit-preserving homomorphism
+// over resolve(), cross-checks a match-statement tally against an
+// independently computed count, and drives a flex-style row layout that
+// splits leftover space among `auto` boxes — checked via sum/overflow
+// invariants rather than hardcoded pixel numbers wherever possible.
+from csslen import CssLength, ResolveCtx, BoxSpec, typeName, isAuto, resolve, scale, layoutRow, LengthStats
+
+fn main() -> int {
+    let ctx: ResolveCtx = {fontSize: 16.0, percentBasis: 1000.0}
+
+    // ---- typeName covers every constructor -----------------------------
+    let samples: CssLength[] = [
+        CssLength.Px(1.0), CssLength.Em(1.0), CssLength.Percent(1.0), CssLength.Auto()
+    ]
+    let expectedNames: string[] = ["px", "em", "percent", "auto"]
+    foreach i, sample in samples {
+        if typeName(sample) != expectedNames[i] { return 1 }
+    }
+
+    // ---- resolve(): each unit against the resolution formula it owns ---
+    if resolve(CssLength.Px(12.5), ctx)! != 12.5 { return 2 }
+    if resolve(CssLength.Em(1.5), ctx)! != 1.5 * ctx.fontSize { return 3 }
+    if resolve(CssLength.Percent(25.0), ctx)! != 25.0 / 100.0 * ctx.percentBasis { return 4 }
+    if resolve(CssLength.Auto(), ctx) != null { return 5 }
+
+    // ---- isAuto is exactly the Auto-ness predicate ----------------------
+    if !isAuto(CssLength.Auto()) { return 6 }
+    if isAuto(CssLength.Px(0.0)) { return 6 }
+    if isAuto(CssLength.Percent(0.0)) { return 6 }
+
+    // ---- is-check + as! narrowing on a resolved value --------------------
+    let percentSample: CssLength = CssLength.Percent(33.0)
+    if !(percentSample is CssLength.Percent) { return 7 }
+    let narrowed = (percentSample as? CssLength.Percent)!
+    if narrowed.value != 33.0 { return 7 }
+
+    // ---- scale() is a unit-preserving homomorphism over resolve(): -----
+    // resolve(scale(len, k)) == k * resolve(len), for every non-auto unit.
+    let scalable: CssLength[] = [CssLength.Px(10.0), CssLength.Em(2.0), CssLength.Percent(40.0)]
+    foreach len in scalable {
+        let base = resolve(len, ctx)!
+        let doubled = resolve(scale(len, 2.0), ctx)!
+        if doubled != 2.0 * base { return 8 }
+    }
+
+    // ---- scale() leaves Auto as Auto -------------------------------------
+    if !isAuto(scale(CssLength.Auto(), 3.0)) { return 9 }
+
+    // ---- LengthStats (match statement) tallies a mixed batch -------------
+    let mixed: CssLength[] = [
+        CssLength.Px(1.0), CssLength.Em(1.0), CssLength.Px(2.0), CssLength.Auto(),
+        CssLength.Percent(5.0), CssLength.Auto(), CssLength.Px(3.0)
+    ]
+    let stats = new LengthStats()
+    foreach item in mixed { stats.visit(item) }
+    if stats.total() != mixed.length { return 10 }
+
+    // Independently derived per-category counts (plain foreach + typeName),
+    // cross-checked against the match-statement tally above.
+    let pxN = 0u
+    let emN = 0u
+    let pctN = 0u
+    let autoN = 0u
+    foreach item in mixed {
+        match item {
+            CssLength.Px(_) { pxN = pxN + 1u }
+            CssLength.Em(_) { emN = emN + 1u }
+            CssLength.Percent(_) { pctN = pctN + 1u }
+            CssLength.Auto() { autoN = autoN + 1u }
+        }
+    }
+    if pxN != stats.pxCount { return 11 }
+    if emN != stats.emCount { return 11 }
+    if pctN != stats.percentCount { return 11 }
+    if autoN != stats.autoCount { return 11 }
+
+    // ---- layoutRow: fixed + percent + two auto boxes, no overflow -------
+    let containerWidth = 300.0
+    let row: BoxSpec[] = [
+        {width: CssLength.Px(50.0)},
+        {width: CssLength.Percent(20.0)},
+        {width: CssLength.Auto()},
+        {width: CssLength.Auto()}
+    ]
+    let widths = layoutRow(row, ctx, containerWidth)
+    if widths.length != row.length { return 12 }
+    let total12 = widths[0] + widths[1] + widths[2] + widths[3]
+    if total12 != containerWidth { return 12 }
+    if widths[2] != widths[3] { return 12 }   // equal-share invariant
+
+    // ---- layoutRow: fixed content overflows the container ----------------
+    // Non-auto boxes are never clamped; auto boxes fall back to zero.
+    let overflowRow: BoxSpec[] = [{width: CssLength.Px(70.0)}, {width: CssLength.Auto()}]
+    let overflowed = layoutRow(overflowRow, ctx, 40.0)
+    if overflowed[0] != 70.0 { return 13 }
+    if overflowed[1] != 0.0 { return 13 }
+
+    // ---- layoutRow: no auto boxes — output matches resolve() directly ---
+    let fixedRow: BoxSpec[] = [{width: CssLength.Px(90.0)}, {width: CssLength.Px(60.0)}]
+    let fixedWidths = layoutRow(fixedRow, ctx, 150.0)
+    foreach i, box in fixedRow {
+        if fixedWidths[i] != resolve(box.width, ctx)! { return 14 }
+    }
+    if fixedWidths[0] + fixedWidths[1] != 150.0 { return 14 }
+
+    // ---- layoutRow: every box is auto — even split, full consumption ----
+    let autoRow: BoxSpec[] = [{width: CssLength.Auto()}, {width: CssLength.Auto()}, {width: CssLength.Auto()}]
+    let autoWidths = layoutRow(autoRow, ctx, 90.0)
+    if autoWidths[0] != autoWidths[1] { return 15 }
+    if autoWidths[1] != autoWidths[2] { return 15 }
+    if autoWidths[0] + autoWidths[1] + autoWidths[2] != 90.0 { return 15 }
+
+    return 42
+}

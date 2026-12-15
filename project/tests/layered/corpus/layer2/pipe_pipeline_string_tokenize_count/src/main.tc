@@ -1,0 +1,100 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A two-stage string pipeline. The tokenize stage (a spawned process) reads lines
+// off an input channel, splits each into whitespace-separated tokens, and forwards
+// every non-empty token onto a token channel. When the input is closed it closes
+// the token channel. The count stage (main) drains the token channel, counting
+// tokens and summing their character lengths. Single producer of lines + single
+// tokenizer => the token COUNT and total length are deterministic regardless of
+// scheduling. Mix: processes/channels (the spine) + string ops (split/length) +
+// classes (Counter coordinator) + closures (an injected keep-predicate).
+
+type Counter = class {
+    let tokens: uint
+    let charSum: uint
+    mut fn init() {
+        this.tokens = 0u
+        this.charSum = 0u
+    }
+    mut fn add(len: uint) -> void {
+        this.tokens = this.tokens + 1u
+        this.charSum = this.charSum + len
+    }
+    mut fn count() -> uint { return this.tokens }
+    mut fn chars() -> uint { return this.charSum }
+}
+
+fn tokenizeStage(lines: channel<string>, toks: channel<string>) -> void {
+    let running: bool = true
+    while running {
+        let (line, st) = lines.recv()
+        if st == ChannelStatus.Closed {
+            running = false
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            let parts = line.split(" ")
+            let n: uint = parts.length
+            let i: uint = 0u
+            while i < n {
+                let p = parts[i]
+                if p.length() > 0 {
+                    toks.send(p)
+                }
+                i = i + 1u
+            }
+        }
+    }
+    toks.close()
+}
+
+fn t_pipeline_string_tokenize_count(mut rn: TestUnit) {
+    let lines = channel<string>(8)
+    let toks = channel<string>(32)
+    spawn tokenizeStage(lines, toks)
+
+    // 4 + 5 + 3 + 2 = 14 tokens. char total:
+    //  "the quick brown fox" -> 3+5+5+3 = 16
+    //  "jumps over the lazy dog" -> 5+4+3+4+3 = 19
+    //  "lorem ipsum dolor" -> 5+5+5 = 15
+    //  "one  two" (double space) -> "one","two" -> 3+3 = 6  (empty token dropped)
+    let corpus: string[] = [
+        "the quick brown fox",
+        "jumps over the lazy dog",
+        "lorem ipsum dolor",
+        "one  two"
+    ]
+    let li: uint = 0u
+    while li < corpus.length {
+        lines.send(corpus[li])
+        li = li + 1u
+    }
+    lines.close()
+
+    // count stage applies a closure keep-predicate (drop tokens of length 0;
+    // tokenizer already dropped them, so this keeps all 14)
+    let keep: fn(string) -> bool = fn(s: string) -> bool { return s.length() > 0 }
+
+    let c = new Counter()
+    let done: bool = false
+    while !done {
+        let (tk, st) = toks.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            if keep(tk) {
+                c.add(tk.length() as uint)
+            }
+        }
+    }
+
+    rn.assertEq(c.count(), 14u)
+    rn.assertEq(c.chars(), 56u)   // 16+19+15+6
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-string-tokenize-count", "tokenize stage feeds count stage", t_pipeline_string_tokenize_count)
+    let set = new UnitSet("layer2/pipe_pipeline_string_tokenize_count", "pipe pipeline string tokenize count", [t1])
+    return set.run()
+}

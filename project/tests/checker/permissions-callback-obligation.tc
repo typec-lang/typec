@@ -1,0 +1,224 @@
+// Spec 3.7: what a body cannot settle about a function value it calls goes to its callers.
+// A function value reached through the receiver or a `mut` parameter may write what it captures,
+// so every unmarked parameter must stay apart from that: each call answers for it.
+// Spec 3.7.1: a result keeps the permissions of its origins; an extern result may be an argument.
+type St = struct { n: int }
+type Bag = struct { items: St[] }
+type Maker = fn() -> fn(*St) -> St
+
+type Swapping = class {
+    let f: fn(*St) -> St
+    let make: Maker
+    let keep: St
+    mut fn init(*f: fn(*St) -> St, *make: Maker) { this.f = f  this.make = make  this.keep = {n: 0} }
+    mut fn call(*a: St) -> void {
+        this.f = this.make()
+        let r = this.f(a)
+    }
+    mut fn *tick() -> void {
+        this.f = this.make()
+        let r = this.f(this.keep)
+    }
+    mut fn *viaTick(a: St) -> void { this.tick() }
+    mut fn setKeep(mut *k: St) -> void { this.keep = k }
+    mut fn install(mut *p: St) -> void {
+        this.make = fn() -> fn(*St) -> St = fn(*y: St) -> St { p.n = 1  return y }   /// @Error(TCE30002) // closure capture write
+    }
+    mut fn installOwn() -> void {
+        this.make = fn() -> fn(*St) -> St = fn(*y: St) -> St { this.keep.n = 1  return y }   /// @Error(TCE30002) // closure capture write
+    }
+    mut fn writesResult(*a: St) -> void {
+        this.f = this.make()
+        let r = this.f(a)
+        r.n = 1                                     /// @Error(TCE30002)
+    }
+    mut fn lambdaParameter() -> void {
+        let l = fn(*x: St) -> void {   /// @Error(TCE30002) // closure capture write
+            this.f = this.make()   /// @Error(TCE30002) // closure capture write
+            let r = this.f(x)                       // @NoWarn(TCW30802)
+        }
+    }
+    mut fn *ownData() -> void {
+        this.call(this.keep)                        // @NoWarn(TCW30802)
+    }
+}
+
+type Caller = interface { mut fn call(*a: St) -> void }
+type Wrap = class {
+    let sw: Swapping
+    mut fn init(*sw: Swapping) { this.sw = sw }
+    mut fn outer(*a: St) -> void { this.sw.call(a) } /// @NoError
+}
+
+fn same(*x: St) -> St = x
+fn makeSame() -> fn(*St) -> St = same
+
+fn writesTheArgument() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, fn() -> fn(*St) -> St = fn(*y: St) -> St { p.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+    sw.call(p)                                      // @Warn(TCW30802)
+}
+fn writesAnother() -> void {
+    let p: St = {n: 0}
+    let q: St = {n: 0}
+    let sw = new Swapping(same, fn() -> fn(*St) -> St = fn(*y: St) -> St { q.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+    sw.call(p)
+}
+fn writesNothing() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, makeSame)
+    sw.call(p)
+}
+fn givenBack() -> void {
+    let p: St = {n: 0}
+    let w = fn(*y: St) -> St { p.n = 1  return y }   /// @Error(TCE30002) // closure capture write
+    let sw = new Swapping(same, fn() -> fn(*St) -> St = w)
+    sw.call(p)                                      // @Warn(TCW30802)
+}
+
+fn keptByAMethod() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, makeSame)
+    sw.install(p)
+    sw.call(p)                                      // @Warn(TCW30802)
+}
+fn keptWritesAnother() -> void {
+    let p: St = {n: 0}
+    let q: St = {n: 0}
+    let sw = new Swapping(same, makeSame)
+    sw.install(q)
+    sw.call(p)
+}
+fn keptWritesItsObject() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, makeSame)
+    sw.installOwn()
+    sw.call(p)
+}
+fn keptWritesWhatItHolds() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, makeSame)
+    sw.installOwn()
+    sw.setKeep(p)
+    sw.call(p)  // @NoWarn(TCW30802) // not established: the callee runs a function value, and what a field holds across that call is not known
+}
+
+fn throughInterface() -> void {
+    let p: St = {n: 0}
+    let c: Caller = new Swapping(same, fn() -> fn(*St) -> St = fn(*y: St) -> St { p.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+    c.call(p)                                       // @NoWarn(TCW30802)
+}
+fn throughInterfaceApart() -> void {
+    let p: St = {n: 0}
+    let c: Caller = new Swapping(same, makeSame)
+    c.call(p)
+}
+
+fn throughAWrapper() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, fn() -> fn(*St) -> St = fn(*y: St) -> St { p.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+    let w = new Wrap(sw)
+    w.outer(p)                                      // @Warn(TCW30802)
+}
+fn wrapperApart() -> void {
+    let p: St = {n: 0}
+    let w = new Wrap(new Swapping(same, makeSame))
+    w.outer(p)
+}
+fn throughAHelper() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, fn() -> fn(*St) -> St = fn(*y: St) -> St { p.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+    sw.viaTick(p)                                   // @Warn(TCW30802)
+}
+fn inALambda() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, fn() -> fn(*St) -> St = fn(*y: St) -> St { p.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+    let l = fn(*x: St) -> void {   /// @Error(TCE30002) // closure capture write
+        /// @Error(TCE30002) // closure capture write
+        sw.call(x)
+    }
+    l(p)
+}
+
+fn passedOn(mut sw: Swapping, *x: St) -> void { sw.call(x) } /// @NoError
+fn passedOnCaller() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, fn() -> fn(*St) -> St = fn(*y: St) -> St { p.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+    passedOn(sw, p)                                 // @Warn(TCW30802)
+}
+fn storedFirst(mut sw: Swapping, mut *x: St) -> void {
+    sw.setKeep(x)
+    sw.call(x)
+}
+fn storedFirstCaller() -> void {
+    let p: St = {n: 0}
+    let sw = new Swapping(same, makeSame)
+    sw.installOwn()
+    storedFirst(sw, p)                              // @NoWarn(TCW30802) // not established: the store and the call are both inside the callee, and what a callee's own call stored is not followed into its next call
+}
+fn storedFirstApart() -> void {
+    let p: St = {n: 0}
+    storedFirst(new Swapping(same, makeSame), p)
+}
+fn storedLocal(mut sw: Swapping) -> void {
+    let x: St = {n: 0}
+    sw.setKeep(x)
+    sw.call(x)                                      // @NoWarn(TCW30802) // not established: the function that `make` gives is not known in this body; its callers answer for it
+}
+type Feeder = class {
+    let sw: Swapping
+    mut fn init(*sw: Swapping) { this.sw = sw }
+    mut fn feedAll(*xs: St[]) -> void {
+        foreach x in xs { this.sw.setKeep(x)  this.sw.call(x) } /// @NoError
+    }
+}
+
+fn unmarkedMaker(*a: St, mk: Maker) -> void {
+    let g = mk()
+    let r = g(a)
+}
+fn unmarkedMakerWrites() -> void {
+    let p: St = {n: 0}
+    let w = fn(*y: St) -> St { p.n = 1  return y }   /// @Error(TCE30002) // closure capture write
+    unmarkedMaker(p, fn() -> fn(*St) -> St = w)      // @Warn(TCW30802)
+}
+fn unmarkedMakerClean() -> void {
+    let p: St = {n: 0}
+    unmarkedMaker(p, makeSame)
+}
+fn mutMaker(*a: St, mut mk: Maker) -> void {
+    let g = mk()
+    let r = g(a)
+}
+fn mutMakerWrites() -> void {
+    let p: St = {n: 0}
+    let w = fn(*y: St) -> St { p.n = 1  return y }   /// @Error(TCE30002) // closure capture write
+    mutMaker(p, fn() -> fn(*St) -> St = w)           // @Warn(TCW30802)
+}
+fn mutMakerApart() -> void {
+    let p: St = {n: 0}
+    let q: St = {n: 0}
+    mutMaker(p, fn() -> fn(*St) -> St = fn(*y: St) -> St { q.n = 1  return y })   /// @Error(TCE30002) // closure capture write
+}
+
+extern lib from "lib" = {
+    fn pick(*b: Bag) -> St
+    fn make() -> St
+}
+fn externResultIsTheArgument(*b: Bag) -> void {
+    let r = lib.pick(b)
+    r.n = 1                                         /// @Error(TCE30002)
+}
+fn externResultOfMut(mut *b: Bag) -> void {
+    let r = lib.pick(b)
+    r.n = 1
+}
+fn externResultOfConst(*b: const Bag) -> void {
+    let r: St = lib.pick(b)                         // @Error(TCE30004)
+}
+fn externResultOfNothing(b: Bag) -> void {
+    let r = lib.make()
+    r.n = 1
+}
+
+fn main() -> int { return 0 }

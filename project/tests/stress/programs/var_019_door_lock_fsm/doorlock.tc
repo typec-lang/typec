@@ -1,0 +1,139 @@
+// doorlock.tc — a keypad door-lock finite state machine.
+//
+//   Locked(failedAttempts) --EnterCode(correct)--> Unlocked()
+//   Locked(n)              --EnterCode(wrong)-----> Locked(n+1)
+//   Locked(n)              --EnterCode(wrong), n+1>=MAX--> Alarm(n+1)
+//   Unlocked()             --OpenDoor()-----------> Open()
+//   Unlocked()             --Timeout()-------------> Locked(0)   (never opened, re-arms)
+//   Open()                 --CloseDoor()-----------> Locked(0)
+//   Open()                 --Timeout()-------------> Locked(0)   (left ajar too long)
+//   Locked(_)               --ForceOpen()-----------> Jammed()    (pried open while locked)
+//   Alarm(_) / Jammed()    --Reset(master code)-----> Locked(0)
+//
+// Only a technician's master code can clear an alarm or a jam; the regular
+// keypad code is ignored while either fault state is active.
+
+type DoorState = variant {
+    Locked(failedAttempts: uint),
+    Unlocked(),
+    Open(),
+    Alarm(triggerCount: uint),
+    Jammed()
+}
+
+type DoorEvent = variant {
+    EnterCode(code: uint),
+    OpenDoor(),
+    CloseDoor(),
+    ForceOpen(),
+    Timeout(),
+    Reset(code: uint)
+}
+
+let const CORRECT_CODE: uint = 1234u
+let const MASTER_CODE: uint = 9999u
+let const MAX_ATTEMPTS: uint = 3u
+
+// One legal transition per (state, event) pair; any event that doesn't apply
+// to the current state is dropped — the lock stays put, it never crashes.
+fn transition(*state: DoorState, event: DoorEvent) -> DoorState {
+    match state {
+        DoorState.Locked(failedAttempts) {
+            match event {
+                DoorEvent.EnterCode(code) {
+                    if code == CORRECT_CODE {
+                        return DoorState.Unlocked()
+                    }
+                    let next: uint = failedAttempts + 1u
+                    if next >= MAX_ATTEMPTS {
+                        return DoorState.Alarm(next)
+                    }
+                    return DoorState.Locked(next)
+                }
+                DoorEvent.ForceOpen() { return DoorState.Jammed() }
+                _ { return state }
+            }
+        }
+        DoorState.Unlocked() {
+            match event {
+                DoorEvent.OpenDoor() { return DoorState.Open() }
+                DoorEvent.Timeout() { return DoorState.Locked(0u) }
+                _ { return state }
+            }
+        }
+        DoorState.Open() {
+            match event {
+                DoorEvent.CloseDoor() { return DoorState.Locked(0u) }
+                DoorEvent.Timeout() { return DoorState.Locked(0u) }
+                _ { return state }
+            }
+        }
+        DoorState.Alarm(triggerCount) {
+            match event {
+                DoorEvent.Reset(code) {
+                    if code == MASTER_CODE {
+                        return DoorState.Locked(0u)
+                    }
+                    return state
+                }
+                _ { return state }
+            }
+        }
+        DoorState.Jammed() {
+            match event {
+                DoorEvent.Reset(code) {
+                    if code == MASTER_CODE {
+                        return DoorState.Locked(0u)
+                    }
+                    return state
+                }
+                _ { return state }
+            }
+        }
+    }
+}
+
+// Human-readable label — exercises the match EXPRESSION form.
+fn stateName(state: DoorState) -> string {
+    return match state {
+        DoorState.Locked(_) => "LOCKED",
+        DoorState.Unlocked() => "UNLOCKED",
+        DoorState.Open() => "OPEN",
+        DoorState.Alarm(_) => "ALARM",
+        DoorState.Jammed() => "JAMMED"
+    }
+}
+
+// Security bucket — exercises the match STATEMENT form (no `=>`).
+fn phase(state: DoorState) -> string {
+    let bucket: string = "SECURE"
+    match state {
+        DoorState.Locked(_) { bucket = "SECURE" }
+        DoorState.Unlocked() { bucket = "EXPOSED" }
+        DoorState.Open() { bucket = "EXPOSED" }
+        DoorState.Alarm(_) { bucket = "LOCKDOWN" }
+        DoorState.Jammed() { bucket = "FAULT" }
+    }
+    return bucket
+}
+
+fn isLocked(state: const DoorState) -> bool = state is DoorState.Locked
+fn isUnlocked(state: const DoorState) -> bool = state is DoorState.Unlocked
+fn isOpen(state: const DoorState) -> bool = state is DoorState.Open
+fn isAlarm(state: const DoorState) -> bool = state is DoorState.Alarm
+fn isJammed(state: const DoorState) -> bool = state is DoorState.Jammed
+
+type DoorLock = class {
+    let state: DoorState
+    let history: DoorState[]
+
+    mut fn init() {
+        this.state = DoorState.Locked(0u)
+        this.history = [this.state]
+    }
+
+    mut fn apply(event: DoorEvent) -> void {
+        this.state = transition(this.state, event)
+        this.history.push(this.state)
+    }
+}

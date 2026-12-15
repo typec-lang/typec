@@ -1,0 +1,141 @@
+from std.testing.test import TestUnit, UnitSet
+
+// Memory compaction / defragmentation. A heap is a list of blocks, each either
+// LIVE (carrying an id + size) or FREE (a hole of some size). After a series of
+// allocations and frees the heap is fragmented (free holes scattered between live
+// blocks). compact() slides every live block toward offset 0 preserving order,
+// then merges all free space into one trailing run. We assert the post-compaction
+// live offsets, the single free-run size, and that total live bytes are preserved.
+// Mix: variant (Block Live/Free), class (Heap), array rebuild, deterministic.
+
+type Block = variant {
+    Live(id: uint, size: uint),
+    Free(size: uint)
+}
+
+type Heap = class {
+    let blocks: Block[]
+    let total: uint
+    mut fn init(total: uint) {
+        this.blocks = []
+        this.total = total
+    }
+    mut fn addLive(id: uint, size: uint) -> void {
+        this.blocks.push(Block.Live(id, size))
+    }
+    mut fn addFree(size: uint) -> void {
+        this.blocks.push(Block.Free(size))
+    }
+    mut fn liveBytes() -> uint {
+        let s: uint = 0u
+        let i: uint = 0u
+        while i < this.blocks.length {
+            let b = this.blocks[i]
+            if b is Block.Live {
+                let lv = (b as? Block.Live)!
+                s = s + lv.size
+            }
+            i = i + 1u
+        }
+        return s
+    }
+    // compute the offset each live block lands at after sliding to the front,
+    // returned parallel to live-id order.
+    fn compactedOffsets() -> uint[] {
+        let offs: uint[] = []
+        let cur: uint = 0u
+        let i: uint = 0u
+        while i < this.blocks.length {
+            let b = this.blocks[i]
+            if b is Block.Live {
+                let lv = (b as? Block.Live)!
+                offs.push(cur)
+                cur = cur + lv.size
+            }
+            i = i + 1u
+        }
+        return offs
+    }
+    fn liveIdsInOrder() -> uint[] {
+        let ids: uint[] = []
+        let i: uint = 0u
+        while i < this.blocks.length {
+            let b = this.blocks[i]
+            if b is Block.Live {
+                let lv = (b as? Block.Live)!
+                ids.push(lv.id)
+            }
+            i = i + 1u
+        }
+        return ids
+    }
+    // perform compaction: rebuild blocks as [all live in order, one trailing Free]
+    mut fn compact() -> void {
+        let live = this.liveBytes()
+        let rebuilt: Block[] = []
+        let i: uint = 0u
+        while i < this.blocks.length {
+            let b = this.blocks[i]
+            if b is Block.Live {
+                rebuilt.push(b)
+            }
+            i = i + 1u
+        }
+        let freeRun = this.total - live
+        if freeRun > 0u {
+            rebuilt.push(Block.Free(freeRun))
+        }
+        this.blocks = rebuilt
+    }
+    mut fn freeRun() -> uint {
+        // after compaction the last block is the single free hole (if any)
+        if this.blocks.length == 0u {
+            return this.total
+        }
+        let last = this.blocks[this.blocks.length - 1u]
+        if last is Block.Free {
+            let fr = (last as? Block.Free)!
+            return fr.size
+        }
+        return 0u
+    }
+}
+
+fn t_compaction(mut rn: TestUnit) {
+    // total 64. Fragmented layout: Live A(10), Free(8), Live B(12), Free(6),
+    //   Live C(4), Free(24)  -> live=26, free scattered=38
+    let h = new Heap(64u)
+    h.addLive(1u, 10u)   // A
+    h.addFree(8u)
+    h.addLive(2u, 12u)   // B
+    h.addFree(6u)
+    h.addLive(3u, 4u)    // C
+    h.addFree(24u)
+    rn.assertEq(h.liveBytes(), 26u)
+
+    // post-compaction offsets (live order A,B,C): 0, 10, 22
+    let offs = h.compactedOffsets()
+    rn.assertEq(offs.length, 3u)
+    rn.assertEq(offs[0u], 0u)
+    rn.assertEq(offs[1u], 10u)
+    rn.assertEq(offs[2u], 22u)
+
+    h.compact()
+    // live ids order preserved
+    let ids = h.liveIdsInOrder()
+    rn.assertEq(ids[0u], 1u)
+    rn.assertEq(ids[1u], 2u)
+    rn.assertEq(ids[2u], 3u)
+    // single free run = 64 - 26 = 38
+    rn.assertEq(h.freeRun(), 38u)
+    // live bytes preserved
+    rn.assertEq(h.liveBytes(), 26u)
+    // blocks now = 3 live + 1 free = 4
+    rn.assertEq(h.blocks.length, 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sched-compaction-defragment", "heap compaction free run", t_compaction)
+    let set = new UnitSet("layer2/sched_compaction_defragment", "Compaction defragment", [t1])
+    return set.run()
+}

@@ -1,0 +1,149 @@
+// mylib.tc — validation engine for a multi-step "wizard" form.
+//
+// Each step of the wizard submits one raw value (text / number / flag).
+// Validating a raw value produces a StepOutcome: either Accepted(payload)
+// wrapping a FieldValue, or Rejected(reason). Downstream code narrows the
+// StepOutcome/FieldValue variants with is-checks + as! to recover the
+// concrete payload, and a match-expression turns any FieldValue into a
+// human label. summarize() folds a whole run of outcomes into totals
+// using a nested match STATEMENT (the accumulator side of the story).
+
+type FieldValue = variant {
+    Text(value: string),
+    Number(value: int),
+    Flag(value: bool),
+    Empty()
+}
+
+type StepOutcome = variant {
+    Accepted(value: FieldValue),
+    Rejected(reason: string)
+}
+
+type WizardSummary = struct {
+    accepted: uint,
+    rejected: uint,
+    numberSum: int,
+    trueFlags: uint,
+    textCharTotal: uint
+}
+
+// ---- per-field validators -------------------------------------------
+
+fn validateText(raw: string, maxLen: uint) -> StepOutcome {
+    if raw.isEmpty() {
+        return StepOutcome.Rejected("empty text")
+    }
+    if raw.length() > maxLen {
+        return StepOutcome.Rejected("text too long")
+    }
+    return StepOutcome.Accepted(FieldValue.Text(raw))
+}
+
+fn validateNumber(raw: int, minV: int, maxV: int) -> StepOutcome {
+    if raw < minV || raw > maxV {
+        return StepOutcome.Rejected("number out of range")
+    }
+    return StepOutcome.Accepted(FieldValue.Number(raw))
+}
+
+fn validateFlag(raw: bool) -> StepOutcome {
+    return StepOutcome.Accepted(FieldValue.Flag(raw))
+}
+
+// ---- narrowing helpers (is-check, then as! bound to a `let` first,
+//      per the corpus's known as!-inline-field-read caveat) ------------
+
+fn extractAcceptedText(outcome: StepOutcome) -> (bool, string) {
+    if outcome is StepOutcome.Accepted {
+        let acc = (outcome as? StepOutcome.Accepted)!
+        let fv = acc.value
+        if fv is FieldValue.Text {
+            let t = (fv as? FieldValue.Text)!
+            return (true, t.value)
+        }
+    }
+    return (false, "")
+}
+
+fn extractAcceptedNumber(outcome: StepOutcome) -> (bool, int) {
+    if outcome is StepOutcome.Accepted {
+        let acc = (outcome as? StepOutcome.Accepted)!
+        let fv = acc.value
+        if fv is FieldValue.Number {
+            let n = (fv as? FieldValue.Number)!
+            return (true, n.value)
+        }
+    }
+    return (false, 0)
+}
+
+fn extractAcceptedFlag(outcome: StepOutcome) -> (bool, bool) {
+    if outcome is StepOutcome.Accepted {
+        let acc = (outcome as? StepOutcome.Accepted)!
+        let fv = acc.value
+        if fv is FieldValue.Flag {
+            let f = (fv as? FieldValue.Flag)!
+            return (true, f.value)
+        }
+    }
+    return (false, false)
+}
+
+fn extractRejection(outcome: StepOutcome) -> (bool, string) {
+    if outcome is StepOutcome.Rejected {
+        let rej = (outcome as? StepOutcome.Rejected)!
+        return (true, rej.reason)
+    }
+    return (false, "")
+}
+
+// ---- match EXPRESSION: turn any FieldValue into a display label ------
+
+fn labelOf(value: FieldValue) -> string {
+    return match value {
+        FieldValue.Text(t) => "text:" + t,
+        FieldValue.Number(n) => "number:" + n,
+        FieldValue.Flag(f) => "flag:" + f,
+        FieldValue.Empty() => "empty"
+    }
+}
+
+// ---- match STATEMENT: fold a run of outcomes into totals -------------
+
+fn summarize(outcomes: StepOutcome[]) -> WizardSummary {
+    let accepted: uint = 0u
+    let rejected: uint = 0u
+    let numberSum: int = 0
+    let trueFlags: uint = 0u
+    let textCharTotal: uint = 0u
+
+    foreach outcome in outcomes {
+        match outcome {
+            StepOutcome.Accepted(value) {
+                accepted = accepted + 1u
+                match value {
+                    FieldValue.Number(n) {
+                        numberSum = numberSum + n
+                    }
+                    FieldValue.Flag(f) {
+                        if f {
+                            trueFlags = trueFlags + 1u
+                        }
+                    }
+                    FieldValue.Text(t) {
+                        textCharTotal = textCharTotal + t.length()
+                    }
+                    FieldValue.Empty() {
+                        // nothing to accumulate
+                    }
+                }
+            }
+            StepOutcome.Rejected(reason) {
+                rejected = rejected + 1u
+            }
+        }
+    }
+
+    return {accepted, rejected, numberSum, trueFlags, textCharTotal}
+}

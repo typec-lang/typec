@@ -1,0 +1,187 @@
+// gausslib.tc — Gaussian elimination with partial pivoting over flat
+// row-major f64[] matrices (element (i, j) at index i*n + j).
+// Exercises: f64/f32 arithmetic, int/uint mixing, arrays, foreach ranges,
+//            and the elementary-row-operation invariants that make
+//            elimination valid (row swap negates det, row scale multiplies
+//            det, row addition leaves det unchanged).
+
+fn fabs(x: f64) -> f64 = if x < 0.0 => 0.0 - x else x
+
+fn zeros(n: uint) -> f64[] {
+    let a: f64[] = new f64[](n, 0.0)
+    foreach i: uint in 0u, n {
+        a[i] = 0.0
+    }
+    return a
+}
+
+fn cloneVec(a: f64[]) -> f64[] {
+    let out = zeros(a.length)
+    foreach i: uint in 0u, a.length {
+        out[i] = a[i]
+    }
+    return out
+}
+
+// Swap rows r1/r2 of a `cols`-wide flat matrix, in place.
+fn swapRows(mut a: f64[], cols: uint, r1: uint, r2: uint) -> void {
+    if r1 == r2 { return }
+    foreach c: uint in 0u, cols {
+        let tmp = a[r1 * cols + c]
+        a[r1 * cols + c] = a[r2 * cols + c]
+        a[r2 * cols + c] = tmp
+    }
+}
+
+// Reduce the leading n x n block of an n-row, `cols`-wide flat matrix to row
+// echelon form using partial pivoting (largest-magnitude candidate in each
+// column). Mutates `a` in place. Returns (rank, swapCount): rank counts
+// pivot columns that found a non-negligible pivot; swapCount counts row
+// swaps performed (its parity drives the determinant's sign).
+fn eliminate(mut a: f64[], n: uint, cols: uint) -> (uint, int) {
+    let rank: uint = 0u
+    let swapCount: int = 0
+    foreach col: uint in 0u, n {
+        let best: uint = col
+        let bestMag = fabs(a[col * cols + col])
+        foreach r: uint in col + 1u, n {
+            let mag = fabs(a[r * cols + col])
+            if mag > bestMag {
+                bestMag = mag
+                best = r
+            }
+        }
+        if bestMag < 1e-12 {
+            continue
+        }
+        if best != col {
+            swapRows(a, cols, col, best)
+            swapCount = swapCount + 1
+        }
+        rank = rank + 1u
+        foreach r: uint in col + 1u, n {
+            let factor = a[r * cols + col] / a[col * cols + col]
+            foreach c: uint in col, cols {
+                a[r * cols + c] = a[r * cols + c] - factor * a[col * cols + c]
+            }
+        }
+    }
+    return (rank, swapCount)
+}
+
+// Clone `a` (n x n) and run elimination on it, leaving `a` untouched.
+fn eliminateSquare(a: f64[], n: uint) -> (f64[], uint, int) {
+    let m = cloneVec(a)
+    let (rank, swapCount) = eliminate(m, n, n)
+    return (m, rank, swapCount)
+}
+
+// Determinant via elimination: product of the echelon diagonal, sign-flipped
+// once per row swap.
+fn determinantOf(a: f64[], n: uint) -> (f64, uint) {
+    let (m, rank, swapCount) = eliminateSquare(a, n)
+    let det: f64 = 1.0
+    foreach i: uint in 0u, n {
+        det = det * m[i * n + i]
+    }
+    if swapCount % 2 != 0 {
+        det = 0.0 - det
+    }
+    return (det, rank)
+}
+
+fn isUpperTriangular(u: f64[], n: uint, eps: f64) -> bool {
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, i {
+            if fabs(u[i * n + j]) > eps { return false }
+        }
+    }
+    return true
+}
+
+// Back-substitute an n-row, `cols`-wide (cols == n+1) echelon-form augmented
+// matrix whose last column holds the (already-eliminated) RHS.
+fn backSubstitute(u: f64[], n: uint, cols: uint) -> f64[] {
+    let x = zeros(n)
+    let i: uint = n
+    while i > 0u {
+        i = i - 1u
+        let sum: f64 = 0.0
+        foreach j: uint in i + 1u, n {
+            sum = sum + u[i * cols + j] * x[j]
+        }
+        x[i] = (u[i * cols + n] - sum) / u[i * cols + i]
+    }
+    return x
+}
+
+// Solve A*x = b via partial-pivot Gaussian elimination on the augmented
+// matrix [A|b], then back substitution.
+fn solve(a: f64[], b: f64[], n: uint) -> f64[] {
+    let cols = n + 1u
+    let aug = zeros(n * cols)
+    foreach i: uint in 0u, n {
+        foreach j: uint in 0u, n {
+            aug[i * cols + j] = a[i * n + j]
+        }
+        aug[i * cols + n] = b[i]
+    }
+    eliminate(aug, n, cols)
+    return backSubstitute(aug, n, cols)
+}
+
+fn matVecMul(a: f64[], x: f64[], n: uint) -> f64[] {
+    let y = zeros(n)
+    foreach i: uint in 0u, n {
+        let acc: f64 = 0.0
+        foreach j: uint in 0u, n {
+            acc = acc + a[i * n + j] * x[j]
+        }
+        y[i] = acc
+    }
+    return y
+}
+
+fn maxAbsDiff(a: f64[], b: f64[], len: uint) -> f64 {
+    let m: f64 = 0.0
+    foreach i: uint in 0u, len {
+        let d = fabs(a[i] - b[i])
+        if d > m { m = d }
+    }
+    return m
+}
+
+// Elementary-row-operation helpers: each returns a FRESH n x n matrix built
+// from `a` by one elementary row operation, used to check determinant
+// invariants without disturbing the original matrix.
+fn swapRowsCopy(a: f64[], n: uint, r1: uint, r2: uint) -> f64[] {
+    let m = cloneVec(a)
+    swapRows(m, n, r1, r2)
+    return m
+}
+
+fn scaleRowCopy(a: f64[], n: uint, row: uint, factor: f64) -> f64[] {
+    let m = cloneVec(a)
+    foreach c: uint in 0u, n {
+        m[row * n + c] = m[row * n + c] * factor
+    }
+    return m
+}
+
+fn addRowMultipleCopy(a: f64[], n: uint, targetRow: uint, sourceRow: uint, factor: f64) -> f64[] {
+    let m = cloneVec(a)
+    foreach c: uint in 0u, n {
+        m[targetRow * n + c] = m[targetRow * n + c] + factor * m[sourceRow * n + c]
+    }
+    return m
+}
+
+// f32 cross-check: sum of squared echelon-diagonal pivots, lower precision.
+fn pivotEnergyF32(u: f64[], n: uint) -> f32 {
+    let e: f32 = 0.0f
+    foreach i: uint in 0u, n {
+        let d: f32 = u[i * n + i] as f32
+        e = e + d * d
+    }
+    return e
+}

@@ -1,0 +1,145 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_priority_inbox — a priority inbox. Messages are a variant (Mail/Alert/Spam)
+// each carrying an id and an urgency. A generic min-heap orders by an extracted
+// priority key (alerts highest). A closure filter drops spam before insertion. A
+// delivery process echoes the count delivered. Asserts the exact pop order of the
+// top messages and the delivered count.
+//
+// Features: variant, generic heap, closures (filter + keyOf), classes,
+// processes/channel, recursion (none; heapify loops), match-via-is.
+
+type Message = variant {
+    Mail(id: uint, urgency: uint),
+    Alert(id: uint, urgency: uint),
+    Spam(id: uint)
+}
+
+fn msgId(m: Message) -> uint {
+    if m is Message.Mail { return (m as? Message.Mail)!.id }
+    if m is Message.Alert { return (m as? Message.Alert)!.id }
+    return (m as? Message.Spam)!.id
+}
+
+// priority key: lower = delivered first. Alerts get a strong boost.
+fn priorityOf(m: const Message) -> int {
+    if m is Message.Alert {
+        let a = (m as const Message.Alert)
+        return 0 - (100 + (a.urgency as int))   // most negative = highest priority
+    }
+    if m is Message.Mail {
+        let ml = (m as const Message.Mail)
+        return 0 - (ml.urgency as int)
+    }
+    return 1000   // spam lowest (shouldn't reach the heap due to filter)
+}
+
+// generic binary min-heap keyed by an extracted int
+type Heap<T> = class {
+    let data: T[]
+    let keyOf: fn(const T) -> int
+    mut fn init(*keyOf: fn(const T) -> int) {
+        this.data = []
+        this.keyOf = keyOf
+    }
+    fn size() -> uint = this.data.length
+    mut fn push(*x: T) -> void {
+        this.data.push(x)
+        let i = this.data.length - 1u
+        while i > 0u {
+            let parent = (i - 1u) / 2u
+            if this.keyOf(this.data[i]) < this.keyOf(this.data[parent]) {
+                let tmp = this.data[i]
+                this.data[i] = this.data[parent]
+                this.data[parent] = tmp
+                i = parent
+            } else {
+                break
+            }
+        }
+    }
+    mut fn *pop() -> T {
+        let top = this.data[0u]
+        let last = this.data.length - 1u
+        this.data[0u] = this.data[last]
+        this.data.resize(last)
+        let n = this.data.length
+        let i: uint = 0u
+        while true {
+            let l = 2u * i + 1u
+            let r = 2u * i + 2u
+            let smallest = i
+            if l < n {
+                if this.keyOf(this.data[l]) < this.keyOf(this.data[smallest]) { smallest = l }
+            }
+            if r < n {
+                if this.keyOf(this.data[r]) < this.keyOf(this.data[smallest]) { smallest = r }
+            }
+            if smallest == i { break }
+            let tmp = this.data[i]
+            this.data[i] = this.data[smallest]
+            this.data[smallest] = tmp
+            i = smallest
+        }
+        return top
+    }
+}
+
+// delivery process: echo delivered count (flat scalar)
+fn echoDelivered(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_inbox(mut rn: TestUnit) {
+    // spam filter: drop any Spam message
+    let notSpam = fn(m: const Message) -> bool { return !(m is Message.Spam) }
+
+    let heap = new Heap<Message>(priorityOf)
+
+    let incoming: Message[] = []
+    incoming.push(Message.Mail(1u, 5u))      // pri -5
+    incoming.push(Message.Spam(2u))          // filtered out
+    incoming.push(Message.Alert(3u, 9u))     // pri -109 (highest)
+    incoming.push(Message.Mail(4u, 8u))      // pri -8
+    incoming.push(Message.Spam(5u))          // filtered out
+    incoming.push(Message.Alert(6u, 2u))     // pri -102
+
+    let dropped = 0u
+    let i: uint = 0u
+    while i < incoming.length {
+        if notSpam(incoming[i]) {
+            heap.push(incoming[i])
+        } else {
+            dropped = dropped + 1u
+        }
+        i = i + 1u
+    }
+    rn.assertEq(dropped, 2u)
+    rn.assertEq(heap.size(), 4u)
+
+    // pop order by priority (most negative first):
+    //  Alert(3, -109), Alert(6, -102), Mail(4, -8), Mail(1, -5)
+    let order: uint[] = []
+    while heap.size() > 0u {
+        order.push(msgId(heap.pop()))
+    }
+    rn.assertEq(order[0u], 3u)   // top alert
+    rn.assertEq(order[1u], 6u)
+    rn.assertEq(order[2u], 4u)
+    rn.assertEq(order[3u], 1u)
+
+    // delivery process echoes the delivered (non-spam) count
+    let ch = channel<uint>(1)
+    spawn echoDelivered(ch, order.length)
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 4u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-priority-inbox", "message variant+generic heap+filter closure+process", t_inbox)
+    let set = new UnitSet("layer2/mix_priority_inbox", "priority inbox kitchen sink", [t1])
+    return set.run()
+}

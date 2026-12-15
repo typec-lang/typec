@@ -1,0 +1,118 @@
+//@exit 42
+// phys_068_quality_factor — extracting a damped oscillator's quality factor
+// (Q) from RK4-simulated energy decay, using period-synchronized sampling.
+// Features: structural structs of floats, struct-returning fns, simulation
+// loops, sibling import, array of structs (Sample[]).
+// Invariants checked (algebraic/structural, not magic constants):
+//   - omegaD^2 + gamma^2 == omegaN^2 (the defining identity) holds numerically
+//   - one full damped period scales x and v by the SAME factor, so the
+//     position ratio and the velocity ratio must agree at every period
+//     boundary, and that ratio is constant across boundaries
+//   - the energy-decay-implied Q matches the closed-form Q = omegaN/(2*gamma)
+//     for three different damping strengths
+//   - splitting a run in half gives the SAME Q estimate as the full run
+//     (self-consistency, independent of the closed-form value)
+//   - heavier damping strictly implies a strictly smaller Q (monotonicity),
+//     checked on the simulation-derived Q estimates themselves
+//   - energy strictly decreases at every sampled period boundary
+//   - gamma derived from the position ratio matches gamma derived from the
+//     energy ratio (two independent algebraic routes to the same number)
+from resonator import System, State, Sample, gammaOf, omegaN, omegaD, periodD, qualityFactor, samplePeriods, qualityFromEnergyRatio, gammaFromPositionRatio, gammaFromEnergyRatio
+from std.math import absF
+
+fn closeRel(a: f64, b: f64, relTol: f64) -> bool {
+    let diff = absF(a - b)
+    let scale = absF(b)
+    return diff <= relTol * scale
+}
+
+fn main() -> int {
+    let const dt = 0.0002
+    let s0: State = {x: 1.0, v: -2.0}
+
+    let light: System = {m: 1.0, k: 100.0, c: 0.4}
+    let medium: System = {m: 1.0, k: 100.0, c: 2.0}
+    let heavy: System = {m: 1.0, k: 100.0, c: 6.0}
+
+    // --- defining identity: omegaD^2 + gamma^2 == omegaN^2 ---
+    let wnL = omegaN(light)
+    let wdL = omegaD(light)
+    let gL = gammaOf(light)
+    if absF(wdL * wdL + gL * gL - wnL * wnL) > 1e-6 * wnL * wnL { return 1 }
+
+    let wnM = omegaN(medium)
+    let wdM = omegaD(medium)
+    let gM = gammaOf(medium)
+    if absF(wdM * wdM + gM * gM - wnM * wnM) > 1e-6 * wnM * wnM { return 2 }
+
+    let wnH = omegaN(heavy)
+    let wdH = omegaD(heavy)
+    let gH = gammaOf(heavy)
+    if absF(wdH * wdH + gH * gH - wnH * wnH) > 1e-6 * wnH * wnH { return 3 }
+
+    // --- simulate each system for 4 damped periods, sampled at each boundary ---
+    let nPeriods = 4u
+
+    let stepsL: uint = (periodD(light) / dt + 0.5) as uint
+    let periodSpanL = (stepsL as f64) * dt
+    let samplesL: Sample[] = samplePeriods(light, s0, dt, stepsL, nPeriods)
+
+    let stepsM: uint = (periodD(medium) / dt + 0.5) as uint
+    let periodSpanM = (stepsM as f64) * dt
+    let samplesM: Sample[] = samplePeriods(medium, s0, dt, stepsM, nPeriods)
+
+    let stepsH: uint = (periodD(heavy) / dt + 0.5) as uint
+    let periodSpanH = (stepsH as f64) * dt
+    let samplesH: Sample[] = samplePeriods(heavy, s0, dt, stepsH, nPeriods)
+
+    if samplesL.length != 5u || samplesM.length != 5u || samplesH.length != 5u { return 4 }
+
+    // --- x and v must scale by the SAME factor across a period boundary,
+    //     and that factor must stay constant across successive boundaries ---
+    let rX0 = samplesL[1].x / samplesL[0].x
+    let rV0 = samplesL[1].v / samplesL[0].v
+    let rX1 = samplesL[2].x / samplesL[1].x
+    let rV1 = samplesL[2].v / samplesL[1].v
+    let rX2 = samplesL[3].x / samplesL[2].x
+    let rV2 = samplesL[3].v / samplesL[2].v
+    let rX3 = samplesL[4].x / samplesL[3].x
+    let rV3 = samplesL[4].v / samplesL[3].v
+    if !closeRel(rX0, rV0, 0.02) || !closeRel(rX1, rV1, 0.02) || !closeRel(rX2, rV2, 0.02) || !closeRel(rX3, rV3, 0.02) { return 5 }
+    if !closeRel(rX0, rX1, 0.02) || !closeRel(rX1, rX2, 0.02) || !closeRel(rX2, rX3, 0.02) { return 6 }
+
+    // --- energy-decay-implied Q matches the closed-form Q for each damping ---
+    let qEstL = qualityFromEnergyRatio(light, samplesL[0].energy, samplesL[4].energy, nPeriods, periodSpanL)
+    if !closeRel(qEstL, qualityFactor(light), 0.02) { return 7 }
+
+    let qEstM = qualityFromEnergyRatio(medium, samplesM[0].energy, samplesM[4].energy, nPeriods, periodSpanM)
+    if !closeRel(qEstM, qualityFactor(medium), 0.02) { return 8 }
+
+    let qEstH = qualityFromEnergyRatio(heavy, samplesH[0].energy, samplesH[4].energy, nPeriods, periodSpanH)
+    if !closeRel(qEstH, qualityFactor(heavy), 0.02) { return 9 }
+
+    // --- splitting the medium run in half gives the same Q estimate,
+    //     independent of the closed-form value ---
+    let qHalf1 = qualityFromEnergyRatio(medium, samplesM[0].energy, samplesM[2].energy, 2u, periodSpanM)
+    let qHalf2 = qualityFromEnergyRatio(medium, samplesM[2].energy, samplesM[4].energy, 2u, periodSpanM)
+    if !closeRel(qHalf1, qHalf2, 0.02) { return 10 }
+
+    // --- heavier damping strictly implies a strictly smaller Q, checked on
+    //     the simulation-derived estimates (not the closed-form numbers) ---
+    if !(qEstL > qEstM) || !(qEstM > qEstH) { return 11 }
+
+    // --- energy strictly decreases at every sampled period boundary ---
+    foreach i: uint in 0u, 4u, 1u {
+        if samplesL[i + 1u].energy >= samplesL[i].energy { return 12 }
+        if samplesM[i + 1u].energy >= samplesM[i].energy { return 13 }
+        if samplesH[i + 1u].energy >= samplesH[i].energy { return 14 }
+    }
+
+    // --- gamma from the position ratio matches gamma from the energy ratio
+    //     (two independent algebraic routes to the same physical quantity) ---
+    let gPosH = gammaFromPositionRatio(samplesH[0].x, samplesH[1].x, periodSpanH)
+    let gEnerH = gammaFromEnergyRatio(samplesH[0].energy, samplesH[1].energy, periodSpanH)
+    if !closeRel(gPosH, gEnerH, 0.02) { return 15 }
+    if !closeRel(gPosH, gammaOf(heavy), 0.02) { return 16 }
+
+    return 42
+}

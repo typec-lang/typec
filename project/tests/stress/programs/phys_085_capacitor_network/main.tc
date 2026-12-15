@@ -1,0 +1,89 @@
+//@exit 42
+// phys_085_capacitor_network — two three-branch parallel capacitor banks
+// wired in series, charged through a resistor from a DC source. Self-checks
+// the series/parallel combination laws, charge-distribution linearity, and
+// the exact energy-partitioning identity of series capacitors against the
+// simulated network state.
+// Features: structural structs of f64, struct-returning fns, simulation loops
+from capnet import NetworkState, GroupCaps, groupTotal, seriesEq, scaleGroup, distributeCharge, initState, step, simulate, energyFromQC, energyFromCV
+
+// Relative-ish comparison: |a - b| <= tol * (1 + max(|a|, |b|))
+fn approxEq(a: f64, b: f64, tol: f64) -> bool {
+    let d = if a > b => a - b else b - a
+    let sa = if a < 0.0 => -a else a
+    let sb = if b < 0.0 => -b else b
+    let scale = if sa > sb => sa else sb
+    return d <= tol * (1.0 + scale)
+}
+
+fn main() -> int {
+    let const groupA: GroupCaps = {a1: 1.0e-6, a2: 2.0e-6, a3: 3.0e-6}
+    let const groupB: GroupCaps = {a1: 4.0e-6, a2: 5.0e-6, a3: 6.0e-6}
+    let const cA = groupTotal(groupA)
+    let const cB = groupTotal(groupB)
+    let const ceq = seriesEq(cA, cB)
+
+    // check 1: the series equivalent capacitance is strictly smaller than
+    // EITHER branch's own total (a defining property of series combination).
+    if ceq >= cA || ceq >= cB { return 1 }
+
+    // check 2: the series-combination formula is commutative in its operands.
+    if !approxEq(seriesEq(cA, cB), seriesEq(cB, cA), 1e-15) { return 2 }
+
+    // check 3: scaling every capacitor in a bank by k scales the parallel
+    // total by the same k (linearity of the parallel-sum law).
+    let const scaled = scaleGroup(groupA, 2.5)
+    if !approxEq(groupTotal(scaled), cA * 2.5, 1e-12) { return 3 }
+
+    // check 4: charge distribution across a parallel bank is linear — the
+    // total distributed charge equals the bank's total capacitance times v.
+    let const testV = 3.7
+    let const dist = distributeCharge(groupB, testV)
+    if !approxEq(groupTotal(dist), cB * testV, 1e-12) { return 4 }
+
+    let const r = 1000.0
+    let const vs = 10.0
+    let const tau = r * ceq
+    let const dt = tau / 2000.0
+
+    // check 5: at every step of the charging simulation, the shared series
+    // charge q must reproduce the network voltage as vc == q/cA + q/cB — the
+    // series law holding identically over time, not just at t=0.
+    let s: NetworkState = initState()
+    foreach k: uint in 0u, 3000u {
+        s = step(s, r, ceq, vs, dt)
+        let vA = s.q / cA
+        let vB = s.q / cB
+        if !approxEq(vA + vB, s.vc, 1e-9) { return 5 }
+    }
+
+    // check 6: charging is monotone and stays strictly below the supply.
+    let prev = 0.0
+    let m: NetworkState = initState()
+    foreach k: uint in 0u, 3000u {
+        m = step(m, r, ceq, vs, dt)
+        if m.vc <= prev || m.vc >= vs { return 6 }
+        prev = m.vc
+    }
+
+    // check 7: after ten time constants the network voltage has converged
+    // close to the source (steady-state of RC charging).
+    let const settled: NetworkState = simulate(r, ceq, vs, dt, 20000u)
+    if !approxEq(settled.vc, vs, 0.01) { return 7 }
+
+    // check 8: energy partitions additively across series elements — the
+    // whole network's stored energy equals the sum of each bank's stored
+    // energy at the shared series charge, an exact identity implied by
+    // 1/Ceq = 1/Ca + 1/Cb.
+    let const eTotal = energyFromQC(settled.q, ceq)
+    let const eA = energyFromQC(settled.q, cA)
+    let const eB = energyFromQC(settled.q, cB)
+    if !approxEq(eA + eB, eTotal, 1e-6) { return 8 }
+
+    // check 9: the charge-based and voltage-based energy formulas agree
+    // when evaluated at the same physical state.
+    let const eFromV = energyFromCV(ceq, settled.vc)
+    if !approxEq(eFromV, eTotal, 1e-6) { return 9 }
+
+    return 42
+}

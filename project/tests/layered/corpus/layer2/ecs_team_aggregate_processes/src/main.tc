@@ -1,0 +1,56 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Two teams' total HP computed by two worker processes, each pushing a tagged
+// struct {team, total} onto a shared channel. Main drains both and routes each
+// result to its team by the tag (order-independent: routing by tag, not arrival
+// order). Assert per-team totals. Mix: processes/channels, struct payload, reduce.
+
+type TeamResult = struct {
+    team: int,
+    total: int
+}
+
+// worker: sum hp = base + i over i in [0,n), tag with team id, send result
+fn teamSum(ch: channel<TeamResult>, team: int, base: int, n: uint) -> void {
+    let s: int = 0
+    let i: uint = 0u
+    while i < n {
+        s += base + (i as int)
+        i += 1u
+    }
+    ch.send({team: team, total: s})
+}
+
+fn t_team_aggregate(mut rn: TestUnit) {
+    let ch = channel<TeamResult>(4)
+    // team 1: 5 entities hp = 10 + i (i 0..4) -> 10+11+12+13+14 = 60
+    // team 2: 4 entities hp = 100 + i (i 0..3) -> 100+101+102+103 = 406
+    spawn teamSum(ch, 1, 10, 5u)
+    spawn teamSum(ch, 2, 100, 4u)
+
+    let team1: int = 0
+    let team2: int = 0
+    let got: uint = 0u
+    while got < 2u {
+        let (r, st) = ch.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        if r.team == 1 {
+            team1 = r.total
+        } else {
+            team2 = r.total
+        }
+        got += 1u
+    }
+
+    rn.assertEq(team1, 60)
+    rn.assertEq(team2, 406)
+    rn.assertEq(team1 + team2, 466)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("ecs_team_aggregate_processes", "two teams summed via channel", t_team_aggregate)
+    let set = new UnitSet("layer2/ecs_team_aggregate_processes", "ECS team aggregate processes", [t1])
+    return set.run()
+}

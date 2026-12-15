@@ -1,0 +1,133 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_blockchain_mock — blocks (struct) + a hash chain (closure hash fn) +
+// recursive chain validation + Result variant on tamper.
+//
+// Each block has an index, a data payload (uint), a prevHash, and its own hash
+// computed by a deterministic closure hash(index, data, prevHash). The chain is
+// validated recursively: block i is valid iff its prevHash == hash(block i-1) and
+// its own hash == hash(self). Tampering with a block's data breaks the chain.
+// Asserts: a valid chain validates Ok; a tampered chain validates Err with the
+// offending index.
+
+type Block = struct {
+    index: uint,
+    data: uint,
+    prevHash: uint,
+    hash: uint
+}
+
+type Validation = variant {
+    Ok(length: uint),
+    Err(badIndex: uint)
+}
+
+// deterministic hash closure type signature: (index, data, prevHash) -> uint.
+// We use a simple polynomial rolling hash (mod a prime) so it's hand-derivable.
+fn hashOf(index: uint, data: uint, prevHash: uint) -> uint {
+    let h = (index * 31u + data * 17u + prevHash * 7u + 5u) % 1000003u
+    return h
+}
+
+// build a chain of N blocks from a data array, using an injected hash closure
+fn buildChain(datas: uint[], hashFn: fn(uint, uint, uint) -> uint) -> Block[] {
+    let chain: Block[] = []
+    let prev: uint = 0u   // genesis prevHash = 0
+    let i: uint = 0u
+    while i < datas.length {
+        let h = hashFn(i, datas[i], prev)
+        let b: Block = {index: i, data: datas[i], prevHash: prev, hash: h}
+        chain.push(b)
+        prev = h
+        i = i + 1u
+    }
+    return chain
+}
+
+// recursive validation: validate block at idx, then recurse to idx+1.
+fn validateRec(chain: Block[], idx: uint, hashFn: fn(uint, uint, uint) -> uint) -> Validation {
+    if idx >= chain.length {
+        return Validation.Ok(chain.length)
+    }
+    let b = chain[idx]
+    // check own hash
+    let expected = hashFn(b.index, b.data, b.prevHash)
+    if b.hash != expected {
+        return Validation.Err(idx)
+    }
+    // check linkage to previous
+    if idx > 0u {
+        let prevBlock = chain[idx - 1u]
+        if b.prevHash != prevBlock.hash {
+            return Validation.Err(idx)
+        }
+    } else {
+        if b.prevHash != 0u {
+            return Validation.Err(0u)
+        }
+    }
+    return validateRec(chain, idx + 1u, hashFn)
+}
+
+fn t_blockchain(mut rn: TestUnit) {
+    let hashFn = fn(i: uint, d: uint, p: uint) -> uint { return hashOf(i, d, p) }
+
+    let datas: uint[] = [100u, 200u, 300u, 400u]
+    let chain = buildChain(datas, hashFn)
+    rn.assertEq(chain.length, 4u)
+
+    // genesis block: prevHash 0, hash = hashOf(0, 100, 0) = (0+1700+0+5)%1000003 = 1705
+    rn.assertEq(chain[0u].prevHash, 0u)
+    rn.assertEq(chain[0u].hash, 1705u)
+    // block 1 prevHash links to block 0 hash
+    rn.assertEq(chain[1u].prevHash, chain[0u].hash)
+
+    // valid chain validates Ok
+    let v = validateRec(chain, 0u, hashFn)
+    rn.assertEq(v is Validation.Ok, true)
+    rn.assertEq((v as? Validation.Ok)!.length, 4u)
+
+    // tamper: change block 2's data without recomputing hashes -> its own hash
+    // no longer matches. Build a tampered copy.
+    let tampered: Block[] = []
+    let i: uint = 0u
+    while i < chain.length {
+        if i == 2u {
+            let orig = chain[2u]
+            // mutate data only; hash stays stale
+            let bad: Block = {index: orig.index, data: 999u, prevHash: orig.prevHash, hash: orig.hash}
+            tampered.push(bad)
+        } else {
+            tampered.push(chain[i])
+        }
+        i = i + 1u
+    }
+    let v2 = validateRec(tampered, 0u, hashFn)
+    rn.assertEq(v2 is Validation.Err, true)
+    rn.assertEq((v2 as? Validation.Err)!.badIndex, 2u)
+
+    // tamper the linkage instead: break block 3's prevHash
+    let tampered2: Block[] = []
+    i = 0u
+    while i < chain.length {
+        if i == 3u {
+            let orig = chain[3u]
+            let bad: Block = {index: orig.index, data: orig.data, prevHash: 12345u, hash: orig.hash}
+            tampered2.push(bad)
+        } else {
+            tampered2.push(chain[i])
+        }
+        i = i + 1u
+    }
+    let v3 = validateRec(tampered2, 0u, hashFn)
+    rn.assertEq(v3 is Validation.Err, true)
+    // block 3's own hash was computed from prevHash = chain[2].hash, but we set
+    // prevHash to 12345, so the OWN-hash check fails first at index 3.
+    rn.assertEq((v3 as? Validation.Err)!.badIndex, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-blockchain-mock", "struct blocks+closure hash+recursive validation+result tamper", t_blockchain)
+    let set = new UnitSet("layer2/mix_blockchain_mock", "blockchain mock kitchen sink", [t1])
+    return set.run()
+}

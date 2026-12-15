@@ -1,0 +1,168 @@
+// Spec 3.7: an unmarked parameter protects everything reachable from its argument during the
+// invocation. Passing it, or a part of it, to a `mut` parameter that is written is rejected;
+// a `mut` parameter that only keeps or returns it is fine. Local aliases and literals holding it
+// are fine until a write goes through them. Overlapping arguments are rejected; disjoint ones pass.
+type In = struct { v: int }
+type P = struct { x: int, inner: In }
+type W = struct { a: P? }
+type Box<T> = struct { v: T }
+type K = class {
+    mut fn init() {}
+    fn poke(mut p: P) { p.x = 1 }
+    fn hold(mut *p: P) -> P = p
+}
+
+fn setP(mut p: P) { p.x = 1 }
+fn setIn(mut i: In) { i.v = 1 }
+fn setOpt(mut p: P?) { p!.x = 1 }
+fn keepP(mut *p: P) -> P = p
+fn readP(p: P) -> int = p.x
+fn pairOf(*p: P?) -> (P?, int) = (p, 1)
+fn setT<T: P>(mut t: T) { t.x = 1 }
+fn setBoxed<T: P>(mut b: Box<T>) { b.v.x = 1 }
+
+// a mut parameter that writes
+fn direct(p: P) {
+    /// @Error(TCE30002)
+    setP(p)
+}
+fn nested(p: P) {
+    /// @Error(TCE30002)
+    setIn(p.inner)
+}
+fn nullable(p: P?) {
+    /// @Error(TCE30002)
+    setOpt(p)
+}
+fn denull(p: P?) {
+    /// @Error(TCE30002)
+    setP(p!)
+}
+fn method(k: K, p: P) {
+    /// @Error(TCE30002)
+    k.poke(p)
+}
+fn generic(p: P) {
+    /// @Error(TCE30002)
+    setT(p)
+}
+fn genericBoxed(b: Box<P>) {
+    /// @Error(TCE30002)
+    setBoxed(b)
+}
+fn boxedField(b: Box<P>) {
+    /// @Error(TCE30002)
+    setP(b.v)
+}
+fn viaConstLocal() {
+    let const c: P = { x: 0, inner: { v: 0 } }
+    /// @Error(TCE30003)
+    setP(c)
+}
+fn viaConstType(c: const P) {
+    /// @Error(TCE30003)
+    setP(c)
+}
+
+// a mut parameter that only keeps or returns
+fn retained(*p: P) -> P = keepP(p)                                       /// @NoError
+fn retainedMethod(k: K, *p: P) -> P = k.hold(p)                          /// @NoError
+fn readOnly(p: P) -> int = readP(p)                                     /// @NoError
+fn mutSource(mut p: P) { setP(p)  setIn(p.inner) }                      /// @NoError
+fn freshSource(p: P) { let q: P = { x: p.x, inner: { v: p.inner.v } }  setP(q) }   /// @NoError
+
+// local aliases and literals holding the argument: fine until a write
+fn aliasRead(p: P) -> int { let q = p  return q.x }                     /// @NoError
+fn aliasWrite(p: P) {
+    let q = p
+    /// @Error(TCE30002)
+    q.x = 1
+}
+fn aliasCall(p: P) {
+    let q = p
+    /// @Error(TCE30002)
+    setP(q)
+}
+fn structLiteral(p: P?) {
+    let w: W = { a: p }
+    /// @Error(TCE30002)
+    w.a!.x = 7
+}
+fn tuplePart(p: P?) {
+    let (a, b) = pairOf(p)
+    /// @Error(TCE30002)
+    a!.x = 7
+}
+fn arrayLiteral(p: P?) {
+    let xs: P?[] = [p]
+    /// @Error(TCE30002)
+    xs[0u]!.x = 7
+}
+fn assignedLater(p: P?) {
+    let q: P? = null
+    q = p
+    /// @Error(TCE30002)
+    q!.x = 5
+}
+fn assignedLaterCall(p: P) {
+    let q: P = { x: 0, inner: { v: 0 } }
+    q = p
+    /// @Error(TCE30002)
+    setP(q)
+}
+fn returned(*p: P?) -> P? = p                                            /// @NoError
+
+// callbacks
+fn runMut(mut f: fn() -> void) { f() }
+fn run(f: fn() -> void) { f() }
+fn callbackWrites(p: P) {
+    /// @Error(TCE30002)
+    runMut(fn() { p.x = 1 })
+}
+fn callbackReads(p: P) { runMut(fn() { let n = p.x }) }                 /// @NoError
+fn callbackCapturedLocal() {
+    let c: P = { x: 0, inner: { v: 0 } }
+    /// @Warn(TCW30802)
+    run(fn() { c.x = 1 })   /// @Error(TCE30002) // closure capture write
+}
+fn viaFnValue(f: fn(mut p: P) -> void, p: P) {
+    /// @Error(TCE30002)
+    f(p)
+}
+fn viaFnValueRead(f: fn(p: P) -> void, p: P) { f(p) }                   /// @NoError
+
+// overlapping arguments
+fn two(mut a: P, b: P) { a.x = b.x + 1 }
+fn twoIn(mut a: In, b: P) { a.v = b.x }
+fn sepFresh() {
+    let a: P = { x: 0, inner: { v: 0 } }
+    let b: P = { x: 0, inner: { v: 0 } }
+    two(a, b)                                                           /// @NoError
+}
+fn sepSame() {
+    let a: P = { x: 0, inner: { v: 0 } }
+    /// @Warn(TCW30802)
+    two(a, a)
+}
+fn sepAlias() {
+    let a: P = { x: 0, inner: { v: 0 } }
+    let b = a
+    /// @Warn(TCW30802)
+    two(a, b)
+}
+fn sepNested() {
+    let a: P = { x: 0, inner: { v: 0 } }
+    /// @Warn(TCW30802)
+    twoIn(a.inner, a)
+}
+fn sepElements() {
+    let xs: P[] = [{ x: 0, inner: { v: 0 } }, { x: 1, inner: { v: 1 } }]
+    /// @NoWarn(TCW30802)
+    two(xs[0u], xs[1u])
+}
+fn sepWrapped(mut a: P, b: P) { two(a, b) }                             /// @NoError
+fn sepWrappedBad() {
+    let a: P = { x: 0, inner: { v: 0 } }
+    /// @Warn(TCW30802)
+    sepWrapped(a, a)
+}

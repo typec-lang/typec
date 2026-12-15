@@ -1,0 +1,142 @@
+// httpstatus.tc — classify raw HTTP status codes into a payload-carrying
+// variant, and tally a batch of responses.
+//
+// Categories (RFC 7231-ish, simplified):
+//   1xx Informational, 2xx Success, 3xx Redirect, 4xx ClientError, 5xx ServerError
+//
+// COMPILER-BUG REPRO (found 2026-07-24 by var_003_http_status_variant):
+// isRetryableServerCode() below uses a multi-value match-EXPRESSION arm
+// (`502u, 503u, 504u => true,`) — exactly the documented syntax
+// ("Multi-value arms are
+// comma-separated patterns sharing one body", worked example `2, 3 =>
+// "two or three"`). typec's parser rejects it: "expected '=>' in match arm
+// (at ',')", and cascades into 8 parse errors that abort the whole build
+// (see repro_multi_arm_match_expr.tc for an isolated 12-line repro, and
+// note it is copied verbatim from the docs, not invented). The
+// equivalent multi-value arm in a match STATEMENT (`0u, 1u { ... }`)
+// parses and runs fine — the bug is specific to the `=>` expression-arm
+// grammar. This is why the whole program fails to build instead of
+// reaching exit 42: per the stress-corpus anomaly protocol, this file is
+// intentionally left with the bug-triggering construct in place rather
+// than rewritten around it.
+
+type HttpStatus = variant {
+    Informational(code: uint),
+    Success(code: uint, cached: bool),
+    Redirect(code: uint, location: string),
+    ClientError(code: uint, reason: string),
+    ServerError(code: uint, retryable: bool)
+}
+
+fn redirectLocation(code: uint) -> string {
+    return match code {
+        301u => "/permanent",
+        302u => "/found",
+        304u => "/not-modified",
+        _ => "/unknown"
+    }
+}
+
+fn clientReason(code: uint) -> string {
+    return match code {
+        400u => "bad request",
+        401u => "unauthorized",
+        403u => "forbidden",
+        404u => "not found",
+        429u => "too many requests",
+        _ => "client error"
+    }
+}
+
+// A multi-pattern arm (`502u, 503u, 504u`) is STATEMENT-form only: the expression form
+// (`pattern => expr`) takes exactly one pattern per arm. Both compilers reject the `=>`
+// spelling of this with "expected '=>' ... found ','".
+fn isRetryableServerCode(code: uint) -> bool {
+    match code {
+        502u, 503u, 504u { return true }
+        _ { return false }
+    }
+}
+
+// The single classification entry point every caller goes through.
+fn classify(code: uint) -> HttpStatus {
+    if code >= 100u && code < 200u {
+        return HttpStatus.Informational(code)
+    } else if code >= 200u && code < 300u {
+        return HttpStatus.Success(code, false)
+    } else if code >= 300u && code < 400u {
+        return HttpStatus.Redirect(code, redirectLocation(code))
+    } else if code >= 400u && code < 500u {
+        return HttpStatus.ClientError(code, clientReason(code))
+    } else {
+        return HttpStatus.ServerError(code, isRetryableServerCode(code))
+    }
+}
+
+fn isError(status: HttpStatus) -> bool = status is HttpStatus.ClientError || status is HttpStatus.ServerError
+
+// Pulls the code back out of any variant — match expression over all 5 ctors.
+fn statusCode(status: HttpStatus) -> uint {
+    return match status {
+        HttpStatus.Informational(code) => code,
+        HttpStatus.Success(code, _) => code,
+        HttpStatus.Redirect(code, _) => code,
+        HttpStatus.ClientError(code, _) => code,
+        HttpStatus.ServerError(code, _) => code
+    }
+}
+
+// How long (in ticks) a client should back off before retrying — guarded
+// match expression, only two special-cased arms plus a default.
+fn retryDelay(status: HttpStatus) -> uint {
+    return match status {
+        HttpStatus.ServerError(_, true) => 2u,
+        HttpStatus.ClientError(code, _) if code == 429u => 5u,
+        _ => 0u
+    }
+}
+
+// Consumes a sequence of classified statuses via a match STATEMENT.
+type StatusTally = class {
+    let informational: uint
+    let success: uint
+    let redirect: uint
+    let clientError: uint
+    let serverError: uint
+    let retryableServerErrors: uint
+    let total: uint
+
+    mut fn init() {
+        this.informational = 0u
+        this.success = 0u
+        this.redirect = 0u
+        this.clientError = 0u
+        this.serverError = 0u
+        this.retryableServerErrors = 0u
+        this.total = 0u
+    }
+
+    mut fn record(status: HttpStatus) -> void {
+        this.total = this.total + 1u
+        match status {
+            HttpStatus.Informational(_) {
+                this.informational = this.informational + 1u
+            }
+            HttpStatus.Success(_, _) {
+                this.success = this.success + 1u
+            }
+            HttpStatus.Redirect(_, _) {
+                this.redirect = this.redirect + 1u
+            }
+            HttpStatus.ClientError(_, _) {
+                this.clientError = this.clientError + 1u
+            }
+            HttpStatus.ServerError(_, retryable) {
+                this.serverError = this.serverError + 1u
+                if retryable {
+                    this.retryableServerErrors = this.retryableServerErrors + 1u
+                }
+            }
+        }
+    }
+}

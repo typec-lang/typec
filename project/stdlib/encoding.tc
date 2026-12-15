@@ -1,0 +1,311 @@
+// std.encoding — base64 / hex / url codecs over byte[] / string.
+//
+// The byte/string codecs reached for constantly; currently absent. Pure
+// Type-C, no FFI — each codec is the real algorithm, not a host-lib wrapper.
+// Three namespaces, mirroring the design doc:
+//
+//     from std.encoding import base64, hex, url
+//     let s = base64.encode("hi".bytes())
+//     let r = hex.decode("68656c6c6f")
+//     let e = url.encodeComponent("a b&c")
+//
+// Failure is a recoverable, value-level concern (invalid input is data, not a
+// bug), so every decoder returns `Result<_, string>` with a human-readable
+// message rather than throwing.
+//
+// STDLIB-TODO: byte[] vs uint[] convention is an open item;
+// using byte[] here — matches the native
+// `string.bytes()` which returns byte[].
+
+from std.common import Result
+
+// --- shared lookup tables -------------------------------------------------
+
+// Lowercase hex digits, indexed by nibble value 0..15.
+let const HEX_DIGITS: string = "0123456789abcdef"
+
+// Standard base64 alphabet (RFC 4648 §4), indexed by 6-bit value 0..63.
+let const B64_STD: string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// URL-safe base64 alphabet (RFC 4648 §5): '+' -> '-', '/' -> '_'.
+let const B64_URL: string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+// Single character of `alphabet` at index `i`, as a 1-char string. (Used to
+// turn a small integer code into its output character.)
+local fn charOf(alphabet: string, i: uint) -> string =
+    alphabet.substring(i, i + 1u)
+
+// Map a single character `c` (1-char string) to its index in `alphabet`, or
+// `max uint` if absent — matching the native `indexOf` not-found sentinel.
+local fn indexIn(alphabet: string, c: string) -> uint = alphabet.indexOf(c)
+
+// True when `idx` is the native indexOf "not found" sentinel (max uint).
+local fn notFound(idx: uint) -> bool = idx == (0u - 1u)
+
+// Nibble (0..15) -> lowercase hex char.
+local fn nibbleHex(n: uint) -> string = charOf(HEX_DIGITS, n)
+
+// Hex char (1-char string) -> value 0..15, or max uint if not a hex digit.
+// Accepts both lowercase and uppercase input.
+local fn hexValue(c: string) -> uint {
+    let lower = c.toLowerCase()
+    return indexIn(HEX_DIGITS, lower)
+}
+
+// =========================================================================
+// base64
+// =========================================================================
+namespace base64 {
+    // Core encoder: 3 input bytes -> 4 output chars (6 bits each). `pad`
+    // controls whether the final group is padded to a multiple of 4 with '='.
+    local fn encodeWith(data: byte[], alphabet: string, pad: bool) -> string {
+        let parts: string[] = []
+        let n = data.length
+        let i = 0u
+
+        while i + 3u <= n {
+            let b0 = data[i] as uint
+            let b1 = data[i + 1u] as uint
+            let b2 = data[i + 2u] as uint
+
+            parts.push(charOf(alphabet, (b0 >> 2u) & 0x3Fu))
+            parts.push(charOf(alphabet, ((b0 << 4u) | (b1 >> 4u)) & 0x3Fu))
+            parts.push(charOf(alphabet, ((b1 << 2u) | (b2 >> 6u)) & 0x3Fu))
+            parts.push(charOf(alphabet, b2 & 0x3Fu))
+            i = i + 3u
+        }
+
+        let rem = n - i
+        if rem == 1u {
+            let b0 = data[i] as uint
+            parts.push(charOf(alphabet, (b0 >> 2u) & 0x3Fu))
+            parts.push(charOf(alphabet, (b0 << 4u) & 0x3Fu))
+            if pad {
+                parts.push("=")
+                parts.push("=")
+            }
+        } else if rem == 2u {
+            let b0 = data[i] as uint
+            let b1 = data[i + 1u] as uint
+            parts.push(charOf(alphabet, (b0 >> 2u) & 0x3Fu))
+            parts.push(charOf(alphabet, ((b0 << 4u) | (b1 >> 4u)) & 0x3Fu))
+            parts.push(charOf(alphabet, (b1 << 2u) & 0x3Fu))
+            if pad {
+                parts.push("=")
+            }
+        }
+
+        return "".join(parts)
+    }
+
+    // Core decoder, tolerant of presence/absence of '=' padding (it just stops
+    // at the first '='). Validates every non-pad char against `alphabet`.
+    local fn decodeWith(s: string, alphabet: string) -> Result<byte[], string> {
+        let out: byte[] = []
+        let acc = 0u          // bit accumulator
+        let bits = 0u         // number of valid bits currently in `acc`
+        let len = s.length()
+
+        let i = 0u
+        while i < len {
+            let c = s.substring(i, i + 1u)
+            i = i + 1u
+
+            if c == "=" {
+                // Padding: nothing valid follows; stop consuming.
+                break
+            }
+
+            let v = indexIn(alphabet, c)
+            if notFound(v) {
+                return Result.Err("invalid base64 character: '" + c + "'")
+            }
+
+            acc = (acc << 6u) | v
+            bits = bits + 6u
+            if bits >= 8u {
+                bits = bits - 8u
+                out.push(((acc >> bits) & 0xFFu) as byte)
+            }
+        }
+
+        return Result.Ok(out)
+    }
+
+    fn encode(data: byte[]) -> string = base64.encodeWith(data, B64_STD, true)
+
+    fn decode(s: string) -> Result<byte[], string> =
+        base64.decodeWith(s, B64_STD)
+
+    // URL-safe alphabet, no padding.
+    fn encodeUrl(data: byte[]) -> string =
+        base64.encodeWith(data, B64_URL, false)
+
+    fn decodeUrl(s: string) -> Result<byte[], string> =
+        base64.decodeWith(s, B64_URL)
+}
+
+// =========================================================================
+// hex
+// =========================================================================
+namespace hex {
+    // Each byte -> 2 lowercase hex chars.
+    fn encode(data: byte[]) -> string {
+        let parts: string[] = []
+        let n = data.length
+        foreach i in 0u, n {
+            let b = data[i] as uint
+            parts.push(nibbleHex((b >> 4u) & 0xFu))
+            parts.push(nibbleHex(b & 0xFu))
+        }
+        return "".join(parts)
+    }
+
+    // Pairs of hex digits -> bytes. Errors on odd length or non-hex input.
+    fn decode(s: string) -> Result<byte[], string> {
+        let len = s.length()
+        if (len % 2u) != 0u {
+            return Result.Err("hex string has odd length")
+        }
+
+        let out: byte[] = []
+        let i = 0u
+        while i < len {
+            let hi = hexValue(s.substring(i, i + 1u))
+            let lo = hexValue(s.substring(i + 1u, i + 2u))
+            if notFound(hi) || notFound(lo) {
+                return Result.Err("invalid hex character at index " + i)
+            }
+            out.push(((hi << 4u) | lo) as byte)
+            i = i + 2u
+        }
+        return Result.Ok(out)
+    }
+}
+
+// =========================================================================
+// url — percent-encoding (RFC 3986)
+// =========================================================================
+namespace url {
+    // Unreserved set (RFC 3986 §2.3): A-Z a-z 0-9 - _ . ~ — never encoded.
+    local fn isUnreserved(c: uint) -> bool {
+        let isUpper = c >= 65u && c <= 90u     // A-Z
+        let isLower = c >= 97u && c <= 122u    // a-z
+        let isDigit = c >= 48u && c <= 57u     // 0-9
+        let isMark = c == 45u || c == 95u || c == 46u || c == 126u  // - _ . ~
+        return isUpper || isLower || isDigit || isMark
+    }
+
+    // For `encode` (path-style), these sub-delim / reserved chars are left as
+    // literals; `encodeComponent` encodes them too.
+    local fn isPathSafe(c: uint) -> bool {
+        // / ? & = : @ + $ , ; ! * ' ( )
+        return c == 47u || c == 63u || c == 38u || c == 61u || c == 58u
+            || c == 64u || c == 43u || c == 36u || c == 44u || c == 59u
+            || c == 33u || c == 42u || c == 39u || c == 40u || c == 41u
+    }
+
+    // %XX for a single byte (uppercase hex, per RFC 3986 §2.1).
+    local fn percentByte(b: uint) -> string {
+        let hi = HEX_DIGITS.substring((b >> 4u) & 0xFu, ((b >> 4u) & 0xFu) + 1u)
+        let lo = HEX_DIGITS.substring(b & 0xFu, (b & 0xFu) + 1u)
+        return "%" + hi.toUpperCase() + lo.toUpperCase()
+    }
+
+    // Printable-ASCII table indexed by (byteValue - 0x20), i.e. index 0 == ' '
+    // (0x20) .. index 94 == '~' (0x7E). Used to turn a decoded ASCII byte back
+    // into its 1-char string without a native byte->string. See the decode TODO.
+    let const ASCII_PRINTABLE: string =
+        " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+    // Byte 0x20..0x7E -> its 1-char string; "" (empty) for non-printable bytes,
+    // which the caller treats as the deferred multi-byte/control-byte case.
+    local fn asciiChar(b: uint) -> string {
+        if b < 0x20u || b > 0x7Eu {
+            return ""
+        }
+        return ASCII_PRINTABLE.substring(b - 0x20u, b - 0x20u + 1u)
+    }
+
+    // Shared encoder. Iterates the input by codepoint: unreserved (and, for
+    // path-style `encode`, reserved path) characters pass through verbatim;
+    // everything else is replaced by the percent-encoding of its UTF-8 bytes.
+    local fn encodeWith(s: string, keepPathSafe: bool) -> string {
+        let parts: string[] = []
+        let n = s.length()
+        let i = 0u
+        while i < n {
+            let cp = s.charCodeAt(i)
+            let ch = s.substring(i, i + 1u)
+            if url.isUnreserved(cp) || (keepPathSafe && url.isPathSafe(cp)) {
+                // ASCII single-byte character — pass through unchanged.
+                parts.push(ch)
+            } else {
+                // Percent-encode every UTF-8 byte of this character.
+                let raw = ch.bytes()
+                let m = raw.length
+                foreach j in 0u, m {
+                    parts.push(url.percentByte(raw[j] as uint))
+                }
+            }
+            i = i + 1u
+        }
+        return "".join(parts)
+    }
+
+    // percent-encode: unreserved pass through, reserved path chars kept,
+    // everything else -> %XX.
+    fn encode(s: string) -> string = url.encodeWith(s, true)
+
+    // Stricter: also percent-encodes reserved chars (/ ? & = ...). Suitable for
+    // a single query-component value.
+    fn encodeComponent(s: string) -> string = url.encodeWith(s, false)
+
+    // Decode percent-escapes back into the original string.
+    //
+    // STDLIB-TODO: url.decode needs byte[]->string. There is no native
+    // byte[]->string, and io.stringFromBytes (which takes uint[]) is a forward
+    // dependency, so full UTF-8 reconstruction is deferred. As an interim,
+    // decoded bytes in printable ASCII (0x20..0x7E) are turned back into their
+    // character via the ASCII_PRINTABLE table; a percent-escape that decodes to
+    // a non-ASCII / control byte (i.e. part of a multi-byte UTF-8 sequence)
+    // cannot be materialized yet and is reported as an Err. Revisit once a
+    // native byte[]->string (or std.io.stringFromBytes over byte[]) lands.
+    fn decode(s: string) -> Result<string, string> {
+        let parts: string[] = []
+        let len = s.length()
+        let i = 0u
+        while i < len {
+            let c = s.substring(i, i + 1u)
+            if c == "%" {
+                if i + 2u >= len {
+                    return Result.Err("truncated percent-escape at index " + i)
+                }
+                let hi = hexValue(s.substring(i + 1u, i + 2u))
+                let lo = hexValue(s.substring(i + 2u, i + 3u))
+                if notFound(hi) || notFound(lo) {
+                    return Result.Err("invalid percent-escape at index " + i)
+                }
+                let b = (hi << 4u) | lo
+                let ch = url.asciiChar(b)
+                if ch == "" {
+                    return Result.Err(
+                        "non-ASCII percent-escape at index " + i
+                        + " (UTF-8 reconstruction deferred, see STDLIB-TODO)")
+                }
+                parts.push(ch)
+                i = i + 3u
+            } else if c == "+" {
+                // application/x-www-form-urlencoded treats '+' as space.
+                parts.push(" ")
+                i = i + 1u
+            } else {
+                parts.push(c)
+                i = i + 1u
+            }
+        }
+        return Result.Ok("".join(parts))
+    }
+}

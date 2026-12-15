@@ -1,0 +1,137 @@
+// formfield.tc — a small dynamic-form engine. A field's runtime VALUE is
+// represented as a payload variant (FieldValue) so one form can mix text,
+// numeric, boolean, single-choice, and multi-choice inputs behind a single
+// element type. FieldSpec (structural) carries the per-field constraints;
+// FormResult (variant) is the accept/reject verdict for one field.
+
+type FieldValue = variant {
+    Text(s: string),
+    Number(n: int),
+    Bool(b: bool),
+    Choice(index: uint),
+    MultiChoice(indices: uint[])
+}
+
+type FieldSpec = struct {
+    label: string,
+    required: bool,
+    minLen: uint,        // Text only
+    maxLen: uint,        // Text only
+    minVal: int,         // Number only
+    maxVal: int,         // Number only
+    optionCount: uint    // Choice / MultiChoice only: valid indices are [0, optionCount)
+}
+
+type FormResult = variant {
+    Accepted(value: FieldValue),
+    Rejected(reason: string)
+}
+
+// is-check narrowing (outside match): Text/MultiChoice are the only two
+// constructors that can be "empty"; Number/Bool/Choice always carry a
+// concrete value and are never blank.
+fn isBlank(v: FieldValue) -> bool {
+    if v is FieldValue.Text {
+        let t = (v as? FieldValue.Text)!
+        return t.s.isEmpty()
+    }
+    if v is FieldValue.MultiChoice {
+        let m = (v as? FieldValue.MultiChoice)!
+        return m.indices.length == 0u
+    }
+    return false
+}
+
+fn hasInvalidIndex(indices: uint[], optionCount: uint) -> bool {
+    foreach idx in indices {
+        if idx >= optionCount { return true }
+    }
+    return false
+}
+
+// match expression — exhaustive per-constructor validation against the
+// field's spec. Required+blank is checked once up front so every branch
+// below only has to worry about its own type-specific bound.
+fn validateField(spec: FieldSpec, *v: FieldValue) -> FormResult {
+    if spec.required && isBlank(v) {
+        return FormResult.Rejected("required")
+    }
+    return match v {
+        FieldValue.Text(s) => if s.length() < spec.minLen => FormResult.Rejected("too short") else if s.length() > spec.maxLen => FormResult.Rejected("too long") else FormResult.Accepted(v),
+        FieldValue.Number(n) => if n < spec.minVal => FormResult.Rejected("too low") else if n > spec.maxVal => FormResult.Rejected("too high") else FormResult.Accepted(v),
+        FieldValue.Bool(b) => FormResult.Accepted(v),
+        FieldValue.Choice(index) => if index >= spec.optionCount => FormResult.Rejected("invalid choice") else FormResult.Accepted(v),
+        FieldValue.MultiChoice(indices) => if hasInvalidIndex(indices, spec.optionCount) => FormResult.Rejected("invalid choice") else FormResult.Accepted(v)
+    }
+}
+
+fn validateForm(specs: FieldSpec[], *values: FieldValue[]) -> FormResult[] {
+    let results: FormResult[] = []
+    foreach idx, v in values {
+        results.push(validateField(specs[idx], v))
+    }
+    return results
+}
+
+fn isAccepted(r: FormResult) -> bool = r is FormResult.Accepted
+fn isRejected(r: FormResult) -> bool = r is FormResult.Rejected
+
+fn countAccepted(results: FormResult[]) -> uint {
+    let n: uint = 0u
+    foreach r in results {
+        if isAccepted(r) { n = n + 1u }
+    }
+    return n
+}
+
+// match expression — canonical string rendering of a field value.
+fn describeField(v: FieldValue) -> string {
+    return match v {
+        FieldValue.Text(s) => "text:" + s,
+        FieldValue.Number(n) => "num:" + n,
+        FieldValue.Bool(b) => "bool:" + b,
+        FieldValue.Choice(index) => "choice:" + index,
+        FieldValue.MultiChoice(indices) => "multi:" + indices.length
+    }
+}
+
+// match expression — per-constructor UI "weight" (roughly: how much
+// rendering work the field costs). MultiChoice's weight scales with how
+// many options are actually selected.
+fn weightOf(v: FieldValue) -> uint {
+    return match v {
+        FieldValue.Text(s) => 1u,
+        FieldValue.Number(n) => 2u,
+        FieldValue.Bool(b) => 1u,
+        FieldValue.Choice(index) => 3u,
+        FieldValue.MultiChoice(indices) => indices.length
+    }
+}
+
+fn sumWeights(values: FieldValue[]) -> uint {
+    let total: uint = 0u
+    foreach v in values {
+        total = total + weightOf(v)
+    }
+    return total
+}
+
+// match statement — side-effecting per-constructor tally over a full
+// submission. Return order matches the FieldValue declaration order.
+fn tally(values: FieldValue[]) -> (uint, uint, uint, uint, uint) {
+    let textN: uint = 0u
+    let numN: uint = 0u
+    let boolN: uint = 0u
+    let choiceN: uint = 0u
+    let multiN: uint = 0u
+    foreach v in values {
+        match v {
+            FieldValue.Text(s) { textN = textN + 1u }
+            FieldValue.Number(n) { numN = numN + 1u }
+            FieldValue.Bool(b) { boolN = boolN + 1u }
+            FieldValue.Choice(index) { choiceN = choiceN + 1u }
+            FieldValue.MultiChoice(indices) { multiN = multiN + 1u }
+        }
+    }
+    return (textN, numN, boolN, choiceN, multiN)
+}

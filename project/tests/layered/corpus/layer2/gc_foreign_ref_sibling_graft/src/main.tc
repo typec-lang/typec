@@ -1,0 +1,84 @@
+from std.concurrent.primitives import ProcessStatus, ChannelStatus
+from std.testing.test import TestUnit, UnitSet
+
+// A foreign reference to a SIBLING's object must survive the middleman's
+// death. C sends a payload to B over a channel; the payload lives in C's
+// heap and its only root is C's export-table entry. B stores it into the
+// struct it returns, so the reference survives into the heap grafted onto
+// main. When B dies, the death-time classification must find the payload
+// reachable and leave C's export entry anchored. If the
+// classification drops foreign pointers, the entry is cleared, C's next
+// collection sweeps the payload while main's grafted Box still points at
+// it, and the churn below rewrites the cell before main reads it.
+
+type Payload = {
+    id: uint,
+    sum: uint,
+}
+
+type Box = {
+    p: Payload,
+}
+
+fn sendOne(chd: channel<Payload>) {
+    // Built and sent inside a helper so no frame in C roots it afterward:
+    // once this returns, the export entry is the payload's ONLY root.
+    let p: Payload = {id: 7, sum: 7700}
+    chd.send(p)
+}
+
+fn churn() -> uint {
+    // Enough garbage to force several collections in C without any stress
+    // env, and of the payload's own shape so the swept cell is recycled
+    // and overwritten rather than left holding its old bytes.
+    let acc: uint = 0
+    foreach i: uint in 0, 200000 {
+        let junk: Payload = {id: 9999, sum: 9999}
+        acc = acc + junk.id
+    }
+    return acc
+}
+
+fn sibling(chd: channel<Payload>, chs: channel<uint>) -> uint {
+    sendOne(chd)
+    let (_go, _s) = chs.recv()
+    return churn()
+}
+
+fn middleman(chd: channel<Payload>) -> Box {
+    let (p, _s) = chd.recv()
+    if _s != ChannelStatus.Ok { throw "status not Ok" }
+    let b: Box = {p}
+    return b
+}
+
+fn t_sibling_graft(mut rn: TestUnit) {
+    let chd = channel<Payload>(1)
+    let chs = channel<uint>(1)
+
+    let hc = spawn sibling(chd, chs)
+    let hb = spawn middleman(chd)
+
+    // B finishes first: its Box (referencing C's payload) grafts to us.
+    let (box, _sb) = hb.await()
+
+    // Now let C churn and collect with B already dead, then finish.
+    chs.send(1u)
+    let (churned, _sc) = hc.await()
+    if _sc != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(churned, 1999800000u)
+
+    // The payload must still carry the values C wrote before B died.
+    if _sb != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(box.p.id, 7u)
+    rn.assertEq(box.p.sum, 7700u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("gc-foreign-ref-sibling-graft",
+                          "sibling-owned payload survives the middleman's death",
+                          t_sibling_graft)
+    let set = new UnitSet("layer2/gc_foreign_ref_sibling_graft",
+                          "foreign ref classification across graft", [t1])
+    return set.run()
+}

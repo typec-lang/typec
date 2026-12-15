@@ -1,0 +1,196 @@
+// lfucache.tc — fixed-capacity LFU (least-frequently-used) cache, uint keys ->
+// int values. On overflow, the entry with the SMALLEST access frequency is
+// evicted; ties are broken by recency (the least-recently-touched of the
+// tied-minimum entries goes first), the standard LFU+LRU-tiebreak policy.
+//
+// Two flat structures, both preallocated with `new T[](n)`:
+//   - `buckets`: a separate-chaining hash index (Node?[]) for O(1)-average
+//     lookup by key.
+//   - `slots`: a fixed-size Node?[] of length `cap` holding every live
+//     entry, scanned on overflow to find the eviction victim.
+// A monotonically increasing `clock` timestamps every touch (get-hit or
+// put-on-existing-key) and every fresh insertion, giving the tiebreak a
+// total order.
+
+type Cache = interface {
+    mut fn get(k: uint) -> int?
+    mut fn put(k: uint, v: int) -> void
+    mut fn size() -> uint
+    mut fn capacity() -> uint
+}
+
+type Node = class {
+    let key: uint
+    let value: int
+    let freq: uint
+    let clock: uint
+    let bnext: Node?   // next node in this key's hash-bucket chain
+
+    mut fn init(key: uint, value: int, freq: uint, clock: uint) {
+        this.key = key
+        this.value = value
+        this.freq = freq
+        this.clock = clock
+        this.bnext = null
+    }
+}
+
+type LFUCache = class Cache {
+    let cap: uint
+    let count: uint
+    let buckets: Node?[]
+    let slotCap: uint
+    let slots: Node?[]     // length == cap; every live node lives in exactly one slot
+    let clock: uint
+
+    mut fn init(capacity: uint) {
+        let c = if capacity == 0u => 1u else capacity
+        this.cap = c
+        this.count = 0u
+        let sc = c * 2u + 1u
+        this.slotCap = sc
+        this.buckets = new Node?[](sc, null)
+        this.slots = new Node?[](c, null)
+        this.clock = 0u
+    }
+
+    fn size() -> uint = this.count
+    fn capacity() -> uint = this.cap
+    fn accessClock() -> uint = this.clock
+
+    // ---- bucket-chain helpers (hash index) ----
+
+    fn *bucketFind(k: uint) -> Node? {
+        let cur = this.buckets[k % this.slotCap]
+        while cur != null {
+            let n = cur!
+            if n.key == k { return n }
+            cur = n.bnext
+        }
+        return null
+    }
+
+    mut fn *bucketInsert(mut *node: Node) -> void {
+        let idx = node.key % this.slotCap
+        node.bnext = this.buckets[idx]
+        this.buckets[idx] = node
+    }
+
+    mut fn bucketRemove(k: uint) -> void {
+        let idx = k % this.slotCap
+        let cur = this.buckets[idx]
+        if cur == null { return }
+        let first = cur!
+        if first.key == k {
+            this.buckets[idx] = first.bnext
+            first.bnext = null
+            return
+        }
+        let prevN = first
+        let nxt = first.bnext
+        while nxt != null {
+            let n = nxt!
+            if n.key == k {
+                prevN.bnext = n.bnext
+                n.bnext = null
+                return
+            }
+            prevN = n
+            nxt = n.bnext
+        }
+    }
+
+    // ---- slot-array helpers (live-entry scan) ----
+
+    mut fn slotFindFree() -> uint {
+        foreach i: uint in 0u, this.cap {
+            if this.slots[i] == null { return i }
+        }
+        return this.cap
+    }
+
+    // Minimum-frequency slot; ties broken by the oldest clock (least recent).
+    mut fn victimSlot() -> uint {
+        let bestIdx = 0u
+        let bestFreq = 0u
+        let bestClock = 0u
+        let found = false
+        foreach i: uint in 0u, this.cap {
+            let s = this.slots[i]
+            if s != null {
+                let n = s!
+                if !found {
+                    bestIdx = i
+                    bestFreq = n.freq
+                    bestClock = n.clock
+                    found = true
+                } else if n.freq < bestFreq || (n.freq == bestFreq && n.clock < bestClock) {
+                    bestIdx = i
+                    bestFreq = n.freq
+                    bestClock = n.clock
+                }
+            }
+        }
+        return bestIdx
+    }
+
+    mut fn touch(mut node: Node) -> void {
+        node.freq = node.freq + 1u
+        this.clock = this.clock + 1u
+        node.clock = this.clock
+    }
+
+    // ---- public API ----
+
+    mut fn get(k: uint) -> int? {
+        let found = this.bucketFind(k)
+        if found == null { return null }
+        let n = found!
+        this.touch(n)
+        return n.value
+    }
+
+    mut fn put(k: uint, v: int) -> void {
+        let existing = this.bucketFind(k)
+        if existing != null {
+            let n = existing!
+            n.value = v
+            this.touch(n)
+            return
+        }
+        if this.count == this.cap {
+            let vslot = this.victimSlot()
+            let victim = this.slots[vslot]!
+            this.bucketRemove(victim.key)
+            this.slots[vslot] = null
+            this.count = this.count - 1u
+        }
+        this.clock = this.clock + 1u
+        let node = new Node(k, v, 1u, this.clock)
+        this.bucketInsert(node)
+        this.slots[this.slotFindFree()] = node
+        this.count = this.count + 1u
+    }
+
+    mut fn containsKey(k: uint) -> bool = this.bucketFind(k) != null
+
+    // 0u means "absent" — a live entry always has freq >= 1u.
+    mut fn freqOf(k: uint) -> uint {
+        let found = this.bucketFind(k)
+        if found == null { return 0u }
+        let n = found!
+        return n.freq
+    }
+
+    mut fn sumValues() -> int {
+        let total = 0
+        foreach i: uint in 0u, this.cap {
+            let s = this.slots[i]
+            if s != null {
+                let n = s!
+                total = total + n.value
+            }
+        }
+        return total
+    }
+}

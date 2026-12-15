@@ -1,0 +1,118 @@
+// history.tc — an undo/redo command history over an in-memory int document.
+//
+// `Command` is a closed set of self-describing edits: each ctor carries
+// enough payload (including the value it overwrites/removes) to build its
+// own exact inverse, so undo/redo never has to consult external state. The
+// `History` class threads two stacks (undo/redo) through `perform`, giving
+// the classic "do clears redo, undo moves to redo, redo replays" behavior.
+
+type Command = variant {
+    Insert(pos: uint, value: int),
+    Delete(pos: uint, value: int),
+    SetValue(pos: uint, oldValue: int, newValue: int)
+}
+
+// Builds an Insert command.
+fn makeInsert(pos: uint, value: int) -> Command = Command.Insert(pos, value)
+
+// Builds a Delete command, capturing the value currently at `pos` so the
+// deletion can be perfectly undone later.
+fn makeDeleteAt(doc: int[], pos: uint) -> Command = Command.Delete(pos, doc[pos])
+
+// Builds a SetValue command, capturing the current value at `pos`.
+fn makeSetAt(doc: int[], pos: uint, newValue: int) -> Command = Command.SetValue(pos, doc[pos], newValue)
+
+// Applies a command's forward effect to `doc` (statement-form match: no
+// value is produced, each arm performs a mutation).
+fn applyCommand(mut doc: int[], cmd: Command) -> void {
+    match cmd {
+        Command.Insert(pos, value) {
+            doc.insert(pos, value)
+        }
+        Command.Delete(pos, value) {
+            doc.remove(pos)
+        }
+        Command.SetValue(pos, oldValue, newValue) {
+            doc[pos] = newValue
+        }
+    }
+}
+
+// Computes the exact inverse of a command (expression-form match).
+fn invert(cmd: Command) -> Command {
+    return match cmd {
+        Command.Insert(pos, value) => Command.Delete(pos, value),
+        Command.Delete(pos, value) => Command.Insert(pos, value),
+        Command.SetValue(pos, oldValue, newValue) => Command.SetValue(pos, newValue, oldValue)
+    }
+}
+
+// Human-readable label for a command (expression-form match).
+fn describe(cmd: Command) -> string {
+    return match cmd {
+        Command.Insert(pos, value) => "insert@" + pos,
+        Command.Delete(pos, value) => "delete@" + pos,
+        Command.SetValue(pos, oldValue, newValue) => "set@" + pos
+    }
+}
+
+// True for commands that overwrite or remove existing data (is-checks).
+fn isDestructive(cmd: Command) -> bool = cmd is Command.Delete || cmd is Command.SetValue
+
+// Sums the payload `value` of every Insert command found in a log, using
+// is-check + as! narrowing — a second, equally valid way to pick apart a
+// closed variant family (match handles the exhaustive case, this handles
+// the "I only care about one constructor" case).
+fn sumInsertedValues(log: Command[]) -> int {
+    let total = 0
+    foreach cmd in log {
+        if cmd is Command.Insert {
+            let ins = (cmd as? Command.Insert)!
+            total = total + ins.value
+        }
+    }
+    return total
+}
+
+type History = class {
+    let undoStack: Command[]
+    let redoStack: Command[]
+
+    mut fn init() {
+        this.undoStack = []
+        this.redoStack = []
+    }
+
+    fn canUndo() -> bool = this.undoStack.length > 0u
+    fn canRedo() -> bool = this.redoStack.length > 0u
+    fn undoCount() -> uint = this.undoStack.length
+    fn redoCount() -> uint = this.redoStack.length
+
+    // Applies `cmd` to `doc`, records it for undo, and discards any
+    // pending redo history (the standard "a new edit invalidates redo" rule).
+    mut fn perform(mut doc: int[], *cmd: Command) -> void {
+        applyCommand(doc, cmd)
+        this.undoStack.push(cmd)
+        this.redoStack = []
+    }
+
+    mut fn undo(mut doc: int[]) -> bool {
+        if !this.canUndo() {
+            return false
+        }
+        let cmd = this.undoStack.pop()
+        applyCommand(doc, invert(cmd))
+        this.redoStack.push(cmd)
+        return true
+    }
+
+    mut fn redo(mut doc: int[]) -> bool {
+        if !this.canRedo() {
+            return false
+        }
+        let cmd = this.redoStack.pop()
+        applyCommand(doc, cmd)
+        this.undoStack.push(cmd)
+        return true
+    }
+}

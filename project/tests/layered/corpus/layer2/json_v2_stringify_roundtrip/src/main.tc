@@ -1,0 +1,154 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, stringify, ParseResult, Json, JsonValue
+
+// Round-trip test for stringify(JsonValue).
+// For each input:
+//   original  = parse(text).toString(compact)
+//   trip1     = parse(stringify(parse(text).toValue(), false)).toString(false)
+// Asserts original == trip1 (byte-for-byte).
+//
+// Non-ASCII is the load-bearing case:
+// validates that _jsonEscape's codepoint walk via length()/charCodeAt
+// /at(i) passes multi-byte UTF-8 (latin / CJK / emoji) through
+// unchanged.
+
+fn roundtrip(label: string, text: string) -> uint {
+    match parse(text) {
+        ParseResult.Ok(j) {
+            let original = j.toString(false) ?? "TOSTRING_FAILED_ORIGINAL"
+            let v = j.toValue()
+            let s = stringify(v, false)
+
+            // Re-parse the stringify output and re-serialize.
+            match parse(s) {
+                ParseResult.Ok(j2) {
+                    let trip = j2.toString(false) ?? "TOSTRING_FAILED_TRIP"
+                    if trip != original {
+                        println("FAIL " + label + ":")
+                        println("  original=" + original)
+                        println("  stringify=" + s)
+                        println("  trip=" + trip)
+                        return 1
+                    }
+                    println(label + " ok")
+                    return 0
+                }
+                ParseResult.Err(e) {
+                    println("FAIL " + label + ": stringify output unparseable: " + e.message)
+                    println("  stringify=" + s)
+                    return 1
+                }
+                ParseResult.OutOfMemory {
+                    println("FAIL " + label + ": OOM on re-parse")
+                    return 1
+                }
+            }
+        }
+        ParseResult.Err(e) {
+            println("FAIL " + label + ": initial parse: " + e.message)
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL " + label + ": initial OOM")
+            return 1
+        }
+    }
+}
+
+fn run() -> uint {
+    // Primitive scalars
+    if roundtrip("null",   "null")   != 0 { return 1 }
+    if roundtrip("true",   "true")   != 0 { return 1 }
+    if roundtrip("false",  "false")  != 0 { return 1 }
+    if roundtrip("int",    "42")     != 0 { return 1 }
+    if roundtrip("negint", "-7")     != 0 { return 1 }
+    if roundtrip("zero",   "0")      != 0 { return 1 }
+
+    // Strings, including escape characters
+    if roundtrip("simple-str", "\"hello\"") != 0 { return 1 }
+    // Embedded escapes — quote, backslash, newline, tab.
+    if roundtrip("escape-str", "\"a\\\"b\\\\c\\nd\\te\"") != 0 { return 1 }
+
+    // Mixed objects & arrays
+    if roundtrip("flat-obj",   "{\"a\":1,\"b\":\"x\",\"c\":true,\"d\":null}") != 0 { return 1 }
+    if roundtrip("flat-arr",   "[1,2,3,\"x\",null,true,false]")               != 0 { return 1 }
+    if roundtrip("nested",     "{\"a\":[1,{\"b\":2}],\"c\":{\"d\":[3,4]}}")   != 0 { return 1 }
+    if roundtrip("empty-obj",  "{}") != 0 { return 1 }
+    if roundtrip("empty-arr",  "[]") != 0 { return 1 }
+
+    // Non-ASCII. Latin diacritic, CJK,
+    // emoji. Each is a multi-byte UTF-8 sequence; if _jsonEscape
+    // were byte-indexed we'd see corruption or double-emission.
+    if roundtrip("latin", "{\"latin\":\"caf\u{e9}\"}")    != 0 { return 1 }
+    if roundtrip("cjk",   "{\"cjk\":\"\u{65e5}\u{672c}\"}")   != 0 { return 1 }
+    if roundtrip("emoji", "{\"emoji\":\"\u{1F680}\"}") != 0 { return 1 }
+
+    // Pretty-mode round-trip — separate code path. stringify(pretty=true)
+    // must produce output that yyjson can re-parse, and re-serializing
+    // pretty-mode must match yyjson's own pretty form.
+    let payload = "{\"items\":[1,2,3],\"name\":\"neo\"}"
+    match parse(payload) {
+        ParseResult.Ok(j) {
+            let pretty_orig = j.toString(true) ?? "TOSTRING_FAILED_PRETTY_ORIGINAL"
+            let v = j.toValue()
+            let pretty_str = stringify(v, true)
+            match parse(pretty_str) {
+                ParseResult.Ok(j2) {
+                    let pretty_trip = j2.toString(true) ?? "TOSTRING_FAILED_PRETTY_TRIP"
+                    if pretty_trip != pretty_orig {
+                        println("FAIL pretty:")
+                        println("  original:")
+                        println(pretty_orig)
+                        println("  stringify:")
+                        println(pretty_str)
+                        println("  trip:")
+                        println(pretty_trip)
+                        return 1
+                    }
+                    // Direct comparison too — stringify pretty should
+                    // byte-match yyjson pretty.
+                    if pretty_str != pretty_orig {
+                        println("FAIL pretty: stringify != toString(true)")
+                        println("  toString(true):")
+                        println(pretty_orig)
+                        println("  stringify(true):")
+                        println(pretty_str)
+                        return 1
+                    }
+                    println("pretty ok")
+                }
+                ParseResult.Err(e) {
+                    println("FAIL pretty re-parse: " + e.message)
+                    return 1
+                }
+                ParseResult.OutOfMemory {
+                    println("FAIL pretty re-parse OOM")
+                    return 1
+                }
+            }
+        }
+        ParseResult.Err(e) {
+            println("FAIL pretty initial: " + e.message)
+            return 1
+        }
+        ParseResult.OutOfMemory {
+            println("FAIL pretty OOM")
+            return 1
+        }
+    }
+
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("stringify-roundtrip", "json-v2 stringify-roundtrip", t_run)
+    let set = new UnitSet("layer2/json_v2_stringify_roundtrip", "json-v2 stringify-roundtrip", [t1])
+    return set.run()
+}

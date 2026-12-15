@@ -1,0 +1,135 @@
+//@exit 42
+// Features: variant with payload ctors (Action: Draw/PlayCard/
+// DiscardCard/Attack/Heal/EndTurn), match statement (tally), match
+// expression (describeAction, suitName, Battle.apply), is-checks
+// (isEconomyAction, isCombatAction) + as! narrowing (totalAttackPower,
+// totalHealAmount, totalDrawRequested, cardsPlayed), sibling import.
+// Theme: a card battle driven by a fixed 8-card deck and a 14-action
+// log against a Battle class that tracks player hp (capped at max),
+// monster hp (floored at zero), and card-location conservation
+// (hand + deck + discardPile is invariant). Checks reconcile the
+// mutated battle state against sums taken off the action log itself
+// (via is!/as! narrowing over the variant), rather than re-deriving a
+// hardcoded transcript.
+from cardlib import Suit, Card, Action, Battle, sameCard, suitName, describeAction, isEconomyAction, isCombatAction, totalAttackPower, totalHealAmount, totalDrawRequested, cardsPlayed, sumHeartsRank, sumNonHeartsRank, tally
+
+fn main() -> int {
+    let deck: Card[] = [
+        {suit: Suit.Hearts, rank: 5u},
+        {suit: Suit.Diamonds, rank: 3u},
+        {suit: Suit.Clubs, rank: 7u},
+        {suit: Suit.Spades, rank: 4u},
+        {suit: Suit.Hearts, rank: 2u},
+        {suit: Suit.Clubs, rank: 6u},
+        {suit: Suit.Diamonds, rank: 9u},
+        {suit: Suit.Spades, rank: 1u}
+    ]
+    let deckSize: uint = deck.length
+
+    let actions: Action[] = [
+        Action.Draw(3u),
+        Action.PlayCard({suit: Suit.Hearts, rank: 5u}),
+        Action.PlayCard({suit: Suit.Clubs, rank: 7u}),
+        Action.Attack(4u),
+        Action.Draw(2u),
+        Action.DiscardCard({suit: Suit.Diamonds, rank: 3u}),
+        Action.Heal(2u),
+        Action.EndTurn(),
+        Action.Draw(3u),
+        Action.PlayCard({suit: Suit.Diamonds, rank: 9u}),
+        Action.PlayCard({suit: Suit.Spades, rank: 1u}),
+        Action.DiscardCard({suit: Suit.Clubs, rank: 6u}),
+        Action.Heal(5u),
+        Action.EndTurn()
+    ]
+
+    let playerHp0: int = 15
+    let playerMaxHp: int = 25
+    let monsterHp0: int = 15
+
+    let battle = new Battle(playerHp0, playerMaxHp, monsterHp0, deck)
+
+    let log: string[] = []
+    foreach a in actions {
+        log.push(battle.apply(a))
+    }
+
+    // match-expression dispatch (Battle.apply) produced the expected
+    // direct-effect strings for a representative hop of each kind.
+    if log[0u] != "draw:3" { return 1 }
+    if log[1u] != "play:heal:5" { return 2 }
+    if log[2u] != "play:dmg:7" { return 3 }
+    if log[3u] != "attack:4" { return 4 }
+    if log[6u] != "heal:2" { return 5 }
+    if log[7u] != "endturn:1" { return 6 }
+    if log[9u] != "play:dmg:9" { return 7 }
+    if log[10u] != "play:dmg:1" { return 8 }
+    if log[12u] != "heal:5" { return 9 }
+    if log[13u] != "endturn:2" { return 10 }
+
+    // match-expression rendering (describeAction / suitName) agrees
+    if describeAction(actions[0u]) != "draw 3" { return 11 }
+    if describeAction(actions[1u]) != "play H5" { return 12 }
+    if describeAction(actions[3u]) != "attack 4" { return 13 }
+    if describeAction(actions[7u]) != "end turn" { return 14 }
+    if describeAction(actions[12u]) != "heal 5" { return 15 }
+    if suitName(Suit.Diamonds) != "D" { return 16 }
+
+    // match-statement tally partitions the whole log exactly
+    let (drawN, playN, discardN, attackN, healN, endN) = tally(actions)
+    if drawN + playN + discardN + attackN + healN + endN != actions.length { return 17 }
+
+    // is-checks: economy/combat/end-turn is a disjoint partition too
+    let econN: uint = 0u
+    let combatN: uint = 0u
+    foreach a in actions {
+        if isEconomyAction(a) { econN = econN + 1u }
+        if isCombatAction(a) { combatN = combatN + 1u }
+    }
+    if econN != drawN + discardN { return 18 }
+    if combatN != playN + attackN + healN { return 19 }
+    if econN + combatN + endN != actions.length { return 20 }
+    if isEconomyAction(actions[7u]) || isCombatAction(actions[7u]) { return 21 }
+
+    // is-check + as! narrowing sums agree with the counts above
+    let played = cardsPlayed(actions)
+    if played.length != playN { return 22 }
+    if totalAttackPower(actions) != 4u { return 23 }
+    if totalHealAmount(actions) != 7u { return 24 }
+    if totalDrawRequested(actions) != deckSize { return 25 }
+
+    // algebraic reconciliation: hp can move only via hearts cards played
+    // (heal), non-hearts cards played (damage), or direct Attack/Heal
+    // items — nothing else touches hp.
+    let healFromPlay = sumHeartsRank(played)
+    let dmgFromPlay = sumNonHeartsRank(played)
+    let rawPlayerHp = playerHp0 + (healFromPlay as int) + (totalHealAmount(actions) as int)
+    let cappedPlayerHp = if rawPlayerHp > playerMaxHp => playerMaxHp else rawPlayerHp
+    if battle.playerHp != cappedPlayerHp { return 26 }
+    if battle.playerHp != playerMaxHp { return 27 }   // this run overshoots, so the cap must bind
+
+    let rawMonsterHp = monsterHp0 - ((totalAttackPower(actions) + dmgFromPlay) as int)
+    let flooredMonsterHp = if rawMonsterHp < 0 => 0 else rawMonsterHp
+    if battle.monsterHp != flooredMonsterHp { return 28 }
+    if battle.monsterHp != 0 { return 29 }   // this run overkills, so the floor must bind
+
+    // conservation invariant: every card is always in exactly one of
+    // hand/deck/discardPile
+    if battle.totalCards() != deckSize { return 30 }
+    if battle.hand.length + battle.deck.length + battle.discardPile.length != deckSize { return 31 }
+    if battle.discardPile.length != playN + discardN { return 32 }
+    if battle.hand.length != deckSize - battle.discardPile.length { return 33 }
+
+    // the deck emptied exactly (draws requested == deck size); the two
+    // cards left in hand are exactly the ones never played nor discarded
+    if battle.deck.length != 0u { return 34 }
+    if battle.hand.length != 2u { return 35 }
+    if !sameCard(battle.hand[0u], {suit: Suit.Spades, rank: 4u}) { return 36 }
+    if !sameCard(battle.hand[1u], {suit: Suit.Hearts, rank: 2u}) { return 37 }
+    if !sameCard(battle.discardPile[0u], {suit: Suit.Hearts, rank: 5u}) { return 38 }
+    if !sameCard(battle.discardPile[5u], {suit: Suit.Clubs, rank: 6u}) { return 39 }
+
+    if battle.turnCount != endN { return 40 }
+
+    return 42
+}

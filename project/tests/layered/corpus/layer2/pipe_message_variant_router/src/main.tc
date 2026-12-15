@@ -1,0 +1,82 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A router actor (spawned process) receives a stream of variant messages from a
+// single mailbox and, sequentially, routes each to the handler for its kind,
+// accumulating per-kind tallies. On Stop it ships the tallies as a struct on a
+// reply channel. Because all sends come from one producer and the actor processes
+// them one at a time, per-kind tallies are deterministic. Mix: processes/channels
+// + variants (Msg) + match + structs (Tally) + classes (none).
+
+type Msg = variant {
+    Add(amount: uint),
+    Mul(factor: uint),
+    Log(text: string),
+    Stop()
+}
+
+type Tally = {
+    addCount: uint,
+    addSum: uint,
+    mulCount: uint,
+    logCount: uint,
+}
+
+fn router(mailbox: channel<Msg>, reply: channel<Tally>) -> void {
+    let t: Tally = {addCount: 0u, addSum: 0u, mulCount: 0u, logCount: 0u}
+    let running: bool = true
+    while running {
+        let (m, st) = mailbox.recv()
+        if st == ChannelStatus.Closed {
+            running = false
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            match m {
+                Msg.Add(amount) {
+                    t.addCount = t.addCount + 1u
+                    t.addSum = t.addSum + amount
+                }
+                Msg.Mul(factor) {
+                    t.mulCount = t.mulCount + 1u
+                }
+                Msg.Log(text) {
+                    t.logCount = t.logCount + 1u
+                }
+                Msg.Stop() {
+                    running = false
+                }
+            }
+        }
+    }
+    reply.send(t)
+}
+
+fn t_message_variant_router(mut rn: TestUnit) {
+    let mailbox = channel<Msg>(32)
+    let reply = channel<Tally>(2)
+    spawn router(mailbox, reply)
+
+    mailbox.send(Msg.Add(5u))
+    mailbox.send(Msg.Log("hello"))
+    mailbox.send(Msg.Add(7u))
+    mailbox.send(Msg.Mul(2u))
+    mailbox.send(Msg.Log("world"))
+    mailbox.send(Msg.Add(3u))
+    mailbox.send(Msg.Mul(4u))
+    mailbox.send(Msg.Log("again"))
+    mailbox.send(Msg.Stop())
+
+    let (t, st) = reply.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(t.addCount, 3u)
+    rn.assertEq(t.addSum, 15u)
+    rn.assertEq(t.mulCount, 2u)
+    rn.assertEq(t.logCount, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("message-variant-router", "route variant messages to per-kind tallies", t_message_variant_router)
+    let set = new UnitSet("layer2/pipe_message_variant_router", "pipe message variant router", [t1])
+    return set.run()
+}

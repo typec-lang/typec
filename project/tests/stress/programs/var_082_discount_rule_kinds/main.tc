@@ -1,0 +1,158 @@
+//@exit 42
+// Features: variants w/ payload ctors (DiscountRule), match statement,
+// match expression, is-checks, as! narrowing, sibling import.
+// Theme: discount rule kinds. Builds individual PercentOff/FlatOff/
+// BuyXGetYFree/ThresholdBonus rules (some deliberately invalid so they
+// downgrade to Invalid), narrows valid ctors with `as!` and cross-checks
+// their fields, then runs a mixed batch of (rule, order-line) pairs
+// through a Ledger (match statement) and re-derives every tally from
+// scratch via independent is-checks / match-expression calls — checking
+// algebraic invariants (partitions, recomputed sums) rather than
+// hard-coded totals.
+from discount import DiscountRule, OrderLine, Ledger, makePercentOff,
+    makeFlatOff, makeBuyXGetY, makeThresholdBonus, isActive, applyDiscount,
+    kindLabel
+
+fn main() -> int {
+    // ---- PercentOff: valid ----
+    let ruleA = makePercentOff(20u)
+    if !(ruleA is DiscountRule.PercentOff) { return 1 }
+    let pctRule = (ruleA as? DiscountRule.PercentOff)!
+    if pctRule.pct != 20u { return 2 }
+
+    // ---- PercentOff: out of range -> Invalid ----
+    let ruleABad = makePercentOff(150u)
+    if !(ruleABad is DiscountRule.Invalid) { return 3 }
+
+    // ---- FlatOff: valid ----
+    let ruleB = makeFlatOff(300u)
+    if !(ruleB is DiscountRule.FlatOff) { return 4 }
+    let flatRule = (ruleB as? DiscountRule.FlatOff)!
+    if flatRule.amount != 300u { return 5 }
+
+    // ---- FlatOff: zero amount -> Invalid ----
+    let ruleBBad = makeFlatOff(0u)
+    if !(ruleBBad is DiscountRule.Invalid) { return 6 }
+
+    // ---- BuyXGetYFree: valid ----
+    let ruleC = makeBuyXGetY(3u, 1u, 200u)
+    if !(ruleC is DiscountRule.BuyXGetYFree) { return 7 }
+    let bogoRule = (ruleC as? DiscountRule.BuyXGetYFree)!
+    if bogoRule.buyQty != 3u || bogoRule.freeQty != 1u { return 8 }
+
+    // ---- BuyXGetYFree: buyQty 0 -> Invalid (also guards div-by-zero) ----
+    let ruleCBad = makeBuyXGetY(0u, 1u, 500u)
+    if !(ruleCBad is DiscountRule.Invalid) { return 9 }
+
+    // ---- ThresholdBonus: valid ----
+    let ruleD = makeThresholdBonus(1000u, 10u)
+    if !(ruleD is DiscountRule.ThresholdBonus) { return 10 }
+    let thresholdRule = (ruleD as? DiscountRule.ThresholdBonus)!
+    if thresholdRule.threshold != 1000u { return 11 }
+
+    // ---- ThresholdBonus: bonus out of range -> Invalid ----
+    let ruleDBad = makeThresholdBonus(1000u, 150u)
+    if !(ruleDBad is DiscountRule.Invalid) { return 12 }
+
+    // ---- isActive() sanity, both ways ----
+    if !isActive(ruleA) { return 13 }
+    if isActive(ruleABad) { return 14 }
+
+    // ---- kindLabel() sanity (match expression, cross-checked by string) ----
+    if kindLabel(ruleA) != "percent" { return 15 }
+    if kindLabel(ruleC) != "bogo" { return 16 }
+    if kindLabel(ruleABad) != "invalid" { return 17 }
+
+    // ---- spot-check the actual math on two known lines ----
+    let line0: OrderLine = {subtotal: 1000u, qty: 5u, unitPrice: 200u}
+    if applyDiscount(ruleA, line0) != 200u { return 18 }
+
+    let line2: OrderLine = {subtotal: 1400u, qty: 7u, unitPrice: 200u}
+    if applyDiscount(ruleC, line2) != 400u { return 19 }
+
+    // ---- FlatOff clamps to subtotal when amount exceeds it ----
+    let smallLine: OrderLine = {subtotal: 250u, qty: 1u, unitPrice: 250u}
+    if applyDiscount(ruleB, smallLine) != 250u { return 20 }
+
+    // ---- batch: 11 (rule, line) pairs spanning every kind, including
+    //      edge cases (0%, 100%, threshold not met) and 4 invalid rules ----
+    let rules: DiscountRule[] = [
+        ruleA,                                // percent 20%
+        ruleB,                                // flat 300 (clamped above)
+        ruleC,                                // bogo 3-for-1 @ 200
+        ruleD,                                // threshold 1000 -> 10%, met
+        makePercentOff(0u),                   // percent 0% (valid edge)
+        makePercentOff(100u),                 // percent 100% (valid edge)
+        ruleABad,                             // invalid: percent out of range
+        ruleBBad,                             // invalid: flat zero
+        ruleCBad,                             // invalid: bogo bad quantities
+        ruleDBad,                             // invalid: threshold bad bonus
+        makeThresholdBonus(1000u, 10u)         // threshold 1000 -> 10%, NOT met
+    ]
+
+    let lines: OrderLine[] = [
+        line0,
+        smallLine,
+        line2,
+        {subtotal: 1500u, qty: 3u, unitPrice: 500u},
+        {subtotal: 500u, qty: 2u, unitPrice: 250u},
+        {subtotal: 800u, qty: 4u, unitPrice: 200u},
+        {subtotal: 999u, qty: 1u, unitPrice: 999u},
+        {subtotal: 100u, qty: 1u, unitPrice: 100u},
+        {subtotal: 100u, qty: 1u, unitPrice: 100u},
+        {subtotal: 2000u, qty: 1u, unitPrice: 2000u},
+        {subtotal: 500u, qty: 1u, unitPrice: 500u}
+    ]
+
+    if rules.length != lines.length { return 21 }
+
+    let ledger = new Ledger()
+    foreach idx, rule in rules {
+        ledger.record(rule, lines[idx])
+    }
+
+    // Invariant 1: per-kind counts partition the batch exactly.
+    let sum = ledger.percentCount + ledger.flatCount + ledger.bogoCount +
+        ledger.thresholdCount + ledger.invalidCount
+    if sum != ledger.total() { return 22 }
+    if ledger.total() != rules.length { return 23 }
+
+    // Invariant 2: invalid count re-derived from scratch via isActive().
+    let invalidAgain: uint = 0u
+    foreach rule in rules {
+        if !isActive(rule) { invalidAgain = invalidAgain + 1u }
+    }
+    if invalidAgain != ledger.invalidCount { return 24 }
+    if invalidAgain != 4u { return 25 }
+
+    // Invariant 3: percent-kind count re-derived via `is`.
+    let percentAgain: uint = 0u
+    foreach rule in rules {
+        if rule is DiscountRule.PercentOff { percentAgain = percentAgain + 1u }
+    }
+    if percentAgain != ledger.percentCount { return 26 }
+    if percentAgain != 3u { return 27 }
+
+    // Invariant 4: threshold-kind count re-derived via `is` (covers both
+    // the met and not-met instances — construction validity, not runtime
+    // effect, determines the kind).
+    let thresholdAgain: uint = 0u
+    foreach rule in rules {
+        if rule is DiscountRule.ThresholdBonus { thresholdAgain = thresholdAgain + 1u }
+    }
+    if thresholdAgain != ledger.thresholdCount { return 28 }
+    if thresholdAgain != 2u { return 29 }
+
+    // Invariant 5: total discount re-derived via an independent loop
+    // calling the match-EXPRESSION path (applyDiscount), while the ledger
+    // itself was filled via the match-STATEMENT path (Ledger.record) —
+    // the two independent code paths must agree.
+    let discountAgain: uint = 0u
+    foreach idx, rule in rules {
+        discountAgain = discountAgain + applyDiscount(rule, lines[idx])
+    }
+    if discountAgain != ledger.totalDiscount { return 30 }
+    if discountAgain != 1800u { return 31 }
+
+    return 42
+}

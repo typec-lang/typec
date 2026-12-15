@@ -1,0 +1,101 @@
+//@exit 42
+// Features: classes, interfaces (dynamic dispatch through an Envelope[]),
+// per-class stats objects (independent instance counters + a shared
+// action counter), and an impl bundle (Capped) reused by two unrelated
+// envelope classes via exact-name field binding.
+from envelopes import Envelope, StandardEnvelope, RolloverEnvelope, totalBalance, countUnderCap, indexOfLabel, approxEq, StandardEnvelopeStats, RolloverEnvelopeStats
+
+fn main() -> int {
+    let standardEnvelopeStats = new StandardEnvelopeStats()
+    let rolloverEnvelopeStats = new RolloverEnvelopeStats()
+    let const EPS: f64 = 0.0000001
+
+    let groceries = new StandardEnvelope(standardEnvelopeStats, "groceries", 300.0)
+    let rent = new StandardEnvelope(standardEnvelopeStats, "rent", 1200.0)
+    let fun = new StandardEnvelope(standardEnvelopeStats, "fun", 100.0)
+
+    // -- stats objects: per-class instance counters, independent of each other --
+    if standardEnvelopeStats.count != 3u { return 1 }
+
+    let savings = new RolloverEnvelope(rolloverEnvelopeStats, "savings", 500.0)
+    let emergency = new RolloverEnvelope(rolloverEnvelopeStats, "emergency", 800.0)
+
+    if rolloverEnvelopeStats.count != 2u { return 2 }
+
+    // -- StandardEnvelope: hard cap, overflow deposits are clamped/lost --
+    let credited1 = groceries.deposit(250.0)
+    if credited1 != 250.0 { return 3 }
+
+    let credited2 = rent.deposit(1200.0)
+    if credited2 != 1200.0 { return 4 }
+
+    let credited3 = fun.deposit(150.0)          // 150 requested, only 100 room
+    if credited3 != 100.0 { return 5 }
+
+    // Accumulator tracks every credited amount across all instances.
+    if !approxEq(standardEnvelopeStats.totalAllocated, 1550.0, EPS) { return 6 }
+
+    // -- impl bundle (Capped), shared verbatim across both envelope kinds --
+    if !approxEq(groceries.room(), 50.0, EPS) { return 7 }
+    if !rent.isFull() { return 8 }
+    if !fun.isFull() { return 9 }
+    if !approxEq(fun.utilization(), 1.0, EPS) { return 10 }
+    if !approxEq(groceries.utilization(), 250.0 / 300.0, EPS) { return 11 }
+
+    let success1 = groceries.spend(50.0)
+    if !success1 { return 12 }
+    let success2 = groceries.spend(1000.0)      // insufficient funds
+    if success2 { return 13 }
+    if !approxEq(groceries.currentBalance(), 200.0, EPS) { return 14 }  // failed spend left it untouched
+
+    let success3 = rent.spend(200.0)
+    if !success3 { return 15 }
+    if !approxEq(rent.currentBalance(), 1000.0, EPS) { return 16 }
+
+    // -- RolloverEnvelope: overflow is never lost, it moves into `rolled` --
+    let ret1 = savings.deposit(500.0)
+    if ret1 != 500.0 { return 17 }
+    let ret2 = savings.deposit(100.0)           // balance already at cap -> all 100 rolls over
+    if ret2 != 100.0 { return 18 }
+    if !approxEq(savings.currentBalance(), 600.0, EPS) { return 19 }
+
+    let s1 = savings.spend(150.0)               // drawn from current-cycle balance
+    if !s1 { return 20 }
+    if !approxEq(savings.currentBalance(), 450.0, EPS) { return 21 }
+
+    let s2 = savings.spend(400.0)               // dips into rolled once balance runs out
+    if !s2 { return 22 }
+    if !approxEq(savings.currentBalance(), 50.0, EPS) { return 23 }
+
+    savings.closeCycle()
+    if rolloverEnvelopeStats.cyclesClosed != 1u { return 24 }
+
+    let ret3 = emergency.deposit(800.0)
+    if ret3 != 800.0 { return 25 }
+    if !approxEq(emergency.currentBalance(), 800.0, EPS) { return 26 }
+
+    emergency.closeCycle()
+    // Shared counter: two DIFFERENT instances, one running total.
+    if rolloverEnvelopeStats.cyclesClosed != 2u { return 27 }
+
+    let s3 = emergency.spend(800.0)             // exactly drains the rolled cycle
+    if !s3 { return 28 }
+    if !approxEq(emergency.currentBalance(), 0.0, EPS) { return 29 }
+
+    // -- interface dispatch: mix both concrete kinds in one Envelope[] --
+    let envs: Envelope[] = [groceries, rent, fun, savings, emergency]
+
+    let directSum = groceries.currentBalance() + rent.currentBalance() + fun.currentBalance() +
+        savings.currentBalance() + emergency.currentBalance()
+    if !approxEq(directSum, 1350.0, EPS) { return 30 }
+    if !approxEq(totalBalance(envs), directSum, EPS) { return 31 }   // dispatch sum == direct sum
+
+    // Structural head-count purely through the interface: exactly 4 of the 5
+    // envelopes are strictly under their own cap (fun sits exactly at cap).
+    if countUnderCap(envs) != 4u { return 32 }
+
+    if indexOfLabel(envs, "fun") != 2u { return 33 }
+    if indexOfLabel(envs, "missing") != envs.length { return 34 }
+
+    return 42
+}

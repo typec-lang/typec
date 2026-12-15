@@ -1,0 +1,138 @@
+from std.testing.test import TestUnit, UnitSet
+
+// mix_template_engine — template parsed into a variant node list + a Context
+// class (string vars + int loop ranges) + render closures + a Repeat (loop) node.
+// We parse a template string into nodes: Text(literal), Var({name}), and
+// Repeat({#n body}) where the body is rendered n times. Rendering uses a closure
+// to format an int var. Asserts compare against hand-built output strings.
+
+type Node = variant {
+    Text(s: string),
+    Var(name: string),
+    Repeat(count: uint, body: string)   // body re-parsed at render time
+}
+
+type Context = class {
+    let names: string[]
+    let values: string[]
+    mut fn init() {
+        this.names = []
+        this.values = []
+    }
+    mut fn bind(name: string, value: string) -> void {
+        this.names.push(name)
+        this.values.push(value)
+    }
+    mut fn lookup(name: string) -> string {
+        let i: uint = 0u
+        while i < this.names.length {
+            if this.names[i] == name { return this.values[i] }
+            i = i + 1u
+        }
+        return ""
+    }
+}
+
+// parse "{name}" markers; "{#N ...}" markers became Repeat handled by caller.
+// This parser handles plain Text + Var only.
+fn parsePlain(tpl: string) -> Node[] {
+    let nodes: Node[] = []
+    let buf = ""
+    let i: uint = 0u
+    while i < tpl.length() {
+        let ch = tpl.substring(i, i + 1u)
+        if ch == "{" {
+            if buf.length() > 0u {
+                nodes.push(Node.Text(buf))
+                buf = ""
+            }
+            // read var name until "}"
+            let name = ""
+            i = i + 1u
+            while i < tpl.length() {
+                let c2 = tpl.substring(i, i + 1u)
+                if c2 == "}" { break }
+                name = name + c2
+                i = i + 1u
+            }
+            nodes.push(Node.Var(name))
+        } else {
+            buf = buf + ch
+        }
+        i = i + 1u
+    }
+    if buf.length() > 0u {
+        nodes.push(Node.Text(buf))
+    }
+    return nodes
+}
+
+// render a node list against a context, using a formatter closure for Var.
+fn renderNodes(nodes: Node[], ctx: Context, fmt: fn(string) -> string) -> string {
+    let out = ""
+    let i: uint = 0u
+    while i < nodes.length {
+        let n = nodes[i]
+        if n is Node.Text {
+            out = out + (n as? Node.Text)!.s
+        } else if n is Node.Var {
+            let nm = (n as? Node.Var)!.name
+            out = out + fmt(ctx.lookup(nm))
+        } else {
+            let r = (n as? Node.Repeat)!
+            let inner = parsePlain(r.body)
+            let k: uint = 0u
+            while k < r.count {
+                out = out + renderNodes(inner, ctx, fmt)
+                k = k + 1u
+            }
+        }
+        i = i + 1u
+    }
+    return out
+}
+
+fn t_template(mut rn: TestUnit) {
+    let ctx = new Context()
+    ctx.bind("name", "Ada")
+    ctx.bind("lang", "Type-C")
+
+    // identity formatter
+    let plain = fn(s: string) -> string { return s }
+    // bracket formatter (closure that transforms var output)
+    let bracket = fn(s: string) -> string { return "[" + s + "]" }
+
+    // plain template
+    let nodes1 = parsePlain("Hi {name}, welcome to {lang}!")
+    rn.assertEq(nodes1.length, 5u)  // Text, Var, Text, Var, Text
+    let r1 = renderNodes(nodes1, ctx, plain)
+    rn.assertEq(r1, "Hi Ada, welcome to Type-C!")
+
+    // bracketed render of the same template
+    let r2 = renderNodes(nodes1, ctx, bracket)
+    rn.assertEq(r2, "Hi [Ada], welcome to [Type-C]!")
+
+    // a template with a Repeat node
+    let nodes2: Node[] = []
+    nodes2.push(Node.Text("<"))
+    nodes2.push(Node.Repeat(3u, "{name}-"))
+    nodes2.push(Node.Text(">"))
+    let r3 = renderNodes(nodes2, ctx, plain)
+    rn.assertEq(r3, "<Ada-Ada-Ada->")
+
+    // empty template
+    let nodes3 = parsePlain("")
+    rn.assertEq(nodes3.length, 0u)
+    rn.assertEq(renderNodes(nodes3, ctx, plain), "")
+
+    // var-only template
+    let nodes4 = parsePlain("{name}")
+    rn.assertEq(nodes4.length, 1u)
+    rn.assertEq(renderNodes(nodes4, ctx, plain), "Ada")
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-template-engine", "variant nodes+context class+render closures+repeat", t_template)
+    let set = new UnitSet("layer2/mix_template_engine", "template engine kitchen sink", [t1])
+    return set.run()
+}

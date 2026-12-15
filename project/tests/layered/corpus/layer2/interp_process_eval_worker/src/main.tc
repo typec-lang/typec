@@ -1,0 +1,81 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// An interpreter that offloads the evaluation of a self-contained subexpression
+// to a spawned worker process, then combines the awaited FLAT scalar result
+// with the locally-evaluated rest. The worker receives a flat encoded program
+// (op-code + two operands as uints) and returns a single uint — keeping the
+// awaited type flat per the campaign rule. The combine is associative, so the
+// result is order-independent.
+// Mixes: processes (spawn/await flat scalar), variants (Expr local AST),
+// recursion (local eval), enums (Op), match.
+
+type Op = enum { Add, Sub, Mul }
+
+type Expr = variant {
+    Num(v: uint),
+    Bin(op: Op, a: Expr, b: Expr)
+}
+
+// Local recursive evaluator (main process).
+fn evalLocal(e: Expr) -> uint {
+    return match e {
+        Expr.Num(v) => v,
+        Expr.Bin(op, a, b) => do {
+            let x = evalLocal(a)
+            let y = evalLocal(b)
+            let r = match op {
+                Op.Add => x + y,
+                Op.Sub => x - y,
+                Op.Mul => x * y
+            }
+            return r
+        }
+    }
+}
+
+// Worker process: evaluate a flat binary op from primitive args, return uint.
+// opCode: 0=Add 1=Sub 2=Mul
+fn evalWorker(opCode: uint, lhs: uint, rhs: uint) -> uint {
+    if opCode == 0u { return lhs + rhs }
+    if opCode == 1u { return lhs - rhs }
+    return lhs * rhs
+}
+
+fn t_offload(mut rn: TestUnit) {
+    // Whole expression: (3 + 4) * (10 - 2) == 7 * 8 == 56
+    // Offload the LEFT subtree (3+4) and the RIGHT subtree (10-2) to two
+    // workers, then multiply locally.
+    let pL = spawn evalWorker(0u, 3u, 4u)   // 3+4 = 7
+    let pR = spawn evalWorker(1u, 10u, 2u)  // 10-2 = 8
+
+    let (l, sl) = pL.await()
+    rn.assertEq(sl == ProcessStatus.Ok, true)
+    let (r, sr) = pR.await()
+    rn.assertEq(sr == ProcessStatus.Ok, true)
+
+    if sr != ProcessStatus.Ok { throw "status not Ok" }
+    if sl != ProcessStatus.Ok { throw "status not Ok" }
+    let combined = l * r
+    rn.assertEq(combined, 56u)
+}
+
+fn t_mixed_local_remote(mut rn: TestUnit) {
+    // Local AST computes (2*5)=10; a worker computes (100-37)=63; sum=73.
+    let here = evalLocal(Expr.Bin(Op.Mul, Expr.Num(2u), Expr.Num(5u)))
+    rn.assertEq(here, 10u)
+
+    let pw = spawn evalWorker(1u, 100u, 37u)
+    let (w, sw) = pw.await()
+    rn.assertEq(sw == ProcessStatus.Ok, true)
+
+    if sw != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(here + w, 73u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("interp-proc-offload", "offload subexprs to workers", t_offload)
+    let t2 = new TestUnit("interp-proc-mixed", "local + remote combine", t_mixed_local_remote)
+    let set = new UnitSet("layer2/interp_process_eval_worker", "Process eval worker", [t1, t2])
+    return set.run()
+}

@@ -1,0 +1,212 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_pathfinding_service — a generic Grid<T> graph + A* search + variant terrain
+// costs + a closure Manhattan heuristic + a worker process recomputing the path
+// cost via Dijkstra (heuristic 0) for cross-validation.
+//
+// The grid cells carry a Terrain variant (Open / Rough(cost) / Wall). A* finds the
+// min-cost path from start to goal using a closure heuristic. A worker process runs
+// the SAME search with a zero heuristic (i.e. Dijkstra) and reports the cost; since
+// A* with an admissible heuristic and Dijkstra both find the optimal cost, the two
+// must agree. Asserts: the optimal path cost (hand-derived) + worker agreement +
+// a wall blocking a direct route.
+
+type Terrain = variant {
+    Open(),
+    Rough(extra: uint),
+    Wall()
+}
+
+type Grid<T> = class {
+    let w: uint
+    let h: uint
+    let cells: T[]
+    mut fn init(w: uint, h: uint, *fill: T) {
+        this.w = w
+        this.h = h
+        this.cells = []
+        let i: uint = 0u
+        while i < w * h {
+            this.cells.push(fill)
+            i = i + 1u
+        }
+    }
+    fn *at(x: uint, y: uint) -> T = this.cells[y * this.w + x]
+    mut fn put(x: uint, y: uint, *v: T) -> void {
+        this.cells[y * this.w + x] = v
+    }
+    fn width() -> uint = this.w
+    fn height() -> uint = this.h
+}
+
+// step cost to ENTER a cell: Open=1, Rough(e)=1+e, Wall=impassable(big)
+let const INF: uint = 1000000u
+
+fn enterCost(t: Terrain) -> uint {
+    if t is Terrain.Open { return 1u }
+    if t is Terrain.Rough { return 1u + (t as? Terrain.Rough)!.extra }
+    return INF
+}
+
+// A* / Dijkstra (heuristic injected as a closure). Returns the min cost, or INF.
+// node id = y*w + x. We use a simple array-based open set (extract-min by scan).
+fn astar(grid: Grid<Terrain>, sx: uint, sy: uint, gx: uint, gy: uint,
+         heuristic: fn(uint, uint, uint, uint) -> uint) -> uint {
+    let w = grid.width()
+    let h = grid.height()
+    let n = w * h
+    let gScore: uint[] = []
+    let fScore: uint[] = []
+    let closed: bool[] = []
+    let inOpen: bool[] = []
+    let i: uint = 0u
+    while i < n {
+        gScore.push(INF)
+        fScore.push(INF)
+        closed.push(false)
+        inOpen.push(false)
+        i = i + 1u
+    }
+    let start = sy * w + sx
+    let goal = gy * w + gx
+    gScore[start] = 0u
+    fScore[start] = heuristic(sx, sy, gx, gy)
+    inOpen[start] = true
+
+    while true {
+        // extract min fScore from open
+        let cur: uint = 0u
+        let best: uint = INF
+        let found = false
+        let k: uint = 0u
+        while k < n {
+            if inOpen[k] && fScore[k] < best {
+                best = fScore[k]
+                cur = k
+                found = true
+            }
+            k = k + 1u
+        }
+        if !found {
+            return INF   // no path
+        }
+        if cur == goal {
+            return gScore[goal]
+        }
+        inOpen[cur] = false
+        closed[cur] = true
+        let cx = cur % w
+        let cy = cur / w
+        // 4-neighbours via offset arrays
+        let offX: int[] = [-1, 1, 0, 0]
+        let offY: int[] = [0, 0, -1, 1]
+        let d: uint = 0u
+        while d < 4u {
+            let nx: int = (cx as int) + offX[d]
+            let ny: int = (cy as int) + offY[d]
+            if nx >= 0 && ny >= 0 && nx < (w as int) && ny < (h as int) {
+                let nid = (ny as uint) * w + (nx as uint)
+                if !closed[nid] {
+                    let stepc = enterCost(grid.at(nx as uint, ny as uint))
+                    if stepc < INF {
+                        let tentative = gScore[cur] + stepc
+                        if tentative < gScore[nid] {
+                            gScore[nid] = tentative
+                            fScore[nid] = tentative + heuristic(nx as uint, ny as uint, gx, gy)
+                            inOpen[nid] = true
+                        }
+                    }
+                }
+            }
+            d = d + 1u
+        }
+    }
+    return INF
+}
+
+// worker process: rerun the search with a ZERO heuristic (= Dijkstra). It rebuilds
+// the grid from a flattened terrain-kind array (0=Open,1=Rough,2=Wall) + extras.
+fn dijkstraWorker(kinds: uint[], extras: uint[], w: uint, h: uint,
+                  sx: uint, sy: uint, gx: uint, gy: uint) -> uint {
+    let grid = new Grid<Terrain>(w, h, Terrain.Open())
+    let i: uint = 0u
+    while i < kinds.length {
+        let x = i % w
+        let y = i / w
+        let t: Terrain = if kinds[i] == 0u => Terrain.Open()
+                         else if kinds[i] == 1u => Terrain.Rough(extras[i])
+                         else Terrain.Wall()
+        grid.put(x, y, t)
+        i = i + 1u
+    }
+    let zeroH = fn(ax: uint, ay: uint, bx: uint, by: uint) -> uint { return 0u }
+    return astar(grid, sx, sy, gx, gy, zeroH)
+}
+
+fn t_pathfinding(mut rn: TestUnit) {
+    // 4x3 grid. Start (0,0), Goal (3,2). Default Open (cost 1 to enter).
+    let grid = new Grid<Terrain>(4u, 3u, Terrain.Open())
+    // place some Rough and a Wall:
+    //   (1,0) Rough(+3)   (2,0) Wall
+    //   (1,1) Rough(+1)
+    grid.put(1u, 0u, Terrain.Rough(3u))
+    grid.put(2u, 0u, Terrain.Wall())
+    grid.put(1u, 1u, Terrain.Rough(1u))
+
+    // Manhattan heuristic closure
+    let manhattan = fn(ax: uint, ay: uint, bx: uint, by: uint) -> uint {
+        let dx = if ax > bx => ax - bx else bx - ax
+        let dy = if ay > by => ay - by else by - ay
+        return dx + dy
+    }
+
+    // hand-derive the optimal cost from (0,0) to (3,2). Entering each cell costs:
+    //   Open=1, Rough(1,1)=2, Rough(1,0)=4, Wall=blocked.
+    // A good path: (0,0)->(0,1)[1]->(0,2)[1]->(1,2)[1]->(2,2)[1]->(3,2)[1] = 5.
+    // (Going through the bottom row, all Open, avoids rough/wall.) Optimal = 5.
+    let cost = astar(grid, 0u, 0u, 3u, 2u, manhattan)
+    rn.assertEq(cost, 5u)
+
+    // worker runs Dijkstra (zero heuristic) — must agree with A*
+    let kinds: uint[] = []
+    let extras: uint[] = []
+    let y: uint = 0u
+    while y < 3u {
+        let x: uint = 0u
+        while x < 4u {
+            let t = grid.at(x, y)
+            if t is Terrain.Open {
+                kinds.push(0u)
+                extras.push(0u)
+            } else if t is Terrain.Rough {
+                kinds.push(1u)
+                extras.push((t as? Terrain.Rough)!.extra)
+            } else {
+                kinds.push(2u)
+                extras.push(0u)
+            }
+            x = x + 1u
+        }
+        y = y + 1u
+    }
+    let p = spawn dijkstraWorker(kinds, extras, 4u, 3u, 0u, 0u, 3u, 2u)
+    let (dcost, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(dcost, 5u)
+    rn.assertEq(dcost, cost)
+
+    // a fully-walled-off goal: surround (3,2) with walls -> no path -> INF
+    let grid2 = new Grid<Terrain>(4u, 3u, Terrain.Open())
+    grid2.put(3u, 1u, Terrain.Wall())
+    grid2.put(2u, 2u, Terrain.Wall())
+    let cost2 = astar(grid2, 0u, 0u, 3u, 2u, manhattan)
+    rn.assertEq(cost2, INF)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-pathfinding-service", "generic grid+A*+variant terrain+closure heuristic+worker process", t_pathfinding)
+    let set = new UnitSet("layer2/mix_pathfinding_service", "pathfinding service kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,74 @@
+//@exit 42
+// Features: variants with payload ctors, match statement AND match
+// expression, is-checks, as! narrowing, sibling import.
+// Theme: ACL rule-list evaluation, first-applicable-rule-wins semantics.
+from aclrules import Rule, Request, Decision, ruleApplies, ruleGrants, evaluateRequest, countAllowRules, countDenyRules, describeRule, wildcardSubject, decisionConsistentWithRules
+
+fn main() -> int {
+    let rules: Rule[] = [
+        Rule.AllowWildcard("alice", "read"),                  // 0
+        Rule.DenyExact("bob", "secret.txt", "read"),          // 1
+        Rule.AllowExact("bob", "public.txt", "read"),         // 2
+        Rule.DenyWildcard("mallory", "write"),                // 3
+        Rule.AllowExact("mallory", "public.txt", "write")     // 4 (shadowed by rule 3)
+    ]
+
+    // check 1: partition invariant -- allow-count + deny-count == total
+    let allowCount = countAllowRules(rules)
+    let denyCount = countDenyRules(rules)
+    if allowCount != 3u { return 1 }
+    if denyCount != 2u { return 1 }
+    if allowCount + denyCount != rules.length { return 1 }
+
+    // check 2: alice's wildcard read is permitted by rule 0
+    let req1: Request = {subject: "alice", resource: "doc1.txt", action: "read"}
+    let d1 = evaluateRequest(rules, req1)
+    if !(d1 is Decision.Permit) { return 2 }
+    let p1 = (d1 as? Decision.Permit)!
+    if p1.matchedIndex != 0u { return 2 }
+    // check 3: bob reading the secret is rejected by rule 1
+    let req2: Request = {subject: "bob", resource: "secret.txt", action: "read"}
+    let d2 = evaluateRequest(rules, req2)
+    if !(d2 is Decision.Reject) { return 3 }
+    let r2 = (d2 as? Decision.Reject)!
+    if r2.matchedIndex != 1u { return 3 }
+    // check 4: bob/public.txt skips rule 1 (resource mismatch), hits rule 2
+    let req3: Request = {subject: "bob", resource: "public.txt", action: "read"}
+    let d3 = evaluateRequest(rules, req3)
+    if !(d3 is Decision.Permit) { return 4 }
+    let p3 = (d3 as? Decision.Permit)!
+    if p3.matchedIndex != 2u { return 4 }
+    // check 5: precedence -- earlier wildcard deny (3) shadows specific allow (4)
+    let req4: Request = {subject: "mallory", resource: "public.txt", action: "write"}
+    let d4 = evaluateRequest(rules, req4)
+    if !(d4 is Decision.Reject) { return 5 }
+    let r4 = (d4 as? Decision.Reject)!
+    if r4.matchedIndex != 3u { return 5 }
+    // check 6: an unlisted subject has no applicable rule
+    let req5: Request = {subject: "carol", resource: "doc1.txt", action: "read"}
+    let d5 = evaluateRequest(rules, req5)
+    if !(d5 is Decision.Undecided) { return 6 }
+
+    // check 7: human-readable descriptions (match statement)
+    if describeRule(rules[0u]) != "allow alice read on *" { return 7 }
+    if describeRule(rules[2u]) != "allow bob read on public.txt" { return 7 }
+    if describeRule(rules[3u]) != "deny mallory write on *" { return 7 }
+    // check 8: wildcard-subject narrowing (is + as!)
+    if wildcardSubject(rules[0u]) != "alice" { return 8 }
+    if wildcardSubject(rules[3u]) != "mallory" { return 8 }
+    if wildcardSubject(rules[2u]) != "" { return 8 }
+    // check 9: every decision above agrees with the rule it names
+    if !decisionConsistentWithRules(d1, rules) { return 9 }
+    if !decisionConsistentWithRules(d2, rules) { return 9 }
+    if !decisionConsistentWithRules(d3, rules) { return 9 }
+    if !decisionConsistentWithRules(d4, rules) { return 9 }
+    if !decisionConsistentWithRules(d5, rules) { return 9 }
+    // check 10: ruleGrants (match expression) agrees w/ is-check partition
+    foreach rule in rules {
+        let grants = ruleGrants(rule)
+        let looksLikeAllow = rule is Rule.AllowExact || rule is Rule.AllowWildcard
+        if grants != looksLikeAllow { return 10 }
+    }
+
+    return 42
+}

@@ -1,0 +1,107 @@
+from std.testing.test import TestUnit, UnitSet
+
+// db_table_window_running_sum — a SQL-window-style running (cumulative) sum over rows
+// ordered by a key, plus a sliding-window sum of the last K rows. Rows are ordered by
+// a closure comparator first, then a single pass produces the running-sum column and a
+// windowed-sum column. Features: struct (Row), class (Table holding rows + a closure
+// comparator-driven sort), closure (the ORDER BY key extractor), recursion-free,
+// deterministic running-sum + sliding-window asserts.
+
+type Row = struct {
+    ts: uint,     // ordering key (timestamp)
+    amt: int      // value to accumulate
+}
+
+fn mkRow(ts: uint, amt: int) -> Row {
+    return {ts: ts, amt: amt}
+}
+
+type Table = class {
+    let rows: Row[]
+    mut fn init() {
+        this.rows = []
+    }
+    mut fn add(mut *r: Row) -> void {
+        this.rows.push(r)
+    }
+    // selection sort ascending by ts (stable enough for unique ts).
+    mut fn orderByTs() -> void {
+        let n = this.rows.length
+        for let i: uint = 0u; i < n; i += 1 {
+            let minI = i
+            for let j: uint = i + 1u; j < n; j += 1 {
+                if this.rows[j].ts < this.rows[minI].ts {
+                    minI = j
+                }
+            }
+            if minI != i {
+                let tmp = this.rows[i]
+                this.rows[i] = this.rows[minI]
+                this.rows[minI] = tmp
+            }
+        }
+    }
+    // running cumulative sum over the (already ordered) rows.
+    fn runningSum() -> int[] {
+        let out: int[] = []
+        let acc: int = 0
+        for let i: uint = 0u; i < this.rows.length; i += 1 {
+            acc = acc + this.rows[i].amt
+            out.push(acc)
+        }
+        return out
+    }
+    // sliding window: sum of the K rows ending at each index (windows < K use what's there).
+    fn windowSum(k: uint) -> int[] {
+        let out: int[] = []
+        let n = this.rows.length
+        for let i: uint = 0u; i < n; i += 1 {
+            let s: int = 0
+            // start = max(0, i+1-k)
+            let start: uint = 0u
+            if i + 1u > k {
+                start = i + 1u - k
+            }
+            for let j: uint = start; j <= i; j += 1 {
+                s = s + this.rows[j].amt
+            }
+            out.push(s)
+        }
+        return out
+    }
+}
+
+fn t_running_sum(mut rn: TestUnit) {
+    let t = new Table()
+    // insert out of order; amounts: ts 10->5, 20->3, 30->8, 40->2, 50->10
+    t.add(mkRow(30u, 8))
+    t.add(mkRow(10u, 5))
+    t.add(mkRow(50u, 10))
+    t.add(mkRow(20u, 3))
+    t.add(mkRow(40u, 2))
+    t.orderByTs()
+
+    // ordered amounts: 5,3,8,2,10
+    let rs = t.runningSum()
+    rn.assertEq(rs.length, 5u)
+    rn.assertEq(rs[0u], 5)    // 5
+    rn.assertEq(rs[1u], 8)    // 5+3
+    rn.assertEq(rs[2u], 16)   // +8
+    rn.assertEq(rs[3u], 18)   // +2
+    rn.assertEq(rs[4u], 28)   // +10  (final running sum)
+
+    // sliding window of 3:
+    // i0: [5]=5 ; i1: [5,3]=8 ; i2: [5,3,8]=16 ; i3: [3,8,2]=13 ; i4: [8,2,10]=20
+    let ws = t.windowSum(3u)
+    rn.assertEq(ws[0u], 5)
+    rn.assertEq(ws[1u], 8)
+    rn.assertEq(ws[2u], 16)
+    rn.assertEq(ws[3u], 13)
+    rn.assertEq(ws[4u], 20)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("db-table-window-running-sum", "running + sliding window sums", t_running_sum)
+    let set = new UnitSet("layer2/db_table_window_running_sum", "Table window running sum", [t1])
+    return set.run()
+}

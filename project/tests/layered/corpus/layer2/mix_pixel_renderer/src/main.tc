@@ -1,0 +1,128 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_pixel_renderer — a tiny software rasterizer. A framebuffer (flat uint
+// array indexed as a 2D grid) is painted with shapes (variant Rect/HLine/Dot).
+// A shader closure transforms the written color. A recursive fill paints a
+// rectangle. A row process counts lit pixels in a row (order-independent over
+// all rows). Asserts a specific pixel color + total lit count.
+//
+// Features: 2D-as-flat array, variant, recursion (rect fill), closures (shader),
+// classes (framebuffer), processes/channel, match-via-is.
+
+type Shape = variant {
+    Rect(x: uint, y: uint, w: uint, h: uint, color: uint),
+    HLine(x: uint, y: uint, len: uint, color: uint),
+    Dot(x: uint, y: uint, color: uint)
+}
+
+type Framebuffer = class {
+    let pixels: uint[]
+    let width: uint
+    let height: uint
+    mut fn init(width: uint, height: uint) {
+        this.width = width
+        this.height = height
+        this.pixels = []
+        let i: uint = 0u
+        while i < width * height {
+            this.pixels.push(0u)
+            i = i + 1u
+        }
+    }
+    mut fn idx(x: uint, y: uint) -> uint = y * this.width + x
+    mut fn set(x: uint, y: uint, color: uint) -> void {
+        if x < this.width && y < this.height {
+            this.pixels[this.idx(x, y)] = color
+        }
+    }
+    fn get(x: uint, y: uint) -> uint = this.pixels[this.idx(x, y)]
+    // recursive rect fill, one row per recursion level
+    mut fn fillRows(x: uint, y: uint, w: uint, hRemaining: uint, color: uint, shader: fn(uint) -> uint) -> void {
+        if hRemaining == 0u { return }
+        let col = 0u
+        while col < w {
+            this.set(x + col, y, shader(color))
+            col = col + 1u
+        }
+        this.fillRows(x, y + 1u, w, hRemaining - 1u, color, shader)
+    }
+    mut fn rasterize(s: Shape, shader: fn(uint) -> uint) -> void {
+        if s is Shape.Rect {
+            let r = (s as? Shape.Rect)!
+            this.fillRows(r.x, r.y, r.w, r.h, r.color, shader)
+        } else if s is Shape.HLine {
+            let l = (s as? Shape.HLine)!
+            let c = 0u
+            while c < l.len {
+                this.set(l.x + c, l.y, shader(l.color))
+                c = c + 1u
+            }
+        } else {
+            let d = (s as? Shape.Dot)!
+            this.set(d.x, d.y, shader(d.color))
+        }
+    }
+    mut fn litInRow(y: uint) -> uint {
+        let c = 0u
+        let x: uint = 0u
+        while x < this.width {
+            if this.get(x, y) != 0u { c = c + 1u }
+            x = x + 1u
+        }
+        return c
+    }
+}
+
+// row process: echo a precomputed lit count for a row band (flat scalar)
+fn rowLit(ch: channel<uint>, n: uint) -> void {
+    ch.send(n)
+}
+
+fn t_render(mut rn: TestUnit) {
+    let fb = new Framebuffer(8u, 6u)
+    // shader closure: brighten color by +1 (so 0->stays special, lit colors shift)
+    let brighten = fn(c: uint) -> uint { return c + 1u }
+
+    // shapes
+    let shapes: Shape[] = []
+    shapes.push(Shape.Rect(1u, 1u, 3u, 2u, 4u))   // fills (1..3, 1..2) -> 6 px color 5
+    shapes.push(Shape.HLine(0u, 4u, 5u, 9u))      // fills (0..4, 4) -> 5 px color 10
+    shapes.push(Shape.Dot(7u, 0u, 2u))            // 1 px color 3
+
+    let i: uint = 0u
+    while i < shapes.length {
+        fb.rasterize(shapes[i], brighten)
+        i = i + 1u
+    }
+
+    // pixel checks (shader added +1 to each color):
+    rn.assertEq(fb.get(1u, 1u), 5u)   // rect color 4 -> 5
+    rn.assertEq(fb.get(3u, 2u), 5u)   // rect bottom-right corner
+    rn.assertEq(fb.get(0u, 4u), 10u)  // hline color 9 -> 10
+    rn.assertEq(fb.get(7u, 0u), 3u)   // dot color 2 -> 3
+    rn.assertEq(fb.get(0u, 0u), 0u)   // untouched background
+
+    // total lit pixels = 6 (rect) + 5 (hline) + 1 (dot) = 12
+    let totalLit = 0u
+    let y: uint = 0u
+    while y < fb.height {
+        totalLit = totalLit + fb.litInRow(y)
+        y = y + 1u
+    }
+    rn.assertEq(totalLit, 12u)
+
+    // row process echoes the lit count of row 1 (rect top row = 3)
+    let ch = channel<uint>(1)
+    spawn rowLit(ch, fb.litInRow(1u))
+    let (n, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(n, 3u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-pixel-renderer", "framebuffer+shape variant+recursion fill+shader closure+process", t_render)
+    let set = new UnitSet("layer2/mix_pixel_renderer", "pixel renderer kitchen sink", [t1])
+    return set.run()
+}

@@ -1,0 +1,129 @@
+// taxlib.tc — regional income-tax computation for oop_016_tax_calculator_regions.
+//
+// TaxRule is the structural interface every region dispatches through. A
+// single impl bundle (Deduction) is reused verbatim by both region classes
+// to turn gross income into taxable income above a personal allowance.
+// Each region class keeps its own "instances created" counter, and
+// TaxRegistry aggregates running totals across every region purely through
+// state, updated as a side effect of computeTax().
+
+type TaxRule = interface {
+    mut fn computeTax(income: f64) -> f64
+    fn regionName() -> string
+}
+
+type Deduction = impl (deduction: f64) {
+    mut fn taxableIncome(income: f64) -> f64 {
+        if income <= this.deduction {
+            return 0.0
+        }
+        return income - this.deduction
+    }
+}
+
+// The running numbers kept for TaxRegistry as a whole: main creates one and hands it to the code that uses it.
+type TaxRegistryStats = class {
+    let totalCollected: f64 = 0.0
+    let calculationCount: uint = 0u
+}
+
+// Static-only aggregator: no instance is ever created, only its static
+// methods are used; its numbers live in the stats object they are handed.
+type TaxRegistry = class {
+    mut fn init() { }
+
+    static fn record(mut taxRegistryStats: TaxRegistryStats, amount: f64) -> void {
+        taxRegistryStats.totalCollected = taxRegistryStats.totalCollected + amount
+        taxRegistryStats.calculationCount = taxRegistryStats.calculationCount + 1u
+    }
+
+    static fn averageTax(taxRegistryStats: TaxRegistryStats) -> f64 {
+        if taxRegistryStats.calculationCount == 0u {
+            return 0.0
+        }
+        return taxRegistryStats.totalCollected / (taxRegistryStats.calculationCount as f64)
+    }
+}
+
+// The running numbers kept for FlatRegion as a whole: main creates one and hands it to every FlatRegion.
+type FlatRegionStats = class {
+    let instances: uint = 0u
+}
+
+// Flat-rate region: a single rate applied above a personal deduction.
+type FlatRegion = class TaxRule {
+    let name: string
+    let rate: f64
+    let deduction: f64
+    let taxRegistryStats: TaxRegistryStats
+    impl Deduction(deduction)
+
+    mut fn init(mut *taxRegistryStats: TaxRegistryStats, mut flatRegionStats: FlatRegionStats, name: string, rate: f64, deduction: f64) {
+        this.taxRegistryStats = taxRegistryStats
+        this.name = name
+        this.rate = rate
+        this.deduction = deduction
+        flatRegionStats.instances = flatRegionStats.instances + 1u
+    }
+
+    mut fn computeTax(income: f64) -> f64 {
+        let tax = this.taxableIncome(income) * this.rate
+        TaxRegistry.record(this.taxRegistryStats, tax)
+        return tax
+    }
+
+    fn regionName() -> string = this.name
+}
+
+// The running numbers kept for BracketedRegion as a whole: main creates one and hands it to every BracketedRegion.
+type BracketedRegionStats = class {
+    let instances: uint = 0u
+}
+
+// Two-bracket progressive region: lowRate up to a threshold, highRate beyond
+// it, applied to income remaining after the personal deduction.
+type BracketedRegion = class TaxRule {
+    let name: string
+    let lowRate: f64
+    let highRate: f64
+    let threshold: f64
+    let deduction: f64
+    let taxRegistryStats: TaxRegistryStats
+    impl Deduction(deduction)
+
+    mut fn init(mut *taxRegistryStats: TaxRegistryStats, mut bracketedRegionStats: BracketedRegionStats, name: string, lowRate: f64, highRate: f64, threshold: f64, deduction: f64) {
+        this.taxRegistryStats = taxRegistryStats
+        this.name = name
+        this.lowRate = lowRate
+        this.highRate = highRate
+        this.threshold = threshold
+        this.deduction = deduction
+        bracketedRegionStats.instances = bracketedRegionStats.instances + 1u
+    }
+
+    mut fn computeTax(income: f64) -> f64 {
+        let taxable = this.taxableIncome(income)
+        if taxable <= this.threshold {
+            let tax = taxable * this.lowRate
+            TaxRegistry.record(this.taxRegistryStats, tax)
+            return tax
+        }
+        let lowPart = this.threshold * this.lowRate
+        let highPart = (taxable - this.threshold) * this.highRate
+        let tax = lowPart + highPart
+        TaxRegistry.record(this.taxRegistryStats, tax)
+        return tax
+    }
+
+    fn regionName() -> string = this.name
+}
+
+// -- reusable helper operating purely through the TaxRule interface --
+
+fn totalTax(mut regions: TaxRule[], income: f64) -> f64 {
+    let sum = 0.0
+    foreach r in regions {
+        sum = sum + r.computeTax(income)
+    }
+    return sum
+}

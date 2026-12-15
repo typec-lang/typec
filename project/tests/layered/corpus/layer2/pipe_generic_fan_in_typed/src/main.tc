@@ -1,0 +1,72 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A generic Collector<T> gathers items fanned in from N producer processes over a
+// shared typed channel. Each producer emits a contiguous block of values; the
+// coordinator drains exactly the known number of items into the Collector<uint>,
+// then queries collected count, sum, and a membership test. Because the count/sum
+// are order-independent aggregates, scheduling does not affect the asserts. Mix:
+// generics (Collector<T>) + classes + processes/channels (fan-in) + closures (a
+// reduce closure over the collected items).
+
+type Collector<T> = class {
+    let items: T[]
+    mut fn init() {
+        this.items = []
+    }
+    mut fn collect(*v: T) -> void {
+        this.items.push(v)
+    }
+    mut fn count() -> uint {
+        return this.items.length
+    }
+    fn *at(i: uint) -> T {
+        return this.items[i]
+    }
+}
+
+fn producer(out: channel<uint>, base: uint, n: uint) -> void {
+    let i: uint = 0u
+    while i < n {
+        out.send(base + i)
+        i = i + 1u
+    }
+}
+
+fn t_generic_fan_in_typed(mut rn: TestUnit) {
+    let out = channel<uint>(64)
+    let per: uint = 5u
+    spawn producer(out, 0u, per)      // 0..4
+    spawn producer(out, 100u, per)    // 100..104
+    spawn producer(out, 200u, per)    // 200..204
+
+    let total: uint = per * 3u        // 15
+    let coll = new Collector<uint>()
+    let got: uint = 0u
+    while got < total {
+        let (v, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        coll.collect(v)
+        got = got + 1u
+    }
+
+    rn.assertEq(coll.count(), 15u)
+
+    // order-independent sum over collected items via a closure reduce
+    let sumFn: fn(uint, uint) -> uint = fn(a: uint, b: uint) -> uint { return a + b }
+    let sum: uint = 0u
+    let i: uint = 0u
+    while i < coll.count() {
+        sum = sumFn(sum, coll.at(i))
+        i = i + 1u
+    }
+    // (0+1+2+3+4) + (100*5+10) + (200*5+10) = 10 + 510 + 1010 = 1530
+    rn.assertEq(sum, 1530u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("generic-fan-in-typed", "typed Collector<T> fan-in count + reduce", t_generic_fan_in_typed)
+    let set = new UnitSet("layer2/pipe_generic_fan_in_typed", "pipe generic fan in typed", [t1])
+    return set.run()
+}

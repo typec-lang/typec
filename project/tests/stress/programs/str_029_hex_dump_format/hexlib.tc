@@ -1,0 +1,175 @@
+// hexlib.tc — classic `hexdump -C`-style formatter/parser: fixed-width lines
+// of "<8-digit hex offset>  <16 space-separated hex byte pairs, extra gap
+// after the 8th>|<16-char ascii column, '.' for non-printable>|". Every line
+// this library emits is exactly the same width regardless of how many real
+// bytes it carries (missing trailing bytes are space-padded), which is what
+// makes the parser side able to slice by fixed position instead of guessing.
+// Exercises: charAt (digit/alphabet lookup), substring (offset + hex-portion
+// slicing), indexOf (pipe/'=' scanning, digit-value lookup), split (token
+// + line splitting), toInt (decimal length header), cat (piecewise build).
+
+let const HEX_DIGITS: string = "0123456789abcdef"
+let const PRINTABLE: string =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+// --- byte <-> 2-char hex, offset <-> 8-char hex ------------------------
+
+fn hexDigitValue(c: string) -> uint {
+    return HEX_DIGITS.indexOf(c)
+}
+
+fn byteToHex(b: byte) -> string {
+    let v: uint = b as uint
+    let hi: uint = v / 16u
+    let lo: uint = v % 16u
+    return HEX_DIGITS.charAt(hi).cat(HEX_DIGITS.charAt(lo))
+}
+
+fn hexPairToByte(pair: string) -> byte {
+    let hi = hexDigitValue(pair.charAt(0u))
+    let lo = hexDigitValue(pair.charAt(1u))
+    let v: uint = hi * 16u + lo
+    return v as byte
+}
+
+fn formatOffset(offset: uint) -> string {
+    let digits: string[] = []
+    let v = offset
+    foreach i: uint in 0u, 8u {
+        digits.push(HEX_DIGITS.charAt(v % 16u))
+        v = v / 16u
+    }
+    let result = ""
+    let n: uint = digits.length
+    foreach i: uint in 0u, 8u {
+        result = result.cat(digits[n - 1u - i])
+    }
+    return result
+}
+
+fn parseOffset(s: string) -> uint {
+    let result: uint = 0u
+    foreach i: uint in 0u, 8u {
+        result = result * 16u + hexDigitValue(s.charAt(i))
+    }
+    return result
+}
+
+// --- byte <-> ascii column char -----------------------------------------
+
+fn isPrintableAscii(b: byte) -> bool {
+    let v: uint = b as uint
+    return v >= 32u && v <= 126u
+}
+
+fn toAsciiChar(b: byte) -> string {
+    if !isPrintableAscii(b) { return "." }
+    return PRINTABLE.charAt((b as uint) - 32u)
+}
+
+fn countNonPrintable(data: byte[]) -> uint {
+    let count: uint = 0u
+    foreach b in data {
+        if !isPrintableAscii(b) { count = count + 1u }
+    }
+    return count
+}
+
+// --- one dump line (<=16 bytes), fixed-width regardless of chunk size --
+
+fn formatHexLine(chunk: byte[], offset: uint) -> string {
+    let hexPart = ""
+    let asciiPart = ""
+    foreach i: uint in 0u, 16u {
+        if i < chunk.length {
+            hexPart = hexPart.cat(byteToHex(chunk[i])).cat(" ")
+            asciiPart = asciiPart.cat(toAsciiChar(chunk[i]))
+        } else {
+            hexPart = hexPart.cat("   ")
+            asciiPart = asciiPart.cat(" ")
+        }
+        if i == 7u { hexPart = hexPart.cat(" ") }
+    }
+    return formatOffset(offset).cat("  ").cat(hexPart).cat("|").cat(asciiPart).cat("|")
+}
+
+fn hexDump(data: byte[]) -> string[] {
+    let lines: string[] = []
+    let n: uint = data.length
+    let offset: uint = 0u
+    while offset < n {
+        let remaining: uint = n - offset
+        let chunkLen: uint = if remaining < 16u => remaining else 16u
+        lines.push(formatHexLine(data.slice(offset, offset + chunkLen), offset))
+        offset = offset + 16u
+    }
+    return lines
+}
+
+// --- parse a dump line back -------------------------------------------
+
+local fn filterNonEmpty(arr: string[]) -> string[] {
+    let result: string[] = []
+    foreach s in arr {
+        if !s.isEmpty() { result.push(s) }
+    }
+    return result
+}
+
+fn lineOffset(line: string) -> uint {
+    return parseOffset(line.substring(0u, 8u))
+}
+
+fn extractHexPortion(line: string) -> string {
+    return line.substring(10u, line.indexOf("|"))
+}
+
+fn extractAscii(line: string) -> string {
+    let afterFirstPipe = line.substring(line.indexOf("|") + 1u, line.length())
+    return afterFirstPipe.substring(0u, afterFirstPipe.indexOf("|"))
+}
+
+fn parseHexLine(line: string) -> byte[] {
+    let tokens = filterNonEmpty(extractHexPortion(line).split(" "))
+    let result: byte[] = []
+    foreach t in tokens {
+        result.push(hexPairToByte(t))
+    }
+    return result
+}
+
+fn parseHexDump(lines: string[]) -> byte[] {
+    let result: byte[] = []
+    foreach line in lines {
+        result = result.concat(parseHexLine(line))
+    }
+    return result
+}
+
+fn bytesEqual(a: byte[], b: byte[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, v in a {
+        if v != b[i] { return false }
+    }
+    return true
+}
+
+// --- length-prefixed framing on top of the dump ("LEN=<decimal>" header) -
+
+fn frameLength(header: string) -> uint {
+    let numStr = header.substring(header.indexOf("=") + 1u, header.length())
+    return numStr.toInt() as uint
+}
+
+fn frameDump(data: byte[]) -> string[] {
+    let lines: string[] = []
+    lines.push("LEN=" + (data.length as int))
+    foreach line in hexDump(data) {
+        lines.push(line)
+    }
+    return lines
+}
+
+fn parseFrame(frameLines: string[]) -> byte[] {
+    return parseHexDump(frameLines.slice(1u, frameLines.length))
+}

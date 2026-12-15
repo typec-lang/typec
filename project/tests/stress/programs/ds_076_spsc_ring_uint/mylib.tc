@@ -1,0 +1,108 @@
+// mylib.tc — single-producer/single-consumer style ring buffer of uint.
+//
+// A real SPSC ring keeps two independent roles (producer only ever writes
+// at `tail`, consumer only ever reads at `head`) that a caller should be
+// able to see through narrow structural views instead of the full class.
+// We simulate the two roles from one thread (deterministic), but the
+// buffer is driven exclusively through the `Producer` / `Consumer`
+// interfaces to prove the structural dispatch actually goes to the same
+// underlying object.
+
+type Producer = interface {
+    mut fn offer(v: uint) -> bool
+    mut fn produced() -> uint
+    mut fn dropped() -> uint
+}
+
+type Consumer = interface {
+    mut fn poll() -> uint?
+    mut fn consumed() -> uint
+    mut fn available() -> uint
+}
+
+type SpscRing = class Producer, Consumer {
+    let slots: uint[]
+    let cap: uint
+    let head: uint
+    let tail: uint
+    let fill: uint
+    let producedCount: uint
+    let consumedCount: uint
+    let droppedCount: uint
+    let highWater: uint
+
+    mut fn init(capacity: uint) {
+        this.slots = new uint[](capacity, 0u)
+        this.cap = capacity
+        this.head = 0u
+        this.tail = 0u
+        this.fill = 0u
+        this.producedCount = 0u
+        this.consumedCount = 0u
+        this.droppedCount = 0u
+        this.highWater = 0u
+    }
+
+    mut fn offer(v: uint) -> bool {
+        if this.fill == this.cap {
+            this.droppedCount = this.droppedCount + 1u
+            return false
+        }
+        this.slots[this.tail] = v
+        this.tail = (this.tail + 1u) % this.cap
+        this.fill = this.fill + 1u
+        this.producedCount = this.producedCount + 1u
+        if this.fill > this.highWater {
+            this.highWater = this.fill
+        }
+        return true
+    }
+
+    mut fn poll() -> uint? {
+        if this.fill == 0u {
+            return null
+        }
+        let v = this.slots[this.head]
+        this.head = (this.head + 1u) % this.cap
+        this.fill = this.fill - 1u
+        this.consumedCount = this.consumedCount + 1u
+        return v
+    }
+
+    fn produced() -> uint = this.producedCount
+    fn consumed() -> uint = this.consumedCount
+    fn dropped() -> uint = this.droppedCount
+    fn available() -> uint = this.fill
+    fn capacity() -> uint = this.cap
+    fn highWaterMark() -> uint = this.highWater
+}
+
+// Drive `count` sequential values (starting at `start`, ascending) through
+// the producer side, returning how many were actually accepted (the rest
+// were dropped because the ring was full).
+fn produceRun(mut p: Producer, start: uint, count: uint) -> uint {
+    let accepted: uint = 0u
+    foreach i: uint in 0u, count {
+        if p.offer(start + i) {
+            accepted = accepted + 1u
+        }
+    }
+    return accepted
+}
+
+// Drain up to `maxCount` values from the consumer side into a freshly
+// preallocated array, returning the number actually drained (fewer if the
+// ring ran dry first).
+fn consumeRun(mut c: Consumer, maxCount: uint) -> uint[] {
+    let out: uint[] = new uint[](maxCount, 0u)
+    let n: uint = 0u
+    while n < maxCount {
+        let v = c.poll()
+        if v is null {
+            break
+        }
+        out[n] = v!
+        n = n + 1u
+    }
+    return out.slice(0u, n)
+}

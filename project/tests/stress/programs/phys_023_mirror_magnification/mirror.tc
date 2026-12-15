@@ -1,0 +1,86 @@
+// mirror.tc — paraxial spherical-mirror optics: 1/do + 1/di = 1/f, f = r/2.
+// REAL axis: reflection sends the image back to the object's side, so a
+// mirror SUBTRACTS di from its position (a lens ADDS it). UNFOLDED axis:
+// the standard trick for chaining mirrors — draw each reflection as if
+// the beam kept going straight through an equivalent lens of the same f
+// (paraxially a mirror bends a ray by -y/f, same as a lens). Folding one
+// unfolded image back onto the real axis: realPos = 2*pos - unfoldedPos.
+
+from std.math import absF
+
+type Mirror = struct { r: f64, pos: f64 }
+type Ray = struct { pos: f64, y: f64, u: f64 }
+type ImagePoint = struct { pos: f64, height: f64, mag: f64 }
+
+fn focalLength(mirror: Mirror) -> f64 = mirror.r / 2.0
+
+// Solve 1/do + 1/di = 1/f for di.
+fn mirrorImageDistance(objDist: f64, f: f64) -> f64 = 1.0 / (1.0 / f - 1.0 / objDist)
+
+fn mirrorMagnification(objDist: f64, imgDist: f64) -> f64 = 0.0 - imgDist / objDist
+
+// foldSign -1.0 = REAL axis (subtract di); +1.0 = UNFOLDED axis (add di).
+fn mirrorImageAxis(objPos: f64, objHeight: f64, mirror: Mirror, foldSign: f64) -> ImagePoint {
+    let objDist = mirror.pos - objPos
+    let f = focalLength(mirror)
+    let imgDist = mirrorImageDistance(objDist, f)
+    let mag = mirrorMagnification(objDist, imgDist)
+    return {pos: mirror.pos + foldSign * imgDist, height: objHeight * mag, mag: mag}
+}
+
+fn mirrorImage(objPos: f64, objHeight: f64, mirror: Mirror) -> ImagePoint = mirrorImageAxis(objPos, objHeight, mirror, 0.0 - 1.0)
+
+// Same equation, unfolded axis — feeds the multi-mirror machinery below.
+fn mirrorImageUnfolded(objPos: f64, objHeight: f64, mirror: Mirror) -> ImagePoint = mirrorImageAxis(objPos, objHeight, mirror, 1.0)
+
+// Sequential closed-form imaging through an ordered mirror array
+// (unfolded axis): each mirror's object is the previous stage's image.
+fn sequentialSystemImageUnfolded(objPos: f64, objHeight: f64, mirrors: Mirror[]) -> ImagePoint {
+    let curPos = objPos
+    let curHeight = objHeight
+    let totalMag = 1.0
+    let i: uint = 0u
+    while i < mirrors.length {
+        let img = mirrorImageUnfolded(curPos, curHeight, mirrors[i])
+        curPos = img.pos
+        curHeight = img.height
+        totalMag = totalMag * img.mag
+        i = i + 1u
+    }
+    return {pos: curPos, height: curHeight, mag: totalMag}
+}
+
+// -- Independent two-ray geometric tracing (unfolded axis) --
+
+fn propagateRay(ray: Ray, toPos: f64) -> Ray {
+    let d = toPos - ray.pos
+    return {pos: toPos, y: ray.y + d * ray.u, u: ray.u}
+}
+
+fn reflectRay(ray: Ray, mirror: Mirror) -> Ray = {pos: ray.pos, y: ray.y, u: ray.u - ray.y / focalLength(mirror)}
+
+fn traceRayUnfolded(startRay: Ray, mirrors: Mirror[]) -> Ray {
+    let ray = { ...startRay }      // explicit shallow copy: startRay is an immutable
+                                // parameter and this loop reassigns `ray`
+    let i: uint = 0u
+    while i < mirrors.length {
+        ray = propagateRay(ray, mirrors[i].pos)
+        ray = reflectRay(ray, mirrors[i])
+        i = i + 1u
+    }
+    return ray
+}
+
+fn intersectRays(a: Ray, b: Ray) -> ImagePoint {
+    let x = (b.y - b.u * b.pos - a.y + a.u * a.pos) / (a.u - b.u)
+    let h = a.y + a.u * (x - a.pos)
+    return {pos: x, height: h, mag: 0.0}
+}
+
+fn imageBySystemTraceUnfolded(objPos: f64, objHeight: f64, slope1: f64, slope2: f64, mirrors: Mirror[]) -> ImagePoint {
+    let ray1: Ray = {pos: objPos, y: objHeight, u: slope1}
+    let ray2: Ray = {pos: objPos, y: objHeight, u: slope2}
+    let out1 = traceRayUnfolded(ray1, mirrors)
+    let out2 = traceRayUnfolded(ray2, mirrors)
+    return intersectRays(out1, out2)
+}

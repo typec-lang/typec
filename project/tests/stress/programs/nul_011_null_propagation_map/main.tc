@@ -1,0 +1,111 @@
+//@exit 42
+// Features: nullable BASIC types int?/f64?/bool?, `??` nullish coalescing,
+// `!` denull, `?.` optional-chain hops (through a nullable struct field into
+// a second nullable struct), null checks with real logic on BOTH branches.
+// Domain: a formula evaluator over a sparse cell environment — evaluating a
+// formula MAPS it through the env and PROPAGATES null for any missing cell,
+// null reading, or division by zero, instead of crashing or defaulting.
+
+from mylib import Cell, Meta, Expr, lookupCell, getValue, getVerified,
+    getSamples, addOpt, subOpt, mulOpt, divOpt, negOpt, evalExpr, mapEval,
+    countLive, sumSkipNull, sumStrict, liveOnly, allVerified, totalSamples,
+    describeResult
+
+fn main() -> int {
+    // 1) Lifted arithmetic combinators: real work on both the live and the
+    //    null branch of each operand.
+    if addOpt(3.0, 4.0) != 7.0 { return 1 }
+    if addOpt(3.0, null) != null { return 2 }
+    if addOpt(null, null) != null { return 3 }
+    if subOpt(10.0, 4.0) != 6.0 { return 4 }
+    if mulOpt(3.0, null) != null { return 5 }
+    if divOpt(4.0, 2.0) != 2.0 { return 6 }
+    if divOpt(4.0, 0.0) != null { return 7 }
+    if divOpt(null, 5.0) != null { return 8 }
+    if negOpt(5.0) != -5.0 { return 9 }
+    if negOpt(null) != null { return 10 }
+
+    // Environment: five named cells with deliberately varied nullability.
+    let env: Cell[] = [
+        {name: "a", value: 3.0, meta: {verified: true, samples: 10}},
+        {name: "b", value: 4.0, meta: {verified: true, samples: 5}},
+        {name: "c", value: null, meta: {verified: false, samples: null}},
+        {name: "d", value: 2.0, meta: null},
+        {name: "z", value: 0.0, meta: {verified: true, samples: 1}}
+    ]
+
+    // Formulas — "missing" is never inserted into env, exercising a pure
+    // lookup-miss propagation with no cell object at all.
+    let e1: Expr = Expr.Add(Expr.Var("a"), Expr.Var("b"))                 // 3 + 4
+    let e2: Expr = Expr.Mul(Expr.Var("a"), Expr.Var("b"))                 // 3 * 4
+    let e3: Expr = Expr.Div(Expr.Var("a"), Expr.Var("z"))                 // 3 / 0
+    let e4: Expr = Expr.Add(Expr.Var("a"), Expr.Var("c"))                 // 3 + null-value
+    let e5: Expr = Expr.Add(Expr.Var("a"), Expr.Var("missing"))           // 3 + missing-cell
+    let e6: Expr = Expr.Neg(Expr.Var("d"))                                // -2
+    let e7: Expr = Expr.Sub(Expr.Mul(Expr.Var("a"), Expr.Const(2.0)), Expr.Var("b"))  // (3*2)-4
+    let e8: Expr = Expr.Div(Expr.Var("b"), Expr.Sub(Expr.Var("a"), Expr.Const(3.0)))  // 4/(3-3)
+
+    // 2) Per-formula propagation, checked node by node.
+    if evalExpr(env, e1) != 7.0 { return 11 }
+    if evalExpr(env, e2) != 12.0 { return 12 }
+    if evalExpr(env, e3) != null { return 13 }
+    if evalExpr(env, e4) != null { return 14 }
+    if evalExpr(env, e5) != null { return 15 }
+    if evalExpr(env, e6) != -2.0 { return 16 }
+    if evalExpr(env, e7) != 2.0 { return 17 }
+    if evalExpr(env, e8) != null { return 18 }
+
+    // 3) The map + folds over the whole batch.
+    let exprs: Expr[] = [e1, e2, e3, e4, e5, e6, e7, e8]
+    let results: f64?[] = mapEval(env, exprs)
+    if results.length != 8u { return 19 }
+    if countLive(results) != 4 { return 20 }          // e1, e2, e6, e7 are live
+    if sumSkipNull(results) != 19.0 { return 21 }      // 7 + 12 - 2 + 2
+    if sumStrict(results) != null { return 22 }        // some entries are null
+
+    // 4) Cross-check: liveOnly's manual sum must agree with sumSkipNull,
+    //    and its count must agree with countLive — an algebraic invariant,
+    //    not a re-hardcoded constant.
+    let live = liveOnly(results)
+    if live.length != 4u { return 23 }
+    let sumL = 0.0
+    foreach v in live {
+        sumL = sumL + v
+    }
+    if sumL != sumSkipNull(results) { return 24 }
+
+    // 5) `?.` / `??` exercised directly in main: a hit and a miss through
+    //    the same chain.
+    if (lookupCell(env, "a")?.value ?? -1.0) != 3.0 { return 25 }
+    if (lookupCell(env, "missing")?.value ?? -1.0) != -1.0 { return 26 }
+
+    // 6) Two-hop `?.` distinguishing "meta present, field null" (c) from
+    //    "meta itself absent" (d) — both must resolve to null, for
+    //    different reasons.
+    if getVerified(env, "z") != true { return 27 }
+    if getVerified(env, "d") != null { return 28 }
+    if getSamples(env, "c") != null { return 29 }
+    if getSamples(env, "d") != null { return 30 }
+
+    // 7) bool? three-valued AND: explicit false beats null, null beats
+    //    all-true, and a wholly-missing key behaves like a null flag.
+    if allVerified(env, ["a", "b"]) != true { return 31 }
+    if allVerified(env, ["a", "c"]) != false { return 32 }
+    if allVerified(env, ["a", "d"]) != null { return 33 }
+    if allVerified(env, ["c", "d"]) != false { return 34 }
+    if allVerified(env, ["missing"]) != null { return 35 }
+
+    // 8) int? strict aggregate.
+    if totalSamples(env, ["a", "b"]) != 15 { return 36 }
+    if totalSamples(env, ["a", "c"]) != null { return 37 }
+    if totalSamples(env, ["a", "d"]) != null { return 38 }
+    if totalSamples(env, ["z"]) != 1 { return 39 }
+
+    // 9) describeResult: null branch plus all three non-null branches.
+    if describeResult(results[0u]) != "positive" { return 40 }
+    if describeResult(results[2u]) != "n/a" { return 41 }
+    if describeResult(-3.5) != "negative" { return 43 }
+    if describeResult(0.0) != "zero" { return 44 }
+
+    return 42
+}

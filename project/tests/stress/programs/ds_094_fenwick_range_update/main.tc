@@ -1,0 +1,191 @@
+//@exit 42
+// Features: classes with init, interfaces, nullable returns, new T[](n) preallocation
+// Theme: range-update / range-query Fenwick tree (BIT), built from two
+// internal point-update BITs via the difference-array trick. Checks:
+// fresh-state invariants, full pointQuery/rangeSum agreement against a
+// brute-force mirror array, structural interface dispatch (RangeSumIndex)
+// agreeing with the concrete class, a nullable firstIndexWithValue search
+// cross-checked against an independent scan, and an algebraic additivity
+// invariant of rangeUpdate over overlapping probe windows (checked purely
+// against the tree itself, not the mirror).
+
+from fenwick import RangeSumIndex, RangeFenwick, bruteRangeUpdate, bruteRangeSum, overlapLen
+
+// Independent linear scan for the first 1-indexed position (1..n) whose
+// mirror value equals `target`; null if none. Shares no code with
+// RangeFenwick.firstIndexWithValue.
+local fn bruteFirstIndexWithValue(mirror: int[], n: uint, target: int) -> uint? {
+    let i: uint = 1u
+    while i <= n {
+        if mirror[i] == target {
+            return i
+        }
+        i = i + 1u
+    }
+    return null
+}
+
+fn main() -> int {
+    let const n: uint = 20u
+    let rf = new RangeFenwick(n)
+
+    // Check 1: a fresh tree is all-zero everywhere and size() reports n.
+    if rf.size() != n {
+        return 1
+    }
+    let i: uint = 1u
+    while i <= n {
+        if rf.pointQuery(i) != 0 {
+            return 1
+        }
+        i = i + 1u
+    }
+    if rf.rangeSum(1u, n) != 0 {
+        return 1
+    }
+
+    // 1-indexed mirror array (index 0 unused), kept in lockstep with the
+    // tree via the same brute-force helpers used for the final cross-check.
+    let mirror: int[] = new int[](n + 1u, 0)
+    mirror[0u] = 0
+    i = 1u
+    while i <= n {
+        mirror[i] = 0
+        i = i + 1u
+    }
+
+    // Ten range updates, some overlapping, some single-index, spanning the
+    // full [1, n] window at least once.
+    let updL: uint[] = [1u, 3u, 5u, 2u, 10u, 15u, 7u, 1u, 12u, 18u]
+    let updR: uint[] = [5u, 8u, 10u, 9u, 14u, 20u, 7u, 20u, 12u, 19u]
+    let updD: int[] = [3, -2, 5, 1, -4, 2, 10, -1, 7, -3]
+
+    let u: uint = 0u
+    while u < updL.length {
+        rf.rangeUpdate(updL[u], updR[u], updD[u])
+        bruteRangeUpdate(mirror, updL[u], updR[u], updD[u])
+        u = u + 1u
+    }
+
+    // Check 2: every point value matches the mirror after all ten updates.
+    i = 1u
+    while i <= n {
+        if rf.pointQuery(i) != mirror[i] {
+            return 2
+        }
+        i = i + 1u
+    }
+
+    // Check 3: every (l, r) range sum matches the mirror's brute-force sum.
+    let l: uint = 1u
+    let r: uint = 1u
+    while l <= n {
+        r = l
+        while r <= n {
+            if rf.rangeSum(l, r) != bruteRangeSum(mirror, l, r) {
+                return 3
+            }
+            r = r + 1u
+        }
+        l = l + 1u
+    }
+
+    // Check 4: the structural interface handle agrees with the concrete
+    // class handle on every query surface.
+    let asIndex: RangeSumIndex = rf
+    if asIndex.size() != rf.size() {
+        return 4
+    }
+    i = 1u
+    while i <= n {
+        if asIndex.pointQuery(i) != rf.pointQuery(i) {
+            return 4
+        }
+        i = i + 1u
+    }
+    u = 0u
+    while u < updL.length {
+        if asIndex.rangeSum(updL[u], updR[u]) != rf.rangeSum(updL[u], updR[u]) {
+            return 4
+        }
+        u = u + 1u
+    }
+
+    // Check 5: firstIndexWithValue, both the "found" and "not found" (null)
+    // paths, cross-checked against an independent brute-force scan.
+    let presentTarget = mirror[7u]
+    let wantPresent = bruteFirstIndexWithValue(mirror, n, presentTarget)
+    if wantPresent == null {
+        return 5
+    }
+    let gotPresent = rf.firstIndexWithValue(presentTarget)
+    if gotPresent == null || gotPresent! != wantPresent! {
+        return 5
+    }
+
+    let absentTarget = 100000
+    while bruteFirstIndexWithValue(mirror, n, absentTarget) != null {
+        absentTarget = absentTarget + 1
+    }
+    if rf.firstIndexWithValue(absentTarget) != null {
+        return 5
+    }
+
+    // Check 6: algebraic additivity invariant -- applying one more
+    // rangeUpdate(ul, ur, delta) must change every probe window's sum by
+    // exactly delta * overlapLen(update, probe), checked purely against
+    // the tree (no mirror involved).
+    let probeL: uint[] = [1u, 6u, 9u, 14u, 20u, 1u]
+    let probeR: uint[] = [4u, 13u, 9u, 20u, 20u, 20u]
+    let oldSums: int[] = new int[](probeL.length, 0)
+    u = 0u
+    while u < probeL.length {
+        oldSums[u] = rf.rangeSum(probeL[u], probeR[u])
+        u = u + 1u
+    }
+
+    let const ul: uint = 6u
+    let const ur: uint = 13u
+    let const extraDelta: int = 9
+    rf.rangeUpdate(ul, ur, extraDelta)
+    bruteRangeUpdate(mirror, ul, ur, extraDelta)
+
+    u = 0u
+    while u < probeL.length {
+        let newSum = rf.rangeSum(probeL[u], probeR[u])
+        let expectedDelta = extraDelta * (overlapLen(ul, ur, probeL[u], probeR[u]) as int)
+        if newSum - oldSums[u] != expectedDelta {
+            return 6
+        }
+        u = u + 1u
+    }
+
+    // Check 7: after the extra update, the tree is still fully consistent
+    // with the independently mirrored brute-force array.
+    i = 1u
+    while i <= n {
+        if rf.pointQuery(i) != mirror[i] {
+            return 7
+        }
+        i = i + 1u
+    }
+    l = 1u
+    while l <= n {
+        if rf.rangeSum(l, n) != bruteRangeSum(mirror, l, n) {
+            return 7
+        }
+        l = l + 1u
+    }
+
+    // Check 8: single-index range sum is structurally identical to a point
+    // query, for every index.
+    i = 1u
+    while i <= n {
+        if rf.rangeSum(i, i) != rf.pointQuery(i) {
+            return 8
+        }
+        i = i + 1u
+    }
+
+    return 42
+}

@@ -1,0 +1,176 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_turn_game_ai_minimax — a tic-tac-toe AI. The Board (class) holds a 9-cell
+// flat array (0 empty, 1 X, 2 O). minimax recurses over the game tree to score
+// each move; a closure supplies the static eval (win/loss/draw). A variant models
+// the game Outcome (XWins/OWins/Draw/Ongoing). The AI picks the best move on a
+// fixed position; a worker process re-runs minimax on the same position to
+// confirm the chosen move's score (single scalar). Asserts: the AI's chosen move
+// index, the position's minimax value, the detected outcome, and the process
+// cross-check.
+//
+// Features: class (Board), recursion (minimax), variant (Outcome), closures
+// (eval), generics (a Move<T> wrapper), process/channel.
+
+type Outcome = variant {
+    XWins(),
+    OWins(),
+    Draw(),
+    Ongoing()
+}
+
+type Move<T> = class {
+    let index: T
+    let score: int
+    mut fn init(*index: T, score: int) {
+        this.index = index
+        this.score = score
+    }
+}
+
+type Board = class {
+    let cells: int[]
+    mut fn init(*cells: int[]) { this.cells = cells }
+    fn copy() -> Board {
+        let c: int[] = []
+        let i: uint = 0u
+        while i < this.cells.length {
+            c.push(this.cells[i])
+            i = i + 1u
+        }
+        return new Board(c)
+    }
+    fn isEmpty(i: uint) -> bool = this.cells[i] == 0
+    mut fn play(i: uint, player: int) -> void { this.cells[i] = player }
+    // win lines
+    mut fn lineWin(player: int) -> bool {
+        let lines: int[][] = [
+            [0, 1, 2], [3, 4, 5], [6, 7, 8],
+            [0, 3, 6], [1, 4, 7], [2, 5, 8],
+            [0, 4, 8], [2, 4, 6]
+        ]
+        let i: uint = 0u
+        while i < lines.length {
+            let ln = lines[i]
+            if this.cells[ln[0u] as uint] == player &&
+               this.cells[ln[1u] as uint] == player &&
+               this.cells[ln[2u] as uint] == player {
+                return true
+            }
+            i = i + 1u
+        }
+        return false
+    }
+    mut fn full() -> bool {
+        let i: uint = 0u
+        while i < this.cells.length {
+            if this.cells[i] == 0 { return false }
+            i = i + 1u
+        }
+        return true
+    }
+    fn outcome() -> Outcome {
+        if this.lineWin(1) { return Outcome.XWins() }
+        if this.lineWin(2) { return Outcome.OWins() }
+        if this.full() { return Outcome.Draw() }
+        return Outcome.Ongoing()
+    }
+}
+
+// minimax: X maximizing (+10), O minimizing (-10), with depth tiebreak.
+// `eval` closure converts a terminal outcome to a score for X.
+fn minimax(b: Board, player: int, depth: int, eval: fn(Outcome, int) -> int) -> int {
+    let oc = b.outcome()
+    if !(oc is Outcome.Ongoing) {
+        return eval(oc, depth)
+    }
+    let best = if player == 1 => -1000 else 1000
+    let i: uint = 0u
+    while i < 9u {
+        if b.isEmpty(i) {
+            let nb = b.copy()
+            nb.play(i, player)
+            let next = if player == 1 => 2 else 1
+            let score = minimax(nb, next, depth + 1, eval)
+            if player == 1 {
+                if score > best { best = score }
+            } else {
+                if score < best { best = score }
+            }
+        }
+        i = i + 1u
+    }
+    return best
+}
+
+// pick the best move index for X
+fn bestMove(b: Board, eval: fn(Outcome, int) -> int) -> Move<uint> {
+    let bestScore = -1000
+    let bestIdx = 0u
+    let i: uint = 0u
+    while i < 9u {
+        if b.isEmpty(i) {
+            let nb = b.copy()
+            nb.play(i, 1)
+            let score = minimax(nb, 2, 1, eval)
+            if score > bestScore {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        i = i + 1u
+    }
+    return new Move<uint>(bestIdx, bestScore)
+}
+
+fn confirmScore(ch: channel<int>, cells: int[], idx: uint, eval: fn(Outcome, int) -> int) -> void {
+    let b = new Board(cells.slice(0u, cells.length))
+    b.play(idx, 1)
+    ch.send(minimax(b, 2, 1, eval))
+}
+
+fn t_minimax(mut rn: TestUnit) {
+    // eval: XWins -> 10-depth, OWins -> depth-10, Draw -> 0
+    let eval = fn(oc: Outcome, depth: int) -> int {
+        if oc is Outcome.XWins { return 10 - depth }
+        if oc is Outcome.OWins { return depth - 10 }
+        return 0
+    }
+
+    // position: X to move, X can win immediately by completing the top row.
+    //   X X .      cells: [1,1,0,
+    //   O O .             2,2,0,
+    //   . . .             0,0,0]
+    //   index 2 completes X's top row -> immediate win.
+    let cells: int[] = [1, 1, 0, 2, 2, 0, 0, 0, 0]
+    let b = new Board(cells)
+
+    let mv = bestMove(b, eval)
+    // best move is index 2 (instant win)
+    rn.assertEq(mv.index, 2u)
+    // playing index 2 wins for X at depth 1 -> score 10-1 = 9
+    rn.assertEq(mv.score, 9)
+
+    // outcome detection on a finished X-win board (top row complete)
+    let won = new Board([1, 1, 1, 2, 2, 0, 0, 0, 0])
+    rn.assertEq(won.outcome() is Outcome.XWins, true)
+
+    // a drawn full board
+    let drawn = new Board([1, 2, 1, 1, 2, 2, 2, 1, 1])
+    rn.assertEq(drawn.outcome() is Outcome.Draw, true)
+
+    // worker re-runs minimax for the winning move -> score 9
+    let ch = channel<int>(2)
+    spawn confirmScore(ch, cells, 2u, eval)
+    let (v, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(v, 9)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-turn-game-ai-minimax", "board class+minimax recursion+generic move+variant outcome+closure eval+process", t_minimax)
+    let set = new UnitSet("layer2/mix_turn_game_ai_minimax", "minimax tic-tac-toe kitchen sink", [t1])
+    return set.run()
+}

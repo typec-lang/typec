@@ -1,0 +1,317 @@
+// jsonesc.tc -- JSON string-escaping toolkit for str_037_json_escape_strings.
+// Reusable logic: escape/unescape a JSON string BODY (the six standard
+// short escapes, plus a generic \u00XX fallback for any other control
+// character), quote/unquote a full JSON string literal, validate a
+// literal's escaping, encode/decode a compact JSON array-of-strings, and
+// a tiny fixed-schema JSON object codec
+// ({"code":N,"level":"...","message":"..."}) used to round-trip log
+// records whose message text carries JSON-special characters.
+// Exercises: charAt, substring, split, indexOf, toInt, cat, string arrays.
+
+let const HEX_DIGITS: string = "0123456789abcdef"
+let const DIGITS: string = "0123456789"
+// codes 32..126, indexed by (code - 32) -- used to reconstruct a character
+// from a decoded \uXXXX code point within the printable-ASCII range.
+let const PRINTABLE: string =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+local fn isDigitChar(c: string) -> bool = DIGITS.indexOf(c) < DIGITS.length()
+
+local fn hexDigitValue(c: string) -> uint = HEX_DIGITS.indexOf(c.toLowerCase())
+
+local fn isHexDigit(c: string) -> bool = HEX_DIGITS.indexOf(c.toLowerCase()) < HEX_DIGITS.length()
+
+// Renders `code` as exactly 4 lowercase hex digits, JSON \u escape style.
+local fn hex4(code: uint) -> string {
+    let d0 = HEX_DIGITS.charAt((code / 4096u) % 16u)
+    let d1 = HEX_DIGITS.charAt((code / 256u) % 16u)
+    let d2 = HEX_DIGITS.charAt((code / 16u) % 16u)
+    let d3 = HEX_DIGITS.charAt(code % 16u)
+    return d0.cat(d1).cat(d2).cat(d3)
+}
+
+// Inverse of hex4 over a (caller-guaranteed) 4-character hex string.
+local fn decodeHex4(hex: string) -> uint {
+    let v = 0u
+    let j = 0u
+    while j < 4u {
+        v = v * 16u + hexDigitValue(hex.charAt(j))
+        j = j + 1u
+    }
+    return v
+}
+
+// Reconstructs the character named by a decoded \uXXXX code point. Covers
+// the printable-ASCII range plus the three whitespace controls this codec
+// also names via short escapes; anything else falls back to "?" (never
+// produced by escapeJsonString, so never exercised on a round trip).
+local fn codeToChar(code: uint) -> string {
+    if code == 9u { return "\t" }
+    if code == 10u { return "\n" }
+    if code == 13u { return "\r" }
+    if code >= 32u && code <= 126u { return PRINTABLE.charAt(code - 32u) }
+    return "?"
+}
+
+// True for exactly the raw characters escapeJsonString rewrites.
+local fn needsEscape(c: string, code: uint) -> bool {
+    return c == "\"" || c == "\\" || c == "\n" || c == "\t" || c == "\r" || code < 32u
+}
+
+local fn isHex4(hex: string) -> bool {
+    if hex.length() != 4u { return false }
+    let j = 0u
+    while j < 4u {
+        if !isHexDigit(hex.charAt(j)) { return false }
+        j = j + 1u
+    }
+    return true
+}
+
+// Escapes a raw string into a JSON string BODY (no surrounding quotes):
+// " \ -> \" \\; newline/tab/CR -> \n \t \r; any other control character
+// (code < 0x20) -> generic \u00XX; everything else passes through.
+fn escapeJsonString(s: string) -> string {
+    let n = s.length()
+    let result = ""
+    let i = 0u
+    while i < n {
+        let c = s.charAt(i)
+        result = if c == "\"" => result.cat("\\\"")
+            else if c == "\\" => result.cat("\\\\")
+            else if c == "\n" => result.cat("\\n")
+            else if c == "\t" => result.cat("\\t")
+            else if c == "\r" => result.cat("\\r")
+            else if s.charCodeAt(i) < 32u => result.cat("\\u").cat(hex4(s.charCodeAt(i)))
+            else result.cat(c)
+        i = i + 1u
+    }
+    return result
+}
+
+// Inverse of escapeJsonString: walks a JSON string BODY and decodes every
+// recognized escape (\" \\ \/ \n \t \r \uXXXX); anything else (including a
+// lone trailing backslash) copies through unchanged.
+fn unescapeJsonString(s: string) -> string {
+    let n = s.length()
+    let result = ""
+    let i = 0u
+    while i < n {
+        let c = s.charAt(i)
+        if c == "\\" && i + 1u < n {
+            let next = s.charAt(i + 1u)
+            if next == "\"" {
+                result = result.cat("\"")
+                i = i + 2u
+            } else if next == "\\" {
+                result = result.cat("\\")
+                i = i + 2u
+            } else if next == "/" {
+                result = result.cat("/")
+                i = i + 2u
+            } else if next == "n" {
+                result = result.cat("\n")
+                i = i + 2u
+            } else if next == "t" {
+                result = result.cat("\t")
+                i = i + 2u
+            } else if next == "r" {
+                result = result.cat("\r")
+                i = i + 2u
+            } else if next == "u" && i + 5u < n {
+                let hexPart = s.substring(i + 2u, i + 6u)
+                result = result.cat(codeToChar(decodeHex4(hexPart)))
+                i = i + 6u
+            } else {
+                result = result.cat(next)
+                i = i + 2u
+            }
+        } else {
+            result = result.cat(c)
+            i = i + 1u
+        }
+    }
+    return result
+}
+
+// Wraps an escaped body in double quotes -- a full JSON string literal.
+fn jsonQuote(s: string) -> string = "\"".cat(escapeJsonString(s)).cat("\"")
+
+// Strips the surrounding quotes and unescapes; null if `s` isn't at least
+// a two-character, quote-delimited literal.
+fn jsonUnquote(s: string) -> string? {
+    let n = s.length()
+    if n < 2u { return null }
+    if s.charAt(0u) != "\"" || s.charAt(n - 1u) != "\"" { return null }
+    return unescapeJsonString(s.substring(1u, n - 1u))
+}
+
+// Validates that `s` is a well-formed quoted JSON string literal: starts
+// and ends with a quote, every backslash begins one of the six recognized
+// escapes or a properly-formed \uXXXX, and no raw control character or
+// unescaped quote appears in between.
+fn isValidJsonStringLiteral(s: string) -> bool {
+    let n = s.length()
+    if n < 2u { return false }
+    if s.charAt(0u) != "\"" || s.charAt(n - 1u) != "\"" { return false }
+    let i = 1u
+    let last = n - 1u
+    while i < last {
+        let c = s.charAt(i)
+        if c == "\"" { return false }
+        if c == "\\" {
+            if i + 1u >= last { return false }
+            let next = s.charAt(i + 1u)
+            if next == "\"" || next == "\\" || next == "/" || next == "n" || next == "t" || next == "r" {
+                i = i + 2u
+            } else if next == "u" {
+                if i + 6u > last { return false }
+                let hexPart = s.substring(i + 2u, i + 6u)
+                if !isHex4(hexPart) { return false }
+                i = i + 6u
+            } else {
+                return false
+            }
+        } else if s.charCodeAt(i) < 32u {
+            return false
+        } else {
+            i = i + 1u
+        }
+    }
+    return true
+}
+
+// Count of raw characters in `s` that escapeJsonString will rewrite.
+fn countCharsNeedingEscape(s: string) -> uint {
+    let n = s.length()
+    let count = 0u
+    let i = 0u
+    while i < n {
+        if needsEscape(s.charAt(i), s.charCodeAt(i)) { count = count + 1u }
+        i = i + 1u
+    }
+    return count
+}
+
+// Count of non-overlapping occurrences of a single-char needle in `s`.
+fn countChar(s: string, ch: string) -> uint {
+    let count = 0u
+    let pos = 0u
+    let n = s.length()
+    while pos < n {
+        let idx = s.indexOf(ch, pos)
+        if idx >= n { break }
+        count = count + 1u
+        pos = idx + 1u
+    }
+    return count
+}
+
+// Encodes a compact JSON array-of-strings literal: ["a","b","c"].
+fn encodeJsonStringArray(items: string[]) -> string {
+    let result = "["
+    let i = 0u
+    while i < items.length {
+        result = if i == 0u => result.cat(jsonQuote(items[i]))
+            else result.cat(",").cat(jsonQuote(items[i]))
+        i = i + 1u
+    }
+    return result.cat("]")
+}
+
+// Inverse of encodeJsonStringArray: scans quoted elements out of a
+// "[...]" literal, honoring backslash-escaped quotes while searching for
+// each element's closing quote.
+fn decodeJsonStringArray(json: string) -> string[] {
+    let out: string[] = []
+    let n = json.length()
+    if n < 2u { return out }
+    let i = 1u
+    while i < n - 1u {
+        if json.charAt(i) != "\"" { break }
+        let j = i + 1u
+        while j < n {
+            let c = json.charAt(j)
+            if c == "\\" { j = j + 2u }
+            else if c == "\"" { break }
+            else { j = j + 1u }
+        }
+        out.push(unescapeJsonString(json.substring(i + 1u, j)))
+        i = j + 1u
+        if i < n && json.charAt(i) == "," { i = i + 1u }
+    }
+    return out
+}
+
+// True iff two string arrays hold the same elements in the same order.
+fn sameStringArray(a: string[], b: string[]) -> bool {
+    if a.length != b.length { return false }
+    let i = 0u
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i = i + 1u
+    }
+    return true
+}
+
+// Splits a "<code>|<level>|<message>" raw log line into its three fields.
+// `message` keeps any further '|' characters intact (the split stops
+// after the second separator).
+//
+// NOTE (typec anomaly, worked around here): per the documented split(sep,
+// limit) contract, limit is "max splits performed" so the result has
+// (limit + 1) elements -- e.g. "a,b,c,d".split(",", 2) should be
+// ["a","b","c,d"] (3 elements). typec's actual runtime instead caps the
+// TOTAL element count at `limit` (so that same call yields only
+// ["a","b,c,d"], 2 elements) -- one split short of the documented
+// behavior. We pass 3u (the desired total field count) rather than the
+// documented 2u (desired split count) to get 3 fields back.
+fn parseRecord(raw: string) -> (int, string, string) {
+    let parts = raw.split("|", 3u)
+    return (parts[0u].toInt(), parts[1u], parts[2u])
+}
+
+// Serializes a fixed 3-field JSON object:
+// {"code":N,"level":"...","message":"..."}
+fn encodeRecord(code: int, level: string, message: string) -> string {
+    return "{\"code\":".cat(code).cat(",\"level\":").cat(jsonQuote(level))
+        .cat(",\"message\":").cat(jsonQuote(message)).cat("}")
+}
+
+// Extracts and unescapes a quoted string field's value from `json`, or
+// null if `field` isn't present as a quoted-string member.
+fn decodeStringField(json: string, field: string) -> string? {
+    let marker = "\"".cat(field).cat("\":\"")
+    let start = json.indexOf(marker)
+    let n = json.length()
+    if start >= n { return null }
+    let valueStart = start + marker.length()
+    let j = valueStart
+    while j < n {
+        let c = json.charAt(j)
+        if c == "\\" { j = j + 2u }
+        else if c == "\"" { break }
+        else { j = j + 1u }
+    }
+    if j >= n { return null }
+    return unescapeJsonString(json.substring(valueStart, j))
+}
+
+// Extracts and parses an unquoted numeric field's value from `json`.
+// Returns (true, value) if `field` names a numeric member, (false, 0)
+// otherwise -- a found-flag tuple rather than a nullable int.
+fn decodeIntField(json: string, field: string) -> (bool, int) {
+    let marker = "\"".cat(field).cat("\":")
+    let start = json.indexOf(marker)
+    let n = json.length()
+    if start >= n { return (false, 0) }
+    let valueStart = start + marker.length()
+    let j = valueStart
+    if j < n && json.charAt(j) == "-" { j = j + 1u }
+    let digitsStart = j
+    while j < n && isDigitChar(json.charAt(j)) {
+        j = j + 1u
+    }
+    if j == digitsStart { return (false, 0) }
+    return (true, json.substring(valueStart, j).toInt())
+}

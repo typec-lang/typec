@@ -1,0 +1,206 @@
+// conveyor.tc — tiny factory conveyor-line simulator.
+// Three nominal station classes implement the structural Station interface
+// and all compose two impl bundles: Buffer (capacity-bounded FIFO queue)
+// and Throughput (processed/rejected tallies). Each class's tick() calls
+// into both bundles plus its own stage rule (weight limit / quality gate /
+// accumulation). advanceLine() drains a whole pipeline through nothing but
+// the Station interface, one lockstep cycle at a time.
+
+type Item = struct { id: uint, weight: uint, quality: uint }
+
+type Station = interface {
+    fn label() -> string
+    fn queued() -> uint
+    mut fn enqueue(mut *item: Item) -> bool
+    mut fn *tick() -> Item?
+}
+
+// Capacity-bounded FIFO queue, reused verbatim by every station.
+type Buffer = impl (queue: Item[], capacity: uint) {
+    mut fn enqueue(mut *item: Item) -> bool {
+        if this.queue.length >= this.capacity { return false }
+        this.queue.push(item)
+        return true
+    }
+    fn queued() -> uint = this.queue.length
+    mut fn *dequeueFront() -> Item {
+        let item = this.queue[0u]
+        this.queue.remove(0u)
+        return item
+    }
+}
+
+// Processed/rejected tallies, also reused verbatim by every station.
+type Throughput = impl (processedCount: uint, rejectedCount: uint) {
+    mut fn recordProcessed() -> void { this.processedCount = this.processedCount + 1u }
+    mut fn recordRejected() -> void { this.rejectedCount = this.rejectedCount + 1u }
+    fn totalHandled() -> uint = this.processedCount + this.rejectedCount
+}
+
+// The running numbers kept for AssemblyStation as a whole: main creates one and hands it to every AssemblyStation.
+type AssemblyStationStats = class {
+    let instances: uint = 0u
+}
+
+// Builds items: bumps quality by a fixed bonus; jams (rejects) anything
+// heavier than its weight limit.
+type AssemblyStation = class Station {
+    let stationLabel: string
+    let queue: Item[]
+    let capacity: uint
+    let maxWeight: uint
+    let assemblyBonus: uint
+    let processedCount: uint
+    let rejectedCount: uint
+
+    impl Buffer(queue, capacity)
+    impl Throughput(processedCount, rejectedCount)
+
+    mut fn init(mut assemblyStationStats: AssemblyStationStats, stationLabel: string, capacity: uint, maxWeight: uint, assemblyBonus: uint) {
+        this.stationLabel = stationLabel
+        this.queue = []
+        this.capacity = capacity
+        this.maxWeight = maxWeight
+        this.assemblyBonus = assemblyBonus
+        this.processedCount = 0u
+        this.rejectedCount = 0u
+        assemblyStationStats.instances = assemblyStationStats.instances + 1u
+    }
+
+    fn label() -> string = this.stationLabel
+
+    mut fn tick() -> Item? {
+        if this.queued() == 0u { return null }
+        let item = this.dequeueFront()
+        if item.weight > this.maxWeight {
+            this.recordRejected()
+            return null
+        }
+        this.recordProcessed()
+        let built: Item = {id: item.id, weight: item.weight, quality: item.quality + this.assemblyBonus}
+        return built
+    }
+}
+
+// The running numbers kept for InspectionStation as a whole: main creates one and hands it to every InspectionStation.
+type InspectionStationStats = class {
+    let instances: uint = 0u
+}
+
+// Filters items: passes anything at/above the quality threshold unchanged,
+// rejects (drops) the rest.
+type InspectionStation = class Station {
+    let stationLabel: string
+    let queue: Item[]
+    let capacity: uint
+    let minQuality: uint
+    let processedCount: uint
+    let rejectedCount: uint
+
+    impl Buffer(queue, capacity)
+    impl Throughput(processedCount, rejectedCount)
+
+    mut fn init(mut inspectionStationStats: InspectionStationStats, stationLabel: string, capacity: uint, minQuality: uint) {
+        this.stationLabel = stationLabel
+        this.queue = []
+        this.capacity = capacity
+        this.minQuality = minQuality
+        this.processedCount = 0u
+        this.rejectedCount = 0u
+        inspectionStationStats.instances = inspectionStationStats.instances + 1u
+    }
+
+    fn label() -> string = this.stationLabel
+
+    mut fn *tick() -> Item? {
+        if this.queued() == 0u { return null }
+        let item = this.dequeueFront()
+        if item.quality < this.minQuality {
+            this.recordRejected()
+            return null
+        }
+        this.recordProcessed()
+        return item
+    }
+}
+
+// The running numbers kept for PackagingStation as a whole: main creates one and hands it to every PackagingStation.
+type PackagingStationStats = class {
+    let instances: uint = 0u
+    let totalPackagedGlobal: uint = 0u
+}
+
+// End of the line: accumulates packaged weight per-instance AND in a
+// class-wide total shared across every PackagingStation instance.
+type PackagingStation = class Station {
+    let stationLabel: string
+    let queue: Item[]
+    let capacity: uint
+    let totalWeight: uint
+    let processedCount: uint
+    let rejectedCount: uint
+    let packagingStationStats: PackagingStationStats
+
+    impl Buffer(queue, capacity)
+    impl Throughput(processedCount, rejectedCount)
+
+    mut fn init(mut *packagingStationStats: PackagingStationStats, stationLabel: string, capacity: uint) {
+        this.packagingStationStats = packagingStationStats
+        this.stationLabel = stationLabel
+        this.queue = []
+        this.capacity = capacity
+        this.totalWeight = 0u
+        this.processedCount = 0u
+        this.rejectedCount = 0u
+        packagingStationStats.instances = packagingStationStats.instances + 1u
+    }
+
+    fn label() -> string = this.stationLabel
+
+    mut fn *tick() -> Item? {
+        if this.queued() == 0u { return null }
+        let item = this.dequeueFront()
+        this.totalWeight = this.totalWeight + item.weight
+        this.packagingStationStats.totalPackagedGlobal = this.packagingStationStats.totalPackagedGlobal + item.weight
+        this.recordProcessed()
+        return item
+    }
+}
+
+// -- library helpers operating purely through the Station interface --
+
+// Feeds items into a station's intake queue; returns how many were accepted
+// (capacity overflow silently drops the rest — the line jams at intake).
+fn feedStation(mut station: Station, mut *items: Item[]) -> uint {
+    let accepted = 0u
+    foreach item in items {
+        if station.enqueue(item) { accepted = accepted + 1u }
+    }
+    return accepted
+}
+
+// Advances every station one lockstep tick. Walks the line BACKWARDS so an
+// item moving onto the next station this cycle isn't re-ticked at that
+// station in the same cycle (which would let it skip two stations at once).
+fn advanceLine(mut stations: Station[]) -> uint {
+    let moved = 0u
+    let n = stations.length
+    let i = n
+    while i > 0u {
+        i = i - 1u
+        let out = stations[i].tick()
+        if out != null {
+            moved = moved + 1u
+            if i + 1u < n {
+                stations[i + 1u].enqueue(out!)
+            }
+        }
+    }
+    return moved
+}
+
+fn queuedTotal(stations: Station[]) -> uint {
+    let total = 0u
+    foreach s in stations { total = total + s.queued() }
+    return total
+}

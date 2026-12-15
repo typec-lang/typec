@@ -1,0 +1,96 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// Multiple producer processes emit a stream of variant payloads onto one shared
+// channel. The coordinator drains exactly the known number of messages and reduces
+// them PER ARM into a per-kind accumulator (sum of the payload of each variant
+// kind). Because each per-arm reduction is a plain sum (associative+commutative),
+// the per-arm totals are independent of interleaving. Mix: processes/channels
+// (fan-in) + variants (Payload) + match (per-arm dispatch) + classes (Accumulator
+// coordinator holding the per-arm sums) + closures (a contribution closure).
+
+type Payload = variant {
+    Score(points: uint),
+    Coins(amount: uint),
+    Damage(hp: uint)
+}
+
+type Accumulator = class {
+    let scoreSum: uint
+    let coinSum: uint
+    let dmgSum: uint
+    let n: uint
+    mut fn init() {
+        this.scoreSum = 0u
+        this.coinSum = 0u
+        this.dmgSum = 0u
+        this.n = 0u
+    }
+    mut fn onScore(p: uint) -> void {
+        this.scoreSum = this.scoreSum + p
+        this.n = this.n + 1u
+    }
+    mut fn onCoins(p: uint) -> void {
+        this.coinSum = this.coinSum + p
+        this.n = this.n + 1u
+    }
+    mut fn onDamage(p: uint) -> void {
+        this.dmgSum = this.dmgSum + p
+        this.n = this.n + 1u
+    }
+}
+
+// each producer emits a fixed mix of payload kinds
+fn producer(out: channel<Payload>, base: uint, n: uint) -> void {
+    let i: uint = 0u
+    while i < n {
+        let r: uint = (base + i) % 3u
+        if r == 0u {
+            out.send(Payload.Score(base + i))
+        } else if r == 1u {
+            out.send(Payload.Coins(base + i))
+        } else {
+            out.send(Payload.Damage(base + i))
+        }
+        i = i + 1u
+    }
+}
+
+fn t_pipeline_variant_payload_reduce(mut rn: TestUnit) {
+    let out = channel<Payload>(64)
+    // Producer A: base 0, n 6 -> i 0..5, (0+i)%3
+    //   0->Score(0) 1->Coins(1) 2->Damage(2) 3->Score(3) 4->Coins(4) 5->Damage(5)
+    //   score 0+3=3, coins 1+4=5, dmg 2+5=7
+    // Producer B: base 6, n 6 -> i 0..5, (6+i)%3
+    //   6%3=0 Score(6) 7%3=1 Coins(7) 8%3=2 Damage(8) 9->Score(9) 10->Coins(10) 11->Damage(11)
+    //   score 6+9=15, coins 7+10=17, dmg 8+11=19
+    spawn producer(out, 0u, 6u)
+    spawn producer(out, 6u, 6u)
+
+    let acc = new Accumulator()
+    let got: uint = 0u
+    while got < 12u {
+        let (m, st) = out.recv()
+        rn.assertEq(st == ChannelStatus.Ok, true)
+        if st != ChannelStatus.Ok { throw "status not Ok" }
+        match m {
+            Payload.Score(points)  { acc.onScore(points) }
+            Payload.Coins(amount)  { acc.onCoins(amount) }
+            Payload.Damage(hp)     { acc.onDamage(hp) }
+        }
+        got = got + 1u
+    }
+
+    rn.assertEq(acc.scoreSum, 18u)   // 3 + 15
+    rn.assertEq(acc.coinSum, 22u)    // 5 + 17
+    rn.assertEq(acc.dmgSum, 26u)     // 7 + 19
+    rn.assertEq(acc.n, 12u)
+    // grand total cross-check: 0+1+...+11 = 66
+    rn.assertEq(acc.scoreSum + acc.coinSum + acc.dmgSum, 66u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("pipeline-variant-payload-reduce", "reduce variant payloads per arm", t_pipeline_variant_payload_reduce)
+    let set = new UnitSet("layer2/pipe_pipeline_variant_payload_reduce", "pipe pipeline variant payload reduce", [t1])
+    return set.run()
+}

@@ -1,0 +1,243 @@
+// jsonvalue.tc — a small JSON value tree: variant node type, deep equality,
+// structural stats, object merge and a compact stringifier.
+//
+// JsonValue is a recursive variant (JArr/JObj hold JsonValue payloads —
+// a reference back through a named type, not an expansion). JsonEntry is a
+// plain struct pairing a key with a JsonValue, used for object bodies.
+
+type JsonValue = variant {
+    JNull(),
+    JBool(value: bool),
+    JNum(value: f64),
+    JStr(value: string),
+    JArr(items: JsonValue[]),
+    JObj(entries: JsonEntry[])
+}
+
+type JsonEntry = struct {
+    key: string,
+    value: JsonValue
+}
+
+// -- shape queries (match expression) --------------------------------
+
+fn typeName(v: JsonValue) -> string {
+    return match v {
+        JsonValue.JNull() => "null",
+        JsonValue.JBool(_) => "bool",
+        JsonValue.JNum(_) => "number",
+        JsonValue.JStr(_) => "string",
+        JsonValue.JArr(_) => "array",
+        JsonValue.JObj(_) => "object"
+    }
+}
+
+fn depth(v: JsonValue) -> uint {
+    return match v {
+        JsonValue.JNull() => 1u,
+        JsonValue.JBool(_) => 1u,
+        JsonValue.JNum(_) => 1u,
+        JsonValue.JStr(_) => 1u,
+        JsonValue.JArr(items) => 1u + maxArrayDepth(items),
+        JsonValue.JObj(entries) => 1u + maxObjDepth(entries)
+    }
+}
+
+fn maxArrayDepth(items: JsonValue[]) -> uint {
+    let m = 0u
+    foreach item in items {
+        let d = depth(item)
+        if d > m { m = d }
+    }
+    return m
+}
+
+fn maxObjDepth(entries: JsonEntry[]) -> uint {
+    let m = 0u
+    foreach entry in entries {
+        let d = depth(entry.value)
+        if d > m { m = d }
+    }
+    return m
+}
+
+// Total node count, including every nested element/entry value.
+fn count(v: JsonValue) -> uint {
+    return match v {
+        JsonValue.JNull() => 1u,
+        JsonValue.JBool(_) => 1u,
+        JsonValue.JNum(_) => 1u,
+        JsonValue.JStr(_) => 1u,
+        JsonValue.JArr(items) => 1u + sumArrayCount(items),
+        JsonValue.JObj(entries) => 1u + sumObjCount(entries)
+    }
+}
+
+fn sumArrayCount(items: JsonValue[]) -> uint {
+    let total = 0u
+    foreach item in items { total = total + count(item) }
+    return total
+}
+
+fn sumObjCount(entries: JsonEntry[]) -> uint {
+    let total = 0u
+    foreach entry in entries { total = total + count(entry.value) }
+    return total
+}
+
+// -- lookup (is-check + as! narrowing) --------------------------------
+
+fn lookupEntries(*entries: JsonEntry[], key: string) -> JsonValue? {
+    foreach entry in entries {
+        if entry.key == key { return entry.value }
+    }
+    return null
+}
+
+// Field access on an object value; null if `obj` isn't an object or the
+// key is absent.
+fn get(*obj: JsonValue, key: string) -> JsonValue? {
+    if !(obj is JsonValue.JObj) { return null }
+    let o = (obj as? JsonValue.JObj)!
+    return lookupEntries(o.entries, key)
+}
+
+// -- deep structural equality (is-check + as! narrowing) --------------
+
+fn arrayEquals(a: JsonValue[], b: JsonValue[]) -> bool {
+    if a.length != b.length { return false }
+    foreach i, item in a {
+        if !equals(item, b[i]) { return false }
+    }
+    return true
+}
+
+fn objEquals(a: JsonEntry[], b: JsonEntry[]) -> bool {
+    if a.length != b.length { return false }
+    foreach entry in a {
+        let found = lookupEntries(b, entry.key)
+        if found == null { return false }
+        if !equals(entry.value, found!) { return false }
+    }
+    return true
+}
+
+fn equals(a: JsonValue, b: JsonValue) -> bool {
+    return match a {
+        JsonValue.JNull() => b is JsonValue.JNull,
+        JsonValue.JBool(av) => b is JsonValue.JBool && av == (b as? JsonValue.JBool)!.value,
+        JsonValue.JNum(av) => b is JsonValue.JNum && av == (b as? JsonValue.JNum)!.value,
+        JsonValue.JStr(av) => b is JsonValue.JStr && av == (b as? JsonValue.JStr)!.value,
+        JsonValue.JArr(av) => b is JsonValue.JArr && arrayEquals(av, (b as? JsonValue.JArr)!.items),
+        JsonValue.JObj(av) => b is JsonValue.JObj && objEquals(av, (b as? JsonValue.JObj)!.entries)
+    }
+}
+
+// -- object merge: b's keys win, a's untouched keys pass through ------
+
+fn mergeObjects(*a: JsonValue, *b: JsonValue) -> JsonValue {
+    if !(a is JsonValue.JObj) || !(b is JsonValue.JObj) {
+        return b
+    }
+    let ao = (a as? JsonValue.JObj)!
+    let bo = (b as? JsonValue.JObj)!
+    let result: JsonEntry[] = []
+    foreach entry in ao.entries {
+        let winner = lookupEntries(bo.entries, entry.key)
+        if winner != null {
+            result.push({key: entry.key, value: winner!})
+        } else {
+            result.push({key: entry.key, value: entry.value})
+        }
+    }
+    foreach entry in bo.entries {
+        if lookupEntries(ao.entries, entry.key) == null {
+            result.push({key: entry.key, value: entry.value})
+        }
+    }
+    return JsonValue.JObj(result)
+}
+
+// -- compact stringifier -----------------------------------------------
+
+fn boolStr(b: bool) -> string = if b => "true" else "false"
+
+fn stringify(v: JsonValue) -> string {
+    return match v {
+        JsonValue.JNull() => "null",
+        JsonValue.JBool(b) => boolStr(b),
+        JsonValue.JNum(n) => "" + n,
+        JsonValue.JStr(s) => "\"" + s + "\"",
+        JsonValue.JArr(items) => "[" + stringifyItems(items) + "]",
+        JsonValue.JObj(entries) => "{" + stringifyEntries(entries) + "}"
+    }
+}
+
+fn stringifyItems(items: JsonValue[]) -> string {
+    let out = ""
+    foreach i, item in items {
+        if i > 0u { out = out + "," }
+        out = out + stringify(item)
+    }
+    return out
+}
+
+fn stringifyEntries(entries: JsonEntry[]) -> string {
+    let out = ""
+    foreach i, entry in entries {
+        if i > 0u { out = out + "," }
+        out = out + "\"" + entry.key + "\":" + stringify(entry.value)
+    }
+    return out
+}
+
+// -- per-type tally, driven by a match STATEMENT (side-effecting walk) -
+
+type JsonStats = class {
+    let nulls: uint
+    let bools: uint
+    let nums: uint
+    let strs: uint
+    let arrs: uint
+    let objs: uint
+
+    mut fn init() {
+        this.nulls = 0u
+        this.bools = 0u
+        this.nums = 0u
+        this.strs = 0u
+        this.arrs = 0u
+        this.objs = 0u
+    }
+
+    fn total() -> uint = this.nulls + this.bools + this.nums + this.strs + this.arrs + this.objs
+
+    mut fn visit(v: JsonValue) -> void {
+        match v {
+            JsonValue.JNull() {
+                this.nulls = this.nulls + 1u
+            }
+            JsonValue.JBool(_) {
+                this.bools = this.bools + 1u
+            }
+            JsonValue.JNum(_) {
+                this.nums = this.nums + 1u
+            }
+            JsonValue.JStr(_) {
+                this.strs = this.strs + 1u
+            }
+            JsonValue.JArr(items) {
+                this.arrs = this.arrs + 1u
+                foreach item in items {
+                    this.visit(item)
+                }
+            }
+            JsonValue.JObj(entries) {
+                this.objs = this.objs + 1u
+                foreach entry in entries {
+                    this.visit(entry.value)
+                }
+            }
+        }
+    }
+}

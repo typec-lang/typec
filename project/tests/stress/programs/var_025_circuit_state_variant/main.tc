@@ -1,0 +1,79 @@
+//@exit 42
+// Features: variant with payload ctors (Event, BreakerState), match
+// statement (tally, analyze), match expression (labelState), is-checks +
+// as! narrowing (applyEvent, analyze, recoveredCount, and directly in
+// main), sibling import.
+// Theme: overcurrent circuit breaker as an explicit state variant. Four
+// event sequences probe every terminal shape (steady load, overcurrent
+// trip + reset, surge trip that swallows a later manual trip, an invalid
+// reading fault that recovers) plus a standalone manual-trip-from-healthy
+// check; assertions verify the recorded transition history against
+// algebraic invariants (kind counts, recovery counts, trip payload
+// survival) rather than a hardcoded transcript.
+from circuit import Event, BreakerState, initialState, applyEvent, runCircuit, labelState, tally, isTripped, analyze, recoveredCount
+
+fn main() -> int {
+    let idle = initialState()
+    if isTripped(idle) || labelState(idle) != "closed" { return 1 }
+
+    let evA: Event[] = [Event.Load(5.0), Event.Load(10.0), Event.Load(15.0)]
+    let evB: Event[] = [Event.Load(10.0), Event.Load(25.0), Event.Reset(), Event.Load(5.0)]
+    let evC: Event[] = [Event.Load(5.0), Event.Surge(40.0), Event.ManualTrip("emergency"), Event.Reset()]
+    let evD: Event[] = [Event.Load(5.0), Event.Load(-3.0), Event.Reset(), Event.Load(2.0)]
+
+    let hA = runCircuit(evA)
+    let hB = runCircuit(evB)
+    let hC = runCircuit(evC)
+    let hD = runCircuit(evD)
+
+    if hA.length != 3u || hB.length != 4u || hC.length != 4u || hD.length != 4u { return 2 }
+
+    // match-statement tally: closed + tripped + fault counts == length
+    let (cA, tA, fA) = tally(hA)
+    let (cB, tB, fB) = tally(hB)
+    let (cC, tC, fC) = tally(hC)
+    let (cD, tD, fD) = tally(hD)
+    if cA + tA + fA != hA.length || cB + tB + fB != hB.length || cC + tC + fC != hC.length || cD + tD + fD != hD.length { return 3 }
+
+    if !(cA == 3u && tA == 0u && fA == 0u) { return 4 }
+    if !(cB == 3u && tB == 1u && fB == 0u) { return 5 }
+    if !(cC == 2u && tC == 2u && fC == 0u) { return 6 }
+    if !(cD == 3u && tD == 0u && fD == 1u) { return 7 }
+
+    // is-check on the final state of each history
+    if isTripped(hA[hA.length - 1u]) || isTripped(hB[hB.length - 1u]) || isTripped(hC[hC.length - 1u]) || isTripped(hD[hD.length - 1u]) { return 8 }
+
+    // match-statement + is/as! narrowing: trip reason/amps, fault code,
+    // final Closed amps, all distilled by analyze()
+    let (rA, aA, fcA, faA) = analyze(hA)
+    let (rB, aB, fcB, faB) = analyze(hB)
+    let (rC, aC, fcC, faC) = analyze(hC)
+    let (rD, aD, fcD, faD) = analyze(hD)
+    if rA != "none" || rD != "none" { return 9 }
+    if rB != "overcurrent" || aB != 25.0 { return 10 }
+    if rC != "surge" || aC != 40.0 { return 11 }   // ManualTrip is a no-op once already tripped
+    if fcA != 0u || fcD != 1u { return 12 }
+    if faA != 15.0 || faB != 5.0 || faC != 0.0 || faD != 2.0 { return 13 }
+
+    // recovery invariant: exactly one Tripped/Fault -> Closed transition
+    if recoveredCount(hA) != 0u || recoveredCount(hB) != 1u || recoveredCount(hC) != 1u || recoveredCount(hD) != 1u { return 14 }
+
+    // match-expression rendering of specific hops
+    if labelState(hB[1u]) != "tripped:overcurrent" { return 15 }
+    if labelState(hC[1u]) != "tripped:surge" { return 16 }
+    if labelState(hD[1u]) != "fault:1" { return 17 }
+
+    // direct is + as! narrowing in main: manual trip from a healthy breaker
+    let tripped = applyEvent(BreakerState.Closed(8.0), Event.ManualTrip("scheduled maintenance"))
+    if !(tripped is BreakerState.Tripped) { return 18 }
+    let t = (tripped as? BreakerState.Tripped)!
+    if t.reason != "scheduled maintenance" || t.amps != 8.0 { return 19 }
+
+    // direct is + as! narrowing: last hop of hA is Closed at the last load
+    let lastA = hA[hA.length - 1u]
+    if !(lastA is BreakerState.Closed) { return 20 }
+    let closedA = (lastA as? BreakerState.Closed)!
+    if closedA.amps != 15.0 { return 21 }
+
+    return 42
+}

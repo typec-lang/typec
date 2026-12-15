@@ -1,0 +1,144 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// mix_stream_processor — a typed stream-processing pipeline. A Stage interface
+// transforms an int through a step; generic typed transforms (Stage impls) are
+// chained: Map (x -> closure(x)), Filter (drop via predicate -> Result), and
+// Scale. Closures supply the per-stage logic. Each stage returns a StageResult
+// variant (Pass(value) / Drop). A worker process runs the whole pipeline over a
+// data slice and reduces the sum of surviving outputs (order-independent).
+// Asserts: the per-element pipeline outputs, the count of dropped elements, and
+// the process-reduced sum.
+//
+// Features: interface + impls (Stage), generics (Pipeline<T>), closures (stage
+// logic), variant (StageResult), recursion-free chaining, process/channel.
+
+type StageResult = variant {
+    Pass(value: int),
+    Drop()
+}
+
+type Stage = interface {
+    mut fn step(x: int) -> StageResult
+}
+
+type MapStage = class Stage {
+    let f: fn(int) -> int
+    mut fn init(*f: fn(int) -> int) { this.f = f }
+    fn step(x: int) -> StageResult = StageResult.Pass(this.f(x))
+}
+
+type FilterStage = class Stage {
+    let keep: fn(int) -> bool
+    mut fn init(*keep: fn(int) -> bool) { this.keep = keep }
+    fn step(x: int) -> StageResult {
+        if this.keep(x) {
+            return StageResult.Pass(x)
+        }
+        return StageResult.Drop()
+    }
+}
+
+type ScaleStage = class Stage {
+    let factor: int
+    mut fn init(factor: int) { this.factor = factor }
+    fn step(x: int) -> StageResult = StageResult.Pass(x * this.factor)
+}
+
+type Pipeline<T> = class {
+    let stages: Stage[]
+    mut fn init() { this.stages = [] }
+    mut fn none() -> T? = null
+    mut fn *add(*s: Stage) -> Self {
+        this.stages.push(s)
+        return this
+    }
+    // run one element through all stages; returns StageResult (Drop if any stage drops)
+    mut fn run(x: int) -> StageResult {
+        let cur: int = x
+        let i: uint = 0u
+        while i < this.stages.length {
+            let r = this.stages[i].step(cur)
+            if r is StageResult.Drop {
+                return StageResult.Drop()
+            }
+            let p = (r as? StageResult.Pass)!
+            cur = p.value
+            i = i + 1u
+        }
+        return StageResult.Pass(cur)
+    }
+}
+
+// worker: run pipeline-equivalent logic and reduce sum of survivors.
+// pipeline = (x+1) then keep-even then *3.
+fn pipelineSum(ch: channel<int>, data: int[]) -> void {
+    let sum = 0
+    let i: uint = 0u
+    while i < data.length {
+        let v = data[i] + 1
+        if v % 2 == 0 {
+            sum = sum + v * 3
+        }
+        i = i + 1u
+    }
+    ch.send(sum)
+}
+
+fn t_stream(mut rn: TestUnit) {
+    // pipeline: Map (+1) -> Filter (even) -> Scale (*3)
+    let pipe = new Pipeline<int>()
+    pipe.add(new MapStage(fn(x: int) -> int { return x + 1 }))
+        .add(new FilterStage(fn(x: int) -> bool { return x % 2 == 0 }))
+        .add(new ScaleStage(3))
+
+    // data: 1,2,3,4,5
+    //   1 -> +1=2 even -> *3=6      Pass 6
+    //   2 -> +1=3 odd  -> Drop
+    //   3 -> +1=4 even -> *3=12     Pass 12
+    //   4 -> +1=5 odd  -> Drop
+    //   5 -> +1=6 even -> *3=18     Pass 18
+    let data: int[] = [1, 2, 3, 4, 5]
+    let outputs: int[] = []
+    let dropped = 0
+    let i: uint = 0u
+    while i < data.length {
+        let r = pipe.run(data[i])
+        if r is StageResult.Pass {
+            let p = (r as? StageResult.Pass)!
+            outputs.push(p.value)
+        } else {
+            dropped = dropped + 1
+        }
+        i = i + 1u
+    }
+
+    rn.assertEq(outputs.length, 3u)
+    rn.assertEq(outputs[0u], 6)
+    rn.assertEq(outputs[1u], 12)
+    rn.assertEq(outputs[2u], 18)
+    rn.assertEq(dropped, 2)
+
+    // sum of survivors = 6 + 12 + 18 = 36
+    let localSum = 0
+    let k: uint = 0u
+    while k < outputs.length {
+        localSum = localSum + outputs[k]
+        k = k + 1u
+    }
+    rn.assertEq(localSum, 36)
+
+    // worker reduces the pipeline sum independently
+    let ch = channel<int>(2)
+    spawn pipelineSum(ch, data)
+    let (sum, st) = ch.recv()
+    rn.assertEq(st == ChannelStatus.Ok, true)
+    if st != ChannelStatus.Ok { throw "status not Ok" }
+    rn.assertEq(sum, 36)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-stream-processor", "stage iface+generic pipeline+closures+variant result+process", t_stream)
+    let set = new UnitSet("layer2/mix_stream_processor", "stream processor kitchen sink", [t1])
+    return set.run()
+}

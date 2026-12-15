@@ -1,0 +1,147 @@
+// colorspace.tc — four representations of one color (RGB, Gray, CMYK, HSL)
+// as payload variant ctors. Every conversion funnels through toRGBTriplet,
+// which keeps invert/blend/luminance invariants exact (integer byte math)
+// instead of needing floating tolerance.
+
+type Color = variant {
+    RGB(r: byte, g: byte, b: byte),
+    Gray(v: byte),
+    CMYK(c: f64, m: f64, y: f64, k: f64),
+    HSL(h: f64, s: f64, l: f64)
+}
+
+// shape query (match expression)
+fn typeName(col: Color) -> string {
+    return match col {
+        Color.RGB(_, _, _) => "rgb",
+        Color.Gray(_) => "gray",
+        Color.CMYK(_, _, _, _) => "cmyk",
+        Color.HSL(_, _, _) => "hsl"
+    }
+}
+
+// Round-half-up clamp of an f64 channel into byte range [0, 255].
+fn clampByteF(x: f64) -> byte {
+    if x < 0.0 { return 0 as byte }
+    if x > 255.0 { return 255 as byte }
+    return (x + 0.5) as byte
+}
+
+fn invertByte(v: byte) -> byte = (255 - (v as int)) as byte
+
+fn hueToChannel(p: f64, q: f64, tIn: f64) -> f64 {
+    let t = tIn
+    if t < 0.0 { t = t + 1.0 }
+    if t > 1.0 { t = t - 1.0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 1.0 / 2.0 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    return p
+}
+
+fn hslToRgbTriplet(h: f64, s: f64, l: f64) -> (byte, byte, byte) {
+    if s == 0.0 {
+        let v = clampByteF(l * 255.0)
+        return (v, v, v)
+    }
+    let q = if l < 0.5 => l * (1.0 + s) else l + s - l * s
+    let p = 2.0 * l - q
+    let hh = h / 360.0
+    let r = hueToChannel(p, q, hh + 1.0 / 3.0)
+    let g = hueToChannel(p, q, hh)
+    let b = hueToChannel(p, q, hh - 1.0 / 3.0)
+    return (clampByteF(r * 255.0), clampByteF(g * 255.0), clampByteF(b * 255.0))
+}
+
+// Any Color -> its RGB byte triplet.
+// NOTE: a tuple cannot be a match-ARM result (tuples are returns/unpacking only — the
+// reference rejects `=> (a, b)` at parse time, and typec reports TCE05022). Narrow with
+// `is` + `as!` and return from each branch instead.
+fn toRGBTriplet(col: Color) -> (byte, byte, byte) {
+    if col is Color.RGB {
+        let c = (col as? Color.RGB)!
+        return (c.r, c.g, c.b)
+    }
+    if col is Color.Gray {
+        let g = (col as? Color.Gray)!
+        return (g.v, g.v, g.v)
+    }
+    if col is Color.CMYK {
+        let q = (col as? Color.CMYK)!
+        return (
+            clampByteF(255.0 * (1.0 - q.c) * (1.0 - q.k)),
+            clampByteF(255.0 * (1.0 - q.m) * (1.0 - q.k)),
+            clampByteF(255.0 * (1.0 - q.y) * (1.0 - q.k))
+        )
+    }
+    let h = (col as? Color.HSL)!
+    return hslToRgbTriplet(h.h, h.s, h.l)
+}
+
+// is-check + as! narrowing, fast path on Color.RGB.
+fn isGrayscale(col: Color) -> bool {
+    if col is Color.Gray { return true }
+    if col is Color.RGB {
+        let rgb = (col as? Color.RGB)!
+        return rgb.r == rgb.g && rgb.g == rgb.b
+    }
+    let (r, g, b) = toRGBTriplet(col)
+    return r == g && g == b
+}
+
+// is-check + as! narrowing, fast path on Color.RGB.
+fn channelSum(col: Color) -> uint {
+    if col is Color.RGB {
+        let rgb = (col as? Color.RGB)!
+        return (rgb.r as uint) + (rgb.g as uint) + (rgb.b as uint)
+    }
+    let (r, g, b) = toRGBTriplet(col)
+    return (r as uint) + (g as uint) + (b as uint)
+}
+
+fn luminance(col: Color) -> byte {
+    let (r, g, b) = toRGBTriplet(col)
+    return clampByteF(0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64))
+}
+
+// Inversion always folds down to an RGB representation.
+fn invert(col: Color) -> Color {
+    let (r, g, b) = toRGBTriplet(col)
+    return Color.RGB(invertByte(r), invertByte(g), invertByte(b))
+}
+
+// Exact-integer 50/50 blend in RGB space.
+fn blend(a: Color, other: Color) -> Color {
+    let (ar, ag, ab) = toRGBTriplet(a)
+    let (br, bg, bb) = toRGBTriplet(other)
+    let rr = ((ar as uint) + (br as uint)) / 2u
+    let rg = ((ag as uint) + (bg as uint)) / 2u
+    let rb = ((ab as uint) + (bb as uint)) / 2u
+    return Color.RGB(rr as byte, rg as byte, rb as byte)
+}
+
+// match STATEMENT: per-kind tally over a palette (side-effecting).
+type PaletteStats = class {
+    let rgbCount: uint
+    let grayCount: uint
+    let cmykCount: uint
+    let hslCount: uint
+
+    mut fn init() {
+        this.rgbCount = 0u
+        this.grayCount = 0u
+        this.cmykCount = 0u
+        this.hslCount = 0u
+    }
+
+    mut fn tally(col: Color) -> void {
+        match col {
+            Color.RGB(_, _, _) { this.rgbCount = this.rgbCount + 1u }
+            Color.Gray(_) { this.grayCount = this.grayCount + 1u }
+            Color.CMYK(_, _, _, _) { this.cmykCount = this.cmykCount + 1u }
+            Color.HSL(_, _, _) { this.hslCount = this.hslCount + 1u }
+        }
+    }
+
+    fn total() -> uint = this.rgbCount + this.grayCount + this.cmykCount + this.hslCount
+}

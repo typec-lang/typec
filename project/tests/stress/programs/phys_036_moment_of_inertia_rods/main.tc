@@ -1,0 +1,131 @@
+//@exit 42
+// phys_036_moment_of_inertia_rods — thin uniform rods rigidly bolted to a
+// common pivot, forming multi-spoke rotors. Every check either verifies a
+// closed-form moment-of-inertia identity (end pivot m*L^2/3, center pivot
+// m*L^2/12, the parallel axis theorem itself, additivity across rods) or a
+// dynamical invariant of the resulting physical-pendulum simulation
+// (a mass-balanced rotor feels zero gravity torque and spins uniformly
+// forever; an unbalanced rotor conserves energy when frictionless and
+// bleeds it away monotonically once damped; a single end-pivoted rod's
+// small-oscillation period matches the standard 2*pi*sqrt(I/(m*g*d))
+// formula).
+// Features: structural structs of floats, struct-returning fns, simulation loops
+from std.math import PI
+from rods import Rod, State
+from rods import fabs, makeRod, rodComOffset, rodInertiaAboutPivot, totalInertia, totalMass
+from rods import gravityTorque, totalEnergy, period, simulate, energyRange
+
+fn main() -> int {
+    let const g = 9.81
+
+    // check 1: a rod pivoted at its own end matches the textbook closed
+    // form I = m*L^2/3.
+    let rodEnd = makeRod(2.0, 1.5, 0.0, 0.0)
+    let iEnd = rodInertiaAboutPivot(rodEnd)
+    let analyticEnd = rodEnd.mass * rodEnd.length * rodEnd.length / 3.0
+    if fabs(iEnd - analyticEnd) > 1e-9 { return 1 }
+
+    // check 2: the same rod pivoted at its own center matches I = m*L^2/12,
+    // and — since parallel axis only ever ADDS m*d^2 — pivoting at the
+    // center (d = 0) must give the smallest possible moment of inertia.
+    let rodCenter = makeRod(2.0, 1.5, -0.75, 0.0)
+    let iCenter = rodInertiaAboutPivot(rodCenter)
+    let analyticCenter = rodCenter.mass * rodCenter.length * rodCenter.length / 12.0
+    if fabs(iCenter - analyticCenter) > 1e-9 { return 2 }
+    if iCenter >= iEnd { return 2 }
+
+    // check 3: the parallel axis theorem itself, exactly — moving the
+    // pivot from the center out to any offset must change I by precisely
+    // mass * (shift)^2, since the I_cm term is shift-independent.
+    let offsets: f64[] = [-0.75, -0.4, 0.0, 0.6, 1.25]
+    foreach off in offsets {
+        let r = makeRod(2.0, 1.5, off, 0.0)
+        let iOff = rodInertiaAboutPivot(r)
+        let shift = off - (-0.75)
+        let expected = iCenter + r.mass * shift * shift
+        if fabs(iOff - expected) > 1e-9 { return 3 }
+    }
+
+    // check 4: additivity — the rotor's total inertia is exactly the sum
+    // of its rods' individual inertias, however the list is partitioned.
+    let mix: Rod[] = [rodEnd, rodCenter, makeRod(1.0, 2.0, 0.2, 0.5), makeRod(3.0, 0.8, -0.1, 2.0)]
+    let iAll = totalInertia(mix)
+    let iManual = 0.0
+    foreach r in mix { iManual = iManual + rodInertiaAboutPivot(r) }
+    if fabs(iAll - iManual) > 1e-12 { return 4 }
+    let iSplit = totalInertia(mix.slice(0u, 2u)) + totalInertia(mix.slice(2u, 4u))
+    if fabs(iAll - iSplit) > 1e-9 { return 4 }
+
+    // check 5: two identical rods pivoted at their near ends and pointing
+    // in opposite directions (angle 0 and PI) form exactly one continuous
+    // rod of double the length and mass, pivoted at ITS center — the two
+    // independent formulas must agree.
+    let const mArm = 1.2
+    let const lArm = 1.6
+    let balanced: Rod[] = [makeRod(mArm, lArm, 0.0, 0.0), makeRod(mArm, lArm, 0.0, PI)]
+    let iBal = totalInertia(balanced)
+    let mTotBal = totalMass(balanced)
+    let lFull = 2.0 * lArm
+    let analyticBal = mTotBal * lFull * lFull / 12.0
+    if fabs(iBal - analyticBal) > 1e-9 { return 5 }
+
+    // check 6: that same balanced rotor has its center of mass exactly at
+    // the pivot, so gravity exerts zero net torque no matter the
+    // orientation.
+    let thetas: f64[] = [0.0, 0.3, PI / 2.0, 1.7, PI, 4.2]
+    foreach th in thetas {
+        if fabs(gravityTorque(balanced, th, g)) > 1e-9 { return 6 }
+    }
+
+    // check 7: with zero net torque at every orientation, a spinning
+    // balanced rotor (frictionless) must rotate exactly uniformly forever
+    // — constant omega, theta growing linearly in time.
+    let const omega0 = 1.3
+    let const dtRot = 0.001
+    let const stepsRot = 5000u
+    let s0Rot: State = {theta: 0.4, omega: omega0}
+    let sFinalRot = simulate(balanced, iBal, s0Rot, g, 0.0, dtRot, stepsRot)
+    if fabs(sFinalRot.omega - omega0) > 1e-9 { return 7 }
+    let expectedTheta = s0Rot.theta + omega0 * ((stepsRot as f64) * dtRot)
+    if fabs(sFinalRot.theta - expectedTheta) > 1e-6 { return 7 }
+
+    // check 8: a genuinely lopsided three-spoke rotor, released from rest
+    // off its equilibrium, must keep its total (kinetic + potential)
+    // energy inside a tight band when frictionless — no numerical blow-up.
+    let asym: Rod[] = [makeRod(1.0, 1.0, 0.0, 0.0), makeRod(0.7, 1.3, 0.1, 2.0), makeRod(1.5, 0.6, -0.2, 4.0)]
+    let iAsym = totalInertia(asym)
+    let s0Asym: State = {theta: 0.35, omega: 0.0}
+    let e0Asym = totalEnergy(asym, iAsym, s0Asym, g)
+    let erangeAsym = energyRange(asym, iAsym, s0Asym, g, 0.0, 0.0005, 6000u)
+    if fabs(erangeAsym.maxE - erangeAsym.minE) > 0.02 * fabs(e0Asym) { return 8 }
+
+    // check 9: turning on a linear drag torque on that same rotor must
+    // make its total energy strictly decrease across successive
+    // simulation chunks.
+    let const cDamp = 0.5
+    let d1 = simulate(asym, iAsym, s0Asym, g, cDamp, 0.0005, 2000u)
+    let e1 = totalEnergy(asym, iAsym, d1, g)
+    let d2 = simulate(asym, iAsym, d1, g, cDamp, 0.0005, 2000u)
+    let e2 = totalEnergy(asym, iAsym, d2, g)
+    let d3 = simulate(asym, iAsym, d2, g, cDamp, 0.0005, 2000u)
+    let e3 = totalEnergy(asym, iAsym, d3, g)
+    if e1 >= e0Asym || e2 >= e1 || e3 >= e2 { return 9 }
+
+    // check 10: a single end-pivoted rod released from a small angle must
+    // complete one full swing and return to (theta0, 0) in exactly one
+    // small-oscillation period T = 2*pi*sqrt(I / (m*g*d)).
+    let single: Rod[] = [rodEnd]
+    let iPend = totalInertia(single)
+    let dPend = rodComOffset(rodEnd)
+    let mPend = totalMass(single)
+    let const theta0 = 0.05
+    let tPeriod = period(iPend, mPend, dPend, g)
+    let const stepsP = 20000u
+    let dtP = tPeriod / (stepsP as f64)
+    let sInit: State = {theta: theta0, omega: 0.0}
+    let sAfter = simulate(single, iPend, sInit, g, 0.0, dtP, stepsP)
+    if fabs(sAfter.theta - theta0) > 1e-3 { return 10 }
+    if fabs(sAfter.omega) > 1e-3 { return 10 }
+
+    return 42
+}

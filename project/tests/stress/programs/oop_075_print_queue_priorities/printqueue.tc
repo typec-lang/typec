@@ -1,0 +1,303 @@
+// printqueue.tc — a small anti-starvation print-job scheduler for
+// oop_075_print_queue_priorities.
+//
+// Every job implements the structural `PrintJob` interface (id/owner/pages/
+// priority/ink are pure reads; age/printPage mutate). Two impl bundles are
+// composed DIFFERENTLY across four unrelated job classes, exactly like a
+// real print-server SDK would let job types opt in to only the
+// cross-cutting behavior they need:
+//   TextJob   = Costed + Aging   (cheap ink, waits promote it)
+//   PhotoJob  = Costed + Aging   (same pair, reused verbatim)
+//   BannerJob = Costed only      (bulk tier, hand-rolled no-op age())
+//   RushJob   = Aging only       (already maximal urgency; ink hand-rolled)
+//
+// `PrintQueue` holds a `PrintJob[]` and, on every dequeue, linearly scans
+// for the lowest-`priority()` job (0 = most urgent), ties broken by queue
+// order (FIFO) — a genuine priority-with-aging scheduler, not a toy.
+
+type PrintJob = interface {
+    fn jobId() -> uint
+    fn owner() -> string
+    fn pages() -> uint
+    fn pagesPrinted() -> uint
+    fn priority() -> int
+    fn totalInk() -> uint
+    fn isDone() -> bool
+    mut fn age() -> void
+    mut fn printPage() -> void
+}
+
+// Reusable ink-cost tracking mixin.
+type Costed = impl (inkUsed: uint) {
+    mut fn useInk(amount: uint) -> void { this.inkUsed = this.inkUsed + amount }
+    fn totalInk() -> uint = this.inkUsed
+}
+
+// Reusable anti-starvation mixin: counts ticks spent waiting in queue.
+type Aging = impl (waitTicks: uint) {
+    mut fn age() -> void { this.waitTicks = this.waitTicks + 1u }
+    fn waitTime() -> uint = this.waitTicks
+}
+
+// The running numbers kept for TextJob as a whole: main creates one and hands it to every TextJob.
+type TextJobStats = class {
+    let count: uint = 0u
+}
+
+type TextJob = class PrintJob {
+    let id: uint
+    let jobOwner: string
+    let totalPages: uint
+    let printed: uint
+    let prio: int
+    let inkUsed: uint
+    let waitTicks: uint
+
+    impl Costed(inkUsed)
+    impl Aging(waitTicks)
+
+    mut fn init(mut textJobStats: TextJobStats, id: uint, owner: string, pages: uint) {
+        this.id = id
+        this.jobOwner = owner
+        this.totalPages = pages
+        this.printed = 0u
+        this.prio = 1
+        this.inkUsed = 0u
+        this.waitTicks = 0u
+        textJobStats.count = textJobStats.count + 1u
+    }
+
+    fn jobId() -> uint = this.id
+    fn owner() -> string = this.jobOwner
+    fn pages() -> uint = this.totalPages
+    fn pagesPrinted() -> uint = this.printed
+    fn isDone() -> bool = this.printed >= this.totalPages
+
+    // Waits promote urgency: every 2 ticks knocks the priority down by 1,
+    // floored at 0 (most urgent).
+    fn priority() -> int {
+        let boost: int = (this.waitTicks / 2u) as int
+        let eff = this.prio - boost
+        if eff < 0 { return 0 }
+        return eff
+    }
+
+    mut fn printPage() -> void {
+        this.printed = this.printed + 1u
+        this.useInk(1u)
+    }
+}
+
+// The running numbers kept for PhotoJob as a whole: main creates one and hands it to every PhotoJob.
+type PhotoJobStats = class {
+    let count: uint = 0u
+}
+
+type PhotoJob = class PrintJob {
+    let id: uint
+    let jobOwner: string
+    let totalPages: uint
+    let printed: uint
+    let prio: int
+    let inkUsed: uint
+    let waitTicks: uint
+
+    impl Costed(inkUsed)
+    impl Aging(waitTicks)
+
+    mut fn init(mut photoJobStats: PhotoJobStats, id: uint, owner: string, pages: uint) {
+        this.id = id
+        this.jobOwner = owner
+        this.totalPages = pages
+        this.printed = 0u
+        this.prio = 1
+        this.inkUsed = 0u
+        this.waitTicks = 0u
+        photoJobStats.count = photoJobStats.count + 1u
+    }
+
+    fn jobId() -> uint = this.id
+    fn owner() -> string = this.jobOwner
+    fn pages() -> uint = this.totalPages
+    fn pagesPrinted() -> uint = this.printed
+    fn isDone() -> bool = this.printed >= this.totalPages
+
+    fn priority() -> int {
+        let boost: int = (this.waitTicks / 2u) as int
+        let eff = this.prio - boost
+        if eff < 0 { return 0 }
+        return eff
+    }
+
+    mut fn printPage() -> void {
+        this.printed = this.printed + 1u
+        this.useInk(5u)
+    }
+}
+
+// The running numbers kept for BannerJob as a whole: main creates one and hands it to every BannerJob.
+type BannerJobStats = class {
+    let count: uint = 0u
+}
+
+// No Aging mixin: banners are bulk tier and never get promoted — age() is
+// hand-rolled as a no-op.
+type BannerJob = class PrintJob {
+    let id: uint
+    let jobOwner: string
+    let totalPages: uint
+    let printed: uint
+    let inkUsed: uint
+
+    impl Costed(inkUsed)
+
+    mut fn init(mut bannerJobStats: BannerJobStats, id: uint, owner: string, pages: uint) {
+        this.id = id
+        this.jobOwner = owner
+        this.totalPages = pages
+        this.printed = 0u
+        this.inkUsed = 0u
+        bannerJobStats.count = bannerJobStats.count + 1u
+    }
+
+    fn jobId() -> uint = this.id
+    fn owner() -> string = this.jobOwner
+    fn pages() -> uint = this.totalPages
+    fn pagesPrinted() -> uint = this.printed
+    fn isDone() -> bool = this.printed >= this.totalPages
+    fn priority() -> int = 2
+    mut fn age() -> void { }
+
+    mut fn printPage() -> void {
+        this.printed = this.printed + 1u
+        this.useInk(3u)
+    }
+}
+
+// The running numbers kept for RushJob as a whole: main creates one and hands it to every RushJob.
+type RushJobStats = class {
+    let count: uint = 0u
+}
+
+// No Costed mixin: rush jobs are already maximally urgent, so ink cost is
+// hand-rolled directly instead of pulling in the mixin.
+type RushJob = class PrintJob {
+    let id: uint
+    let jobOwner: string
+    let totalPages: uint
+    let printed: uint
+    let inkUsed: uint
+    let waitTicks: uint
+
+    impl Aging(waitTicks)
+
+    mut fn init(mut rushJobStats: RushJobStats, id: uint, owner: string, pages: uint) {
+        this.id = id
+        this.jobOwner = owner
+        this.totalPages = pages
+        this.printed = 0u
+        this.inkUsed = 0u
+        this.waitTicks = 0u
+        rushJobStats.count = rushJobStats.count + 1u
+    }
+
+    fn jobId() -> uint = this.id
+    fn owner() -> string = this.jobOwner
+    fn pages() -> uint = this.totalPages
+    fn pagesPrinted() -> uint = this.printed
+    fn isDone() -> bool = this.printed >= this.totalPages
+    fn priority() -> int = 0
+    fn totalInk() -> uint = this.inkUsed
+
+    mut fn printPage() -> void {
+        this.printed = this.printed + 1u
+        this.inkUsed = this.inkUsed + 1u
+    }
+}
+
+// The running numbers kept for PrintQueue as a whole: main creates one and hands it to every PrintQueue.
+type PrintQueueStats = class {
+    let queuesCreated: uint = 0u
+}
+
+// Priority-with-aging queue, dispatched entirely through the PrintJob
+// interface. Independent instances get independent state.
+type PrintQueue = class {
+    let jobs: PrintJob[]
+    let totalPrinted: uint
+
+    mut fn init(mut printQueueStats: PrintQueueStats) {
+        this.jobs = []
+        this.totalPrinted = 0u
+        printQueueStats.queuesCreated = printQueueStats.queuesCreated + 1u
+    }
+
+    fn size() -> uint = this.jobs.length
+
+    mut fn enqueue(*job: PrintJob) -> void { this.jobs.push(job) }
+
+    // Ages every still-queued job by one tick (anti-starvation).
+    mut fn tick() -> void {
+        foreach j in this.jobs {
+            j.age()
+        }
+    }
+
+    // Index of the lowest-priority() job; ties broken by earliest index.
+    mut fn nextIndex() -> uint {
+        let bestIdx: uint = 0u
+        let bestPrio = this.jobs[0u].priority()
+        let n = this.jobs.length
+        let i: uint = 1u
+        while i < n {
+            let p = this.jobs[i].priority()
+            if p < bestPrio {
+                bestPrio = p
+                bestIdx = i
+            }
+            i = i + 1u
+        }
+        return bestIdx
+    }
+
+    // Prints one page of the most urgent job; removes it if that finishes
+    // it. Returns the processed job's id (0u sentinel if queue is empty).
+    mut fn processOnePage() -> uint {
+        if this.jobs.length == 0u { return 0u }
+        let idx = this.nextIndex()
+        let job = this.jobs[idx]
+        job.printPage()
+        this.totalPrinted = this.totalPrinted + 1u
+        let id = job.jobId()
+        if job.isDone() {
+            this.jobs.remove(idx)
+        }
+        return id
+    }
+}
+
+// -- library helpers operating purely through the PrintJob interface --
+
+fn totalInkAcross(jobs: PrintJob[]) -> uint {
+    let s = 0u
+    foreach j in jobs {
+        s = s + j.totalInk()
+    }
+    return s
+}
+
+fn allDone(jobs: PrintJob[]) -> bool {
+    foreach j in jobs {
+        if !j.isDone() { return false }
+    }
+    return true
+}
+
+fn describeQueue(jobs: PrintJob[]) -> string {
+    let s = ""
+    foreach idx, j in jobs {
+        if idx > 0u { s = s + "," }
+        s = s + j.owner() + ":" + (j.jobId() as int)
+    }
+    return s
+}

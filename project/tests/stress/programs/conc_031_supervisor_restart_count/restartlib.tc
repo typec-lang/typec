@@ -1,0 +1,60 @@
+// restartlib.tc -- shared types + worker logic for the supervisor
+// restart-count stress test: a unit of work that stays flaky for a fixed
+// number of attempts before stabilizing, plus a plain sequential fold used
+// both by the worker (its shard's checksum) and by main (ground truth).
+from std.concurrent.primitives import ChannelStatus
+
+type ChunkReport = struct {
+    slotId: uint,
+    attempt: uint,
+    chunkIdx: uint,
+    checksum: uint
+}
+
+type WorkResult = struct {
+    slotId: uint,
+    attempt: uint,
+    total: uint,
+    chunksSent: uint
+}
+
+type SlotOutcome = enum as byte {
+    Stable,
+    Recovered,
+    Exhausted
+}
+
+// Sum of the half-open range [start, end).
+fn foldRange(start: uint, end: uint) -> uint {
+    let s: uint = 0u
+    foreach i: uint in start, end {
+        s = s + i
+    }
+    return s
+}
+
+// A supervised unit of work. Streams numChunks chunk reports for its shard
+// [base, base+shardSize) over tx, then either returns a summary (attempt
+// >= requiredAttempt: the fault has cleared) or throws (still flaky) --
+// every chunk is streamed correctly regardless of attempt, so a crash
+// never corrupts already-reported data.
+fn slotWorker(slotId: uint, attempt: uint, requiredAttempt: uint, base: uint, shardSize: uint, numChunks: uint, tx: sender<ChunkReport>) -> WorkResult {
+    let chunkSize: uint = shardSize / numChunks
+    let total: uint = 0u
+    let sent: uint = 0u
+    foreach c: uint in 0u, numChunks {
+        let start: uint = base + c * chunkSize
+        let chunkSum: uint = foldRange(start, start + chunkSize)
+        total = total + chunkSum
+        let report: ChunkReport = {slotId: slotId, attempt: attempt, chunkIdx: c, checksum: chunkSum}
+        let status: ChannelStatus = tx.send(report)
+        if status != ChannelStatus.Ok {
+            throw "slot " + slotId + " send failed on chunk " + c
+        }
+        sent = sent + 1u
+    }
+    if attempt < requiredAttempt {
+        throw "slot " + slotId + " still flaky on attempt " + attempt
+    }
+    return {slotId: slotId, attempt: attempt, total: total, chunksSent: sent}
+}

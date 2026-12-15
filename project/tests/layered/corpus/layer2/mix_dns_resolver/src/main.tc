@@ -1,0 +1,164 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_dns_resolver — records (variant: A / CNAME) + an LRU cache class +
+// recursive CNAME resolution + a resolver worker process.
+//
+// A zone maps names to records. An A record holds an address (uint). A CNAME
+// points to another name, which we resolve recursively (following the chain).
+// An LRU cache (capacity 2) memoizes name->address; on a miss we resolve and
+// insert (evicting the least-recently-used). A worker process resolves one name
+// off the main thread (await flat scalar). Asserts: resolved addresses, the LRU
+// eviction order, and a cache-hit.
+
+type Record = variant {
+    A(addr: uint),
+    Cname(target: string)
+}
+
+type Zone = class {
+    let znames: string[]
+    let recs: Record[]
+    mut fn init() {
+        this.znames = []
+        this.recs = []
+    }
+    mut fn put(name: string, *r: Record) -> void {
+        this.znames.push(name)
+        this.recs.push(r)
+    }
+    fn *lookup(name: string) -> Record {
+        let i: uint = 0u
+        while i < this.znames.length {
+            if this.znames[i] == name { return this.recs[i] }
+            i = i + 1u
+        }
+        return Record.A(0u)   // 0.0.0.0 = not found
+    }
+}
+
+// recursive resolution: follow CNAMEs until an A record (bounded by depth)
+fn resolveRec(zone: Zone, name: string, depth: uint) -> uint {
+    if depth == 0u { return 0u }
+    let r = zone.lookup(name)
+    if r is Record.A {
+        return (r as? Record.A)!.addr
+    }
+    let c = (r as? Record.Cname)!
+    return resolveRec(zone, c.target, depth - 1u)
+}
+
+// LRU cache: name -> addr, capacity-bounded with recency tracking.
+type LruCache = class {
+    let cnames: string[]
+    let caddrs: uint[]
+    let cap: uint
+    mut fn init(cap: uint) {
+        this.cnames = []
+        this.caddrs = []
+        this.cap = cap
+    }
+    fn size() -> uint = this.cnames.length
+    // returns addr if present (and bumps recency), else 0 with no change
+    mut fn get(name: string) -> uint {
+        let i: uint = 0u
+        while i < this.cnames.length {
+            if this.cnames[i] == name {
+                let a = this.caddrs[i]
+                // bump to most-recent (remove + re-append)
+                this.cnames.remove(i)
+                this.caddrs.remove(i)
+                this.cnames.push(name)
+                this.caddrs.push(a)
+                return a
+            }
+            i = i + 1u
+        }
+        return 0u
+    }
+    mut fn has(name: string) -> bool {
+        let i: uint = 0u
+        while i < this.cnames.length {
+            if this.cnames[i] == name { return true }
+            i = i + 1u
+        }
+        return false
+    }
+    mut fn put(name: string, a: uint) -> void {
+        if this.cnames.length >= this.cap {
+            // evict least-recently-used (front)
+            this.cnames.remove(0u)
+            this.caddrs.remove(0u)
+        }
+        this.cnames.push(name)
+        this.caddrs.push(a)
+    }
+    // the LRU (front) name; "" if empty
+    mut fn lruName() -> string {
+        if this.cnames.length == 0u { return "" }
+        return this.cnames[0u]
+    }
+}
+
+// worker process: resolve a name and report the address (flat scalar). It carries
+// a flattened copy of the zone so it doesn't share heap state.
+fn resolveWorker(names: string[], addrs: uint[], query: string) -> uint {
+    let i: uint = 0u
+    while i < names.length {
+        if names[i] == query { return addrs[i] }
+        i = i + 1u
+    }
+    return 0u
+}
+
+fn t_dns(mut rn: TestUnit) {
+    let zone = new Zone()
+    zone.put("a.com", Record.A(101u))
+    zone.put("b.com", Record.A(102u))
+    zone.put("c.com", Record.A(103u))
+    zone.put("www.a.com", Record.Cname("a.com"))
+    zone.put("alias.com", Record.Cname("www.a.com"))   // 2-level chain
+
+    // recursive resolution
+    rn.assertEq(resolveRec(zone, "a.com", 8u), 101u)
+    rn.assertEq(resolveRec(zone, "www.a.com", 8u), 101u)   // CNAME -> a.com
+    rn.assertEq(resolveRec(zone, "alias.com", 8u), 101u)   // CNAME -> CNAME -> a.com
+    rn.assertEq(resolveRec(zone, "missing.com", 8u), 0u)
+
+    // LRU cache, capacity 2
+    let cache = new LruCache(2u)
+    // miss a -> resolve -> insert
+    rn.assertEq(cache.has("a.com"), false)
+    cache.put("a.com", resolveRec(zone, "a.com", 8u))
+    cache.put("b.com", resolveRec(zone, "b.com", 8u))
+    rn.assertEq(cache.size(), 2u)
+    // a.com is LRU (front)
+    rn.assertEq(cache.lruName(), "a.com")
+    // access a.com -> bumps it to most-recent; now b.com is LRU
+    rn.assertEq(cache.get("a.com"), 101u)
+    rn.assertEq(cache.lruName(), "b.com")
+    // insert c.com -> evicts b.com (the LRU)
+    cache.put("c.com", resolveRec(zone, "c.com", 8u))
+    rn.assertEq(cache.has("b.com"), false)
+    rn.assertEq(cache.has("a.com"), true)
+    rn.assertEq(cache.has("c.com"), true)
+    rn.assertEq(cache.size(), 2u)
+
+    // cache hit on a.com returns 101 without changing membership
+    rn.assertEq(cache.get("a.com"), 101u)
+
+    // resolver worker process: flatten the A-records, resolve "c.com"
+    let names: string[] = ["a.com", "b.com", "c.com"]
+    let addrs: uint[] = [101u, 102u, 103u]
+    let p = spawn resolveWorker(names, addrs, "c.com")
+    let (addr, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(addr, 103u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-dns-resolver", "variant records+LRU cache+recursive resolve+worker process", t_dns)
+    let set = new UnitSet("layer2/mix_dns_resolver", "dns resolver kitchen sink", [t1])
+    return set.run()
+}

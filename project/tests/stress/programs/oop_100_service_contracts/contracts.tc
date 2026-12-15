@@ -1,0 +1,213 @@
+// contracts.tc — shared library for oop_100_service_contracts.
+//
+// Defines the Request/Response wire contract, the structural `Service`
+// interface every handler implements, a `Metrics` impl bundle for call and
+// failure counting (bound to each host's own `calls`/`failures` fields —
+// names match the host exactly), two concrete services
+// (MathService, EchoService), a central `ServiceRegistry` of
+// dispatch counters shared across every instance, oracle predicates used
+// as independent test cross-checks, and two dispatch helpers that route
+// through the `Service` interface (a single param, and a Service[] array).
+
+type Request = struct {
+    id: uint,
+    op: string,
+    a: int,
+    b: int
+}
+
+type Response = struct {
+    id: uint,
+    ok: bool,
+    value: int,
+    err: string
+}
+
+type Service = interface {
+    fn name() -> string
+    mut fn handle(req: Request) -> Response
+}
+
+type Metrics = impl (calls: uint, failures: uint) {
+    mut fn recordCall() -> void { this.calls = this.calls + 1u }
+    mut fn recordFailure() -> void { this.failures = this.failures + 1u }
+    fn callCount() -> uint = this.calls
+    fn failureCount() -> uint = this.failures
+    fn successCount() -> uint = this.calls - this.failures
+}
+
+// The running numbers kept for ServiceRegistry as a whole: main creates one and hands it to the code that uses it.
+type ServiceRegistryStats = class {
+    let totalDispatches: uint = 0u
+    let totalFailures: uint = 0u
+}
+
+// Every dispatch through any Service, regardless of concrete class,
+// updates these two shared counters.
+type ServiceRegistry = class {
+    mut fn init() { }
+
+    static fn recordDispatch(mut serviceRegistryStats: ServiceRegistryStats, ok: bool) -> void {
+        serviceRegistryStats.totalDispatches = serviceRegistryStats.totalDispatches + 1u
+        if !ok {
+            serviceRegistryStats.totalFailures = serviceRegistryStats.totalFailures + 1u
+        }
+    }
+}
+
+// -- MathService: add / sub / mul / div over (a, b) --
+
+// The running numbers kept for MathService as a whole: main creates one and hands it to every MathService.
+type MathServiceStats = class {
+    let instanceCount: uint = 0u
+}
+
+type MathService = class Service {
+    let calls: uint
+    let failures: uint
+    let serviceRegistryStats: ServiceRegistryStats
+    impl Metrics(calls, failures)
+
+    mut fn init(mut *serviceRegistryStats: ServiceRegistryStats, mut mathServiceStats: MathServiceStats) {
+        this.serviceRegistryStats = serviceRegistryStats
+        this.calls = 0u
+        this.failures = 0u
+        mathServiceStats.instanceCount = mathServiceStats.instanceCount + 1u
+    }
+
+    fn name() -> string = "math"
+
+    mut fn handle(req: Request) -> Response {
+        let ok = true
+        let err = ""
+        let value = 0
+        if req.op == "add" {
+            value = req.a + req.b
+        } else if req.op == "sub" {
+            value = req.a - req.b
+        } else if req.op == "mul" {
+            value = req.a * req.b
+        } else if req.op == "div" {
+            if req.b == 0 {
+                ok = false
+                err = "div_by_zero"
+            } else {
+                value = req.a / req.b
+            }
+        } else {
+            ok = false
+            err = "unknown_op"
+        }
+        this.recordCall()
+        if !ok {
+            this.recordFailure()
+        }
+        ServiceRegistry.recordDispatch(this.serviceRegistryStats, ok)
+        return {id: req.id, ok: ok, value: value, err: err}
+    }
+}
+
+// -- EchoService: passes `a` straight through for op "echo" --
+
+// The running numbers kept for EchoService as a whole: main creates one and hands it to every EchoService.
+type EchoServiceStats = class {
+    let instanceCount: uint = 0u
+}
+
+type EchoService = class Service {
+    let calls: uint
+    let failures: uint
+    let serviceRegistryStats: ServiceRegistryStats
+    impl Metrics(calls, failures)
+
+    mut fn init(mut *serviceRegistryStats: ServiceRegistryStats, mut echoServiceStats: EchoServiceStats) {
+        this.serviceRegistryStats = serviceRegistryStats
+        this.calls = 0u
+        this.failures = 0u
+        echoServiceStats.instanceCount = echoServiceStats.instanceCount + 1u
+    }
+
+    fn name() -> string = "echo"
+
+    mut fn handle(req: Request) -> Response {
+        let ok = true
+        let err = ""
+        let value = 0
+        if req.op != "echo" {
+            ok = false
+            err = "unknown_op"
+        } else if req.id == 0u {
+            ok = false
+            err = "invalid_id"
+        } else {
+            value = req.a
+        }
+        this.recordCall()
+        if !ok {
+            this.recordFailure()
+        }
+        ServiceRegistry.recordDispatch(this.serviceRegistryStats, ok)
+        return {id: req.id, ok: ok, value: value, err: err}
+    }
+}
+
+// -- oracles: independently re-derive the expected outcome of a request
+//    without going through handle(), for use as test cross-checks --
+
+fn isValidMathOp(req: Request) -> bool {
+    if req.op == "add" || req.op == "sub" || req.op == "mul" {
+        return true
+    }
+    if req.op == "div" {
+        return req.b != 0
+    }
+    return false
+}
+
+fn isValidEchoOp(req: Request) -> bool = req.op == "echo" && req.id != 0u
+
+// Expected successful value for a request, given which kind of service
+// it would be routed to.
+fn oracleValue(req: Request, isEcho: bool) -> int {
+    if isEcho {
+        return req.a
+    }
+    if req.op == "add" { return req.a + req.b }
+    if req.op == "sub" { return req.a - req.b }
+    if req.op == "mul" { return req.a * req.b }
+    if req.op == "div" { return req.a / req.b }
+    return 0
+}
+
+// -- dispatch helpers exercising interface-typed parameters --
+
+// Dispatches every request in `reqs` to a single `svc` (an interface-typed
+// parameter — any Service implementor works), summing the value of every
+// successful response.
+fn sumSuccessValues(mut svc: Service, mut reqs: Request[]) -> int {
+    let total = 0
+    foreach req in reqs {
+        let resp = svc.handle(req)
+        if resp.ok {
+            total = total + resp.value
+        }
+    }
+    return total
+}
+
+// Round-robins requests across a Service[] (interface-typed array),
+// returning (sum of successful values, count of failed dispatches).
+fn dispatchRoundRobin(mut services: Service[], mut reqs: Request[]) -> (int, uint) {
+    let sum = 0
+    let fails = 0u
+    foreach i, req in reqs {
+        let idx = i % services.length
+        let resp = services[idx].handle(req)
+        if resp.ok {
+            sum = sum + resp.value
+        } else {
+            fails = fails + 1u
+        }
+    }
+    return (sum, fails)
+}

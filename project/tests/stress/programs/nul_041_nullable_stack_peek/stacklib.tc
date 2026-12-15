@@ -1,0 +1,178 @@
+// stacklib.tc — fixed-capacity stacks whose peek() never pops and always
+// returns a NULLABLE result: null means "nothing there" (empty, or looking
+// further down than the stack is deep), a real value means a genuine hit.
+// Three parallel scalar stacks (int?/f64?/bool?) back a tiny step recorder,
+// and a CheckpointStack of nominal Checkpoint objects (nullable `parent`
+// chain) backs a nested-scope tracer walked with `?.`/`!`.
+
+type IntStack = class {
+    let values: int[]
+    let size: uint
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.size = 0u
+        this.values = new int[](capacity, 0)
+    }
+
+    mut fn push(v: int) -> bool {
+        if this.size >= this.capacity { return false }
+        this.values[this.size] = v
+        this.size = this.size + 1u
+        return true
+    }
+
+    // peekBelow(0) is the top; peekBelow(k) looks k slots further down.
+    // null exactly when that slot doesn't exist.
+    mut fn peekBelow(k: uint) -> int? {
+        if k >= this.size { return null }
+        return this.values[this.size - 1u - k]
+    }
+
+    mut fn peek() -> int? = this.peekBelow(0u)
+}
+
+type F64Stack = class {
+    let values: f64[]
+    let size: uint
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.size = 0u
+        this.values = new f64[](capacity, 0.0)
+    }
+
+    mut fn push(v: f64) -> bool {
+        if this.size >= this.capacity { return false }
+        this.values[this.size] = v
+        this.size = this.size + 1u
+        return true
+    }
+
+    mut fn peekBelow(k: uint) -> f64? {
+        if k >= this.size { return null }
+        return this.values[this.size - 1u - k]
+    }
+
+    mut fn peek() -> f64? = this.peekBelow(0u)
+}
+
+type BoolStack = class {
+    let values: bool[]
+    let size: uint
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.size = 0u
+        this.values = new bool[](capacity, false)
+    }
+
+    mut fn push(v: bool) -> bool {
+        if this.size >= this.capacity { return false }
+        this.values[this.size] = v
+        this.size = this.size + 1u
+        return true
+    }
+
+    mut fn peek() -> bool? {
+        if this.size == 0u { return null }
+        return this.values[this.size - 1u]
+    }
+}
+
+// Records one monitoring step across three synchronized stacks: the opcode,
+// the measured magnitude, and whether the magnitude landed in bounds.
+fn recordStep(mut codes: IntStack, mut mags: F64Stack, mut bounds: BoolStack, opcode: int, value: f64, lo: f64, hi: f64) -> bool {
+    let inBounds = value >= lo && value <= hi
+    let a = codes.push(opcode)
+    let b = mags.push(value)
+    let c = bounds.push(inBounds)
+    return a && b && c
+}
+
+// True iff the most recent `lookback` magnitudes strictly increase (newest
+// > ... > oldest), inspected purely via peekBelow — nothing is popped. Too
+// little history (a peeked slot comes back null) reads as false, not a crash.
+fn isEscalating(mags: F64Stack, lookback: uint) -> bool {
+    if lookback == 0u { return false }
+    let i: uint = 0u
+    while i < lookback {
+        let newer = mags.peekBelow(i)
+        let older = mags.peekBelow(i + 1u)
+        if newer == null || older == null {
+            return false
+        } else {
+            if newer <= older { return false }
+        }
+        i = i + 1u
+    }
+    return true
+}
+
+// A nested checkpoint (scope / call frame). `parent` links to the enclosing
+// checkpoint, or null at the outermost one.
+type Checkpoint = class {
+    let label: string
+    let magnitude: f64
+    let parent: Checkpoint?
+
+    mut fn init(label: string, magnitude: f64, *parent: Checkpoint?) {
+        this.label = label
+        this.magnitude = magnitude
+        this.parent = parent
+    }
+}
+
+type CheckpointStack = class {
+    let items: Checkpoint[]
+    let size: uint
+    let capacity: uint
+
+    mut fn init(capacity: uint) {
+        this.capacity = capacity
+        this.size = 0u
+        this.items = new Checkpoint[](capacity, new Checkpoint("", 0.0, null))
+    }
+
+    fn *peek() -> Checkpoint? {
+        if this.size == 0u { return null }
+        return this.items[this.size - 1u]
+    }
+
+    mut fn enter(label: string, magnitude: f64) -> bool {
+        if this.size >= this.capacity { return false }
+        let parent = this.peek()
+        this.items[this.size] = new Checkpoint(label, magnitude, parent)
+        this.size = this.size + 1u
+        return true
+    }
+
+    mut fn *leave() -> Checkpoint? {
+        if this.size == 0u { return null }
+        this.size = this.size - 1u
+        return this.items[this.size]
+    }
+}
+
+// Walks up to `levels` parent links from `cp`, joining labels with ">".
+// Running out of ancestors before `levels` is exhausted just stops the
+// walk early (no trailing marker) rather than treating it as an error.
+fn describeAncestry(cp: Checkpoint?, levels: uint) -> string {
+    if cp == null {
+        return "(none)"
+    } else {
+        if levels == 0u {
+            return cp!.label
+        } else {
+            let parent = cp!.parent
+            if parent == null {
+                return cp!.label
+            } else {
+                return cp!.label + ">" + describeAncestry(parent, levels - 1u)
+            }
+        }
+    }
+}

@@ -1,0 +1,465 @@
+/**
+ * std.fs.fs — filesystem API: file I/O, metadata, one-call helpers.
+ *
+ *     from std.fs import File, Reader, Writer, open, readText, writeText, fs, FileInfo
+ *     from std.fs.path import path
+ *
+ * Error model: every fallible operation returns Result<T, int>.
+ * Ok carries the value; Err carries a negative errno (the same errno the
+ * underlying FFI reports). This replaces the old (value, errno) tuple style.
+ *
+ * Binary buffers are byte[] in the public API; they pass straight through to
+ * the uint[]-typed FFI with no conversion.
+ *
+ * Side-effecting helpers (mkdir, remove, rename, writeText, …) succeed with no
+ * value, so they return Status<int> (Status.Done() on success, Status.Failed(errno)
+ * on error) — NOT Result. Status.Done() is a declared nullary constructor, the
+ * correct Type-C way to model "no value" (a constructor's arity is fixed at its
+ * declaration; void payloads / Result<void,E> are deliberately not a thing).
+ * Helpers that return a real value (open -> File, readText -> string, …) use Result.
+ */
+
+from std.common import Result, Status
+from std._ffi.stdfile import file
+from std._ffi.stdfs import fs as fsFFI
+
+// ============================================================
+// Streaming contracts — File composes with std.io style streaming.
+// ============================================================
+
+type Reader = interface {
+    mut fn read(mut buf: byte[], len: uint) -> Result<uint, int>   // bytes read (0 = EOF)
+    mut fn close() -> void
+}
+
+type Writer = interface {
+    mut fn write(buf: byte[], len: uint) -> Result<uint, int>
+    mut fn flush() -> void
+    mut fn close() -> void
+}
+
+// ============================================================
+// File open flags (portable — same on all platforms).
+// Combine with bitwise OR: WRONLY | CREATE | TRUNCATE
+// ============================================================
+
+let const RDONLY:   int = 0x00
+let const WRONLY:   int = 0x01
+let const RDWR:     int = 0x02
+let const CREATE:   int = 0x10
+let const TRUNCATE: int = 0x20
+let const APPEND:   int = 0x40
+
+// Default permission bits used when CREATE is requested (0o644).
+let const DEFAULT_MODE: int = 0o644
+
+// seek() whence values.
+let const SEEK_SET: uint = 0u   // from start of file
+let const SEEK_CUR: uint = 1u   // from current cursor
+let const SEEK_END: uint = 2u   // from end of file
+
+// ============================================================
+// FileInfo — path/file metadata.
+// ============================================================
+
+type FileInfo = struct {
+    size: uint,
+    isDir: bool,
+    modifiedAt: uint
+}
+
+// ============================================================
+// File — a wrapped descriptor with a Type-C-tracked cursor.
+//
+// The stdfile FFI is pread/pwrite (explicit offset, no kernel cursor), so we
+// track the cursor ourselves and advance it on read/write. seek() is therefore
+// pure Type-C bookkeeping — there is no seek FFI.
+// ============================================================
+
+type File = class Reader, Writer {
+    let fd: int
+    let cursor: uint
+    let closed: bool
+
+    mut fn init(fd: int) {
+        this.fd = fd
+        this.cursor = 0u
+        this.closed = false
+    }
+
+    /**
+     * Read up to len bytes into buf at the current cursor, advancing it.
+     * Ok(n): n bytes read (0 = EOF). Err(errno) on failure.
+     */
+    mut fn read(mut buf: byte[], len: uint) -> Result<uint, int> {
+        let n = file.file_read(this.fd, buf, len, this.cursor)
+        if n < 0 {
+            return Result.Err(n)
+        }
+        this.cursor = this.cursor + (n as uint)
+        return Result.Ok(n as uint)
+    }
+
+    /**
+     * Write len bytes from buf at the current cursor, advancing it.
+     * Ok(n): n bytes written. Err(errno) on failure.
+     */
+    mut fn write(buf: byte[], len: uint) -> Result<uint, int> {
+        let n = file.file_write(this.fd, buf, len, this.cursor)
+        if n < 0 {
+            return Result.Err(n)
+        }
+        this.cursor = this.cursor + (n as uint)
+        return Result.Ok(n as uint)
+    }
+
+    /**
+     * Read the entire file (from offset 0) as a UTF-8 string.
+     * Does not move the cursor relative to subsequent reads — it reads the
+     * whole file by absolute size and leaves the cursor at end-of-file.
+     */
+    mut fn readText() -> Result<string, int> {
+        let (size, statErr) = file.file_stat(this.fd)
+        if statErr != 0 {
+            return Result.Err(statErr)
+        }
+        if size == 0u {
+            return Result.Ok("")
+        }
+        let buf: byte[] = new byte[](size, 0)
+        let n = file.file_read(this.fd, buf, size, 0u)
+        if n < 0 {
+            return Result.Err(n)
+        }
+        this.cursor = n as uint
+        if (n as uint) == size {
+            return Result.Ok(string(buf))
+        }
+        return Result.Ok(string(buf.slice(0u, n as uint)))
+    }
+
+    /**
+     * Write a UTF-8 string at the current cursor, advancing it.
+     * Ok(n): bytes written.
+     */
+    mut fn writeText(content: string) -> Result<uint, int> {
+        let data = content.bytes()
+        return this.write(data, content.bytesLength())
+    }
+
+    /**
+     * Move the cursor. whence is SEEK_SET / SEEK_CUR / SEEK_END.
+     * Pure Type-C bookkeeping — no seek FFI; offsets are absolute byte counts.
+     * STDLIB-TODO: no seek FFI; cursor is tracked in Type-C. SEEK_END needs
+     * the file size, so it queries size() and may surface that error.
+     * Ok(newCursor) on success.
+     */
+    mut fn seek(offset: int, whence: uint) -> Result<uint, int> {
+        let base: int = 0
+        if whence == SEEK_CUR {
+            base = this.cursor as int
+        }
+        else if whence == SEEK_END {
+            let (size, statErr) = file.file_stat(this.fd)
+            if statErr != 0 {
+                return Result.Err(statErr)
+            }
+            base = size as int
+        }
+        // SEEK_SET: base stays 0.
+        let target = base + offset
+        if target < 0 {
+            return Result.Err(-22)   // -EINVAL: cursor before start of file
+        }
+        this.cursor = target as uint
+        return Result.Ok(this.cursor)
+    }
+
+    /**
+     * Current size of the open file in bytes.
+     */
+    fn size() -> Result<uint, int> {
+        let (sz, err) = file.file_stat(this.fd)
+        if err != 0 {
+            return Result.Err(err)
+        }
+        return Result.Ok(sz)
+    }
+
+    /**
+     * Flush buffered data to disk (fsync). Errors are swallowed to satisfy the
+     * Writer contract's void return.
+     */
+    mut fn flush() -> void {
+        file.file_fsync(this.fd)
+    }
+
+    /**
+     * Close the descriptor. Idempotent.
+     */
+    mut fn close() -> void {
+        if !this.closed {
+            file.file_close(this.fd)
+            this.closed = true
+        }
+    }
+}
+
+// ============================================================
+// High-level one-call helpers (Result, not (val, errno) tuples).
+// ============================================================
+
+/**
+ * Open a file with the given portable flags, returning a File.
+ * When CREATE is set, the file is created with mode 0o644.
+ */
+fn open(path: string, flags: int) -> Result<File, int> {
+    let mode = if (flags & CREATE) != 0 => DEFAULT_MODE else 0
+    let fd = file.file_open(path, flags, mode)
+    if fd < 0 {
+        return Result.Err(fd)
+    }
+    return Result.Ok(new File(fd))
+}
+
+/**
+ * Read an entire file as a UTF-8 string.
+ * Works on raw descriptors directly to keep the error flow linear.
+ */
+fn readText(path: string) -> Result<string, int> {
+    let fd = file.file_open(path, RDONLY, 0)
+    if fd < 0 {
+        return Result.Err(fd)
+    }
+    let (size, statErr) = file.file_stat(fd)
+    if statErr != 0 {
+        file.file_close(fd)
+        return Result.Err(statErr)
+    }
+    if size == 0u {
+        file.file_close(fd)
+        return Result.Ok("")
+    }
+    let buf: byte[] = new byte[](size, 0)
+    let n = file.file_read(fd, buf, size, 0u)
+    file.file_close(fd)
+    if n < 0 {
+        return Result.Err(n)
+    }
+    if (n as uint) == size {
+        return Result.Ok(string(buf))
+    }
+    return Result.Ok(string(buf.slice(0u, n as uint)))
+}
+
+/**
+ * Write a UTF-8 string to a file, creating or truncating it.
+ * Status.Done() on success.
+ */
+fn writeText(path: string, content: string) -> Status<int> {
+    let fd = file.file_open(path, WRONLY | CREATE | TRUNCATE, DEFAULT_MODE)
+    if fd < 0 {
+        return Status.Failed(fd)
+    }
+    let data = content.bytes()
+    let n = file.file_write(fd, data, content.bytesLength(), 0u)
+    file.file_close(fd)
+    if n < 0 {
+        return Status.Failed(n)
+    }
+    return Status.Done()
+}
+
+/**
+ * Read an entire file as a byte array.
+ */
+fn readBytes(path: string) -> Result<byte[], int> {
+    let fd = file.file_open(path, RDONLY, 0)
+    if fd < 0 {
+        return Result.Err(fd)
+    }
+    let (size, statErr) = file.file_stat(fd)
+    if statErr != 0 {
+        file.file_close(fd)
+        return Result.Err(statErr)
+    }
+    let buf: byte[] = new byte[](size, 0)
+    if size == 0u {
+        file.file_close(fd)
+        return Result.Ok(buf)
+    }
+    let n = file.file_read(fd, buf, size, 0u)
+    file.file_close(fd)
+    if n < 0 {
+        return Result.Err(n)
+    }
+    if (n as uint) == size {
+        return Result.Ok(buf)
+    }
+    return Result.Ok(buf.slice(0u, n as uint))
+}
+
+/**
+ * Write a byte array to a file, creating or truncating it.
+ * Status.Done() on success.
+ */
+fn writeBytes(path: string, data: byte[]) -> Status<int> {
+    let fd = file.file_open(path, WRONLY | CREATE | TRUNCATE, DEFAULT_MODE)
+    if fd < 0 {
+        return Status.Failed(fd)
+    }
+    let n = file.file_write(fd, data, data.length, 0u)
+    file.file_close(fd)
+    if n < 0 {
+        return Status.Failed(n)
+    }
+    return Status.Done()
+}
+
+/**
+ * Append a UTF-8 string to a file, creating it if needed.
+ * Status.Done() on success.
+ */
+fn appendText(path: string, content: string) -> Status<int> {
+    let fd = file.file_open(path, WRONLY | CREATE | APPEND, DEFAULT_MODE)
+    if fd < 0 {
+        return Status.Failed(fd)
+    }
+    // Position the write at end-of-file so it lands after existing data.
+    let (size, statErr) = file.file_stat(fd)
+    let offset: uint = 0u
+    if statErr == 0 && size > 0u {
+        offset = size
+    }
+    let data = content.bytes()
+    let n = file.file_write(fd, data, content.bytesLength(), offset)
+    file.file_close(fd)
+    if n < 0 {
+        return Status.Failed(n)
+    }
+    return Status.Done()
+}
+
+// ============================================================
+// Metadata namespace — path-based filesystem operations.
+// ============================================================
+
+namespace fs {
+
+    /**
+     * Does a path (file or directory) exist?
+     */
+    fn exists(path: string) -> bool {
+        return fsFFI.fs_exists(path) == 1
+    }
+
+    /**
+     * Is the path a regular file?
+     */
+    fn isFile(path: string) -> bool {
+        return fsFFI.fs_is_file(path) == 1
+    }
+
+    /**
+     * Is the path a directory?
+     */
+    fn isDir(path: string) -> bool {
+        return fsFFI.fs_is_dir(path) == 1
+    }
+
+    /**
+     * Create a single directory (0o755). Status.Done() on success.
+     */
+    fn mkdir(path: string) -> Status<int> {
+        let err = fsFFI.fs_mkdir(path, 0o755)
+        if err != 0 {
+            return Status.Failed(err)
+        }
+        return Status.Done()
+    }
+
+    /**
+     * Create a directory and all missing parents (like `mkdir -p`).
+     * Each path segment is created in turn; an already-existing segment is not
+     * an error. Status.Done() on success.
+     */
+    fn mkdirAll(path: string) -> Status<int> {
+        let absolute = path.length() > 0u && path.substring(0u, 1u) == "/"
+        let raw = path.split("/")
+        let segs: string[] = []
+        foreach seg in raw {
+            if seg.length() > 0u {
+                segs.push(seg)
+            }
+        }
+
+        let prefix = if absolute => "" else ""
+        foreach idx, seg in segs {
+            if idx == 0u {
+                prefix = if absolute => "/" + seg else seg
+            }
+            else {
+                prefix = prefix + "/" + seg
+            }
+            if !exists(prefix) {
+                let err = fsFFI.fs_mkdir(prefix, 0o755)
+                // -EEXIST (-17): a concurrent creator won the race; tolerate it.
+                if err != 0 && err != -17 {
+                    return Status.Failed(err)
+                }
+            }
+        }
+        return Status.Done()
+    }
+
+    /**
+     * Remove a file or an empty directory. Status.Done() on success.
+     */
+    fn remove(path: string) -> Status<int> {
+        let err = if fsFFI.fs_is_dir(path) == 1 => fsFFI.fs_rmdir(path) else fsFFI.fs_unlink(path)
+        if err != 0 {
+            return Status.Failed(err)
+        }
+        return Status.Done()
+    }
+
+    /**
+     * Rename/move a file or directory. Status.Done() on success.
+     */
+    fn rename(from: string, to: string) -> Status<int> {
+        let err = fsFFI.fs_rename(from, to)
+        if err != 0 {
+            return Status.Failed(err)
+        }
+        return Status.Done()
+    }
+
+    /**
+     * List directory entries (excludes "." and ".."). Ok(entries) on success.
+     */
+    fn listDir(path: string) -> Result<string[], int> {
+        let (entries, count) = fsFFI.fs_listdir(path)
+        if count < 0 {
+            return Result.Err(count)
+        }
+        return Result.Ok(entries)
+    }
+
+    /**
+     * Stat a path. Ok(FileInfo) on success.
+     */
+    fn stat(path: string) -> Result<FileInfo, int> {
+        let (size, _, mtime) = fsFFI.fs_stat_path(path)
+        if size < 0 {
+            // fs_stat_path reports size=-1 on error; mode carries no errno, so
+            // surface a generic -ENOENT (-2).
+            return Result.Err(-2)
+        }
+        let info: FileInfo = {
+            size: size as uint,
+            isDir: fsFFI.fs_is_dir(path) == 1,
+            modifiedAt: mtime as uint
+        }
+        return Result.Ok(info)
+    }
+}

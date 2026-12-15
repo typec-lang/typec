@@ -1,0 +1,238 @@
+// deductions.tc — a small payslip deduction engine for oop_029_payslip_deductions.
+//
+// Four nominally distinct deduction classes (PercentageDeduction,
+// FlatDeduction, RetirementDeduction, HealthSavingsDeduction) all implement
+// the structural `Deduction` interface but compute their per-period amount
+// completely differently. RetirementDeduction and HealthSavingsDeduction
+// additionally share ONE impl bundle (Capped) verbatim for annual-cap
+// tracking, even though one is percentage-based and the other flat-based --
+// the bundle only ever touches its own bound (totalWithheld, cap) fields.
+// Each class keeps two independent tallies (instanceCount,
+// totalWithheldAllInstances) so per-class state never bleeds into a
+// sibling class. A Payslip class composes an arbitrary Deduction[] and
+// drives net pay purely through the interface, exercising dispatch across
+// all four concrete types plus a single interface-typed handle.
+
+fn absF64(x: f64) -> f64 = if x < 0.0 => -x else x
+
+fn approxEq(a: f64, b: f64, eps: f64) -> bool = absF64(a - b) < eps
+
+type Deduction = interface {
+    fn label() -> string
+    mut fn apply(gross: f64) -> f64
+    fn ytdWithheld() -> f64
+}
+
+// Reusable annual-cap tracking, bound to whatever (totalWithheld, cap)
+// fields the host class supplies. Clamps a raw deduction amount to
+// whatever room remains under the cap and records the applied portion.
+type Capped = impl (totalWithheld: f64, cap: f64) {
+    mut fn applyCap(rawAmount: f64) -> f64 {
+        let remaining = this.cap - this.totalWithheld
+        let room = if remaining > 0.0 => remaining else 0.0
+        let applied = if rawAmount > room => room else rawAmount
+        this.totalWithheld = this.totalWithheld + applied
+        return applied
+    }
+
+    fn remainingCap() -> f64 = this.cap - this.totalWithheld
+}
+
+// The running numbers kept for FlatDeduction as a whole: main creates one and hands it to every FlatDeduction.
+type FlatDeductionStats = class {
+    let instanceCount: uint = 0u
+    let totalWithheldAllInstances: f64 = 0.0
+}
+
+// Flat amount withheld every period, uncapped (e.g. union dues).
+type FlatDeduction = class Deduction {
+    let name: string
+    let amountPerPeriod: f64
+    let ytd: f64
+    let flatDeductionStats: FlatDeductionStats
+
+    mut fn init(mut *flatDeductionStats: FlatDeductionStats, name: string, amountPerPeriod: f64) {
+        this.flatDeductionStats = flatDeductionStats
+        this.name = name
+        this.amountPerPeriod = amountPerPeriod
+        this.ytd = 0.0
+        flatDeductionStats.instanceCount = flatDeductionStats.instanceCount + 1u
+    }
+
+    fn label() -> string = this.name
+
+    mut fn apply(gross: f64) -> f64 {
+        let amount = this.amountPerPeriod
+        this.ytd = this.ytd + amount
+        this.flatDeductionStats.totalWithheldAllInstances = this.flatDeductionStats.totalWithheldAllInstances + amount
+        return amount
+    }
+
+    fn ytdWithheld() -> f64 = this.ytd
+}
+
+// The running numbers kept for PercentageDeduction as a whole: main creates one and hands it to every PercentageDeduction.
+type PercentageDeductionStats = class {
+    let instanceCount: uint = 0u
+    let totalWithheldAllInstances: f64 = 0.0
+}
+
+// Straight percentage of gross, uncapped (e.g. federal withholding).
+type PercentageDeduction = class Deduction {
+    let name: string
+    let rate: f64
+    let ytd: f64
+    let percentageDeductionStats: PercentageDeductionStats
+
+    mut fn init(mut *percentageDeductionStats: PercentageDeductionStats, name: string, rate: f64) {
+        this.percentageDeductionStats = percentageDeductionStats
+        this.name = name
+        this.rate = rate
+        this.ytd = 0.0
+        percentageDeductionStats.instanceCount = percentageDeductionStats.instanceCount + 1u
+    }
+
+    fn label() -> string = this.name
+
+    mut fn apply(gross: f64) -> f64 {
+        let amount = gross * this.rate
+        this.ytd = this.ytd + amount
+        this.percentageDeductionStats.totalWithheldAllInstances = this.percentageDeductionStats.totalWithheldAllInstances + amount
+        return amount
+    }
+
+    fn ytdWithheld() -> f64 = this.ytd
+}
+
+// The running numbers kept for RetirementDeduction as a whole: main creates one and hands it to every RetirementDeduction.
+type RetirementDeductionStats = class {
+    let instanceCount: uint = 0u
+    let totalWithheldAllInstances: f64 = 0.0
+}
+
+// Percentage of gross, capped at an annual dollar ceiling (e.g. retirement
+// match). Shares the Capped bundle with HealthSavingsDeduction below.
+type RetirementDeduction = class Deduction {
+    let name: string
+    let rate: f64
+    let totalWithheld: f64
+    let cap: f64
+    let retirementDeductionStats: RetirementDeductionStats
+
+    impl Capped(totalWithheld, cap)
+
+    mut fn init(mut *retirementDeductionStats: RetirementDeductionStats, name: string, rate: f64, cap: f64) {
+        this.retirementDeductionStats = retirementDeductionStats
+        this.name = name
+        this.rate = rate
+        this.totalWithheld = 0.0
+        this.cap = cap
+        retirementDeductionStats.instanceCount = retirementDeductionStats.instanceCount + 1u
+    }
+
+    fn label() -> string = this.name
+
+    mut fn apply(gross: f64) -> f64 {
+        let raw = gross * this.rate
+        let applied = this.applyCap(raw)
+        this.retirementDeductionStats.totalWithheldAllInstances = this.retirementDeductionStats.totalWithheldAllInstances + applied
+        return applied
+    }
+
+    fn ytdWithheld() -> f64 = this.totalWithheld
+}
+
+// The running numbers kept for HealthSavingsDeduction as a whole: main creates one and hands it to every HealthSavingsDeduction.
+type HealthSavingsDeductionStats = class {
+    let instanceCount: uint = 0u
+    let totalWithheldAllInstances: f64 = 0.0
+}
+
+// Flat amount per period, capped at an annual dollar ceiling (e.g. HSA
+// contribution limit). Shares the SAME Capped bundle as RetirementDeduction
+// above, even though the raw amount here comes from a flat field instead
+// of a percentage of gross.
+type HealthSavingsDeduction = class Deduction {
+    let name: string
+    let amountPerPeriod: f64
+    let totalWithheld: f64
+    let cap: f64
+    let healthSavingsDeductionStats: HealthSavingsDeductionStats
+
+    impl Capped(totalWithheld, cap)
+
+    mut fn init(mut *healthSavingsDeductionStats: HealthSavingsDeductionStats, name: string, amountPerPeriod: f64, cap: f64) {
+        this.healthSavingsDeductionStats = healthSavingsDeductionStats
+        this.name = name
+        this.amountPerPeriod = amountPerPeriod
+        this.totalWithheld = 0.0
+        this.cap = cap
+        healthSavingsDeductionStats.instanceCount = healthSavingsDeductionStats.instanceCount + 1u
+    }
+
+    fn label() -> string = this.name
+
+    mut fn apply(gross: f64) -> f64 {
+        let applied = this.applyCap(this.amountPerPeriod)
+        this.healthSavingsDeductionStats.totalWithheldAllInstances = this.healthSavingsDeductionStats.totalWithheldAllInstances + applied
+        return applied
+    }
+
+    fn ytdWithheld() -> f64 = this.totalWithheld
+}
+
+// The running numbers kept for Payslip as a whole: main creates one and hands it to every Payslip.
+type PayslipStats = class {
+    let payslipsProcessed: uint = 0u
+    let totalNetIssued: f64 = 0.0
+}
+
+// Drives net pay purely through the Deduction interface -- doesn't know or
+// care which of the four concrete classes it is holding.
+type Payslip = class {
+    let employeeName: string
+    let grossPay: f64
+    let deductions: Deduction[]
+    let payslipStats: PayslipStats
+
+    mut fn init(mut *payslipStats: PayslipStats, employeeName: string, grossPay: f64) {
+        this.payslipStats = payslipStats
+        this.employeeName = employeeName
+        this.grossPay = grossPay
+        this.deductions = []
+    }
+
+    mut fn addDeduction(*d: Deduction) -> void {
+        this.deductions.push(d)
+    }
+
+    mut fn computeNet() -> f64 {
+        let totalDeducted = 0.0
+        foreach d in this.deductions {
+            totalDeducted = totalDeducted + d.apply(this.grossPay)
+        }
+        let net = this.grossPay - totalDeducted
+        this.payslipStats.payslipsProcessed = this.payslipStats.payslipsProcessed + 1u
+        this.payslipStats.totalNetIssued = this.payslipStats.totalNetIssued + net
+        return net
+    }
+}
+
+// -- library helpers operating purely through the Deduction interface --
+
+fn sumYTD(deds: Deduction[]) -> f64 {
+    let total = 0.0
+    foreach d in deds {
+        total = total + d.ytdWithheld()
+    }
+    return total
+}
+
+fn findByLabel(*deds: Deduction[], target: string) -> Deduction? {
+    foreach d in deds {
+        if d.label() == target {
+            return d
+        }
+    }
+    return null
+}

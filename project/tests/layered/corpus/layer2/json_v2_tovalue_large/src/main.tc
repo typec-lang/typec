@@ -1,0 +1,103 @@
+from std.testing.test import TestUnit, UnitSet
+from std.io import println
+from std.json import parse, ParseResult, Json, JsonValue, JsonEntry
+
+// Regression test for a GC bug in the toValue path. Pre-fix, JsonHandle
+// (opaque) was lowered to scalar u64 in tc-compiler.ts:704, so the GC
+// did not trace the docHandle field on Json/JsonObjectIterator. The
+// parse_result wrapper became unreachable mid-toValue when an internal
+// allocation triggered the sweep, freeing yyjson_doc out from under the
+// recursion. Next FFI accessor read freed memory.
+//
+// The trigger needs (a) enough nodes that toValue's inner allocations
+// drive at least one GC step, and (b) large enough variant tree that
+// the freed-doc pointer is consulted again after the sweep. Building a
+// wide nested doc inline + materializing it 50 times satisfies both
+// without depending on an external corpus.
+
+fn buildDoc() -> string {
+    // ~5 KB doc + 50 iters: this size band is what surfaced the bug
+    // most reliably during diagnosis (50 KB × 20-100 iters did not).
+    // Pre-fix: process aborts at GC sweep on shutdown ("OK" prints,
+    // then SIGABRT) when the parse_result wrapper's docHandle field
+    // isn't traced. Post-fix: clean exit 0.
+    let parts: string[] = ["{"]
+    foreach i: uint in 0, 50, 1 {
+        if i > 0 { parts.push(",") }
+        parts.push("\"k")
+        parts.push("" + i)
+        parts.push("\":{\"vals\":[")
+        foreach j: uint in 0, 16, 1 {
+            if j > 0 { parts.push(",") }
+            parts.push("" + (i * 16 + j))
+        }
+        parts.push("],\"meta\":{\"i\":")
+        parts.push("" + i)
+        parts.push(",\"flag\":true}}")
+    }
+    parts.push("}")
+    let s = ""
+    foreach i: uint in 0, parts.length, 1 {
+        s = s + parts[i]
+    }
+    return s
+}
+
+fn sumAll(v: JsonValue) -> uint {
+    match v {
+        JsonValue.Uint(value) { return value }
+        JsonValue.Int(value) { return value as uint }
+        JsonValue.Bool(value) { if value { return 1 } else { return 0 } }
+        JsonValue.Array(values) {
+            let acc: uint = 0
+            foreach idx, x in values {
+                acc = acc + sumAll(x)
+            }
+            return acc
+        }
+        JsonValue.Object(entries) {
+            let acc: uint = 0
+            foreach idx, e in entries {
+                acc = acc + sumAll(e.value)
+            }
+            return acc
+        }
+        _ { return 0 }
+    }
+    return 0
+}
+
+fn run() -> uint {
+    let text = buildDoc()
+    let total: uint = 0
+    foreach n: uint in 0, 50, 1 {
+        match parse(text) {
+            ParseResult.Ok(j) {
+                let v = j.toValue()
+                total = total + sumAll(v)
+            }
+            ParseResult.Err(e) {
+                println("FAIL: parse: " + e.message)
+                return 1
+            }
+            ParseResult.OutOfMemory {
+                println("FAIL: OOM")
+                return 1
+            }
+        }
+    }
+    println("total=" + total)
+    println("OK")
+    return 0
+}
+
+
+fn t_run(mut rn: TestUnit) {
+    rn.assertEq(run(), 0u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("tovalue-large", "json-v2 tovalue-large", t_run)
+    let set = new UnitSet("layer2/json_v2_tovalue_large", "json-v2 tovalue-large", [t1])
+    return set.run()
+}

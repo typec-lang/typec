@@ -1,0 +1,115 @@
+// semverlib.tc — semantic version (semver.org) parsing + precedence comparison.
+// Exercises string charAt/substring/split/indexOf/toInt/cat over string arrays:
+// a version "MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]" is decomposed with
+// indexOf/substring, the numeric core with split + toInt, and the dot-separated
+// pre-release identifiers are re-split and compared per the spec's mixed
+// numeric/lexical precedence rule.
+
+type Semver = struct {
+    major: uint,
+    minor: uint,
+    patch: uint,
+    prerelease: string,
+    build: string
+}
+
+// The native indexOf sentinel for "not found" is max-uint, not -1 (there is no
+// negative uint). Centralize the check once.
+local fn isNotFound(idx: uint) -> bool = idx == (0u - 1u)
+
+// Parse "1.2.3-beta.11+exp.sha.5114f85" into its five logical components.
+// Build metadata (after '+') is stripped first since it always trails any
+// pre-release; the pre-release (after '-') is stripped next; what remains is
+// the plain dotted numeric core.
+fn parseSemver(s: string) -> Semver {
+    let plusIdx = s.indexOf("+")
+    let core: string = s
+    let build: string = ""
+    if !isNotFound(plusIdx) {
+        core = s.substring(0u, plusIdx)
+        build = s.substring(plusIdx + 1u, s.length())
+    }
+
+    let dashIdx = core.indexOf("-")
+    let mainPart: string = core
+    let prerelease: string = ""
+    if !isNotFound(dashIdx) {
+        mainPart = core.substring(0u, dashIdx)
+        prerelease = core.substring(dashIdx + 1u, core.length())
+    }
+
+    let nums = mainPart.split(".")
+    let major: uint = nums[0u].toInt() as uint
+    let minor: uint = nums[1u].toInt() as uint
+    let patch: uint = nums[2u].toInt() as uint
+
+    return {major, minor, patch, prerelease, build}
+}
+
+// Render back to canonical text — used to check parseSemver is a faithful,
+// invertible decomposition rather than just "some numbers came out".
+fn renderSemver(v: Semver) -> string {
+    let core = "" + v.major + "." + v.minor + "." + v.patch
+    let withPrerelease = if v.prerelease != "" => core + "-" + v.prerelease else core
+    return if v.build != "" => withPrerelease + "+" + v.build else withPrerelease
+}
+
+// Compare two dot-separated pre-release strings per semver.org precedence:
+//   - no pre-release (empty string) outranks any pre-release
+//   - identifiers compare left-to-right, first difference decides
+//   - all-digit identifiers compare numerically; otherwise lexically
+//   - a numeric identifier always has LOWER precedence than an alphanumeric one
+//   - if one is an identifier-prefix of the other, the shorter has lower precedence
+fn comparePrerelease(a: string, b: string) -> int {
+    if a == "" && b == "" { return 0 }
+    if a == "" { return 1 }
+    if b == "" { return -1 }
+
+    let aParts = a.split(".")
+    let bParts = b.split(".")
+    let n: uint = if aParts.length < bParts.length => aParts.length else bParts.length
+
+    foreach i: uint in 0u, n {
+        let ai = aParts[i]
+        let bi = bParts[i]
+        if ai != bi {
+            let aNum = ai.isNumeric()
+            let bNum = bi.isNumeric()
+            if aNum && bNum {
+                let av = ai.toInt()
+                let bv = bi.toInt()
+                return if av < bv => -1 else 1
+            }
+            if aNum && !bNum { return -1 }
+            if !aNum && bNum { return 1 }
+            return if ai.compareTo(bi) < 0 => -1 else 1
+        }
+    }
+    if aParts.length == bParts.length { return 0 }
+    return if aParts.length < bParts.length => -1 else 1
+}
+
+// Full semver precedence: numeric core first, pre-release second, build
+// metadata never participates (per spec it is precedence-irrelevant).
+fn compareSemver(a: Semver, b: Semver) -> int {
+    if a.major != b.major { return if a.major < b.major => -1 else 1 }
+    if a.minor != b.minor { return if a.minor < b.minor => -1 else 1 }
+    if a.patch != b.patch { return if a.patch < b.patch => -1 else 1 }
+    return comparePrerelease(a.prerelease, b.prerelease)
+}
+
+// In-place insertion sort of version strings by semver precedence. Small and
+// quadratic on purpose — this is a correctness stress, not a perf one.
+fn sortVersions(mut versions: string[]) -> void {
+    let n: uint = versions.length
+    foreach i: uint in 1u, n {
+        let key = versions[i]
+        let keyV = parseSemver(key)
+        let j: int = (i as int) - 1
+        while j >= 0 && compareSemver(parseSemver(versions[j as uint]), keyV) > 0 {
+            versions[(j + 1) as uint] = versions[j as uint]
+            j = j - 1
+        }
+        versions[(j + 1) as uint] = key
+    }
+}

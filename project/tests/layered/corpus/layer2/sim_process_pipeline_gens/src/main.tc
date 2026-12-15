@@ -1,0 +1,136 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus
+
+// A two-stage process pipeline that advances a Conway Life grid one generation
+// per stage. The grid is a 5x5 board encoded as a single uint BITMASK (25 bits).
+// Stage A receives the seed bitmask, computes generation 1, and forwards the
+// gen-1 bitmask on a channel. Stage B receives that, computes generation 2, and
+// sends the gen-2 population on the result channel. Main reduces (single linear
+// chain, so the value is deterministic). Seed = horizontal blinker -> the grid
+// oscillates with period 2, so gen 2 returns to the original horizontal blinker:
+// population stays 3 throughout. We assert gen-1 and gen-2 populations.
+// Mix: processes (2 stages) + channels (struct-free uint payload) + bit-encoded
+// 2D grid + recursion-free step logic + BNT.
+
+let const N: uint = 5u
+
+fn idx(r: uint, c: uint) -> uint = r * N + c
+
+fn getBit(mask: uint, r: uint, c: uint) -> bool = ((mask >> idx(r, c)) & 1u) == 1u
+
+fn neighbors(mask: uint, r: uint, c: uint) -> uint {
+    let cnt: uint = 0
+    let ni: int = N as int
+    let ri: int = r as int
+    let ci: int = c as int
+    for let dr: int = -1; dr <= 1; dr += 1 {
+        for let dc: int = -1; dc <= 1; dc += 1 {
+            if dr == 0 && dc == 0 { continue }
+            let nr = ri + dr
+            let nc = ci + dc
+            if nr >= 0 && nr < ni && nc >= 0 && nc < ni {
+                if getBit(mask, nr as uint, nc as uint) { cnt += 1u }
+            }
+        }
+    }
+    return cnt
+}
+
+fn stepMask(mask: uint) -> uint {
+    let out: uint = 0u
+    for let r: uint = 0; r < N; r += 1 {
+        for let c: uint = 0; c < N; c += 1 {
+            let nb = neighbors(mask, r, c)
+            let cur = getBit(mask, r, c)
+            let live = if cur => (nb == 2u || nb == 3u) else (nb == 3u)
+            if live { out = out | (1u << idx(r, c)) }
+        }
+    }
+    return out
+}
+
+fn popcount(mask: uint) -> uint {
+    let p: uint = 0
+    for let i: uint = 0; i < N * N; i += 1 {
+        if ((mask >> i) & 1u) == 1u { p += 1u }
+    }
+    return p
+}
+
+// stage A: receive seed, emit gen-1 mask
+fn stageA(inp: channel<uint>, out: channel<uint>) -> void {
+    let done = false
+    while !done {
+        let (m, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(stepMask(m))
+        }
+    }
+    out.close()
+}
+
+// stage B: receive gen-1 mask, emit gen-2 population
+fn stageB(inp: channel<uint>, out: channel<uint>) -> void {
+    let done = false
+    while !done {
+        let (m, st) = inp.recv()
+        if st == ChannelStatus.Closed {
+            done = true
+        } else {
+            if st != ChannelStatus.Ok { throw "status not Ok" }
+            out.send(popcount(stepMask(m)))
+        }
+    }
+    out.close()
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("sim-process-pipeline-gens", "Two-stage generation pipeline", fn(mut rn: TestUnit) {
+        let anchor: uint? = 3
+        rn.assertEq(anchor ?? 0, 3u)
+
+        // horizontal blinker at row 2, cols 1,2,3
+        let seed: uint = (1u << idx(2u, 1u)) | (1u << idx(2u, 2u)) | (1u << idx(2u, 3u))
+        rn.assertEq(popcount(seed), 3u)
+
+        let a = channel<uint>(2)
+        let b = channel<uint>(2)
+        let res = channel<uint>(2)
+        spawn stageA(a, b)
+        spawn stageB(b, res)
+
+        a.send(seed)
+        a.close()
+
+        // gen-1 population (computed inside stageB via stepMask is gen-2; we read
+        // gen-2 population off the result channel). Drain the result channel.
+        let gen2pop: uint = 0
+        let got = false
+        let done = false
+        while !done {
+            let (v, st) = res.recv()
+            if st == ChannelStatus.Closed {
+                done = true
+            } else {
+                if st != ChannelStatus.Ok { throw "status not Ok" }
+                gen2pop = v
+                got = true
+            }
+        }
+        rn.assertEq(got, true)
+        // blinker: period 2. gen1 = vertical (pop 3), gen2 = horizontal again (pop 3).
+        rn.assertEq(gen2pop, 3u)
+
+        // local sanity: gen1 then gen2 by hand on the same seed
+        let g1 = stepMask(seed)
+        let g2 = stepMask(g1)
+        rn.assertEq(popcount(g1), 3u)
+        rn.assertEq(popcount(g2), 3u)
+        rn.assertEq(g2, seed)   // returns to original after 2 gens
+    })
+    let set = new UnitSet("layer2/sim_process_pipeline_gens", "Process generation pipeline", [t1])
+    return set.run()
+}

@@ -1,0 +1,170 @@
+// workflow.tc — a small document-approval workflow: an event-driven
+// state machine over a variant DocState, transitions expressed as a
+// nested match expression, plus a replay-audit class driven by a match
+// statement.
+//
+// Lifecycle:
+//   Draft --SubmitForReview--> InReview --Approve--> Approved --Publish--> Published --Archive--> Archived
+//                                  |
+//                                  +--Reject--> Rejected --Revise--> Draft (revision + 1)
+//
+// Every DocState variant carries `revision`, so revisionOf() is total —
+// the algebraic invariant under test is: revision is unchanged by every
+// transition except Rejected+Revise, which bumps it by exactly one.
+// Any event that doesn't match the current state is a no-op (the state
+// is returned unchanged, revision included).
+
+type DocState = variant {
+    Draft(author: string, revision: uint),
+    InReview(author: string, reviewer: string, revision: uint),
+    Approved(author: string, approver: string, revision: uint),
+    Rejected(author: string, approver: string, reason: string, revision: uint),
+    Published(author: string, revision: uint),
+    Archived(reason: string, revision: uint)
+}
+
+type DocEvent = variant {
+    SubmitForReview(reviewer: string),
+    Approve(approver: string),
+    Reject(approver: string, reason: string),
+    Revise(author: string),
+    Publish(),
+    Archive(reason: string)
+}
+
+// -- transition function (match expression, nested) --------------------
+
+fn applyEvent(*state: DocState, event: DocEvent) -> DocState {
+    return match state {
+        DocState.Draft(author, revision) => match event {
+            DocEvent.SubmitForReview(reviewer) => DocState.InReview(author, reviewer, revision),
+            _ => state
+        },
+        DocState.InReview(author, _, revision) => match event {
+            DocEvent.Approve(approver) => DocState.Approved(author, approver, revision),
+            DocEvent.Reject(approver, reason) => DocState.Rejected(author, approver, reason, revision),
+            _ => state
+        },
+        DocState.Rejected(_, _, _, revision) => match event {
+            DocEvent.Revise(newAuthor) => DocState.Draft(newAuthor, revision + 1u),
+            _ => state
+        },
+        DocState.Approved(author, _, revision) => match event {
+            DocEvent.Publish() => DocState.Published(author, revision),
+            _ => state
+        },
+        DocState.Published(_, revision) => match event {
+            DocEvent.Archive(reason) => DocState.Archived(reason, revision),
+            _ => state
+        },
+        DocState.Archived(_, _) => state
+    }
+}
+
+// -- shape queries (match expression) -----------------------------------
+
+fn statusLabel(state: DocState) -> string {
+    return match state {
+        DocState.Draft(_, _) => "draft",
+        DocState.InReview(_, _, _) => "in_review",
+        DocState.Approved(_, _, _) => "approved",
+        DocState.Rejected(_, _, _, _) => "rejected",
+        DocState.Published(_, _) => "published",
+        DocState.Archived(_, _) => "archived"
+    }
+}
+
+fn revisionOf(state: DocState) -> uint {
+    return match state {
+        DocState.Draft(_, revision) => revision,
+        DocState.InReview(_, _, revision) => revision,
+        DocState.Approved(_, _, revision) => revision,
+        DocState.Rejected(_, _, _, revision) => revision,
+        DocState.Published(_, revision) => revision,
+        DocState.Archived(_, revision) => revision
+    }
+}
+
+// Every non-Archived state carries an author; Archived does not.
+fn authorOf(state: DocState) -> string? {
+    return match state {
+        DocState.Draft(author, _) => author,
+        DocState.InReview(author, _, _) => author,
+        DocState.Approved(author, _, _) => author,
+        DocState.Rejected(author, _, _, _) => author,
+        DocState.Published(author, _) => author,
+        DocState.Archived(_, _) => null
+    }
+}
+
+fn isTerminal(state: DocState) -> bool {
+    return match state {
+        DocState.Published(_, _) => true,
+        DocState.Archived(_, _) => true,
+        _ => false
+    }
+}
+
+// -- narrow-and-extract (is-check + as! narrowing) -----------------------
+
+fn approverOf(state: DocState) -> string? {
+    if state is DocState.Approved {
+        let a = (state as? DocState.Approved)!
+        return a.approver
+    }
+    return null
+}
+
+fn rejectionReasonOf(state: DocState) -> string? {
+    if state is DocState.Rejected {
+        let r = (state as? DocState.Rejected)!
+        return r.reason
+    }
+    return null
+}
+
+// -- replay audit (match STATEMENT, side-effecting tally) ---------------
+
+type WorkflowAudit = class {
+    let draftVisits: uint
+    let reviewVisits: uint
+    let approvedVisits: uint
+    let rejectedVisits: uint
+    let publishedVisits: uint
+    let archivedVisits: uint
+
+    mut fn init() {
+        this.draftVisits = 0u
+        this.reviewVisits = 0u
+        this.approvedVisits = 0u
+        this.rejectedVisits = 0u
+        this.publishedVisits = 0u
+        this.archivedVisits = 0u
+    }
+
+    mut fn record(state: DocState) -> void {
+        match state {
+            DocState.Draft(_, _) {
+                this.draftVisits = this.draftVisits + 1u
+            }
+            DocState.InReview(_, _, _) {
+                this.reviewVisits = this.reviewVisits + 1u
+            }
+            DocState.Approved(_, _, _) {
+                this.approvedVisits = this.approvedVisits + 1u
+            }
+            DocState.Rejected(_, _, _, _) {
+                this.rejectedVisits = this.rejectedVisits + 1u
+            }
+            DocState.Published(_, _) {
+                this.publishedVisits = this.publishedVisits + 1u
+            }
+            DocState.Archived(_, _) {
+                this.archivedVisits = this.archivedVisits + 1u
+            }
+        }
+    }
+
+    fn total() -> uint = this.draftVisits + this.reviewVisits + this.approvedVisits +
+        this.rejectedVisits + this.publishedVisits + this.archivedVisits
+}

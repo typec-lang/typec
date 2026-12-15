@@ -1,0 +1,141 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// mix_recommendation_engine — users/items (struct: feature vectors) + a
+// similarity closure (dot product) + a top-K selector (selection over a score
+// array) + two parallel scoring processes (each scores half the catalogue).
+//
+// A user has a 3-feature preference vector; items have 3-feature vectors. The
+// score of an item for a user is the dot product (via an injected closure).
+// Two worker processes each score a half of the catalogue and report their local
+// argmax (best item id + score) as a flat scalar pair encoded into one uint
+// (id*1000 + score). The engine picks the global best. We also build the full
+// top-2 via selection. Asserts: the top recommendation id + score, and top-2 ids.
+
+type Item = struct {
+    id: uint,
+    f0: uint,
+    f1: uint,
+    f2: uint
+}
+
+type User = struct {
+    p0: uint,
+    p1: uint,
+    p2: uint
+}
+
+// dot-product similarity as a closure value
+fn dot(u: User, it: Item) -> uint {
+    return u.p0 * it.f0 + u.p1 * it.f1 + u.p2 * it.f2
+}
+
+// worker process: score items[lo..hi) for the user, return best (id*1000 + score)
+fn scoreRegion(u: User, ids: uint[], f0s: uint[], f1s: uint[], f2s: uint[], lo: uint, hi: uint) -> uint {
+    let bestScore: uint = 0u
+    let bestId: uint = 0u
+    let found = false
+    let i: uint = lo
+    while i < hi {
+        let s = u.p0 * f0s[i] + u.p1 * f1s[i] + u.p2 * f2s[i]
+        if !found || s > bestScore {
+            bestScore = s
+            bestId = ids[i]
+            found = true
+        }
+        i = i + 1u
+    }
+    return bestId * 1000u + bestScore
+}
+
+// top-K via selection: returns the ids of the K highest-scoring items.
+fn topK(items: Item[], u: User, k: uint) -> uint[] {
+    // compute scores
+    let scores: uint[] = []
+    let i: uint = 0u
+    while i < items.length {
+        scores.push(dot(u, items[i]))
+        i = i + 1u
+    }
+    let used: bool[] = []
+    i = 0u
+    while i < items.length {
+        used.push(false)
+        i = i + 1u
+    }
+    let out: uint[] = []
+    let picked: uint = 0u
+    while picked < k {
+        let bi: uint = 0u
+        let haveBest = false
+        let j: uint = 0u
+        while j < items.length {
+            if !used[j] {
+                if !haveBest || scores[j] > scores[bi] {
+                    bi = j
+                    haveBest = true
+                }
+            }
+            j = j + 1u
+        }
+        used[bi] = true
+        out.push(items[bi].id)
+        picked = picked + 1u
+    }
+    return out
+}
+
+fn t_recommend(mut rn: TestUnit) {
+    let user: User = {p0: 3u, p1: 1u, p2: 2u}
+
+    let items: Item[] = []
+    items.push({id: 10u, f0: 1u, f1: 0u, f2: 0u})   // score 3
+    items.push({id: 11u, f0: 0u, f1: 5u, f2: 0u})   // score 5
+    items.push({id: 12u, f0: 2u, f1: 1u, f2: 3u})   // score 6+1+6=13
+    items.push({id: 13u, f0: 0u, f1: 0u, f2: 4u})   // score 8
+
+    // similarity closure check
+    let sim = fn(u: User, it: Item) -> uint { return dot(u, it) }
+    rn.assertEq(sim(user, items[2u]), 13u)
+    rn.assertEq(sim(user, items[3u]), 8u)
+
+    // top-2: best=12 (13), second=13 (8)
+    let top = topK(items, user, 2u)
+    rn.assertEq(top.length, 2u)
+    rn.assertEq(top[0u], 12u)
+    rn.assertEq(top[1u], 13u)
+
+    // parallel scoring: split into [0,2) and [2,4)
+    let ids: uint[] = [10u, 11u, 12u, 13u]
+    let f0s: uint[] = [1u, 0u, 2u, 0u]
+    let f1s: uint[] = [0u, 5u, 1u, 0u]
+    let f2s: uint[] = [0u, 0u, 3u, 4u]
+
+    let p1 = spawn scoreRegion(user, ids, f0s, f1s, f2s, 0u, 2u)
+    let p2 = spawn scoreRegion(user, ids, f0s, f1s, f2s, 2u, 4u)
+    let (r1, s1) = p1.await()
+    let (r2, s2) = p2.await()
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    rn.assertEq(s2 == ProcessStatus.Ok, true)
+
+    // region 0: items 10(3),11(5) -> best 11 score 5 -> 11*1000+5 = 11005
+    // region 1: items 12(13),13(8) -> best 12 score 13 -> 12*1000+13 = 12013
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(r1, 11005u)
+    if s2 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq(r2, 12013u)
+
+    // global best: decode scores, compare
+    let sc1 = r1 % 1000u
+    let sc2 = r2 % 1000u
+    let bestId = if sc1 > sc2 => r1 / 1000u else r2 / 1000u
+    let bestScore = if sc1 > sc2 => sc1 else sc2
+    rn.assertEq(bestId, 12u)
+    rn.assertEq(bestScore, 13u)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("mix-recommendation-engine", "struct vectors+closure sim+top-K+parallel scoring", t_recommend)
+    let set = new UnitSet("layer2/mix_recommendation_engine", "recommendation engine kitchen sink", [t1])
+    return set.run()
+}

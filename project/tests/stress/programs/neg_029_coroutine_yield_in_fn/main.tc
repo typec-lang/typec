@@ -1,0 +1,91 @@
+//@check-error
+// VIOLATION (coroutine_yield_in_fn): `cumulativeHistogram` below was meant
+// to be a coroutine (declared `cfn`) that streams a running per-word tally
+// one `yield` at a time, but it was written as a plain `fn` instead -- and
+// its body still contains a `yield` statement. `yield` is only legal inside
+// a `cfn` body; using it in an
+// ordinary `fn` is TCE034 YIELD_IN_FUNCTION.
+// typec must reject this file.
+//
+// Features exercised (up to the point of the violation): sibling import, a
+// coroutine-based word-tokenizing pipeline (cfn/yield/return, alive,
+// manual resume-driven while loop), a second coroutine streaming
+// cumulative struct-typed running stats, a sequential (non-coroutine)
+// ground truth cross-checked against the coroutine-driven totals, and
+// plain-fn helpers (averageLength/classify).
+
+from wordlib import WordStat, SENTENCE, wordStream, statStream, countWords, averageLength, classify
+
+fn main() -> int {
+    // --- Part 1: drive the tokenizing coroutine by hand -------------------
+    let co = coro wordStream
+    if co.state != 0u || !co.alive {
+        return 1
+    }
+
+    let words: string[] = []
+    while co.alive {
+        let w = co()
+        if w.length() > 0u {
+            words.push(w)
+        }
+    }
+
+    let expectedCount = countWords(SENTENCE)
+    if words.length != expectedCount {
+        return 2
+    }
+
+    // --- Part 2: drive the cumulative-stats coroutine, cross-check totals -
+    let statsCo = coro statStream
+    let last: WordStat = {count: 0u, totalLen: 0u, longest: 0u}
+    while statsCo.alive {
+        last = statsCo()
+    }
+
+    if last.count != expectedCount {
+        return 3
+    }
+
+    let expectedTotalLen = 0u
+    let expectedLongest = 0u
+    foreach w in words {
+        expectedTotalLen = expectedTotalLen + w.length()
+        if w.length() > expectedLongest {
+            expectedLongest = w.length()
+        }
+    }
+    if last.totalLen != expectedTotalLen {
+        return 4
+    }
+    if last.longest != expectedLongest {
+        return 5
+    }
+
+    let avg = averageLength(last.totalLen, last.count)
+    let bucket = classify(avg)
+    if bucket != "short" && bucket != "medium" && bucket != "long" {
+        return 6
+    }
+
+    // Deliberate rule violation -- see header comment.
+    let bogus = cumulativeHistogram(words)
+
+    if bogus != last.count {
+        return 7
+    }
+
+    return 42
+}
+
+// BUG: this was meant to be `cfn cumulativeHistogram(...) -> uint`,
+// streaming a running tally one `yield` at a time -- but it got declared as
+// a plain `fn`. The deliberate violation named in the header comment above.
+fn cumulativeHistogram(words: string[]) -> uint {
+    let total = 0u
+    foreach w in words {
+        total = total + 1u
+        yield total
+    }
+    return total
+}

@@ -1,0 +1,56 @@
+// Runtime guard: a process handle stays in ONE register from spawn to its last use.
+//
+// typev maps a frame for GC at `core->gc_saved_pc`, which allocating opcodes set to their own
+// word. PROC_GET_ERR allocates (it copies the child's message into this heap) but is one of only
+// two opcodes that never set it, so a collection there maps the frame at the LAST setter's pc —
+// PROC_START, from the spawn. That map records where the handle was THEN.
+//
+// `let p = spawn f()` used to lower as a temp plus a MOV into the variable's register, so the
+// handle moved afterwards, was no longer a root, and the error message it owns was collected.
+// Coalescing merges the temp into the variable at default opt, which is the only reason that
+// level ever passed; TYPEC_OPT=none does not coalesce, and it failed. The handle is now bound
+// directly to the spawn's register.
+//
+// Run this at BOTH opt levels — passing at default opt alone proves nothing here.
+//
+//@exit 42
+
+from std.concurrent.primitives import ProcessStatus
+fn crash(id: uint) -> uint {
+    if id > 0u { throw "child " + id + " failed deliberately" }
+    return 7u
+}
+
+fn quiet(n: uint) -> uint { return n + 1u }
+
+fn main() -> int {
+    // annotated form: the annotation cannot change the representation, so it must not
+    // reintroduce the copy either
+    let p: process<uint> = spawn crash(3u)
+    let (r, st) = p.await()
+    let (code, msg) = p.getError()
+    if code == 0u { return 1 }
+    if msg!.length() != 27u { return 2 }          // exact length catches a truncated/collected message
+    if !msg!.contains("child 3") { return 3 }
+
+    // unannotated form
+    let q = spawn crash(5u)
+    let (r2, st2) = q.await()
+    let (code2, msg2) = q.getError()
+    if !msg2!.contains("child 5") { return 4 }
+
+    // a clean child: the handle must still be reachable for the result
+    let g = spawn quiet(41u)
+    let (r3, st3) = g.await()
+    if st3 != ProcessStatus.Ok { throw "status not Ok" }
+    if r3 != 42u { return 5 }
+    let (code3, msg3) = g.getError()
+    if code3 != 0u { return 6 }
+
+    // the first handle must STILL be usable after two more spawns allocated over it
+    let (codeAgain, msgAgain) = p.getError()
+    if codeAgain == 0u { return 7 }
+    if !msgAgain!.contains("child 3") { return 8 }
+
+    return 42
+}

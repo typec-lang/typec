@@ -1,0 +1,69 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from character import Character
+from ability import Ability, abilityFromCode
+from combat import applyAbility, aiDecide
+
+// mix3_rpg_modules — cross-file: character.tc (Character class), ability.tc
+// (Ability variant + code <-> ability codec), combat.tc (apply + deterministic
+// AI policy). An AI worker process decides the enemy's move; the result is a
+// flat scalar (ability code) awaited deterministically. Combat math is exact.
+//
+// Features mixed: classes (Character) + variants (Ability) + processes (AI) +
+// is/as! dispatch + clamped int arithmetic, all across files.
+
+// run the AI decision in a spawned process (pure + deterministic)
+fn aiWorker(ownHp: int, threshold: int) -> uint = aiDecide(ownHp, threshold)
+
+fn t_combat(mut rn: TestUnit) {
+    let hero = new Character("Hero", 30, 8, 2)
+    let enemy = new Character("Goblin", 20, 6, 3)
+
+    // Turn 1: hero Strike(10) -> dmg 10+8-3 = 15 -> enemy 20 -> 5
+    applyAbility(hero, enemy, Ability.Strike(10))
+    rn.assertEq<int>(enemy.getHp(), 5)
+
+    // Turn 2: AI process decides enemy's move given its hp (5 <= threshold 10) -> Heal
+    let p = spawn aiWorker(enemy.getHp(), 10)
+    let (code, st) = p.await()
+    rn.assertEq(st == ProcessStatus.Ok, true)
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(code, 1u)             // Heal
+    let move = abilityFromCode(code, 5)       // Heal(5)
+    applyAbility(enemy, hero, move)           // enemy heals self: 5 -> 10
+    rn.assertEq<int>(enemy.getHp(), 10)
+    rn.assertEq<int>(hero.getHp(), 30)       // hero untouched
+
+    // Turn 3: hero Strike(10) again -> 15 dmg -> enemy 10 -> 0 (clamped, dead)
+    applyAbility(hero, enemy, Ability.Strike(10))
+    rn.assertEq<int>(enemy.getHp(), 0)
+    rn.assertEq(enemy.alive(), false)
+    rn.assertEq(hero.alive(), true)
+}
+
+fn t_ai_branches(mut rn: TestUnit) {
+    // verify both AI branches deterministically via processes
+    let pLow = spawn aiWorker(8, 10)    // 8 <= 10 -> Heal (1)
+    let pHigh = spawn aiWorker(15, 10)  // 15 > 10 -> Strike (0)
+    let (lo, s0) = pLow.await()
+    let (hi, s1) = pHigh.await()
+    rn.assertEq(s0 == ProcessStatus.Ok, true)
+    rn.assertEq(s1 == ProcessStatus.Ok, true)
+    if s0 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(lo, 1u)
+    if s1 != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(hi, 0u)
+
+    // Defend ability applies no immediate damage
+    let a = new Character("A", 10, 5, 1)
+    let b = new Character("B", 10, 5, 1)
+    applyAbility(a, b, Ability.Defend())
+    rn.assertEq<int>(b.getHp(), 10)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("rpg-combat", "ability variants + AI process + combat math", t_combat)
+    let t2 = new TestUnit("rpg-ai", "AI decision branches via processes", t_ai_branches)
+    let set = new UnitSet("layer3/mix3_rpg_modules", "cross-file rpg combat", [t1, t2])
+    return set.run()
+}

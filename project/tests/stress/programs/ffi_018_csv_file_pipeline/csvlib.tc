@@ -1,0 +1,260 @@
+// csvlib.tc — deterministic ledger-row generation, RFC4180-lite CSV
+// serialization/parsing (quote-aware), and category aggregation for the
+// ffi_018_csv_file_pipeline stress program.
+//
+// Exercises std.fs (readText/writeText), std.time (Instant, ISO-8601
+// stamping) and pure string/array manipulation. No randomness, no clock.
+
+from std.common import Result, Status
+from std.fs.fs import readText, writeText
+from std.time import Instant, formatISO8601, parseISO8601
+
+// A single ledger row.
+type Row = struct {
+    id: uint,
+    category: string,
+    amount: int
+}
+
+// Per-category rollup.
+type CategoryTotal = struct {
+    category: string,
+    total: int,
+    count: uint
+}
+
+let const ROW_HEADER: string = "id,category,amount"
+let const TOTAL_HEADER: string = "category,total,count"
+let const STAMP_PREFIX: string = "# generated_at="
+
+// Fixed category pool. "Beta, Inc" deliberately embeds a comma so the CSV
+// writer/reader must quote-escape it correctly, not merely split on ",".
+fn categoryForIndex(idx: uint) -> string {
+    let const pool: string[] = ["Alpha", "Beta, Inc", "Gamma", "Delta"]
+    return pool[idx % pool.length]
+}
+
+// Deterministic per-row generator: a fixed mixing function, no randomness
+// and no clock, so the same (idx, seed) always produces the same row.
+fn genRow(idx: uint, seed: uint) -> Row {
+    let mixed = (idx * 2654435761u + seed) % 1000000007u
+    let amount = (mixed % 2001u) as int - 1000
+    return {id: idx, category: categoryForIndex(idx), amount: amount}
+}
+
+fn genBatch(count: uint, seed: uint) -> Row[] {
+    let rows: Row[] = []
+    foreach i: uint in 0u, count {
+        rows.push(genRow(i, seed))
+    }
+    return rows
+}
+
+// --- RFC4180-lite field escaping/parsing ---
+
+// Wrap a field in quotes (doubling any embedded quote) if it contains a
+// comma or a quote character; otherwise leave it bare.
+fn escapeField(field: string) -> string {
+    if field.contains(",") || field.contains("\"") {
+        return "\"" + field.replaceAll("\"", "\"\"") + "\""
+    }
+    return field
+}
+
+// Quote-aware split of one CSV line into fields: a "..."-wrapped field may
+// contain commas, and a doubled quote "" inside one decodes to one literal
+// quote character.
+fn parseCsvLine(line: string) -> string[] {
+    let fields: string[] = []
+    let chars = line.splitByChars()
+    let n = chars.length
+    let current = ""
+    let inQuotes = false
+    let i: uint = 0u
+    while i < n {
+        let c = chars[i]
+        if inQuotes {
+            if c == "\"" {
+                if i + 1u < n && chars[i + 1u] == "\"" {
+                    current = current + "\""
+                    i = i + 1u
+                } else {
+                    inQuotes = false
+                }
+            } else {
+                current = current + c
+            }
+        } else {
+            if c == "\"" {
+                inQuotes = true
+            } else if c == "," {
+                fields.push(current)
+                current = ""
+            } else {
+                current = current + c
+            }
+        }
+        i = i + 1u
+    }
+    fields.push(current)
+    return fields
+}
+
+// --- Row file (the "input.csv" stage) ---
+
+fn serializeRows(rows: Row[], generatedAt: Instant) -> string {
+    let lines: string[] = [STAMP_PREFIX + formatISO8601(generatedAt), ROW_HEADER]
+    foreach r in rows {
+        lines.push(escapeField("" + r.id) + "," + escapeField(r.category) + "," + escapeField("" + r.amount))
+    }
+    return "\n".join(lines) + "\n"
+}
+
+fn writeRows(path: string, rows: Row[], generatedAt: Instant) -> Status<int> {
+    return writeText(path, serializeRows(rows, generatedAt))
+}
+
+fn parseRows(text: string) -> Result<Row[], string> {
+    let lines = text.splitByLines()
+    let rows: Row[] = []
+    let sawHeader = false
+    foreach line in lines {
+        if line.isEmpty() || line.startsWith("#") { continue }
+        if !sawHeader {
+            if line != ROW_HEADER { return Result.Err("bad row header: " + line) }
+            sawHeader = true
+            continue
+        }
+        let fields = parseCsvLine(line)
+        if fields.length != 3u { return Result.Err("bad row field count: " + line) }
+        rows.push({id: fields[0u].toUInt(), category: fields[1u], amount: fields[2u].toInt()})
+    }
+    if !sawHeader { return Result.Err("missing row header") }
+    return Result.Ok(rows)
+}
+
+fn readRows(path: string) -> Result<Row[], string> {
+    return match readText(path) {
+        Result.Ok(text) => parseRows(text),
+        Result.Err(_) => Result.Err("read failed: " + path)
+    }
+}
+
+// --- Totals file (the "totals.csv" stage) ---
+
+// Aggregate rows into per-category (total amount, row count). Categories are
+// accumulated in first-seen order via a linear scan (the pool is tiny).
+fn aggregateByCategory(rows: Row[]) -> CategoryTotal[] {
+    let totals: CategoryTotal[] = []
+    foreach r in rows {
+        let foundIdx = totals.length
+        foreach idx, t in totals {
+            if t.category == r.category { foundIdx = idx }
+        }
+        if foundIdx == totals.length {
+            totals.push({category: r.category, total: r.amount, count: 1u})
+        } else {
+            let prev = totals[foundIdx]
+            totals[foundIdx] = {category: prev.category, total: prev.total + r.amount, count: prev.count + 1u}
+        }
+    }
+    return totals
+}
+
+fn serializeTotals(totals: CategoryTotal[], generatedAt: Instant) -> string {
+    let lines: string[] = [STAMP_PREFIX + formatISO8601(generatedAt), TOTAL_HEADER]
+    foreach t in totals {
+        lines.push(escapeField(t.category) + "," + escapeField("" + t.total) + "," + escapeField("" + t.count))
+    }
+    return "\n".join(lines) + "\n"
+}
+
+fn writeTotals(path: string, totals: CategoryTotal[], generatedAt: Instant) -> Status<int> {
+    return writeText(path, serializeTotals(totals, generatedAt))
+}
+
+fn parseTotals(text: string) -> Result<CategoryTotal[], string> {
+    let lines = text.splitByLines()
+    let totals: CategoryTotal[] = []
+    let sawHeader = false
+    foreach line in lines {
+        if line.isEmpty() || line.startsWith("#") { continue }
+        if !sawHeader {
+            if line != TOTAL_HEADER { return Result.Err("bad totals header: " + line) }
+            sawHeader = true
+            continue
+        }
+        let fields = parseCsvLine(line)
+        if fields.length != 3u { return Result.Err("bad totals field count: " + line) }
+        totals.push({category: fields[0u], total: fields[1u].toInt(), count: fields[2u].toUInt()})
+    }
+    if !sawHeader { return Result.Err("missing totals header") }
+    return Result.Ok(totals)
+}
+
+fn readTotals(path: string) -> Result<CategoryTotal[], string> {
+    return match readText(path) {
+        Result.Ok(text) => parseTotals(text),
+        Result.Err(_) => Result.Err("read failed: " + path)
+    }
+}
+
+// Pull the "# generated_at=<iso8601>" stamp off the first line of a file's
+// raw text and parse it back into an Instant.
+fn extractGeneratedAt(text: string) -> Result<Instant, string> {
+    let lines = text.splitByLines()
+    if lines.length == 0u {
+        return Result.Err("empty file")
+    }
+    let first = lines[0u]
+    if !first.startsWith(STAMP_PREFIX) {
+        return Result.Err("missing generated_at stamp")
+    }
+    let iso = first.substring(STAMP_PREFIX.length(), first.length())
+    return parseISO8601(iso)
+}
+
+fn readGeneratedAt(path: string) -> Result<Instant, string> {
+    return match readText(path) {
+        Result.Ok(text) => extractGeneratedAt(text),
+        Result.Err(_) => Result.Err("read failed: " + path)
+    }
+}
+
+// --- Pure verification/aggregate helpers (no disk) ---
+
+fn sumAmounts(rows: Row[]) -> int {
+    let total = 0
+    foreach r in rows { total = total + r.amount }
+    return total
+}
+
+fn sumTotals(totals: CategoryTotal[]) -> int {
+    let total = 0
+    foreach t in totals { total = total + t.total }
+    return total
+}
+
+fn sumCounts(totals: CategoryTotal[]) -> uint {
+    let total: uint = 0u
+    foreach t in totals { total = total + t.count }
+    return total
+}
+
+fn rowsEqual(a: Row[], b: Row[]) -> bool {
+    if a.length != b.length { return false }
+    foreach idx, r in a {
+        let o = b[idx]
+        if r.id != o.id || r.category != o.category || r.amount != o.amount { return false }
+    }
+    return true
+}
+
+fn totalsEqual(a: CategoryTotal[], b: CategoryTotal[]) -> bool {
+    if a.length != b.length { return false }
+    foreach idx, t in a {
+        let o = b[idx]
+        if t.category != o.category || t.total != o.total || t.count != o.count { return false }
+    }
+    return true
+}

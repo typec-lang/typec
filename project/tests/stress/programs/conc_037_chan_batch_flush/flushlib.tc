@@ -1,0 +1,186 @@
+from std.concurrent.primitives import ChannelStatus
+
+// A single event in a source's stream: either a data item, an explicit
+// early-flush request, or the end-of-stream marker. The batcher flushes
+// its per-source buffer whenever it fills to capacity OR an explicit
+// Flush/Done event arrives -- the "batch OR flush" policy under test.
+type Msg = variant {
+    Item(value: uint),
+    Flush(),
+    Done()
+}
+
+// A completed batch, reduced to an order-independent summary before it
+// ever leaves the batcher, so folding batches together on the receiving
+// side is commutative regardless of arrival interleaving.
+type BatchResult = struct {
+    source: uint,
+    batchIdx: uint,
+    count: uint,
+    sum: uint,
+    xorv: uint
+}
+
+// Deterministic per-item value -- a fixed hash of (source, index), never
+// wall-clock or scheduler dependent.
+fn genValue(id: uint, idx: uint) -> uint {
+    let h: uint = (id * 7919u + idx * 104729u + 12345u) % 2147483648u
+    return (h % 500u) + 1u
+}
+
+// Builds one source's full deterministic event stream: itemCount items,
+// with an explicit Flush() event injected right after item number k for
+// every k present in flushAfter, terminated by Done(). Shared by both the
+// real producer (sends these over a channel) and the oracle (replays them
+// purely sequentially) so both sides start from the exact same script.
+fn genMessages(id: uint, itemCount: uint, flushAfter: uint[]) -> Msg[] {
+    let msgs: Msg[] = []
+    foreach i: uint in 0u, itemCount {
+        msgs.push(Msg.Item(genValue(id, i)))
+        if flushAfter.contains(i + 1u) {
+            msgs.push(Msg.Flush())
+        }
+    }
+    msgs.push(Msg.Done())
+    return msgs
+}
+
+// Purely sequential ground truth for one source: replays its event script
+// with the same capacity-or-flush rule the concurrent batcher applies,
+// with no channel, no process, no concurrency at all.
+fn replaySource(msgs: Msg[], batchCap: uint) -> (uint, uint, uint, uint) {
+    let pending: uint = 0u
+    let batchCount: uint = 0u
+    let itemCount: uint = 0u
+    let sum: uint = 0u
+    let xorv: uint = 0u
+    foreach m in msgs {
+        match m {
+            Msg.Item(v) {
+                pending = pending + 1u
+                itemCount = itemCount + 1u
+                sum = sum + v
+                xorv = xorv ^ v
+                if pending >= batchCap {
+                    batchCount = batchCount + 1u
+                    pending = 0u
+                }
+            }
+            Msg.Flush() {
+                if pending > 0u {
+                    batchCount = batchCount + 1u
+                    pending = 0u
+                }
+            }
+            Msg.Done() {
+                if pending > 0u {
+                    batchCount = batchCount + 1u
+                    pending = 0u
+                }
+            }
+        }
+    }
+    return (batchCount, itemCount, sum, xorv)
+}
+
+// Reduces one flushed buffer to its order-independent summary.
+fn makeBatch(sourceId: uint, batchIdx: uint, buf: uint[]) -> BatchResult {
+    let sum: uint = 0u
+    let xorv: uint = 0u
+    foreach v in buf {
+        sum = sum + v
+        xorv = xorv ^ v
+    }
+    return {source: sourceId, batchIdx: batchIdx, count: buf.length, sum: sum, xorv: xorv}
+}
+
+// Shared flush decision, used by both select-arms in the batcher below:
+// flush (send + reset) when the buffer is non-empty AND (forced by an
+// explicit Flush/Done event, OR capacity has been reached). Returns the
+// (possibly reset) buffer, the (possibly advanced) batch index, and how
+// many batches this call just sent (0 or 1).
+fn maybeFlush(sourceId: uint, *buf: uint[], batchIdx: uint, force: bool, cap: uint, out: sender<BatchResult>) -> (uint[], uint, uint) {
+    if buf.length > 0u && (force || buf.length >= cap) {
+        let newIdx: uint = batchIdx + 1u
+        out.send(makeBatch(sourceId, newIdx, buf))
+        let empty: uint[] = []
+        return (empty, newIdx, 1u)
+    }
+    return (buf, batchIdx, 0u)
+}
+
+// Sends one source's whole event script down its channel in order,
+// returning its own local item-sum as an independent cross-check
+// reachable only via spawn/await, never via the channel.
+fn producer(*msgs: Msg[], out: sender<Msg>) -> uint {
+    let localSum: uint = 0u
+    let failCount: uint = 0u
+    foreach m in msgs {
+        match m {
+            Msg.Item(v) { localSum = localSum + v }
+            _ {}
+        }
+        let st: ChannelStatus = out.send(m)
+        if st != ChannelStatus.Ok { failCount = failCount + 1u }
+    }
+    return localSum + failCount * 1000000000u
+}
+
+// Applies one incoming event to a single source's (buffer, batchIdx)
+// state, delegating the actual flush decision to maybeFlush. Shared by
+// both select-arms in batcher below so the A-side and B-side handling
+// can never drift apart. Returns (newBuf, newBatchIdx, batchesSentDelta,
+// sourceIsNowDone).
+fn handleEvent(sourceId: uint, m: Msg, mut *buf: uint[], batchIdx: uint, cap: uint, out: sender<BatchResult>) -> (uint[], uint, uint, bool) {
+    match m {
+        Msg.Item(v) {
+            buf.push(v)
+            let (nb, ni, d) = maybeFlush(sourceId, buf, batchIdx, false, cap, out)
+            return (nb, ni, d, false)
+        }
+        Msg.Flush() {
+            let (nb, ni, d) = maybeFlush(sourceId, buf, batchIdx, true, cap, out)
+            return (nb, ni, d, false)
+        }
+        Msg.Done() {
+            let (nb, ni, d) = maybeFlush(sourceId, buf, batchIdx, true, cap, out)
+            return (nb, ni, d, true)
+        }
+    }
+}
+
+// Fans in two independent sources via select, maintaining a separate
+// buffer/batch-index per source, applying the capacity-or-flush rule on
+// every event, and flushing completed batches to `out`. Closes `out` once
+// both sources have signalled Done, and returns the total batch count
+// flushed as an independent cross-check reachable via spawn/await.
+fn batcher(inA: receiver<Msg>, inB: receiver<Msg>, batchCap: uint, out: sender<BatchResult>) -> uint {
+    let bufA: uint[] = []
+    let bufB: uint[] = []
+    let batchIdxA: uint = 0u
+    let batchIdxB: uint = 0u
+    let doneA: bool = false
+    let doneB: bool = false
+    let batchesSent: uint = 0u
+
+    while !(doneA && doneB) {
+        select {
+            a << inA {
+                let (nb, ni, d, isDone) = handleEvent(0u, a, bufA, batchIdxA, batchCap, out)
+                bufA = nb
+                batchIdxA = ni
+                batchesSent = batchesSent + d
+                if isDone { doneA = true }
+            }
+            b << inB {
+                let (nb, ni, d, isDone) = handleEvent(1u, b, bufB, batchIdxB, batchCap, out)
+                bufB = nb
+                batchIdxB = ni
+                batchesSent = batchesSent + d
+                if isDone { doneB = true }
+            }
+        }
+    }
+    out.close()
+    return batchesSent
+}

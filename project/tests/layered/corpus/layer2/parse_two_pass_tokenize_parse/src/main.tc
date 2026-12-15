@@ -1,0 +1,144 @@
+from std.testing.test import TestUnit, UnitSet
+from std.concurrent.primitives import ProcessStatus
+
+// Two-pass front-end split across a process boundary:
+//   Pass 1 (spawned worker): tokenize an arithmetic string into a FLAT-ENCODED uint[]
+//           token stream and return it (await yields a flat array — no nested tuples).
+//   Pass 2 (main thread): recursive-descent parse the flat token stream into an AST
+//           variant tree and evaluate it.
+// Flat token encoding: tok = kind * 1000000u + value
+//   kind 0 = number (value = the integer), kind 1 = '+', kind 2 = '-',
+//   kind 3 = '*', kind 9 = EOF.
+// Mix: process (spawn/await), variant (Expr AST), class (Parser over the flat stream),
+// recursion (eval + parse precedence), is/as!, deterministic eval result.
+
+fn isDigit(c: uint) -> bool = c >= 48u && c <= 57u
+
+// PASS 1 — runs in a spawned process; returns a flat token array.
+fn tokenize(src: string) -> uint[] {
+    let toks: uint[] = []
+    let n = src.length()
+    let i = 0u
+    while i < n {
+        let c = src.charCodeAt(i)
+        if c == 32u {
+            i = i + 1u
+        } else if isDigit(c) {
+            let v = 0u
+            while i < n && isDigit(src.charCodeAt(i)) {
+                v = v * 10u + (src.charCodeAt(i) - 48u)
+                i = i + 1u
+            }
+            toks.push(0u * 1000000u + v)
+        } else if c == 43u {  // '+'
+            toks.push(1u * 1000000u)
+            i = i + 1u
+        } else if c == 45u {  // '-'
+            toks.push(2u * 1000000u)
+            i = i + 1u
+        } else if c == 42u {  // '*'
+            toks.push(3u * 1000000u)
+            i = i + 1u
+        } else {
+            i = i + 1u
+        }
+    }
+    toks.push(9u * 1000000u)  // EOF
+    return toks
+}
+
+fn kindOf(t: uint) -> uint = t / 1000000u
+fn valueOf(t: uint) -> uint = t % 1000000u
+
+type Expr = variant {
+    Num(v: int),
+    Bin(op: uint, l: Expr, r: Expr)
+}
+
+// PASS 2 — recursive-descent parser over the flat token stream (in main thread).
+//   expr -> term (('+'|'-') term)*
+//   term -> factor ('*' factor)*
+//   factor -> number
+type Parser = class {
+    let toks: uint[]
+    let pos: uint
+    mut fn init(*toks: uint[]) {
+        this.toks = toks
+        this.pos = 0u
+    }
+    mut fn peekKind() -> uint = kindOf(this.toks[this.pos])
+    mut fn parseFactor() -> Expr {
+        let t = this.toks[this.pos]
+        this.pos = this.pos + 1u
+        return Expr.Num(valueOf(t) as int)
+    }
+    mut fn parseTerm() -> Expr {
+        let left = this.parseFactor()
+        while this.peekKind() == 3u {  // '*'
+            this.pos = this.pos + 1u
+            let right = this.parseFactor()
+            left = Expr.Bin(3u, left, right)
+        }
+        return left
+    }
+    mut fn parseExpr() -> Expr {
+        let left = this.parseTerm()
+        while this.peekKind() == 1u || this.peekKind() == 2u {
+            let op = this.peekKind()
+            this.pos = this.pos + 1u
+            let right = this.parseTerm()
+            left = Expr.Bin(op, left, right)
+        }
+        return left
+    }
+}
+
+fn eval(e: Expr) -> int {
+    if e is Expr.Num {
+        let en = (e as? Expr.Num)!
+        return en.v
+    }
+    let eb = (e as? Expr.Bin)!
+    let l = eval(eb.l)
+    let r = eval(eb.r)
+    if eb.op == 1u { return l + r }
+    if eb.op == 2u { return l - r }
+    return l * r  // op == 3u
+}
+
+fn t_two_pass(mut rn: TestUnit) {
+    // pass 1 in a worker process
+    let p = spawn tokenize("3 + 4 * 2 - 1")
+    let (toks, st) = p.await()
+    rn.assertEq<bool>(st == ProcessStatus.Ok, true)
+
+    // tokens: 3 + 4 * 2 - 1 EOF => 8 tokens
+    if st != ProcessStatus.Ok { throw "status not Ok" }
+    rn.assertEq<uint>(toks.length, 8u)
+    // first token is the number 3
+    rn.assertEq<uint>(kindOf(toks[0u]), 0u)
+    rn.assertEq<uint>(valueOf(toks[0u]), 3u)
+    // last token is EOF
+    rn.assertEq<uint>(kindOf(toks[7u]), 9u)
+
+    // pass 2: parse + eval => 3 + (4*2) - 1 = 3 + 8 - 1 = 10
+    let parser = new Parser(toks)
+    let ast = parser.parseExpr()
+    rn.assertEq<bool>(ast is Expr.Bin, true)
+    rn.assertEq<int>(eval(ast), 10)
+
+    // second program, fresh worker
+    let p2 = spawn tokenize("10 * 10 + 5 * 5")
+    let (toks2, st2) = p2.await()
+    rn.assertEq<bool>(st2 == ProcessStatus.Ok, true)
+    if st2 != ProcessStatus.Ok { throw "status not Ok" }
+    let parser2 = new Parser(toks2)
+    // 10*10 + 5*5 = 100 + 25 = 125
+    rn.assertEq<int>(eval(parser2.parseExpr()), 125)
+}
+
+fn main() -> uint {
+    let t1 = new TestUnit("parse_two_pass_tokenize_parse", "process tokenize then parse flat stream", t_two_pass)
+    let set = new UnitSet("layer2/parse_two_pass_tokenize_parse", "two pass tokenize parse", [t1])
+    return set.run()
+}

@@ -1,0 +1,185 @@
+// gatelib.tc — airport gate assignment for oop_093_gate_assignment_lite.
+//
+// `Gate` is a structural interface dispatched through interface-typed
+// variables/arrays. `SlotOps` is one impl bundle (rawAssign/rawRelease),
+// bound verbatim to both ContactGate and RemoteGate (an occupancy slot
+// keyed on a single flight id). Each class layers its OWN tryAssign/
+// release around the bundle so it can maintain a per-class
+// assignment counter — a real composition of "shared mixin logic" with
+// "class-specific bookkeeping" in one authored method. RemoteGate also
+// uses a static const field (busBonus) as shared configuration, not just a
+// counter: every RemoteGate's effective capacity is boosted by it.
+
+type Flight = struct {
+    id: int,
+    weight: uint
+}
+
+type Gate = interface {
+    fn gateId() -> uint
+    fn capacityOf() -> uint
+    fn isFree() -> bool
+    mut fn tryAssign(flightId: int, weight: uint) -> bool
+    mut fn release(flightId: int) -> bool
+}
+
+// Shared occupancy-slot logic: one flight id at a time, capacity-gated.
+type SlotOps = impl (occupant: int, capacity: uint) {
+    mut fn rawAssign(flightId: int, weight: uint) -> bool {
+        if this.occupant != -1 {
+            return false
+        }
+        if weight > this.capacity {
+            return false
+        }
+        this.occupant = flightId
+        return true
+    }
+
+    mut fn rawRelease(flightId: int) -> bool {
+        if this.occupant != flightId {
+            return false
+        }
+        this.occupant = -1
+        return true
+    }
+}
+
+// The running numbers kept for ContactGate as a whole: main creates one and hands it to every ContactGate.
+type ContactGateStats = class {
+    let created: uint = 0u
+    let totalAssigned: uint = 0u
+}
+
+type ContactGate = class Gate {
+    let occupant: int
+    let capacity: uint
+    let gid: uint
+    let contactGateStats: ContactGateStats
+
+    impl SlotOps(occupant, capacity)
+
+    mut fn init(mut *contactGateStats: ContactGateStats, gid: uint, capacity: uint) {
+        this.contactGateStats = contactGateStats
+        this.occupant = -1
+        this.capacity = capacity
+        this.gid = gid
+        contactGateStats.created = contactGateStats.created + 1u
+    }
+
+    fn gateId() -> uint = this.gid
+    fn capacityOf() -> uint = this.capacity
+    fn isFree() -> bool = this.occupant == -1
+
+    mut fn tryAssign(flightId: int, weight: uint) -> bool {
+        let ok = this.rawAssign(flightId, weight)
+        if ok {
+            this.contactGateStats.totalAssigned = this.contactGateStats.totalAssigned + 1u
+        }
+        return ok
+    }
+
+    mut fn release(flightId: int) -> bool = this.rawRelease(flightId)
+}
+
+// The running numbers kept for RemoteGate as a whole: main creates one and hands it to every RemoteGate.
+type RemoteGateStats = class {
+    let created: uint = 0u
+    let totalAssigned: uint = 0u
+}
+
+// A remote (bus) gate: buses can shuttle a bit more payload than a jet
+// bridge, so effective capacity is base capacity plus a shared static
+// bonus applied to every instance.
+type RemoteGate = class Gate {
+    let occupant: int
+    let capacity: uint
+    let gid: uint
+    let static const busBonus: uint
+    let remoteGateStats: RemoteGateStats
+
+    static {
+        RemoteGate.busBonus = 5u
+    }
+
+    impl SlotOps(occupant, capacity)
+
+    mut fn init(mut *remoteGateStats: RemoteGateStats, gid: uint, baseCapacity: uint) {
+        this.remoteGateStats = remoteGateStats
+        this.occupant = -1
+        this.capacity = baseCapacity + RemoteGate.busBonus
+        this.gid = gid
+        remoteGateStats.created = remoteGateStats.created + 1u
+    }
+
+    fn gateId() -> uint = this.gid
+    fn capacityOf() -> uint = this.capacity
+    fn isFree() -> bool = this.occupant == -1
+
+    mut fn tryAssign(flightId: int, weight: uint) -> bool {
+        let ok = this.rawAssign(flightId, weight)
+        if ok {
+            this.remoteGateStats.totalAssigned = this.remoteGateStats.totalAssigned + 1u
+        }
+        return ok
+    }
+
+    mut fn release(flightId: int) -> bool = this.rawRelease(flightId)
+}
+
+// -- library helpers operating purely through the Gate interface --
+
+fn countFree(gates: Gate[]) -> uint {
+    let n = 0u
+    foreach g in gates {
+        if g.isFree() {
+            n = n + 1u
+        }
+    }
+    return n
+}
+
+fn countOccupied(gates: Gate[]) -> uint = gates.length - countFree(gates)
+
+fn totalCapacity(gates: Gate[]) -> uint {
+    let sum = 0u
+    foreach g in gates {
+        sum = sum + g.capacityOf()
+    }
+    return sum
+}
+
+// In-place insertion sort, heaviest flight first (first-fit-decreasing
+// bin packing heuristic feeding scheduleGates below).
+fn sortFlightsDesc(mut flights: Flight[]) -> void {
+    let n = flights.length
+    let i = 1u
+    while i < n {
+        let key = flights[i]
+        let j = i
+        while j > 0u && flights[j - 1u].weight < key.weight {
+            flights[j] = flights[j - 1u]
+            j = j - 1u
+        }
+        flights[j] = key
+        i = i + 1u
+    }
+}
+
+// First-fit-decreasing assignment: for each flight (heaviest first),
+// take the first free gate whose capacity can hold it. Returns the
+// count of flights successfully seated.
+fn scheduleGates(mut gates: Gate[], flights: Flight[]) -> uint {
+    let assignedCount = 0u
+    foreach f in flights {
+        foreach g in gates {
+            if g.isFree() && f.weight <= g.capacityOf() {
+                if g.tryAssign(f.id, f.weight) {
+                    assignedCount = assignedCount + 1u
+                    break
+                }
+            }
+        }
+    }
+    return assignedCount
+}

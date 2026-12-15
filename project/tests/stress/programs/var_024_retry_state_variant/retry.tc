@@ -1,0 +1,145 @@
+// retry.tc — retry-with-backoff modeled as an explicit state variant.
+// An Operation replays a fixed, deterministic sequence of outcomes (one per
+// attempt); runRetry drives it through exponential backoff until it
+// succeeds or exhausts its attempt budget, recording every transition.
+
+type Outcome = variant {
+    Ok(value: int),
+    Fail(reason: string)
+}
+
+type Operation = struct {
+    name: string,
+    outcomes: Outcome[]
+}
+
+type RetryState = variant {
+    Idle(),
+    Attempting(attempt: uint, delayMs: uint),
+    Succeeded(attempt: uint, value: int),
+    Failed(attempt: uint, reason: string),
+    Exhausted(attempts: uint, lastReason: string)
+}
+
+fn initialState() -> RetryState = RetryState.Idle()
+
+// Exponential backoff: base * 2^(attempt-1), capped at `cap`.
+fn computeDelay(attempt: uint, base: uint, cap: uint) -> uint {
+    let d = base
+    let i: uint = 1u
+    while i < attempt {
+        d = d * 2u
+        if d > cap { return cap }
+        i = i + 1u
+    }
+    if d > cap { return cap }
+    return d
+}
+
+// Drives one operation through the retry loop, recording every state
+// transition. Assumes op.outcomes.length >= maxAttempts.
+fn runRetry(op: Operation, maxAttempts: uint, baseDelayMs: uint, capDelayMs: uint) -> RetryState[] {
+    let history: RetryState[] = []
+    let attempt: uint = 0u
+    while attempt < maxAttempts {
+        attempt = attempt + 1u
+        let delay = computeDelay(attempt, baseDelayMs, capDelayMs)
+        history.push(RetryState.Attempting(attempt, delay))
+        let outcome = op.outcomes[attempt - 1u]
+        match outcome {
+            Outcome.Ok(v) {
+                history.push(RetryState.Succeeded(attempt, v))
+                return history
+            }
+            Outcome.Fail(reason) {
+                history.push(RetryState.Failed(attempt, reason))
+            }
+        }
+    }
+    history.push(RetryState.Exhausted(attempt, lastFailureReason(history)))
+    return history
+}
+
+// is-check + as! narrowing: reason of the most recent Failed entry.
+fn lastFailureReason(history: RetryState[]) -> string {
+    let i = history.length
+    while i > 0u {
+        i = i - 1u
+        let s = history[i]
+        if s is RetryState.Failed {
+            let f = (s as? RetryState.Failed)!
+            return f.reason
+        }
+    }
+    return "none"
+}
+
+// match expression — exhaustive render of a single transition.
+fn labelState(s: RetryState) -> string {
+    return match s {
+        RetryState.Idle() => "idle",
+        RetryState.Attempting(a, d) => "attempt:" + a + ":" + d,
+        RetryState.Succeeded(a, v) => "ok:" + a + ":" + v,
+        RetryState.Failed(a, r) => "fail:" + a + ":" + r,
+        RetryState.Exhausted(a, r) => "exhausted:" + a + ":" + r
+    }
+}
+
+// match statement — side-effecting tally over the full history.
+fn tally(history: RetryState[]) -> (uint, uint, uint, uint, uint) {
+    let idleN: uint = 0u
+    let attemptingN: uint = 0u
+    let succeededN: uint = 0u
+    let failedN: uint = 0u
+    let exhaustedN: uint = 0u
+    foreach s in history {
+        match s {
+            RetryState.Idle() { idleN = idleN + 1u }
+            RetryState.Attempting(a, d) { attemptingN = attemptingN + 1u }
+            RetryState.Succeeded(a, v) { succeededN = succeededN + 1u }
+            RetryState.Failed(a, r) { failedN = failedN + 1u }
+            RetryState.Exhausted(a, r) { exhaustedN = exhaustedN + 1u }
+        }
+    }
+    return (idleN, attemptingN, succeededN, failedN, exhaustedN)
+}
+
+// is-check: terminal states are exactly Succeeded and Exhausted.
+fn isTerminal(s: RetryState) -> bool = s is RetryState.Succeeded || s is RetryState.Exhausted
+
+// is-check + as! narrowing: payload value if the chain ended in success, else -1.
+fn resultValue(history: RetryState[]) -> int {
+    if history.length == 0u { return -1 }
+    let last = history[history.length - 1u]
+    if last is RetryState.Succeeded {
+        let ok = (last as? RetryState.Succeeded)!
+        return ok.value
+    }
+    return -1
+}
+
+// is-check + as! narrowing: attempt count the chain settled at.
+fn finalAttemptCount(history: RetryState[]) -> uint {
+    if history.length == 0u { return 0u }
+    let last = history[history.length - 1u]
+    if last is RetryState.Succeeded {
+        let ok = (last as? RetryState.Succeeded)!
+        return ok.attempt
+    }
+    if last is RetryState.Exhausted {
+        let ex = (last as? RetryState.Exhausted)!
+        return ex.attempts
+    }
+    return 0u
+}
+
+// is-check + as! narrowing: the recorded delay for a specific attempt.
+fn delayAtAttempt(history: RetryState[], attempt: uint) -> uint {
+    foreach s in history {
+        if s is RetryState.Attempting {
+            let att = (s as? RetryState.Attempting)!
+            if att.attempt == attempt { return att.delayMs }
+        }
+    }
+    return 0u
+}

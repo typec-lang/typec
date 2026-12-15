@@ -1,0 +1,376 @@
+/**
+ * std.concurrent.concurrent — concurrency utilities (message-passing, NOT shared-memory).
+ *
+ * Lens: Type-C is GC'd, high-level, isolated-processes-+-channels
+ * (Erlang-style). There is NO shared mutable memory, so there are NO atomics,
+ * NO mutexes-as-memory-primitives, NO fences. A "lock" in Type-C is a *process
+ * guarding state via messages*. Every utility here is built PURELY on
+ * processes + channels — never on shared-memory synchronization.
+ *
+ *     from concurrent.concurrent import WaitGroup, Latch, parallelMap, pool
+ *
+ * Note: a "Mutex" is intentionally ABSENT. In Type-C you don't lock shared
+ * state, you *own state in a process and message it*. A guarded-resource is a
+ * process owning the resource + a request channel (a 5-line idiom, not a type).
+ * This is the design, not an omission.
+ */
+from std.concurrent.primitives import ChannelStatus, ProcessStatus, exitOf
+
+// =========================================================================
+//  WaitGroup — wait for N processes to finish.
+// =========================================================================
+//
+// Backed by a channel of completion tokens. add(n) bumps an internal count of
+// expected done() signals; done() sends one token; wait() drains exactly
+// `count` tokens (suspending on each recv until a worker reports).
+//
+// Usage is single-coordinator: add() is called up-front (or before the
+// matching done()s race in), then the workers call done(), then one process
+// calls wait(). The completion channel is buffered generously so done() never
+// blocks a worker waiting on the coordinator to reach wait().
+type WaitGroup = class {
+    let count: uint
+    let tokens: channel<uint>
+
+    mut fn init() {
+        this.count = 0u
+        // Buffered so done() never blocks the worker that calls it.
+        this.tokens = channel<uint>(4096u)
+    }
+
+    // Register n more processes whose completion we will wait for.
+    mut fn add(n: uint) -> void {
+        this.count = this.count + n
+    }
+
+    // Signal that one registered process has finished.
+    mut fn done() -> void {
+        this.tokens.send(1u)
+    }
+
+    // Block (suspend) until `count` done() signals have been received.
+    mut fn wait() -> void {
+        let remaining: uint = this.count
+        while remaining > 0u {
+            let (_, st) = this.tokens.recv()
+            if st != ChannelStatus.Ok {
+                // Channel closed or errored — stop waiting rather than hang.
+                break
+            }
+            remaining = remaining - 1u
+        }
+    }
+}
+
+// =========================================================================
+//  Latch — one-shot broadcast "go" signal to many waiters.
+// =========================================================================
+//
+// Backed by a channel that is *closed* on signal(). A closed channel makes
+// every recv() return immediately with ChannelStatus.Closed, so an unbounded
+// number of waiters all unblock from a single signal() — exactly the one-shot
+// broadcast semantics, with no shared flag.
+//
+// `await` is reserved-adjacent (process<T>.await() is a native method); to
+// avoid any soft-keyword ambiguity the waiting method is named `wait` rather
+// than `await`. (The original sketch used `await`; `wait` is the safe, equivalent
+// name and matches WaitGroup.wait().)
+type Latch = class {
+    let gate: channel<uint>
+
+    mut fn init() {
+        this.gate = channel<uint>(1u)
+    }
+
+    // Open the latch. Idempotent in intent (closing an already-closed channel
+    // should only be done once; signal() is expected to be called a single
+    // time by the controller).
+    mut fn signal() -> void {
+        this.gate.close()
+    }
+
+    // Block until signal() is called. Returns immediately once the latch is
+    // open (recv on a closed channel returns ChannelStatus.Closed).
+    mut fn wait() -> void {
+        let (_, _) = this.gate.recv()
+    }
+}
+
+// =========================================================================
+//  Once — run an initializer exactly once.
+// =========================================================================
+//
+// STDLIB-TODO: Once is single-process (flag-based). It guarantees f runs once
+// within the process that owns this Once. A cross-process Once (run-once over
+// independent isolated processes) needs a guarding process owning the flag and
+// a request channel — deferred to a later cut. For the common case (lazy init
+// inside one process) the flag is correct and allocation-free.
+type Once = class {
+    let fired: bool
+
+    mut fn init() {
+        this.fired = false
+    }
+
+    mut fn doOnce(f: fn() -> void) -> void {
+        if !this.fired {
+            this.fired = true
+            f()
+        }
+    }
+}
+
+// =========================================================================
+//  parallelMap — one process per item, ordered results.
+// =========================================================================
+//
+// Spawns one worker process per item, each running work(item), then awaits
+// them in input order so the result array lines up with the input array.
+// Best for a modest number of items where per-item parallelism is wanted; for
+// large item counts with a bounded worker budget, use pool().
+
+// Helper so we can `spawn` a generic call expression: spawn applies a function
+// CALL, and runWork is exactly that call shape for a generic work fn.
+local fn runWork<T, R>(work: fn(item: T) -> R, item: T) -> R = work(item)
+
+fn parallelMap<T, R>(*items: T[], *work: fn(item: T) -> R) -> R[] {
+    let procs: process<R>[] = []
+    foreach it in items {
+        let p: process<R> = spawn runWork<T, R>(work, it)
+        procs.push(p)
+    }
+
+    let out: R[] = []
+    foreach p in procs {
+        let (r, st) = p.await()
+        if st != ProcessStatus.Ok {
+            throw "parallelMap: a worker did not finish"
+        }
+        out.push(r)
+    }
+    return out
+}
+
+// =========================================================================
+//  pool — fan work over N worker processes, collect results in order.
+// =========================================================================
+//
+// The meatiest one. `workers` processes each pull jobs from a shared jobs
+// channel and push results to a shared results channel. Each job carries its
+// input index so results can be re-ordered to match the input array regardless
+// of completion order. Jobs channel is closed once all items are fed; workers
+// exit when recv() reports Closed.
+
+// Job + result envelopes (structs, since tuples can't be channel element
+// types or struct fields). Each carries the original input index. They cross
+// a channel as ordinary messages, and a message may not nest an aggregate, so
+// T and R must be a number, bool, enum or string (a struct or variant item
+// would sit inside the envelope). An instantiation with anything else is
+// rejected when the program is compiled (TCE34022).
+type WorkItem<T> = struct { idx: uint, value: T }
+type WorkResult<R> = struct { idx: uint, value: R }
+
+local fn poolWorker<T, R>(
+    work: fn(item: T) -> R,
+    jobs: receiver<WorkItem<T>>,
+    results: sender<WorkResult<R>>
+) -> void {
+    while true {
+        let (job, st) = jobs.recv()
+        if st != ChannelStatus.Ok {
+            // Closed (no more work) or errored — exit the worker loop.
+            break
+        }
+        let r = work(job.value)
+        let wr: WorkResult<R> = {idx: job.idx, value: r}
+        results.send(wr)
+    }
+}
+
+fn pool<T, R>(workers: uint, *items: T[], *work: fn(item: T) -> R) -> R[] {
+    let n: uint = items.length
+
+    // Buffer both channels to n so feeding/collecting never deadlocks against
+    // a slow consumer/producer for the (common) bounded-batch case.
+    let jobs: channel<WorkItem<T>> = channel<WorkItem<T>>(n)
+    let results: channel<WorkResult<R>> = channel<WorkResult<R>>(n)
+
+    // Spawn the worker processes. Each gets a receiver end of jobs and a
+    // sender end of results.
+    let procs: process<void>[] = []
+    foreach w in 0u, workers {
+        let p: process<void> = spawn poolWorker<T, R>(
+            work, jobs.getReceiver(), results.getSender()
+        )
+        procs.push(p)
+    }
+
+    // Feed all work, then close so workers know to stop.
+    foreach i in 0u, n {
+        let wi: WorkItem<T> = {idx: i, value: items[i]}
+        jobs.send(wi)
+    }
+    jobs.close()
+
+    // Collect n results, placing each at its original index (ordered output).
+    // A worker that dies takes its results with it, and nobody closes the
+    // results channel, so its death is watched too: a crash means the output
+    // can never be complete.
+    let deaths: channel<uint> = channel<uint>(workers)
+    foreach p in procs {
+        let _ = p.notify(deaths)
+    }
+    let out: R[] = []
+    let got: uint = 0u
+    while got < n {
+        select {
+            wr << results {
+                if got == 0u {
+                    out.resize(n, wr.value)
+                }
+                out[wr.idx] = wr.value
+                got = got + 1u
+            }
+            v << deaths {
+                if exitOf(v).crashed {
+                    throw "pool: a worker did not finish"
+                }
+            }
+        }
+    }
+
+    // Reap the workers (they have exited their loops by now).
+    foreach p in procs {
+        let (_, _) = p.await()
+    }
+    return out
+}
+
+// =========================================================================
+//  fanOut — distribute items over N workers, side-effecting work, no results.
+// =========================================================================
+//
+// Like pool() but `work` returns void (fire-and-process). Waits for all items
+// to be consumed and all workers to drain before returning.
+
+local fn fanOutWorker<T>(
+    work: fn(item: T) -> void,
+    jobs: receiver<WorkItem<T>>,
+    acks: sender<uint>
+) -> void {
+    while true {
+        let (job, st) = jobs.recv()
+        if st != ChannelStatus.Ok {
+            break
+        }
+        work(job.value)
+        acks.send(1u)
+    }
+}
+
+fn fanOut<T>(*items: T[], workers: uint, *work: fn(item: T) -> void) -> void {
+    let n: uint = items.length
+    let jobs: channel<WorkItem<T>> = channel<WorkItem<T>>(n)
+    let acks: channel<uint> = channel<uint>(n)
+
+    let procs: process<void>[] = []
+    foreach w in 0u, workers {
+        let p: process<void> = spawn fanOutWorker<T>(
+            work, jobs.getReceiver(), acks.getSender()
+        )
+        procs.push(p)
+    }
+
+    foreach i in 0u, n {
+        let wi: WorkItem<T> = {idx: i, value: items[i]}
+        jobs.send(wi)
+    }
+    jobs.close()
+
+    // Wait for every item to be acknowledged processed; a worker that dies
+    // never acknowledges, so its death ends the wait.
+    let deaths: channel<uint> = channel<uint>(workers)
+    foreach p in procs {
+        let _ = p.notify(deaths)
+    }
+    let acked: uint = 0u
+    while acked < n {
+        select {
+            a << acks {
+                acked = acked + 1u
+            }
+            v << deaths {
+                if exitOf(v).crashed {
+                    throw "fanOut: a worker did not finish"
+                }
+            }
+        }
+    }
+
+    foreach p in procs {
+        let (_, _) = p.await()
+    }
+}
+
+// =========================================================================
+//  race — first task to finish wins; the rest are killed.
+// =========================================================================
+//
+// `tasks` is an array of thunks (fn() -> R). All are spawned; each writes its
+// result to a shared channel on completion, the first message wins, and the
+// remaining processes are killed.
+
+local fn runThunkInto<R>(f: fn() -> R, idx: uint, out: sender<WorkResult<R>>) -> void {
+    let r = f()
+    let wr: WorkResult<R> = {idx: idx, value: r}
+    out.send(wr)
+}
+
+// Kill every contestant but the winner (the winner has already exited).
+local fn killLosers(procs: process<void>[], winner: uint) -> void {
+    foreach i in 0u, procs.length {
+        if i != winner {
+            procs[i].kill(0u)
+        }
+    }
+}
+
+fn race<R>(*tasks: (fn() -> R)[]) -> R {
+    let n: uint = tasks.length
+    if n == 0u {
+        throw "race: no task to run"
+    }
+    let done: channel<WorkResult<R>> = channel<WorkResult<R>>(n)
+    let deaths: channel<uint> = channel<uint>(n)
+
+    let procs: process<void>[] = []
+    foreach i in 0u, n {
+        let p: process<void> = spawn runThunkInto<R>(tasks[i], i, done.getSender())
+        let _ = p.notify(deaths)
+        procs.push(p)
+    }
+
+    // First result wins. A task that dies without one is counted; once every
+    // task has died, a result it sent before dying is still buffered, so the
+    // channel is looked at once more before giving up.
+    let dead: uint = 0u
+    while true {
+        select {
+            wr << done {
+                killLosers(procs, wr.idx)
+                return wr.value
+            }
+            v << deaths {
+                dead = dead + 1u
+                if dead == n {
+                    let (late, st) = done.tryRecv()
+                    if st == ChannelStatus.Ok {
+                        return late.value
+                    }
+                    throw "race: no task delivered a result"
+                }
+            }
+        }
+    }
+    throw "race: unreachable"
+}

@@ -1,0 +1,151 @@
+//@exit 42
+// Features: classes, interfaces (dispatch through interface-typed local
+// variables AND through interface-typed Vault fields), stats objects
+// (per-policy instance counters, tapeStats.created, Vault-wide totals), and two
+// impl bundles (PeriodicOps, Describable) shared across the policy/Tape
+// classes. Simulates a full Grandfather-Father-Son backup rotation over 84
+// days (three complete 28-day grandfather cycles) and checks the result
+// against an INDEPENDENT, non-OOP FIFO re-simulation (fifoGrand/fifoFather/
+// fifoSon below) — every check is a structural invariant recomputed at
+// runtime, never a hardcoded day number.
+from mylib import RetentionPolicy, SonPolicy, FatherPolicy, GrandfatherPolicy, Tape, Vault, SonPolicyStats, FatherPolicyStats, GrandfatherPolicyStats, TapeStats, VaultStats
+
+let const TOTAL_DAYS: uint = 84u
+
+// Independent (non-class) classification used only to cross-check what
+// Vault.runDay() reports — deliberately NOT shared code with mylib.
+fn classifyDay(day: uint) -> string {
+    if day % 28u == 0u { return "Grandfather" }
+    if day % 7u == 0u { return "Father" }
+    return "Son"
+}
+
+// Independent FIFO re-simulations (plain uint arrays, no classes at all)
+// used to derive the EXPECTED final tier contents structurally instead of
+// hardcoding day numbers.
+fn fifoGrand(days: uint, cap: uint) -> (uint, uint, uint) {
+    let q: uint[] = []
+    foreach d: uint in 1u, days + 1u {
+        if d % 28u == 0u {
+            q.push(d)
+            if q.length > cap { q.remove(0u) }
+        }
+    }
+    if q.length == 0u { return (0u, 0u, 0u) }
+    return (q.length, q[0u], q[q.length - 1u])
+}
+
+fn fifoFather(days: uint, cap: uint) -> (uint, uint, uint) {
+    let q: uint[] = []
+    foreach d: uint in 1u, days + 1u {
+        if d % 7u == 0u && d % 28u != 0u {
+            q.push(d)
+            if q.length > cap { q.remove(0u) }
+        }
+    }
+    if q.length == 0u { return (0u, 0u, 0u) }
+    return (q.length, q[0u], q[q.length - 1u])
+}
+
+fn fifoSon(days: uint, cap: uint) -> (uint, uint, uint) {
+    let q: uint[] = []
+    foreach d: uint in 1u, days + 1u {
+        if d % 7u != 0u {
+            q.push(d)
+            if q.length > cap { q.remove(0u) }
+        }
+    }
+    if q.length == 0u { return (0u, 0u, 0u) }
+    return (q.length, q[0u], q[q.length - 1u])
+}
+
+fn main() -> int {
+    let sonPolicyStats = new SonPolicyStats()
+    let fatherPolicyStats = new FatherPolicyStats()
+    let grandfatherPolicyStats = new GrandfatherPolicyStats()
+    let tapeStats = new TapeStats()
+    let vaultStats = new VaultStats()
+    // --- Check 1: interface dispatch through a RetentionPolicy-typed local
+    //     variable, for each concrete policy class ---
+    let grandP: RetentionPolicy = new GrandfatherPolicy(grandfatherPolicyStats)
+    let fatherP: RetentionPolicy = new FatherPolicy(fatherPolicyStats)
+    let sonP: RetentionPolicy = new SonPolicy(sonPolicyStats)
+
+    if grandP.tierName() != "Grandfather" { return 1 }
+    if fatherP.tierName() != "Father" { return 2 }
+    if sonP.tierName() != "Son" { return 3 }
+
+    if grandP.period() != 28u || grandP.capacity() != 3u { return 4 }
+    if fatherP.period() != 7u || fatherP.capacity() != 4u { return 5 }
+    if sonP.period() != 1u || sonP.capacity() != 6u { return 6 }
+
+    // matches() dispatched through the interface-typed variables directly
+    if !grandP.matches(28u) || grandP.matches(14u) { return 7 }
+    if !fatherP.matches(7u) || fatherP.matches(8u) { return 8 }
+    if !sonP.matches(1u) || !sonP.matches(2u) { return 9 }
+
+    // --- Check 2: simulate TOTAL_DAYS days of backups through the vault,
+    //     cross-checking every day's assigned tier against the independent
+    //     classifyDay() arithmetic ---
+    let vault = new Vault(tapeStats, vaultStats, grandP, fatherP, sonP)
+    let mismatches: uint = 0u
+    foreach day: uint in 1u, TOTAL_DAYS + 1u {
+        let assigned = vault.runDay(day)
+        if assigned != classifyDay(day) {
+            mismatches = mismatches + 1u
+        }
+    }
+    if mismatches != 0u { return 10 }
+
+    // --- Check 3: every day produced exactly one backup — Vault's
+    //     ledger and Tape's creation counter must both equal
+    //     TOTAL_DAYS, and must agree with each other ---
+    if Vault.getTotalBackups(vaultStats) != TOTAL_DAYS { return 11 }
+    if Tape.getCreated(tapeStats) != TOTAL_DAYS { return 12 }
+    if Vault.getTotalBackups(vaultStats) != Tape.getCreated(tapeStats) { return 13 }
+
+    // --- Check 4: exactly one instance of each policy class was ever
+    //     constructed (per-class instance counters) ---
+    if GrandfatherPolicy.getInstances(grandfatherPolicyStats) != 1u { return 14 }
+    if FatherPolicy.getInstances(fatherPolicyStats) != 1u { return 15 }
+    if SonPolicy.getInstances(sonPolicyStats) != 1u { return 16 }
+
+    // --- Check 5: final tier sizes match an INDEPENDENT non-OOP FIFO
+    //     re-simulation over the same day range/capacities ---
+    let (expGN, expGOldest, expGNewest) = fifoGrand(TOTAL_DAYS, grandP.capacity())
+    let (expFN, expFOldest, expFNewest) = fifoFather(TOTAL_DAYS, fatherP.capacity())
+    let (expSN, expSOldest, expSNewest) = fifoSon(TOTAL_DAYS, sonP.capacity())
+
+    if vault.grandCount() != expGN { return 17 }
+    if vault.fatherCount() != expFN { return 18 }
+    if vault.sonCount() != expSN { return 19 }
+
+    // --- Check 6: FIFO ordering (oldest/newest surviving day per tier)
+    //     matches the independent re-simulation exactly ---
+    if vault.oldestGrandDay() != expGOldest { return 20 }
+    if vault.newestGrandDay() != expGNewest { return 21 }
+    if vault.oldestFatherDay() != expFOldest { return 22 }
+    if vault.newestFatherDay() != expFNewest { return 23 }
+    if vault.oldestSonDay() != expSOldest { return 24 }
+    if vault.newestSonDay() != expSNewest { return 25 }
+
+    // --- Check 7: no tier ever exceeds its own capacity, and total
+    //     evictions plus what's currently retained across all three tiers
+    //     equals total backups (a bookkeeping identity: every tape was
+    //     either evicted exactly once or is still retained) ---
+    if vault.grandCount() > grandP.capacity() { return 26 }
+    if vault.fatherCount() > fatherP.capacity() { return 27 }
+    if vault.sonCount() > sonP.capacity() { return 28 }
+    let retained = vault.grandCount() + vault.fatherCount() + vault.sonCount()
+    if Vault.getTotalEvictions(vaultStats) + retained != Vault.getTotalBackups(vaultStats) { return 29 }
+
+    // --- Check 8: impl-bundle-composed describe() on the newest
+    //     Grandfather tape matches its own day/tier fields ---
+    let latestGrand = vault.newestGrandTape()
+    let expectedDesc = "day=" + (latestGrand.day as int) + " tier=" + latestGrand.tier
+    if latestGrand.describe() != expectedDesc { return 30 }
+    if latestGrand.day != expGNewest { return 31 }
+    if latestGrand.tier != "Grandfather" { return 32 }
+
+    return 42
+}
