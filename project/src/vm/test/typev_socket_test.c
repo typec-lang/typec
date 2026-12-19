@@ -222,19 +222,10 @@ static int test_accept_eagain(void) {
 #include "tcffi/tvffi_host.h"
 extern const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host);
 
-/* The plugin is linked into this test rather than dlopened, so the test plays
-   the host and hands over the same vtable tvffi.c would. */
-static const tvffi_host_api test_host = {
-    TVFFI_HOST_ABI_VERSION, 0,
-    tv_gc_alloc_nogc, tv_gc_calloc_nogc,
-    tvgc_register_finalizer, tv_io_release_bufring_array,
-    tv_io_attach, tv_ffi_fail, tv_ffi_struct_new, tv_gc_write_barrier_ptr_fn,
-};
-
 static int test_io_aware_ffi_accept(void) {
     printf("\n=== Socket Test 3: IO-aware FFI accept ===\n");
 
-    const tvffi_plugin_library_desc* plugin = typev_ffi_open(&test_host);
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
     assert(plugin);
     assert(plugin->num_methods >= 4);
     tv_ffi_func ffi_accept = plugin->methods[3].fn;
@@ -307,7 +298,7 @@ static int test_io_aware_ffi_accept(void) {
 static int test_io_aware_ffi_read_send(void) {
     printf("\n=== Socket Test 4: IO-aware FFI fused read-send ===\n");
 
-    const tvffi_plugin_library_desc* plugin = typev_ffi_open(&test_host);
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
     assert(plugin && plugin->num_methods >= 21);
     tv_ffi_func ffi_read_send = plugin->methods[20].fn;
     assert(ffi_read_send);

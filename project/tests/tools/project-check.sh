@@ -47,7 +47,15 @@ expect "permissions still checked" "$here/../checker" 65 "TCE30002" "TCW05800" -
 expect "multiplication spacing" "$here/../checker" 65 "TCE12006" "TCW05800" -- --no-style-warnings --check permissions-operator-spacing.tc
 
 expect "folder with a type error"   "$fx"       65 "TCE30001"            "0 error(s)" -- --check bad
-expect "the whole stdlib"            "$here/../.." 0 "check: 0 error(s)" "" -- --check stdlib/_validate.tc
+while IFS= read -r source; do
+    expect "$source" "$here/../.." 0 "check: 0 error(s)" "" -- --check "$source"
+done < <(cd "$here/../.." && find stdlib/src stdlib/tests -name '*.tc' -type f | sort)
+expect "stdlib entry" "$here/../.." 0 "check: 0 error(s)" "" -- --check stdlib
+expect "stdlib suites" "$here/../../stdlib" 0 "0 failed" "" -- test
+expect "continue after failure" "$fx" 1 "1 passed, 2 failed" "" -- test runner
+expect "missing suite entry" "$fx/runner" 1 "test suite must define fn main" "" -- test
+expect "no test directory" "$fx/good" 64 "configure an existing test directory" "" -- test
+expect "no test suites" "$fx/tdep" 1 "no .* suites" "" -- test
 expect "folder with a trailing /"   "$fx"       65 "TCE30001"            ""           -- --check bad/
 expect "clean folder"               "$fx"       0  "check: 0 error(s)" ""           -- --check good
 expect "current folder as '.'"      "$fx/good"  0  "check: 0 error(s)" ""           -- --check .

@@ -543,6 +543,14 @@ static void bind_import_sources(tc_mod_entry *mods, int nmods) {
     }
 }
 
+/* TYPEC_STDLIB can point to either the package or an unpacked source tree. */
+static void stdlib_source(const char *dir, char *out, size_t cap) {
+    tc_manifest m;
+    tc_manifest_load_dir(dir, &m);
+    snprintf(out, cap, "%s", m.found ? m.source_root : dir);
+    tc_manifest_free(&m);
+}
+
 /* Where `from std.… import` reads from. $TYPEC_STDLIB wins; otherwise it is found relative to
  * the running binary, so a built or installed tree needs no environment at all. Resolved once, on
  * the loading thread before any parallel parse round (load_program_mt): the static is read from
@@ -552,7 +560,7 @@ static const char *typec_stdlib_root(void) {
     if (root[0]) return root;
 
     const char *env = getenv("TYPEC_STDLIB");
-    if (env && env[0]) { snprintf(root, sizeof root, "%s", env); return root; }
+    if (env && env[0]) { stdlib_source(env, root, sizeof root); return root; }
 
     typev_env_init();
     const char *dir = get_env().exe_dir;
@@ -562,13 +570,14 @@ static const char *typec_stdlib_root(void) {
         for (int i = 0; rel[i]; i++) {
             char probe[2048];
             snprintf(probe, sizeof probe, rel[i], dir);
+            stdlib_source(probe, root, sizeof root);
             char idx[2100];
-            snprintf(idx, sizeof idx, "%s/io.tc", probe);
+            snprintf(idx, sizeof idx, "%s/io.tc", root);
             FILE *f = fopen(idx, "rb");
-            if (f) { fclose(f); snprintf(root, sizeof root, "%s", probe); return root; }
+            if (f) { fclose(f); return root; }
         }
     }
-    snprintf(root, sizeof root, "stdlib");     /* last resort: relative to the cwd */
+    stdlib_source("stdlib", root, sizeof root);     /* last resort: relative to the cwd */
     return root;
 }
 
@@ -799,7 +808,9 @@ static void check_package_name(const tc_manifest *m, int *errors) {
 
 /* What a project's manifest and folders must satisfy whether or not an import touches them. */
 static void check_project(const tc_manifest *m, int *errors) {
-    check_package_name(m, errors);
+    /* Only the active standard library may run its own tests as package std. */
+    if (strcmp(m->name, "std") || !g_stdlib_real[0] || strcmp(m->source_root, g_stdlib_real))
+        check_package_name(m, errors);
     char p[2100];
     snprintf(p, sizeof p, "%s/std.tc", m->source_root);
     if (path_is_file(p)) { load_report(NULL, p, 1, TC_RULE_MODULE_RESERVED_STD, "the module name 'std' is reserved"); (*errors)++; }
@@ -1113,7 +1124,7 @@ typedef struct tc_compile_report {
     int nfiles, errors;
 } tc_compile_report;
 
-typedef enum { TC_COMPILE_NORMAL, TC_COMPILE_NO_ANALYSIS, TC_COMPILE_NO_SPAWN_PROOFS } tc_compile_mode;
+typedef enum { TC_COMPILE_NORMAL, TC_COMPILE_SUITE, TC_COMPILE_NO_ANALYSIS, TC_COMPILE_NO_SPAWN_PROOFS } tc_compile_mode;
 
 enum { SPAWN_MODULE = 1, SPAWN_DEPS = 2, SPAWN_ALL = SPAWN_MODULE | SPAWN_DEPS };
 static int spawn_override = -1;
@@ -1199,6 +1210,22 @@ static int compile_core(const char *path, tv_loaded_program **out_prog,
     if (!quiet && m && !perrors) notes = spawn_settings_for(&a, path);
     tc_static_mutex_unlock(&g_loader_lock);
     if (!m) { tc_arena_destroy(&a); return 1; }
+    if (mode == TC_COMPILE_SUITE && !perrors) {
+        int has_main = 0;
+        for (int i = 0; i < m->ndecls; i++) {
+            tc_decl *d = m->decls[i];
+            if (d && d->kind == TC_D_FN && d->namelen == 4 && !memcmp(d->name, "main", 4)
+                && d->src_path && !strcmp(d->src_path, path)) {
+                has_main = 1;
+                break;
+            }
+        }
+        if (!has_main) {
+            fprintf(stderr, "%s: test suite must define fn main()\n", path);
+            tc_arena_destroy(&a);
+            return 1;
+        }
+    }
     if (report) report->nfiles = nfiles;
     if (!quiet && nfiles > 1) fprintf(stderr, "typec: %d modules\n", nfiles);
     tc_sem_ctx sc; tc_sem_ctx_init(&sc, &a);
@@ -1536,12 +1563,12 @@ static int resolve_entry(const char *path, char *out, size_t cap) {
 }
 
 /* `typec <path> [args…]` — compile, then run it here. */
-int cmd_run(const char *path, int uargc, char **uargv) {
+int cmd_run(const char *path, int uargc, char **uargv, int suite) {
     char entry[2048];
     if (!resolve_entry(path, entry, sizeof entry)) return TYPEC_EXIT_COMPILE;
 
     tv_loaded_program *prog = NULL;
-    if (compile_core(entry, &prog, 0, NULL, codegen_threads(), TC_COMPILE_NORMAL, NULL) != 0)
+    if (compile_core(entry, &prog, 0, NULL, codegen_threads(), suite ? TC_COMPILE_SUITE : TC_COMPILE_NORMAL, NULL) != 0)
         return TYPEC_EXIT_COMPILE;
 
     return run_image(prog, uargc, uargv);   /* the compiler-built structure, straight to the VM */
@@ -1803,12 +1830,24 @@ static int parse_expect(const char *src, long *expect) {
 /* run_on_typev returns 1 for a normal exit, 0 for a failed run and -1 for a timeout. */
 #define TYPEC_E2E_TIMEOUT_SEC 60
 
+enum { GC_PROBE_PENDING = 1, GC_PROBE_OK, GC_PROBE_UNSUPPORTED, GC_PROBE_INVALID };
+
 typedef struct {
     long printed;
-    int found, code, signal;
+    int found, code, signal, gc_stress;
 } e2e_result;
 
-static void e2e_result_line(const char *line, e2e_result *result) {
+static void e2e_result_line(char *line, e2e_result *result) {
+    if (result->gc_stress) {
+        if (strncmp(line, "gc-stress=", 10)) return;
+        size_t n = strlen(line);
+        while (n && (line[n-1] == '\r' || line[n-1] == '\n')) line[--n] = 0;
+        if (result->gc_stress != GC_PROBE_PENDING) result->gc_stress = GC_PROBE_INVALID;
+        else if (!strcmp(line, "gc-stress=1")) result->gc_stress = GC_PROBE_OK;
+        else if (!strcmp(line, "gc-stress=unsupported")) result->gc_stress = GC_PROBE_UNSUPPORTED;
+        else result->gc_stress = GC_PROBE_INVALID;
+        return;
+    }
     if (strncmp(line, "SHARE-GUARD:", 12) == 0) {
         result->printed = 73;
         result->found = 1;
@@ -1853,7 +1892,9 @@ static int run_on_typev(const char *typev_bin, const char *tvbc, e2e_result *res
 
     /* The child inherits the environment, so the two switches are set around
      * the spawn rather than built into a block of their own. */
-    _putenv_s("TV_GC_STRESS", stress ? "1" : "");
+    if (_putenv_s("TV_GC_STRESS", stress ? "1" : "") != 0) {
+        _close(out_fd); remove(out_path); return 0;
+    }
     _putenv_s("TV_NO_ASM",    interp ? "1" : "");
 
     const char *argv[] = { typev_bin, tvbc, NULL };
@@ -1998,7 +2039,7 @@ int cmd_e2e(const char *dir) {
     tc_dir d;
     if (tc_dir_open(&d, dir) != 0) { fprintf(stderr, "typec: cannot open '%s'\n", dir); return 1; }
 
-    int total = 0, passed = 0, nogc_skipped = 0;
+    int total = 0, passed = 0, nogc_skipped = 0, gc_stress = 0;
     int negative_total = 0, negative_passed = 0;
     /* Grows. A fixed cap here silently REDUCED COVERAGE: the array held 256, the directory had
      * 261, and readdir order is arbitrary, so five tests vanished from every run with no message
@@ -2052,11 +2093,23 @@ int cmd_e2e(const char *dir) {
         int nogc = strstr(src, "//@nogc") != NULL;
         int both = strstr(src, "//@both") != NULL && !interp;     /* the result must agree on the C interpreter too */
         free(src);
+        /* Probe the selected VM once. Compile-only fixtures need no VM. */
+        if (!nogc && !gc_stress) {
+            e2e_result probe = { .gc_stress = GC_PROBE_PENDING };
+            if (run_on_typev(typev_bin, "--diagnostics", &probe, 1, 0) != 1 ||
+                probe.code || (probe.gc_stress != GC_PROBE_OK && probe.gc_stress != GC_PROBE_UNSUPPORTED)) {
+                fprintf(stderr, "e2e: cannot verify GC stress with '%s --diagnostics' [GC-PROBE]\n", typev_bin);
+                free(names);
+                remove(tvbc);
+                return 2;
+            }
+            gc_stress = probe.gc_stress;
+        }
         total++;
         if (compile_to_tvbc(path, tvbc, 1, NULL) != 0) {
             printf("  FAIL %-20s [COMPILE-FAIL]\n", names[i]);
         } else if (e2e_check(typev_bin, tvbc, names[i], expect, 0, interp, "") &&
-                   (nogc || e2e_check(typev_bin, tvbc, names[i], expect, 1, interp, "GC-")) &&
+                   (nogc || gc_stress == GC_PROBE_UNSUPPORTED || e2e_check(typev_bin, tvbc, names[i], expect, 1, interp, "GC-")) &&
                    (!both || e2e_check(typev_bin, tvbc, names[i], expect, 0, 1, "INTERP-"))) {
             passed++;
             if (nogc) nogc_skipped++;
@@ -2064,7 +2117,11 @@ int cmd_e2e(const char *dir) {
         }
         fflush(stdout);
     }
-    if (nogc_skipped) printf("e2e: %d file(s) skipped the GC-stress re-run (//@nogc)\n", nogc_skipped);
+    if (gc_stress == GC_PROBE_UNSUPPORTED)
+        printf("e2e: skipping GC-stress reruns for all %d file(s), '%s' lacks support (build with -DTV_TESTING=ON)\n",
+               total, typev_bin);
+    else if (nogc_skipped)
+        printf("e2e: %d file(s) skipped the GC-stress re-run (//@nogc)\n", nogc_skipped);
     free(names);
     remove(tvbc);
     printf("e2e: %d/%d passed\n", passed, total);
@@ -2132,8 +2189,9 @@ static char **dir_names(const char *dir, int *n) {
     char **names = NULL;
     int cap = 0;
     const char *e;
-    *n = 0;
+    *n = -1;
     if (tc_dir_open(&d, dir) != 0) return NULL;
+    *n = 0;
     while ((e = tc_dir_next(&d))) {
         if (e[0] == '.') continue;
         if (*n == cap) { cap = cap ? cap * 2 : 64; names = realloc(names, sizeof *names * (size_t)cap); if (!names) abort(); }
@@ -2142,6 +2200,117 @@ static char **dir_names(const char *dir, int *n) {
     tc_dir_close(&d);
     if (*n) qsort(names, (size_t)*n, sizeof *names, name_cmp);
     return names;
+}
+
+/* Each suite is an ordinary program. A throw or a compiler error in one
+ * must not prevent the next suite from running in a fresh VM. */
+typedef struct {
+    tv_subprocess_options options;
+    const char **entry;
+    int passed, failed, discovery_error;
+} package_tests;
+
+static void run_suite(package_tests *tests, const char *path) {
+    fprintf(stderr, "Running %s\n", path);
+    *tests->entry = path;
+    tv_subprocess_error err;
+    tv_subprocess *child = tv_subprocess_spawn(&tests->options, &err);
+    tv_subprocess_status status = {0};
+    if (child) {
+        err = tv_subprocess_wait(child, &status);
+        tv_subprocess_destroy(child);
+    }
+    if (err != TV_SP_OK)
+        fprintf(stderr, "%s: %s\n", path, tv_subprocess_strerror(err));
+    else if (status.signaled)
+        fprintf(stderr, "%s: signal %d\n", path, status.term_signal);
+    else if (!status.exited || status.exit_code)
+        fprintf(stderr, "%s: failed (exit %d)\n", path, status.exit_code);
+    else {
+        tests->passed++;
+        return;
+    }
+    tests->failed++;
+}
+
+static void visit_suites(package_tests *tests, const char *dir) {
+    int count;
+    char **names = dir_names(dir, &count);
+    if (count < 0) {
+        fprintf(stderr, "typec test: cannot read %s\n", dir);
+        tests->discovery_error = 1;
+    }
+    for (int i = 0; i < count; i++) {
+        char path[2048];
+        int len = snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        free(names[i]);
+        if (len < 0 || (size_t)len >= sizeof path) {
+            fprintf(stderr, "typec test: path too long under %s\n", dir);
+            tests->discovery_error = 1;
+            continue;
+        }
+        /* Don't follow directory cycles or pick up suites outside the tree. */
+#ifdef _WIN32
+        if (GetFileAttributesA(path) & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+#else
+        struct stat st;
+        if (lstat(path, &st) || S_ISLNK(st.st_mode)) continue;
+#endif
+        if (path_is_dir(path)) visit_suites(tests, path);
+        else if (len >= 8 && !strcmp(path + len - 8, "_test.tc") && path_is_file(path))
+            run_suite(tests, path);
+    }
+    free(names);
+}
+
+int cmd_package_test(const char *dir, int nflags, char **original) {
+    tc_manifest m;
+    char root[1024];
+    if (!tc_manifest_real_path(dir, root, sizeof root) || !tc_manifest_load_dir(root, &m)) {
+        fprintf(stderr, "typec test: no readable module.json in %s\n", dir);
+        return TYPEC_EXIT_USAGE;
+    }
+    tc_manifest_free(&m);  /* Releases dependency lists only. */
+    if (!m.test_dir[0] || !path_is_dir(m.test_dir)) {
+        fprintf(stderr, "typec test: configure an existing test directory in %s/module.json\n", root);
+        return TYPEC_EXIT_USAGE;
+    }
+
+    /* Resolve relative overrides before switching the child's working directory. */
+    char exe[2048], lib[2048];
+    const char *override = getenv("TYPEC_STDLIB");
+    /* An independent checkout of std must exercise its own sources. */
+    if ((!override || !*override) && !strcmp(m.name, "std") && !strcmp(m.target, "library"))
+        override = m.source_root;
+    if (override && *override && tc_manifest_real_path(override, lib, sizeof lib)) {
+#ifdef _WIN32
+        _putenv_s("TYPEC_STDLIB", lib);
+#else
+        setenv("TYPEC_STDLIB", lib, 1);
+#endif
+    }
+    const char **args = calloc((size_t)nflags + 4, sizeof *args);
+    if (!args) abort();
+    for (int i = 0; i <= nflags; i++) args[i] = original[i];
+    package_tests tests = {0};
+    if (strpbrk(args[0], "/\\") && tc_manifest_real_path(args[0], exe, sizeof exe))
+        args[0] = exe;
+    else tests.options.search_path = 1;
+    args[nflags + 1] = "--test-suite";
+    tests.entry = args + nflags + 2;
+    tests.options.argv = args;
+    tests.options.cwd = root;
+    tests.options.inherit_env = 1;
+    tests.options.in.kind = TV_SP_STDIO_IGNORE;
+    tests.options.out.kind = tests.options.err.kind = TV_SP_STDIO_INHERIT;
+    visit_suites(&tests, m.test_dir);
+    free(args);
+    if (!tests.passed && !tests.failed) {
+        fprintf(stderr, "typec test: no *_test.tc suites in %s\n", m.test_dir);
+        return 1;
+    }
+    fprintf(stderr, "Test suites: %d passed, %d failed\n", tests.passed, tests.failed);
+    return tests.failed || tests.discovery_error;
 }
 
 static char *ops_text(const char *path, int *unhandled) {

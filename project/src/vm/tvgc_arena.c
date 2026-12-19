@@ -196,7 +196,9 @@ static void tvgc_asan_check_run(tvgc_arena* a, size_t cell, size_t cells,
 }
 #endif
 
+#ifdef TVGC_STAT
 extern void tvgc_dbg_scav(unsigned long cells);
+#endif
 
 size_t tvgc_scavenge_for(tvgc_arena* a, size_t budget_cells, size_t want) {
     tvgc_bmword* blk = tvgc_arena_block_bm(a);
@@ -249,7 +251,9 @@ size_t tvgc_scavenge_for(tvgc_arena* a, size_t budget_cells, size_t want) {
         }
     }
 
+#ifdef TVGC_STAT
     tvgc_dbg_scav((unsigned long)scanned);
+#endif
     a->scavenge_cell = (uint32_t)cell;
 
     if (a->bump_cell == (uint32_t)TVGC_FIRST_CELL)

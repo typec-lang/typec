@@ -2,6 +2,7 @@
 #include "../tvloader.h"
 #include "../tv_runtime.h"
 #include "../env/env.h"
+#include "gc_stress.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -10,16 +11,6 @@
 #endif
 #ifndef P10_FIXTURE
 #error "compile with -DP10_FIXTURE=\"/path/to/p10_pipe.tvbc\""
-#endif
-
-/* MSVC has no setenv. _putenv_s is the equivalent that updates the CRT's copy,
-   which is the one getenv reads back -- SetEnvironmentVariable writes the Win32
-   block instead and would not be seen here. (That same distinction is the
-   registered env.set/env.get bug in the stdenv plugin.) */
-#if defined(_WIN32)
-#define test_setenv(k, v) _putenv_s((k), (v))
-#else
-#define test_setenv(k, v) setenv((k), (v), 1)
 #endif
 
 int main(void) {
@@ -41,9 +32,17 @@ int main(void) {
         fclose(f);
     }
 
-    test_setenv("TV_VERIFY_TEARDOWN", "1");
-#if P10_MODE != 2
-    test_setenv("TV_GC_STRESS", "1");
+#ifdef TVGC_VERIFY
+    int stress = P10_MODE != 2;
+    if (tv_env_set("TV_VERIFY_TEARDOWN", "1") ||
+        tv_env_set("TV_GC_STRESS", stress ? "1" : "0") || test_gc_stress() != stress) {
+        fprintf(stderr, "p10 visibility: cannot configure collector checks\n");
+        return 2;
+    }
+#else
+    if (test_gc_stress() < 0) return 2;
+    printf("p10 visibility: skipping teardown checks%s (build with -DTV_TESTING=ON)\n",
+           P10_MODE == 2 ? "" : " and GC stress");
 #endif
 
     tv_loaded_program* prog = tv_load_file(P10_FIXTURE);
@@ -60,7 +59,10 @@ int main(void) {
     tv_runtime_destroy(rt, 0);
     tv_program_free(prog);
 
-    printf("p10 visibility mode %d: guest exit=%d, teardown clean\n",
-           P10_MODE, status);
+    printf("p10 visibility mode %d: guest exit=%d", P10_MODE, status);
+#ifdef TVGC_VERIFY
+    printf(", gc-stress=%d, teardown clean", stress);
+#endif
+    putchar('\n');
     return status == 0 ? 0 : 1;
 }

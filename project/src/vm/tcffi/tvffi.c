@@ -3,6 +3,7 @@
 #include "tv_malloc.h"
 #include "tvffi_plugin.h"
 #include "tvffi_host.h"
+#include "env/process_env.h"
 #include "typev.h"
 #include "tvgc.h"
 #include "tv_io_platform.h"
@@ -85,6 +86,27 @@ int tv_ffi_register(tv_ffi_state* state, const char* name) {
     return id;
 }
 
+const tvffi_host_api* tv_ffi_host_table(void) {
+    static const tvffi_host_api host = {
+        .abi_version = TVFFI_HOST_ABI_VERSION,
+        .gc_alloc_nogc = tv_gc_alloc_nogc,
+        .gc_calloc_nogc = tv_gc_calloc_nogc,
+        .gc_register_finalizer = tvgc_register_finalizer,
+        .io_release_bufring_array = tv_io_release_bufring_array,
+        .io_attach = tv_io_attach,
+        .fail = tv_ffi_fail,
+        .struct_new = tv_ffi_struct_new,
+        .gc_write_barrier = tv_gc_write_barrier_ptr_fn,
+        .env_get = tv_env_get,
+        .env_has = tv_env_has,
+        .env_set = tv_env_set,
+        .env_unset = tv_env_unset,
+        .env_snapshot = tv_env_snapshot,
+        .env_free = tv_env_free,
+    };
+    return &host;
+}
+
 static int tvffi_ensure_loaded(tv_ffi_lib* lib) {
     if (lib->dl_handle) return 0;
 
@@ -101,22 +123,7 @@ static int tvffi_ensure_loaded(tv_ffi_lib* lib) {
         return -1;
     }
 
-    /* The host's side of the vtable. Static because every plugin holds the
-       pointer for as long as it is loaded, and there is exactly one host. */
-    static const tvffi_host_api host_api = {
-        TVFFI_HOST_ABI_VERSION,
-        0,
-        tv_gc_alloc_nogc,
-        tv_gc_calloc_nogc,
-        tvgc_register_finalizer,
-        tv_io_release_bufring_array,
-        tv_io_attach,
-        tv_ffi_fail,
-        tv_ffi_struct_new,
-        tv_gc_write_barrier_ptr_fn,
-    };
-
-    const tvffi_plugin_library_desc* desc = open_fn(&host_api);
+    const tvffi_plugin_library_desc* desc = open_fn(tv_ffi_host_table());
     if (!desc) {
         fprintf(stderr, "tvffi: library '%s' refused the host interface "
                         "(built against a different TVFFI_HOST_ABI_VERSION?)\n",

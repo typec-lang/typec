@@ -28,6 +28,8 @@ void tc_check_init(tc_check *cc, tc_sem_ctx *sem, tc_scope *scope, const char *p
      * moment an unrelated change shifted the stack contents. A memset makes the whole
      * class of bug impossible and costs nothing once per file. */
     memset(cc, 0, sizeof *cc);
+    atomic_init(&cc->gcall_decls_head, NULL);
+    cc->gcall_decls = &cc->gcall_decls_head;
     cc->sem = sem; cc->scope = scope; cc->global_scope = scope; cc->path = path;
     sem->global_scope = scope;
     cc->errors = cc->warnings = tl_ninprog = 0;
@@ -45,6 +47,7 @@ void tc_check_init(tc_check *cc, tc_sem_ctx *sem, tc_scope *scope, const char *p
 }
 
 void tc_check_dispose(tc_check *cc) {
+    if (cc->gcall_decls == &cc->gcall_decls_head) release_generic_calls(cc);
     for (int i = 0; i < cc->ndiags; i++) free(cc->diags[i].detail);   /* explanation chains */
     free(cc->diags);
     free(cc->trecs);

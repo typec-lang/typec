@@ -1,6 +1,6 @@
 /* cli.h — the pieces shared by the two front ends.
  *
- * `typec` (src/cli/main.c) ships the product surface: compile, run, check.
+ * `typec` (src/cli/main.c) ships the product surface: compile, run, check, test.
  * `typec-dev` (src/dev/main.c) carries the harnesses and the compiler-internals dumps, so none
  * of that is compiled into the binary users get.
  *
@@ -13,7 +13,8 @@
 #include "tc_ast.h"
 
 /* ---- the product surface ---------------------------------------------------------------- */
-int cmd_run(const char *path, int uargc, char **uargv);       /* compile, then run it here */
+int cmd_package_test(const char *dir, int nflags, char **original);
+int cmd_run(const char *path, int uargc, char **uargv, int suite);       /* compile, then run it here */
 int cmd_run_tvbc(const char *path, int uargc, char **uargv);  /* run bytecode, no compiler */
 int cmd_reserialize(const char *in, const char *out);          /* load a .tvbc, serialize it back (idempotence test) */
 int cmd_compile_only(const char *path, const char *out);      /* -c */

@@ -1,4 +1,8 @@
 #include "tvgc_core.h"
+#ifdef TVGC_VERIFY
+#include "env/process_env.h"
+#include "tv_thread.h"
+#endif
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -170,16 +174,21 @@ static void verify_arena(tvgc* gc, tvgc_arena* a, uint32_t idx, report* r) {
     (void)live_blocks;
 }
 
+#ifdef TVGC_VERIFY
+static int verify_enabled;
+
+static void read_verify_flag(void) {
+    verify_enabled = tv_env_first("TVGC_VERIFY_RUN") == '1';
+}
+
+int tvgc_verify_enabled(void) {
+    static tv_once_t once = TV_ONCE_INIT;
+    tv_once(&once, read_verify_flag);
+    return verify_enabled;
+}
 
 void tvgc_verify_run(tvgc* gc, const char* site) {
-    static _Atomic int on = -1;
-    int v = atomic_load_explicit(&on, memory_order_relaxed);
-    if (v < 0) {
-        const char* e = getenv("TVGC_VERIFY_RUN");
-        v = (e && e[0] == '1');
-        atomic_store_explicit(&on, v, memory_order_relaxed);
-    }
-    if (!v) return;
+    if (!tvgc_verify_enabled()) return;
 
     char why[4096];
     int n = tvgc_verify(gc, site, why, sizeof why);
@@ -188,6 +197,7 @@ void tvgc_verify_run(tvgc* gc, const char* site) {
         fflush(stderr);
     }
 }
+#endif
 
 int tvgc_verify(tvgc* gc, const char* site, char* out, size_t outsz) {
     report r = { out, outsz, 0, 0, site };

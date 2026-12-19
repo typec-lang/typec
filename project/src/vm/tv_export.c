@@ -1,3 +1,4 @@
+#include "env/process_env.h"
 #include "tv_export.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +9,7 @@ int tv_export_log_on(void) {
     static _Atomic int cached = -1;
     int on = atomic_load_explicit(&cached, memory_order_relaxed);
     if (on < 0) {
-        on = getenv("TV_EXPORT_LOG") ? 1 : 0;
+        on = tv_env_has("TV_EXPORT_LOG");
         atomic_store_explicit(&cached, on, memory_order_relaxed);
     }
     return on;

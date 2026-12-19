@@ -33,8 +33,12 @@ typedef struct tv_gc {
     uint32_t state;
     uint32_t ssb_top;
     uint32_t alloc_cursor;
+#ifdef TVGC_VERIFY
     uint8_t stress;
     uint8_t in_stress;
+#else
+    uint8_t _reserved[2]; /* keep the same offsets in both profiles */
+#endif
     /* A heap with at most this many arenas runs its cycle to completion at
      * the trip instead of incrementally (0 = always incremental). */
     uint8_t sync_cycle_arenas;
@@ -163,11 +167,11 @@ void tvgc_huge_gray_push(tvgc* gc, void* obj);
 extern void (*tvgc_guard_hook)(tvgc* gc, void* container);   /* set when the guard is on */
 
 static inline void tvgc_barrier_slow(tvgc* gc, void* container) {
-    tv_obj_header* h = (tv_obj_header*)container;
-    if (h->_gc_gray) return;
+    uint8_t v = tvgc_hdr_load(container);
+    if (v & TVGC_REALGRAY_BIT) return;
 
-    h->_gc_gray = 1;
-    h->_gc_fast = !h->_shared;
+    tvgc_hdr_store(container, (uint8_t)(((v & TVGC_SHARED_BIT) ? 0u : TVGC_GRAY_BIT)
+                                        | ((v | TVGC_REALGRAY_BIT) & ~TVGC_GRAY_BIT)));
     gc->ssb[gc->ssb_top++] = container;
 
     if (gc->ssb_top == TVGC_SSB_SLOTS) tvgc_ssb_drain(gc);
@@ -177,7 +181,14 @@ static inline void tvgc_barrier(tvgc* gc, void* container) {
     tv_obj_header* h = (tv_obj_header*)container;
     if (h->_gc_fast) return;
     if (TV_GC_UNLIKELY(h->_shared) && tvgc_guard_hook) tvgc_guard_hook(gc, container);
-    tvgc_barrier_slow(gc, container);
+    if (h->_gc_gray) return;
+
+    uint8_t v = *(const uint8_t*)container;
+    tvgc_hdr_store(container, (uint8_t)(((v & TVGC_SHARED_BIT) ? 0u : TVGC_GRAY_BIT)
+                                        | ((v | TVGC_REALGRAY_BIT) & ~TVGC_GRAY_BIT)));
+    gc->ssb[gc->ssb_top++] = container;
+
+    if (gc->ssb_top == TVGC_SSB_SLOTS) tvgc_ssb_drain(gc);
 }
 
 #define TVGC_MINORS_PER_MAJOR 5u
@@ -266,7 +277,10 @@ void   tvgc_arr_cache_drain(tvgc* gc);
 void   tvgc_final_destroy(tvgc* gc);
 
 int tvgc_verify(tvgc* gc, const char* site, char* out, size_t outsz);
+#ifdef TVGC_VERIFY
+int  tvgc_verify_enabled(void);
 void tvgc_verify_run(tvgc* gc, const char* site);
+#endif
 
 void tvgc_core_init(tvgc* gc);
 void tvgc_core_destroy(tvgc* gc);

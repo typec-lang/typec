@@ -1,6 +1,7 @@
 #include "../typev.h"
 #include "../tvgc_core.h"
 #include "../vm_asm.h"
+#include "gc_stress.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,9 @@ static int failures;
     if (!(test)) { fprintf(stderr, "FAIL: %s (offset %u)\n", label, offset); failures++; } \
 } while (0)
 
-static void check_scan(unsigned offset, int path) {
+enum scan_path { TOP, MAPPED, ARG_WINDOW, SAVED_TOP, CALLER, SAVED_CALLER };
+
+static void check_scan(unsigned offset, enum scan_path path, int expect_mark) {
     tv_gc* gc = tv_gc_init();
     if (!gc) { failures++; return; }
     tv_reg regs[264] = {{0}};
@@ -25,7 +28,7 @@ static void check_scan(unsigned offset, int path) {
     functions[0].base = code;
     functions[0].code_size = 1;
     functions[0].max_reg = 1;
-    if (path == 1) {
+    if (path == MAPPED) {
         functions[0].gc_map_count = 1;
         functions[0].gc_map_bpe = 1;
         functions[0].gc_map_data = map;
@@ -53,20 +56,30 @@ static void check_scan(unsigned offset, int path) {
     tvgc_clear_gray(aligned);
     unsigned char before[sizeof *suspect];
     memcpy(before, suspect, sizeof before);
-    uint32_t slot = path == 2 ? FRAME_STRIDE(1) : 0;
+    uint32_t slot = path == ARG_WINDOW ? FRAME_STRIDE(1) : 0;
     regs[slot].ptr = (uintptr_t)suspect + offset;
     regs[slot + 1].ptr = (uintptr_t)aligned;
 
+    if (path == CALLER || path == SAVED_CALLER) {
+        /* The caller at base zero has no map. Only mode 1 scans its registers. */
+        core.current_func_idx = 1;
+        core.base = regs + FRAME_STRIDE(1);
+        core.base[-2].ptr = (uintptr_t)(code + 1);
+        ((uint8_t*)&core.base[-1].u64)[FRAME_META_MR] = 1;
+        core.base[0].ptr = (uintptr_t)aligned;
+    }
+
     tv_coroutine* co = NULL;
     tv_reg co_regs[8] = {{0}};
-    if (path == 3) {
+    if (path == SAVED_TOP || path == SAVED_CALLER) {
         co = tv_gc_calloc_nogc(gc, sizeof *co, TV_OBJ_COROUTINE);
         CHECK(co != NULL, "allocate continuation");
         if (!co) { tv_gc_destroy(gc); return; }
         co->regfile.regs = co_regs;
         co->regfile.capacity = 8;
         co->saved_caller_regfile = &rf;
-        co->saved_caller_func_idx = 0;
+        co->saved_caller_func_idx = core.current_func_idx;
+        co->saved_caller_base_index = (uint32_t)(core.base - regs);
         co->saved_caller_pc = code + 1;
         core.active_regfile = &co->regfile;
         core.base = co_regs;
@@ -74,8 +87,9 @@ static void check_scan(unsigned offset, int path) {
     }
 
     gc->scan_roots(gc, &core);
-    CHECK(!tvgc_is_marked(gc, suspect), "unaligned word must not mark its containing object");
-    CHECK(memcmp(before, suspect, sizeof before) == 0, "unaligned word must not change object bytes");
+    CHECK(!!tvgc_is_marked(gc, suspect) == expect_mark, "unexpected mark on candidate root");
+    if (!expect_mark)
+        CHECK(memcmp(before, suspect, sizeof before) == 0, "unmarked object bytes changed");
     CHECK(tvgc_is_marked(gc, aligned), "aligned root must still mark");
 
     /* Root both objects explicitly before collecting; the scan must leave their
@@ -87,17 +101,36 @@ static void check_scan(unsigned offset, int path) {
     regs[0].ptr = (uintptr_t)suspect;
     regs[1].ptr = (uintptr_t)aligned;
     if (co) { co->regfile.regs = NULL; co->regfile.capacity = 0; }
-    tvgc_collect_now(gc);
+#ifdef TVGC_VERIFY
+    if (gc->stress == 1) {
+        CHECK(tv_gc_calloc(gc, sizeof(tv_struct), TV_OBJ_STRUCT), "trigger stress collection");
+        CHECK(gc->cycle_seq == 1 && gc->state == TVGC_PHASE_PAUSE, "stress collection ran");
+    } else
+#endif
+        tvgc_collect_now(gc);
     CHECK(suspect->header.type == TV_OBJ_STRUCT_PTR, "rooted object survives collection");
     CHECK(aligned->header.type == TV_OBJ_STRUCT_PTR, "aligned object survives collection");
     tv_gc_destroy(gc);
 }
 
 int main(void) {
-    for (int path = 0; path < 4; path++)
+    if (test_gc_stress() < 0) return 2;
+    int mode = tv_env_int("TV_PARANOID_ROOTS", 0);
+#ifndef TVGC_VERIFY
+    if (mode) {
+        fprintf(stderr, "Paranoid root scans require -DTV_TESTING=ON\n");
+        return 2;
+    }
+#endif
+    for (enum scan_path path = TOP; path <= SAVED_CALLER; path++)
         for (unsigned offset = 1; offset < TVGC_CELL_BYTES; offset++)
-            check_scan(offset, path);
+            check_scan(offset, path, 0);
+    /* A later environment change must leave the first scan's choice intact. */
+    if (tv_env_set("TV_PARANOID_ROOTS", mode ? "0" : "1") != 0) return 2;
+    check_scan(0, MAPPED, mode == 1 || mode == 2);  /* reported in modes 2 and 4 */
+    check_scan(0, CALLER, mode == 1);
+    check_scan(0, SAVED_CALLER, mode == 1);
     if (failures) fprintf(stderr, "%d root scan failures\n", failures);
-    else puts("unaligned conservative roots rejected; aligned roots preserved");
+    else printf("Root scan mode %d passed\n", mode);
     return failures ? 1 : 0;
 }

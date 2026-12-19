@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build typev with -DTV_TEST_PUBLIC_PID_START=4294967295 and the default JIT.
+# Build typev with -DTV_TESTING=ON -DTV_TEST_PUBLIC_PID_START=4294967295 and the default JIT.
 # BUILD_DIR=build/bin TYPEV=build-high/bin/typev bash tests/tools/share-guard-pid.sh
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -13,6 +13,8 @@ die() { echo "share-guard-pid: $*" >&2; exit 1; }
 for bin in "$TYPEC" "$TYPEV"; do
     [ -x "$bin" ] || die "missing executable $bin"
 done
+source "$ROOT/tests/tools/vm-diagnostics.sh"
+vm_require_diagnostic "$TYPEV" asm-diag || exit 2
 shopt -s nullglob
 cases=("$ROOT"/tests/e2e/share_guard_*.tc)
 [ "${#cases[@]}" -gt 0 ] || die "no share guard tests"
@@ -49,7 +51,7 @@ check() {
             grep -Fq '[ASM_DIAG] fallback total=' "$tmp/log" || failed "missing assembly engine"
         fi
         if [ "$want" -eq 73 ]; then
-            grep -q '^SHARE-GUARD:' "$tmp/log" || failed "TV_NO_ASM=$interp missing guard refusal"
+            vm_guard_refusal "$name" "$tmp/log" || failed "TV_NO_ASM=$interp missing guard refusal"
         fi
     done
     echo "  ok $name = $want"

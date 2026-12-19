@@ -1,9 +1,11 @@
+#include "env/process_env.h"
 #include "typev.h"
 #include "tv_malloc.h"
 #include "tv_process.h"
 
 #include "tvgc.h"
 #include "tv_str_ops.h"
+#include "tv_thread.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -23,6 +25,20 @@ static void api_before_sweep(tv_gc* gc, void* ctx) {
     tv_str_intern_sweep(gc);
 }
 
+#ifdef TVGC_VERIFY
+static uint8_t stress_mode;
+
+static void read_stress_mode(void) {
+    int first = tv_env_first("TV_GC_STRESS");
+    stress_mode = first == '2' ? 2 : first == '1';
+}
+
+uint8_t tv_gc_stress_mode(void) {
+    static tv_once_t once = TV_ONCE_INIT;
+    tv_once(&once, read_stress_mode);
+    return stress_mode;
+}
+#endif
 
 tv_gc* tv_gc_init(void) {
 #ifdef TVGC_STAT
@@ -35,18 +51,13 @@ tv_gc* tv_gc_init(void) {
         abort();
     }
 
-    const char* stress_env = getenv("TV_GC_STRESS");
-    int stress_on = 0;
-    if (stress_env) {
-        if (stress_env[0] == '2') stress_on = 2;
-        else if (stress_env[0] == '1') stress_on = 1;
-    }
-
     tv_gc* gc = (tv_gc*)TV_CALLOC(1, sizeof *gc);
     if (!gc) return NULL;
 
     tvgc_core_init(gc);
-    gc->stress       = (uint8_t)stress_on;
+#ifdef TVGC_VERIFY
+    gc->stress       = tv_gc_stress_mode();
+#endif
     gc->scan_roots   = tvgc_vm_scan_roots;
     gc->traverse     = tvgc_vm_traverse;
     gc->foreign_mark = tvgc_vm_foreign_mark;
@@ -86,7 +97,9 @@ void tv_gc_destroy(tv_gc* gc) {
 
 void tv_gc_destroy_all_arenas(tv_gc* gc) {
     if (!gc) return;
+#ifdef TVGC_VERIFY
     tvgc_verify_run(gc, "pre-teardown");
+#endif
     tvgc_run_finalizers_all(gc);
     for (uint32_t i = 0; i < gc->arena_count; i++) {
         tvgc_gray_free(gc->arenas[i]);
@@ -127,8 +140,15 @@ void tv_gc_reset(tv_gc* gc) {
     TV_FREE(gc->huge_gray);
     tvgc_arr_cache_drain(gc);
 
+#ifdef TVGC_VERIFY
+    /* Both actor and message caches reset heaps. Builders always keep mode 0. */
+    uint8_t stress = gc->stress;
+#endif
     memset(gc, 0, sizeof *gc);
     tvgc_core_init(gc);
+#ifdef TVGC_VERIFY
+    gc->stress = stress;
+#endif
 
     gc->scan_roots = scan; gc->traverse = trav; gc->finalize = fin;
     gc->before_sweep = bsw; gc->min_cells = minc; gc->foreign_mark = fmark;
@@ -145,13 +165,9 @@ void* tv_gc_alloc(tv_gc* gc, size_t size, int type) {
 }
 
 void* tv_gc_alloc_nogc(tv_gc* gc, size_t size, int type) {
-    int64_t saved = gc->alloc_trip;
-    uint8_t saved_stress = gc->in_stress;
-    gc->alloc_trip = INT64_MAX / 2;
-    gc->in_stress = 1;
+    tv_gc_pacing saved = tv_gc_suspend_pacing(gc);
     void* p = tvgc_alloc(gc, size, type);
-    gc->in_stress = saved_stress;
-    gc->alloc_trip = saved;
+    tv_gc_resume_pacing(gc, saved, 0);
     return p;
 }
 
@@ -174,19 +190,17 @@ void* tv_gc_calloc_nogc(tv_gc* gc, size_t size, int type) {
 }
 
 
-struct tv_worker; void tv_ds_note_gc(struct tv_worker* w, uint64_t t0, uint64_t t1);
-static void tv_gc_collect_body(tv_gc* gc, struct tv_core* core);
 void tv_gc_collect(tv_gc* gc, struct tv_core* core) {
-    struct tv_worker* w = core ? (struct tv_worker*)core->current_worker : NULL;
-    if (!w) { tv_gc_collect_body(gc, core); return; }
-    uint64_t t0 = tv_now_ns();
-    tv_gc_collect_body(gc, core);
-    tv_ds_note_gc(w, t0, tv_now_ns());
-}
-static void tv_gc_collect_body(tv_gc* gc, struct tv_core* core) {
+#ifdef TV_IO_DRAIN_STATS
+    tv_worker* w = tv_ds_worker(core);
+    uint64_t t0 = w ? tv_now_ns() : 0;
+#endif
     if (core) gc->core = core;
     gc->ctx = gc->core;
     tvgc_collect_now(gc);
+#ifdef TV_IO_DRAIN_STATS
+    if (w) tv_ds_note_gc(w, t0, tv_now_ns());
+#endif
 }
 
 void tv_gc_write_barrier_ptr_fn(tv_gc* gc, void* container, void* target) {
@@ -199,28 +213,22 @@ void tv_gc_retain_only(tv_gc* gc, void** roots, size_t nroots) {
     tvgc_retain_only(gc, (void* const*)roots, nroots);
 }
 
-static int pg_adopt_trace_on(void) {
-    static _Atomic int cached = -1;
-    int on = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (on < 0) {
-        on = getenv("TV_PG_TRACE") ? 1 : 0;
-        atomic_store_explicit(&cached, on, memory_order_relaxed);
-    }
-    return on;
-}
-
 void tv_gc_adopt_from_package(tv_gc* gc, struct tv_pending_adopt_data* pdata) {
     if (!gc || !pdata) return;
 
     uint32_t adopted_pins = pdata->pkg.imm_count;
     uint32_t arenas = pdata->pkg.arena_count;
-    int trace = pg_adopt_trace_on();
+#ifdef TV_PG_TRACE
+    int trace = tv_pg_trace_enabled();
     uint64_t t0 = trace ? tv_now_ns() : 0;
+#endif
     int ok = tvgc_adopt(gc, &pdata->pkg);
+#ifdef TV_PG_TRACE
     if (trace)
         fprintf(stderr, "[pg] adopt pid=%u arenas=%u adopt_ns=%llu ok=%d\n",
                 gc->core && gc->core->owner_process ? ((tv_process*)gc->core->owner_process)->pid : 0,
                 arenas, (unsigned long long)(tv_now_ns() - t0), ok);
+#endif
     if (!ok) {
         fprintf(stderr, "tv_gc: adoption failed (out of memory); %u arenas leaked "
                         "rather than freed while still referenced\n", arenas);

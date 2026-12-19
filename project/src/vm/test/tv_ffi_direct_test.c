@@ -8,6 +8,7 @@
 #include "../tv_time.h"
 #include "../tcffi/tvffi_desc.h"
 #include "../tvapi.h"
+#include "gc_stress.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,12 +17,6 @@
 
 /* Exercise the same constructor/vtable used by loaded native plugins. */
 TVFFI_PLUGIN_HOST_STORAGE
-static const tvffi_host_api builder_test_host = {
-    TVFFI_HOST_ABI_VERSION, 0,
-    tv_gc_alloc_nogc, tv_gc_calloc_nogc,
-    tvgc_register_finalizer, tv_io_release_bufring_array, tv_io_attach, tv_ffi_fail, tv_ffi_struct_new, tv_gc_write_barrier_ptr_fn,
-};
-
 
 static void build_function(tv_loaded_function* fn,
                            const uint32_t* const_pool, uint16_t const_count,
@@ -932,7 +927,7 @@ static void ffi_builder_received(tv_core* core, tv_reg* args) {
 static int test_message_builder_ffi_string(void) {
     printf("\n=== Allocating C FFI inside message builder ===\n");
     int failed = 0;
-    tvffi_host = &builder_test_host;
+    tvffi_host = tv_ffi_host_table();
     for (int capacity = 0; capacity <= 1; capacity++) {
         for (int large = 0; large <= 1; large++) {
             builder_length = large ? 4096 : 32;
@@ -986,6 +981,12 @@ static int test_message_builder_ffi_string(void) {
 }
 
 int main(void) {
+    int stress = test_gc_stress();
+    if (stress < 0) return 2;
+    if (stress) printf("gc-stress=%d\n", stress);
+#ifdef TVGC_VERIFY
+    if (tvgc_verify_enabled()) puts("gc-verify=1");
+#endif
     printf("=== FFI_CALL_D Integration Tests ===\n");
 
     int failed = 0;

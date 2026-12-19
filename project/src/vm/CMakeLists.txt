@@ -155,6 +155,7 @@ set(SOURCES
     tv_sched_instrument.c
     dynlib/dynlib.c
     env/env.c
+    env/process_env.c
     vendor/itoa_yy.c
     vendor/dtoa_yy.c
 )
@@ -184,6 +185,7 @@ set(HEADERS
     tv_kill.h
     tv_str_ops.h
     tv_export.h
+    tv_diagnostics.h
     tv_utf8.h
     vm_asm.h
     ${TCFFI_DIR}/tvffi.h
@@ -194,6 +196,7 @@ set(HEADERS
     dispatch.h
     dynlib/dynlib.h
     env/env.h
+    env/process_env.h
     platform/platform.h
     vendor/yy.h
     vendor/utils_yy.h
@@ -251,26 +254,45 @@ if(TV_USE_MIMALLOC)
 endif()
 
 # Optional features
+option(TV_TESTING "Build GC checks, heap transfer tracing, sharing diagnostics, select and assembly counters and io_uring statistics" OFF)
 option(TV_FOREIGN_REF_LAZY_INDEX "Build the receiver index on lookup demand instead of first receive" ON)
-if(TV_FOREIGN_REF_LAZY_INDEX)
-    target_compile_definitions(typev_lib PUBLIC TV_FOREIGN_REF_LAZY_INDEX)
-endif()
 option(TVGC_DEBUG "Enable debug logging in GC" OFF)
-option(TVGC_VERIFY "Extra assertions in the VM and process layers: the continuation-chain type check, export/teardown accounting (with TV_VERIFY_TEARDOWN=1), and the allocation floor that aborts a request smaller than its claimed type's struct. Auto-enabled by ADDR_SAN. NOT the heap verifier — the structural walk is tvgc_verify(), compiled into every build and run by setting TVGC_VERIFY_RUN=1 in the environment." OFF)
+option(TVGC_VERIFY "Compile VM and collector checks, GC stress and automatic heap walks (TVGC_VERIFY_RUN=1). Also enabled by TV_TESTING or ADDR_SAN." OFF)
 option(TV_INTERN_STATS "Intern table counters + exit dump (hot-path increments)" OFF)
 option(TVGC_ENABLE_STATS "Enable profiling statistics (adds ~0.5% overhead)" OFF)
-option(TV_DEBUG_COUNTERS "Enable debug counters in channel/select hot paths" OFF)
+option(TV_DEBUG_COUNTERS "Enable channel, select and assembly counters, guard metrics and probes, and io_uring statistics" OFF)
 option(TV_CHAOS_HOOKS "Yield the thread before every state transition and at the channel hook sites, counting the yields; for the chaos lane (tests/tools/chaos-lane.sh), built with THRD_SAN" OFF)
 option(TV_PROC_STATS "Enable process cache hit/miss counters" OFF)
 option(TVGC_STAT "Enable GC cycle / mark-only / huge-allocator counters, dumped at exit" OFF)
 option(TV_DEBUG_STATS "Enable debug stats file dump (for testing)" OFF)
 option(TV_DEBUG_MAX_REG "Enable max_reg assertions on every register write (Phase 0 gate)" OFF)
 option(TV_SCHED_INSTRUMENT "Enable scheduler steal instrumentation (data collection)" OFF)
-option(TV_AWAIT_TRACE "Enable spawn/await diagnostic ring buffers (PROC_GET_RET / PROC_AWAIT-paths / deliver_result / force_wake)" OFF)
+option(TV_AWAIT_TRACE "Enable spawn/await diagnostic ring buffers and process heap transfer tracing (TV_PG_TRACE)" OFF)
 option(TV_CRASH_TRACE "Per-instruction pc-escape detection and a fatal-signal handler that walks the frame chain" OFF)
 option(TV_DEBUG "Assertions on the call and return paths: closure tag, function index, and the return window against the caller's max_reg" OFF)
 # ADDR_SAN / THRD_SAN are declared at the top level and apply to the whole tree.
 # What remains here is what only this directory knows.
+
+# Standalone collector tests and plugins compile VM headers without linking typev_lib.
+# Share the profile and layout flags here and export them to the compiler and drivers.
+set(tv_vm_definitions "")
+foreach(flag TV_TESTING TV_FOREIGN_REF_LAZY_INDEX TVGC_ENABLE_STATS TV_PROC_STATS
+             TV_DEBUG_STATS TV_SCHED_INSTRUMENT)
+    if(${flag})
+        list(APPEND tv_vm_definitions ${flag})
+    endif()
+endforeach()
+if(TV_TESTING OR TVGC_VERIFY OR ADDR_SAN)
+    list(APPEND tv_vm_definitions TVGC_VERIFY)
+endif()
+if(TV_TESTING OR TV_DEBUG_COUNTERS)
+    list(APPEND tv_vm_definitions TV_GUARD_STATS TV_GUARD_PROBE)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TV_IO_EPOLL)
+        list(APPEND tv_vm_definitions TV_IO_DRAIN_STATS)
+    endif()
+endif()
+add_compile_definitions(${tv_vm_definitions})
+target_compile_definitions(typev_lib INTERFACE ${tv_vm_definitions})
 
 if(THRD_SAN)
     # The generated DynASM emitter writes byte-aligned and does NULL+0 arithmetic by
@@ -282,23 +304,18 @@ if(THRD_SAN)
 endif()
 
 if(ADDR_SAN)
-    # Sanitizer builds get the heap verifier for free. The collector poisons its own
-    # heap (tvgc_asan.h): allocation unpoisons exactly what it hands out and the
+    # The collector poisons its own heap (tvgc_asan.h).
+    # Allocation unpoisons exactly what it hands out and the
     # scavenger poisons every run it proves free, so intra-arena use-after-free is
     # visible to ASan. TVGC_ASAN_RESYNC=1 adds a whole-arena re-derivation, off by
     # default because it reports a suspected live-object free in the adoption path.
     # TVGC_ASAN_NOFILL=1 disables the 0xA5 fill of freshly handed-out cells.
-    target_compile_definitions(typev_lib PRIVATE TVGC_VERIFY)
     # Same DynASM carve-out, for UBSan: byte-aligned stores, NULL+0 arithmetic and
     # null-pointer offsetof are all deliberate there. ASan stays on for that file.
     if(TV_ENABLE_JIT AND NOT MSVC)
         set_source_files_properties(${DYNASM_HOST_C} PROPERTIES
             COMPILE_OPTIONS "-fno-sanitize=undefined")
     endif()
-endif()
-
-if(TVGC_VERIFY)
-    target_compile_definitions(typev_lib PRIVATE TVGC_VERIFY)
 endif()
 
 if(TVGC_DEBUG)
@@ -310,16 +327,12 @@ if(TV_INTERN_STATS)
     target_compile_definitions(typev_lib PRIVATE TV_INTERN_STATS)
 endif()
 
-if(TVGC_ENABLE_STATS)
-    # PUBLIC: TVGC_ENABLE_STATS changes tv_gc layout in tvgc.h
-    # (arr_cache_hits/arr_cache_misses fields). All consumers linking
-    # typev_lib must see the same struct layout. PRIVATE produces an ODR
-    # divergence — same bug class as the historical TV_PROC_STATS issue.
-    target_compile_definitions(typev_lib PUBLIC TVGC_ENABLE_STATS)
-endif()
-
 if(TV_DEBUG_COUNTERS)
     target_compile_definitions(typev_lib PRIVATE TV_DEBUG_COUNTERS)
+endif()
+
+if(TV_ENABLE_JIT AND (TV_TESTING OR TV_DEBUG_COUNTERS))
+    target_compile_definitions(typev_lib PUBLIC TV_ASM_COUNTERS)
 endif()
 
 set(TV_TEST_PUBLIC_PID_START "" CACHE STRING "Test only: first public process number")
@@ -338,17 +351,6 @@ if(TV_CHAOS_HOOKS)
     target_compile_definitions(typev_lib PUBLIC TV_CHAOS_HOOKS TV_DEBUG_DESTROY_CLAIM)
 endif()
 
-if(TV_PROC_STATS)
-    # PUBLIC: TV_PROC_STATS changes struct layout (tv_worker, tv_scheduler).
-    # All consumers linking typev_lib must see the same layout.
-    target_compile_definitions(typev_lib PUBLIC TV_PROC_STATS)
-endif()
-
-if(TV_DEBUG_STATS)
-    # PUBLIC: TV_DEBUG_STATS changes tv_runtime layout (stats struct).
-    target_compile_definitions(typev_lib PUBLIC TV_DEBUG_STATS)
-endif()
-
 if(TVGC_STAT)
     # PRIVATE: the counters are file-static in tvgc_cycle.c / tvgc_huge.c;
     # no struct layout changes, so consumers need not see the macro.
@@ -361,9 +363,9 @@ if(TV_DEBUG_MAX_REG)
     target_compile_definitions(typev_lib PUBLIC TV_DEBUG_MAX_REG)
 endif()
 
-if(TV_SCHED_INSTRUMENT)
-    # PUBLIC: adds fields to tv_process and tv_worker structs.
-    target_compile_definitions(typev_lib PUBLIC TV_SCHED_INSTRUMENT)
+# The heap trace works on MSVC, where the await ring buffers are unavailable.
+if(TV_TESTING OR TV_AWAIT_TRACE)
+    target_compile_definitions(typev_lib PRIVATE TV_PG_TRACE)
 endif()
 
 if(TV_AWAIT_TRACE)
@@ -446,8 +448,6 @@ set_target_properties(typev PROPERTIES ENABLE_EXPORTS TRUE)
 if(TV_DEBUG_COUNTERS)
     target_compile_definitions(typev PRIVATE TV_DEBUG_COUNTERS)
 endif()
-# TV_PROC_STATS and TVGC_ENABLE_STATS propagated via PUBLIC on typev_lib
-# — no need to duplicate.
 
 # Disassembler executable
 add_executable(tvdisasm tvdisasm_main.c)
@@ -464,6 +464,7 @@ target_link_libraries(tvdisasm PRIVATE typev_lib)
 # None of these link typev_lib. The collector is provable on its own, and
 # keeping it that way means a failure in a GC test is the collector's.
 set(TVGC_V2_SRCS
+    env/process_env.c
     tvgc_arena.c
     tvgc_gray.c
     tvgc_core.c
@@ -494,14 +495,6 @@ foreach(gctest alloc gray barrier cycle cage verify final xfer cage_race huge)
                                ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 
-# These binaries compile the collector themselves, so the TVGC_VERIFY the lib
-# got (directly or via ADDR_SAN) never reaches them without this.
-if(ADDR_SAN OR TVGC_VERIFY)
-    foreach(gctest alloc gray barrier cycle cage verify final xfer cage_race huge)
-        target_compile_definitions(typevgc_${gctest}_test PRIVATE TVGC_VERIFY)
-    endforeach()
-endif()
-
 # The same allocator at the LARGEST legal arena, as a standing lane.
 #
 # Width truncations in this collector are invisible at the default 256 KB and
@@ -514,22 +507,19 @@ endif()
 add_executable(typevgc_alloc_test_1m test/typevgc_alloc_test.c ${TVGC_V2_SRCS})
 target_include_directories(typevgc_alloc_test_1m PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(typevgc_alloc_test_1m PRIVATE TVGC_ARENA_SHIFT=20)
-if(ADDR_SAN OR TVGC_VERIFY)
-    target_compile_definitions(typevgc_alloc_test_1m PRIVATE TVGC_VERIFY)
-endif()
 
 # The gray stack at the same extreme: at shift 20 an arena holds exactly 65536
 # cells, one past what a 16-bit counter can count.
 add_executable(typevgc_gray_test_1m test/typevgc_gray_test.c ${TVGC_V2_SRCS})
 target_include_directories(typevgc_gray_test_1m PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(typevgc_gray_test_1m PRIVATE TVGC_ARENA_SHIFT=20)
-if(ADDR_SAN OR TVGC_VERIFY)
-    target_compile_definitions(typevgc_gray_test_1m PRIVATE TVGC_VERIFY)
-endif()
 
 
 add_executable(typev_gc_roots_test test/typev_gc_roots_test.c)
 target_link_libraries(typev_gc_roots_test PRIVATE typev_lib)
+
+add_executable(typev_gc_stress_test test/typev_gc_stress_test.c)
+target_link_libraries(typev_gc_stress_test PRIVATE typev_lib)
 
 # Concurrency integration tests
 add_executable(typev_concurrency_test test/typev_concurrency_test.c)
@@ -553,11 +543,6 @@ target_link_libraries(typev_pid_gen_wrap_test PRIVATE typev_lib)
 
 add_executable(typev_adoption_queue_test test/typev_adoption_queue_test.c)
 target_link_libraries(typev_adoption_queue_test PRIVATE typev_lib)
-# The merge-refusal scenario arms the verify countdown; the lib's PRIVATE
-# define never reaches a linking test binary.
-if(ADDR_SAN OR TVGC_VERIFY)
-    target_compile_definitions(typev_adoption_queue_test PRIVATE TVGC_VERIFY)
-endif()
 
 # Shared mutable globals: publish atomics and publisher-death survival
 add_executable(typev_globals_test test/typev_globals_test.c)
@@ -715,6 +700,20 @@ add_ffi_plugin(stdrandom  ffi_stdrandom.c)
 add_ffi_plugin(string     ffi_libstring.c)
 add_ffi_plugin(term       ffi_libterm.c)
 
+if(WIN32)
+    set(_tv_vendor_regex_default ON)
+else()
+    set(_tv_vendor_regex_default OFF)
+endif()
+option(TV_VENDOR_REGEX "Build the string plugin's regex methods on the vendored TRE engine" ${_tv_vendor_regex_default})
+if(TV_VENDOR_REGEX)
+    target_sources(string PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/tre/regcomp.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/tre/regexec.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/tre/tre-mem.c)
+    target_compile_definitions(string PRIVATE TV_VENDOR_REGEX=1)
+endif()
+
 # stdmath needs libm
 target_link_libraries(stdmath PRIVATE ${TV_LIBM})
 
@@ -843,15 +842,13 @@ target_link_libraries(typev_export_credits_test PRIVATE typev_lib)
 # Lifecycle stress tests
 add_executable(typev_lifecycle_stress_test test/typev_lifecycle_stress_test.c)
 target_link_libraries(typev_lifecycle_stress_test PRIVATE typev_lib)
-# The pin-refusal scenario needs the verify-build countdown; the lib's PRIVATE
-# define never reaches a linking test binary.
-if(ADDR_SAN OR TVGC_VERIFY)
-    target_compile_definitions(typev_lifecycle_stress_test PRIVATE TVGC_VERIFY)
-endif()
 
 # Teardown with queued or parked processes, for LeakSanitizer (mimalloc-off ASan tree)
 add_executable(typev_teardown_lsan_test test/typev_teardown_lsan_test.c)
 target_link_libraries(typev_teardown_lsan_test PRIVATE typev_lib)
+# This test includes tv_process.c, so it needs the library's private flags too.
+target_compile_definitions(typev_teardown_lsan_test PRIVATE
+    $<TARGET_PROPERTY:typev_lib,COMPILE_DEFINITIONS>)
 
 # String operations integration tests
 add_executable(typev_str_ops_test test/typev_str_ops_test.c)

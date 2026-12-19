@@ -1,6 +1,7 @@
 
 #ifdef TV_SCHED_INSTRUMENT
 
+#include "env/process_env.h"
 #include "tv_sched_instrument.h"
 #include "tv_malloc.h"
 #include <stdlib.h>
@@ -13,7 +14,7 @@ void tv_si_init(tv_sched_inst* inst, uint32_t num_workers) {
     inst->start_ts = tv_now_ns();
     inst->output_file = NULL;
 
-    const char* path = getenv("TV_SCHED_INSTRUMENT_FILE");
+    char* path = tv_env_get("TV_SCHED_INSTRUMENT_FILE");
     if (path && path[0]) {
         inst->output_file = fopen(path, "w");
         if (!inst->output_file) {
@@ -21,6 +22,7 @@ void tv_si_init(tv_sched_inst* inst, uint32_t num_workers) {
         }
     }
 
+    tv_env_free(path);
     inst->rings = (tv_si_worker_ring*)calloc(inst->num_rings,
                                               sizeof(tv_si_worker_ring));
     if (!inst->rings) {

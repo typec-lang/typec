@@ -23,7 +23,11 @@
 #endif
 
 static int fails = 0;
+#ifdef PATH_MAX
+static char self_path[PATH_MAX];
+#else
 static char self_path[1024];
+#endif
 
 static void ok(int cond, const char* what) {
     if (cond) {

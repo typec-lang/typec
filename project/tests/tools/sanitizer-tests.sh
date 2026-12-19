@@ -3,6 +3,8 @@
 # sharing sanitizer; each must end with SHARE-RACE (exit 72). -all runs every program and prints what it gave.
 cd "$(dirname "$0")/../.." || exit 2
 BIN=${BIN:-build/bin}
+source tests/tools/vm-diagnostics.sh || exit 2
+vm_require_diagnostic "$BIN/typev" share-san || exit 2
 export TYPEC_STDLIB=${TYPEC_STDLIB:-$PWD/stdlib}
 ALL=0
 [ "$1" = "-all" ] && { ALL=1; shift; }
@@ -15,7 +17,7 @@ one() {
     case "$head" in
         "// @Sanitizer(SHARE-RACE)"*) want=race ;;
         "// @Sanitizer(none"*) [ "$ALL" = 1 ] || { echo "neither $f"; return; }; want=none ;;
-        *) [ "$ALL" = 1 ] || return; want=none ;;
+        *) [ "$ALL" = 1 ] || return 0; want=none ;;
     esac
     out="$WORK/$(echo "$f" | tr '/' '_').tvbc"
     if ! "$BIN/typec-dev" compile-an "$f" "$out" >/dev/null 2>&1; then echo "nocompile $f"; return; fi
@@ -30,9 +32,10 @@ one() {
 export -f one
 export BIN WORK ALL
 
-for p in "$@"; do if [ -d "$p" ]; then ls "$p"/*.tc; else echo "$p"; fi; done | xargs -P 8 -I{} bash -c 'one {}' > "$WORK/results"
+for p in "$@"; do if [ -d "$p" ]; then ls "$p"/*.tc; else echo "$p"; fi; done | xargs -P 8 -I{} bash -c 'one "$1"' _ '{}' > "$WORK/results" || exit 2
 sort -k2 "$WORK/results"
 races=$(grep -c "^race " "$WORK/results"); fails=$(grep -c "^FAIL " "$WORK/results"); neither=$(grep -c "^neither " "$WORK/results")
 nocompile=$(grep -c "^nocompile " "$WORK/results"); quiet=$(grep -c "^quiet " "$WORK/results")
+if (( races + fails + quiet == 0 )); then echo "sanitizer-tests: no programs ran" >&2; exit 2; fi
 echo "sanitizer-tests: SHARE-RACE $races, failed $fails, neither $neither, not compiled $nocompile, no race $quiet"
 [ "$fails" -eq 0 ] && [ "$nocompile" -eq 0 -o "$ALL" = 1 ]

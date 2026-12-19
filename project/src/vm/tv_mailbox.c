@@ -142,7 +142,7 @@ static uint64_t mb_slot_token(const tv_loaded_program* prog, const tv_channel_sl
     }
     if (ex->export_handle && ex->export_handle != TV_EXPORT_HANDLE_CHAN) {
         const tv_closure* cl = (const tv_closure*)ex->value.ptr;
-        if (cl->header.type != TV_OBJ_CLOSURE) return 0;
+        if ((tvgc_hdr_load(cl) & TVGC_TYPE_MASK) != TV_OBJ_CLOSURE) return 0;
         return mb_ask_token(prog, cl->func_index, cl->envsize, cl->ups);
     }
     return 0;

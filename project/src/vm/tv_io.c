@@ -1,3 +1,4 @@
+#include "env/process_env.h"
 #include "tv_sock.h"
 #include "tv_time.h"
 
@@ -10,6 +11,8 @@
 #include "tv_runtime.h"
 #include "typev.h"
 #include "tvgc_cage.h"
+#include "tvgc_hdr.h"
+#include "tv_share_san.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -177,6 +180,45 @@ static void io_regs_free(tv_io_backend* io) {
 #endif
 
 
+#if TV_IO_HAS_URING || TV_IO_HAS_IOCP
+static int timer_push(tv_io_backend* io, uint64_t deadline_ns, uint64_t token) {
+    if (io->timer_n == io->timer_cap) {
+        uint32_t cap = io->timer_cap ? io->timer_cap * 2 : 256;
+        tv_io_timer* nt = (tv_io_timer*)TV_REALLOC(io->timers, cap * sizeof *nt);
+        if (!nt) return -1;
+        io->timers = nt; io->timer_cap = cap;
+    }
+    uint32_t i = io->timer_n++;
+    while (i > 0) {
+        uint32_t parent = (i - 1) / 2;
+        if (io->timers[parent].deadline_ns <= deadline_ns) break;
+        io->timers[i] = io->timers[parent];
+        i = parent;
+    }
+    io->timers[i].deadline_ns = deadline_ns;
+    io->timers[i].token = token;
+    return 0;
+}
+static void timer_pop(tv_io_backend* io) {
+    tv_io_timer last = io->timers[--io->timer_n];
+    uint32_t i = 0, n = io->timer_n;
+    while (1) {
+        uint32_t l = 2 * i + 1, r = l + 1, m = i;
+        uint64_t md = last.deadline_ns;
+        if (l < n && io->timers[l].deadline_ns < md) { m = l; md = io->timers[l].deadline_ns; }
+        if (r < n && io->timers[r].deadline_ns < md) { m = r; }
+        if (m == i) break;
+        io->timers[i] = io->timers[m];
+        i = m;
+    }
+    if (n > 0) io->timers[i] = last;
+}
+uint64_t tv_io_next_deadline_ns(struct tv_worker* worker) {
+    tv_io_backend* io = &worker->io;
+    return io->timer_n ? io->timers[0].deadline_ns : 0;
+}
+#endif
+
 #if TV_IO_HAS_IOCP
 
 
@@ -241,6 +283,7 @@ int tv_io_backend_init(tv_io_backend* io, uint32_t worker_id) {
     atomic_store_explicit(&io->file_completions, NULL, memory_order_relaxed);
 
     io->pending_io_count = 0;
+    io->timers = NULL; io->timer_n = io->timer_cap = 0;
 
     GUID accept_ex_guid = WSAID_ACCEPTEX;
     GUID connect_ex_guid = WSAID_CONNECTEX;
@@ -261,6 +304,8 @@ void tv_io_backend_destroy(tv_io_backend* io) {
     /* The completion port is shared and deliberately outlives every runtime in
        the process, so it is not closed here. */
     io->iocp = NULL;
+    TV_FREE(io->timers);
+    io->timers = NULL; io->timer_n = io->timer_cap = 0;
     /* The records are process-wide and outlive every runtime, like the port
        they are queued on. Nothing to free here. */
 
@@ -484,6 +529,11 @@ void tv_io_set_bufring_gc_callback(tv_gc* gc) {
 
 void tv_io_release_bufring_array(struct tv_worker* worker, tv_array* arr) {
     if (!(arr->ext_flags & TV_ARRAY_EXT_BUFRING)) return;
+    if (worker->running) {
+        TV_SAN_CHECK(tv_san_write(&worker->running->core, arr, "an array (release)", NULL));
+        if (TV_UNLIKELY(tvgc_hdr_load(arr) & TVGC_SHARED_BIT))
+            tv_guard_shape(&worker->running->core, arr, "an array (release)", NULL);
+    }
     io_bufring_return(worker->scheduler, worker,
                       arr->bufring_worker, arr->bufring_buf_id);
     arr->ext_flags = 0;
@@ -505,10 +555,21 @@ static int io_arm_wake_poll(tv_io_backend* io) {
     return 0;
 }
 
+#ifdef TV_IO_DRAIN_STATS
+static uint64_t ds_interval_ns;
+
+static void read_drain_stats(void) {
+    int seconds = tv_env_int("TV_DRAIN_STATS", 0);
+    if (seconds > 0) ds_interval_ns = (uint64_t)seconds * 1000000000ull;
+}
+#endif
 
 int tv_io_backend_init(tv_io_backend* io, uint32_t worker_id) {
     (void)worker_id;
-
+#ifdef TV_IO_DRAIN_STATS
+    static tv_once_t once = TV_ONCE_INIT;
+    tv_once(&once, read_drain_stats);
+#endif
 
     struct io_uring_params params;
     memset(&params, 0, sizeof(params));
@@ -933,8 +994,7 @@ static void iocp_free_overlapped(struct tv_worker* worker, tv_overlapped* tov) {
    tv_process_finalize_struct, which calls tv_gc_reset and hands the guest's
    arenas back to the cage for another process to use. An in-flight WSARecv
    holds a pointer into those arenas, so the process must not be finalized while
-   one is outstanding. The file and sleep paths have always taken it; the socket
-   path did not.
+   one is outstanding.
    An ACCEPT that is dropped also owns a socket the guest will never receive, so
    it is closed here; the success paths clear the field once it is handed over. */
 static void iocp_drop_overlapped(struct tv_worker* worker, tv_overlapped* tov) {
@@ -1006,7 +1066,6 @@ int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
     uint64_t new_gen64 = atomic_fetch_add_explicit(&pe_iocp->io_gen, 1,
                                                      memory_order_release) + 1;
     uint32_t new_gen = (uint32_t)new_gen64;
-    tov->process = proc;
     tov->pid = proc->pid;
     tov->submit_worker = worker->id;
 
@@ -1135,27 +1194,15 @@ int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
                                                             memory_order_release) + 1;
             uint64_t token_s = ((uint64_t)(uint32_t)new_gen_s << 32) | (uint64_t)proc->pid;
 
-            tv_pid_ref_inc(&rt_s->pid_table, proc->pid);
             if (!tv_ps_park_on(&proc->packed_state, TV_PROC_WAITING_FD,
-                               (uintptr_t)(uint32_t)new_gen_s, true)) {
-                tv_pid_ref_dec(rt_s, proc->pid);
+                               (uintptr_t)(uint32_t)new_gen_s, true))
+                return -1;
+            if (timer_push(io, tv_now_ns() + req->offset * 1000000ull, token_s) < 0) {
+                tv_ps_unpark_self(&proc->packed_state, TV_PROC_RUNNING);
+                tv_ps_set_token(&proc->packed_state, 0);
                 return -1;
             }
-
-            int pool_rc = tv_io_pool_submit_file(rt_s->io_pool,
-                TV_IO_OP_SLEEP, TV_IO_RES_NONE, TV_IO_RES_NONE,
-                -1, NULL, 0, req->offset,
-                token_s, worker, rt_s, proc->pid, new_gen_s);
-            if (pool_rc < 0) {
-                tv_pid_ref_dec(rt_s, proc->pid);
-                proc->error_code = TV_ERR_FFI_ERROR;
-                tv_ps_or_kill_flags(&proc->packed_state, TV_KILL_FATAL);
-                atomic_fetch_add_explicit(&pe_s->io_gen, 1, memory_order_release);
-                if (tv_ps_wake(&proc->packed_state, TV_PROC_WAITING_FD))
-                tv_scheduler_submit(proc->core.scheduler, proc);
-            } else {
-                io->pending_io_count++;
-            }
+            io->pending_io_count++;
             return 0;
         }
         default:
@@ -1190,44 +1237,6 @@ int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
 
 #elif TV_IO_HAS_URING
 
-
-/* ---- sleeps: a per-ring min-heap of deadlines (see tv_io_timer) ---- */
-static int timer_push(tv_io_backend* io, uint64_t deadline_ns, uint64_t token) {
-    if (io->timer_n == io->timer_cap) {
-        uint32_t cap = io->timer_cap ? io->timer_cap * 2 : 256;
-        tv_io_timer* nt = (tv_io_timer*)TV_REALLOC(io->timers, cap * sizeof *nt);
-        if (!nt) return -1;
-        io->timers = nt; io->timer_cap = cap;
-    }
-    uint32_t i = io->timer_n++;
-    while (i > 0) {
-        uint32_t parent = (i - 1) / 2;
-        if (io->timers[parent].deadline_ns <= deadline_ns) break;
-        io->timers[i] = io->timers[parent];
-        i = parent;
-    }
-    io->timers[i].deadline_ns = deadline_ns;
-    io->timers[i].token = token;
-    return 0;
-}
-static void timer_pop(tv_io_backend* io) {
-    tv_io_timer last = io->timers[--io->timer_n];
-    uint32_t i = 0, n = io->timer_n;
-    while (1) {
-        uint32_t l = 2 * i + 1, r = l + 1, m = i;
-        uint64_t md = last.deadline_ns;
-        if (l < n && io->timers[l].deadline_ns < md) { m = l; md = io->timers[l].deadline_ns; }
-        if (r < n && io->timers[r].deadline_ns < md) { m = r; }
-        if (m == i) break;
-        io->timers[i] = io->timers[m];
-        i = m;
-    }
-    if (n > 0) io->timers[i] = last;
-}
-uint64_t tv_io_next_deadline_ns(struct tv_worker* worker) {
-    tv_io_backend* io = &worker->io;
-    return io->timer_n ? io->timers[0].deadline_ns : 0;
-}
 
 static inline int io_uring_op_known(uint8_t op) {
     switch (op) {
@@ -2064,6 +2073,10 @@ static void iocp_store_result(tv_process* proc, tv_overlapped* tov, int32_t resu
         proc->core.base[base].i64 = (int64_t)(int32_t)result;
     } else if (tov->req.result_type == TV_IO_RES_I64) {
         proc->core.base[base].i64 = (int64_t)result;
+    } else if (tov->req.result_type == TV_IO_RES_PTR) {
+        tv_array* arr_out = (tv_array*)tov->req.buf2;
+        if (arr_out) arr_out->len = result > 0 ? (uint64_t)result : 0;
+        proc->core.base[base].ptr = (uintptr_t)arr_out;
     }
     if (tov->req.status_type != TV_IO_RES_NONE) {
         int32_t err = (result < 0) ? -result : 0;
@@ -2075,6 +2088,26 @@ static void iocp_store_result(tv_process* proc, tv_overlapped* tov, int32_t resu
     }
 }
 
+int tv_io_fire_timers(struct tv_worker* worker) {
+    tv_io_backend* io = &worker->io;
+    if (!io->timer_n) return 0;
+    tv_runtime* rt = worker->scheduler->runtime;
+    uint64_t now = tv_now_ns();
+    int woken = 0;
+    while (io->timer_n && io->timers[0].deadline_ns <= now) {
+        uint64_t token = io->timers[0].token;
+        timer_pop(io);
+        if (io->pending_io_count > 0) io->pending_io_count--;
+        tv_process* proc = tv_pid_lookup_exact_live(&rt->pid_table, (uint32_t)token);
+        if (proc && tv_ps_wake_on(&proc->packed_state, TV_PROC_WAITING_FD,
+                                  (uintptr_t)(uint32_t)(token >> 32))) {
+            tv_scheduler_place_woken(worker, proc);
+            woken++;
+        }
+    }
+    return woken;
+}
+
 /* timeout_ms is what GetQueuedCompletionStatusEx waits: 0 polls, anything else
    sleeps. Pool file results arrive here too, under TV_IO_IOCP_KEY_FILE. */
 static int iocp_drain(struct tv_worker* worker, DWORD timeout_ms) {
@@ -2084,6 +2117,12 @@ static int iocp_drain(struct tv_worker* worker, DWORD timeout_ms) {
 
     OVERLAPPED_ENTRY entries[TV_IO_DRAIN_BATCH];
     ULONG count = 0;
+
+    if (io->timer_n && timeout_ms) {
+        uint64_t now = tv_now_ns(), dl = io->timers[0].deadline_ns;
+        uint64_t left = dl > now ? (dl - now + 999999u) / 1000000u : 0;
+        if (left < timeout_ms) timeout_ms = (DWORD)left;
+    }
 
     BOOL ok = GetQueuedCompletionStatusEx(io->iocp, entries,
                                           TV_IO_DRAIN_BATCH, &count,
@@ -2151,15 +2190,21 @@ static int iocp_drain(struct tv_worker* worker, DWORD timeout_ms) {
            as a clean end of file rather than as the error it is. */
         int32_t result = (int32_t)entries[i].dwNumberOfBytesTransferred;
         {
-            DWORD transferred;
-            if (!GetOverlappedResult((HANDLE)(intptr_t)tov->req.fd,
-                                     &tov->ov, &transferred, FALSE)) {
-                DWORD ov_err = GetLastError();
-                if (ov_err == ERROR_OPERATION_ABORTED) {
-                    iocp_finish(worker, tov);
-                    continue;
+            DWORD transferred, ov_flags = 0;
+            int is_file = tov->req.op == TV_IO_OP_FSYNC;
+            BOOL done = is_file
+                ? GetOverlappedResult((HANDLE)(intptr_t)tov->req.fd, &tov->ov, &transferred, FALSE)
+                : WSAGetOverlappedResult((SOCKET)tov->req.fd, &tov->ov, &transferred, FALSE, &ov_flags);
+            if (!done) {
+                if (is_file) {
+                    DWORD ov_err = GetLastError();
+                    result = ov_err == ERROR_OPERATION_ABORTED ? -EBADF
+                                                               : -(int32_t)tv_win_errno_(ov_err);
+                } else {
+                    int wsa = WSAGetLastError();
+                    result = wsa == WSA_OPERATION_ABORTED
+                        ? -EBADF : -(int32_t)tv_sock_errno();
                 }
-                result = -(int32_t)tv_win_errno_(ov_err);
             } else if (tov->req.op == TV_IO_OP_ACCEPT) {
                 setsockopt(tov->accept_socket, SOL_SOCKET,
                            SO_UPDATE_ACCEPT_CONTEXT,
@@ -2207,6 +2252,7 @@ static int iocp_drain(struct tv_worker* worker, DWORD timeout_ms) {
         iocp_finish(worker, tov);
     }
 
+    woken += tv_io_fire_timers(worker);
     woken += tv_io_take_file_completions(worker, &consumed);
 
     if (consumed > 0) {
@@ -2230,23 +2276,7 @@ int tv_io_drain_blocking(struct tv_worker* worker, int timeout_ms) {
 #elif TV_IO_HAS_URING
 
 
-/* TV_DRAIN_STATS=<secs>: each worker prints, at that interval, how many drains
- * it did, what they reaped and ran, and three timings in microseconds — the
- * drain's own duration, the gap from the previous drain's end to this one's
- * start (what the worker did in between: loop runs, find_work, parking), and
- * the start-to-start interval. Off unless set. */
-static int drain_stats_secs(void) {
-    static _Atomic int cached = -1;
-    int v = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (v < 0) {
-        const char* e = getenv("TV_DRAIN_STATS");
-        v = e ? (int)strtol(e, NULL, 10) : 0;
-        if (v < 0) v = 0;
-        atomic_store_explicit(&cached, v, memory_order_relaxed);
-    }
-    return v;
-}
-
+#ifdef TV_IO_DRAIN_STATS
 static const uint32_t ds_edges_us[16] = {5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000,
                                         10000, 20000, 50000, 100000, 500000, 0xFFFFFFFFu};
 
@@ -2267,7 +2297,6 @@ static uint32_t ds_pct(const uint32_t* h, uint32_t total, unsigned pct) {
 /* A GC collection on this worker's thread: duration and when the longest one
  * happened (ms since the last report), to line it up with long gaps. */
 void tv_ds_note_gc(struct tv_worker* w, uint64_t t0, uint64_t t1) {
-    if (!w->ds_on) return;
     w->ds_gc_n++;
     ds_hist(w->ds_gc, t1 - t0);
     uint32_t us = (uint32_t)((t1 - t0) / 1000u);
@@ -2277,11 +2306,12 @@ void tv_ds_note_gc(struct tv_worker* w, uint64_t t0, uint64_t t1) {
     }
 }
 
-void tv_ds_note_run(struct tv_worker* w, uint64_t t0, uint64_t t1, struct tv_process* proc) {
-    w->ds_run_n++; ds_hist(w->ds_run, t1 - t0);
+void tv_ds_note_run(struct tv_worker* w, uint64_t t0, uint64_t t1, uint32_t pid, uint32_t fn) {
+    w->ds_inline_runs++;
+    ds_hist(w->ds_run, t1 - t0);
     uint32_t us = (uint32_t)((t1 - t0) / 1000u);
     if (us > w->ds_run_max_us) {
-        w->ds_run_max_us = us; w->ds_run_max_pid = proc->pid; w->ds_run_max_fn = proc->core.current_func_idx;
+        w->ds_run_max_us = us; w->ds_run_max_pid = pid; w->ds_run_max_fn = fn;
         w->ds_run_max_at_ms = w->ds_report_ns ? (uint32_t)((t0 - w->ds_report_ns) / 1000000u) : 0;
     }
 }
@@ -2310,7 +2340,7 @@ static void ds_note(struct tv_worker* w, uint64_t t0, unsigned count, int inline
     w->ds_runs_since = 0;
     w->ds_last_t0 = t0; w->ds_last_t1 = t1;
     if (!w->ds_report_ns) w->ds_report_ns = t1;
-    if (t1 - w->ds_report_ns >= (uint64_t)drain_stats_secs() * 1000000000ull) {
+    if (t1 - w->ds_report_ns >= ds_interval_ns) {
         uint32_t n = w->ds_drains, ng = n > 1 ? n - 1 : 0;
         fprintf(stderr, "ds w=%u armed=%u drains=%u empty=%u cqes=%u max=%u cap=%u inline=%u normal=%u "
                 "loop_runs=%u inline_runs=%u runs_between=%u/%u/%u/%u dur_us=%u/%u/%u/%u gap_us=%u/%u/%u/%u int_us=%u/%u/%u/%u gc_cycles=%u gc_steps=%u gc_us=%u/%u/%u at_ms=%u run_us=%u/%u/%u/%u kern_us=%u/%u/%u/%u run_max=%uus pid=%u fn=%u at_ms=%u kern_max=%uus sqes=%u at_ms=%u\n",
@@ -2321,7 +2351,7 @@ static void ds_note(struct tv_worker* w, uint64_t t0, unsigned count, int inline
                 ds_pct(w->ds_gap, ng, 50), ds_pct(w->ds_gap, ng, 90), ds_pct(w->ds_gap, ng, 99), ds_pct(w->ds_gap, ng, 100),
                 ds_pct(w->ds_int, ng, 50), ds_pct(w->ds_int, ng, 90), ds_pct(w->ds_int, ng, 99), ds_pct(w->ds_int, ng, 100),
                 w->ds_gc_cycles, w->ds_gc_n, ds_pct(w->ds_gc, w->ds_gc_n, 50), ds_pct(w->ds_gc, w->ds_gc_n, 99), w->ds_gc_max_us, w->ds_gc_max_at_ms,
-                ds_pct(w->ds_run, w->ds_run_n, 50), ds_pct(w->ds_run, w->ds_run_n, 90), ds_pct(w->ds_run, w->ds_run_n, 99), ds_pct(w->ds_run, w->ds_run_n, 100),
+                ds_pct(w->ds_run, w->ds_inline_runs, 50), ds_pct(w->ds_run, w->ds_inline_runs, 90), ds_pct(w->ds_run, w->ds_inline_runs, 99), ds_pct(w->ds_run, w->ds_inline_runs, 100),
                 ds_pct(w->ds_kern, n, 50), ds_pct(w->ds_kern, n, 90), ds_pct(w->ds_kern, n, 99), ds_pct(w->ds_kern, n, 100),
                 w->ds_run_max_us, w->ds_run_max_pid, w->ds_run_max_fn, w->ds_run_max_at_ms,
                 w->ds_kern_max_us, w->ds_kern_max_sqes, w->ds_kern_max_at_ms);
@@ -2332,10 +2362,11 @@ static void ds_note(struct tv_worker* w, uint64_t t0, unsigned count, int inline
         memset(w->ds_dur, 0, sizeof w->ds_dur); memset(w->ds_gap, 0, sizeof w->ds_gap);
         memset(w->ds_int, 0, sizeof w->ds_int); memset(w->ds_runs, 0, sizeof w->ds_runs);
         memset(w->ds_gc, 0, sizeof w->ds_gc); w->ds_gc_n = w->ds_gc_max_us = w->ds_gc_max_at_ms = w->ds_gc_cycles = 0;
-        memset(w->ds_run, 0, sizeof w->ds_run); memset(w->ds_kern, 0, sizeof w->ds_kern); w->ds_run_n = 0;
+        memset(w->ds_run, 0, sizeof w->ds_run); memset(w->ds_kern, 0, sizeof w->ds_kern);
         w->ds_report_ns = t1;
     }
 }
+#endif
 
 int tv_io_drain(struct tv_worker* worker) {
     tv_io_backend* io = &worker->io;
@@ -2346,14 +2377,16 @@ int tv_io_drain(struct tv_worker* worker) {
     int inline_ran = 0;
     worker->drain_seq++;
     if (worker->drain_seq == 0) worker->drain_seq = 1;
-    worker->ds_on = drain_stats_secs() > 0;
+#ifdef TV_IO_DRAIN_STATS
+    worker->ds_on = ds_interval_ns > 0;
     uint64_t ds_t0 = worker->ds_on ? tv_now_ns() : 0;
+    uint32_t ds_sqes = io->pending_sqes;
+#endif
 
     if (io->buf_ring_ok) io_bufring_consume_returns(io);
 
     /* One call submits what is queued and collects completions; under
      * DEFER_TASKRUN a bare get_events is itself a syscall, so merging saves one. */
-    uint32_t ds_sqes = io->pending_sqes;
     if (io->pending_sqes > 0) {
         int rc = io_uring_submit_and_get_events(&io->ring);
         io_submit_account(io, rc);
@@ -2361,6 +2394,7 @@ int tv_io_drain(struct tv_worker* worker) {
     } else if (io->defer_taskrun) {
         io_events_check(io_uring_get_events(&io->ring));
     }
+#ifdef TV_IO_DRAIN_STATS
     if (worker->ds_on) {
         uint64_t t1 = tv_now_ns();
         ds_hist(worker->ds_kern, t1 - ds_t0);
@@ -2370,6 +2404,7 @@ int tv_io_drain(struct tv_worker* worker) {
             worker->ds_kern_max_at_ms = worker->ds_report_ns ? (uint32_t)((ds_t0 - worker->ds_report_ns) / 1000000u) : 0;
         }
     }
+#endif
 
     struct io_uring_cqe* cqes[TV_IO_DRAIN_BATCH];
     unsigned count = io_uring_peek_batch_cqe(&io->ring, cqes, TV_IO_DRAIN_BATCH);
@@ -2389,7 +2424,9 @@ int tv_io_drain(struct tv_worker* worker) {
         }
     }
     if (count == 0) {
+#ifdef TV_IO_DRAIN_STATS
         if (worker->ds_on) ds_note(worker, ds_t0, 0, 0, 0);
+#endif
         return 0;
     }
 
@@ -2404,8 +2441,7 @@ int tv_io_drain(struct tv_worker* worker) {
     static _Atomic int cached_pf_dist = -1;
     int pf_dist = atomic_load_explicit(&cached_pf_dist, memory_order_relaxed);
     if (pf_dist < 0) {
-        const char* e = getenv("TV_DRAIN_PREFETCH");
-        pf_dist = e ? atoi(e) : 4;
+        pf_dist = tv_env_int("TV_DRAIN_PREFETCH", 4);
         if (pf_dist < 0) pf_dist = 0;
         atomic_store_explicit(&cached_pf_dist, pf_dist, memory_order_relaxed);
     }
@@ -2480,8 +2516,8 @@ int tv_io_drain(struct tv_worker* worker) {
                         if (!((map[r >> 3] >> (r & 7)) & 1)) continue;
                         void* v = (void*)(uintptr_t)R[r].ptr;
                         if (!tvgc_in_cage(v)) continue;
-                        tv_obj_header* h = (tv_obj_header*)v;
-                        if (h->type == TV_OBJ_ARRAY || h->type == TV_OBJ_ARRAY_PTR) {
+                        uint8_t t = tvgc_hdr_load(v) & TVGC_TYPE_MASK;
+                        if (t == TV_OBJ_ARRAY || t == TV_OBJ_ARRAY_PTR) {
                             uint8_t* d = ((tv_array*)v)->data;
                             if (d) { __builtin_prefetch(d, 1); __builtin_prefetch(d + 64, 1); }
                         }
@@ -2616,8 +2652,7 @@ int tv_io_drain(struct tv_worker* worker) {
         static _Atomic int cached_flush = -1;
         int flush = atomic_load_explicit(&cached_flush, memory_order_relaxed);
         if (flush < 0) {
-            const char* e = getenv("TV_INLINE_FLUSH");
-            flush = (e && e[0] == '0') ? 0 : 1;
+            flush = tv_env_first("TV_INLINE_FLUSH") != '0';
             atomic_store_explicit(&cached_flush, flush, memory_order_relaxed);
         }
         if (flush) {
@@ -2638,7 +2673,9 @@ int tv_io_drain(struct tv_worker* worker) {
         io->pending_io_count -= dec;
     else
         io->pending_io_count = 0;
+#ifdef TV_IO_DRAIN_STATS
     if (worker->ds_on) ds_note(worker, ds_t0, count, inline_ran, normal_woken - inline_ran);
+#endif
 
     return normal_woken;
 }
@@ -2941,13 +2978,4 @@ int tv_io_attach(intptr_t fd) {
 #endif
     return 0;
 }
-#endif
-
-#if !TV_IO_HAS_URING
-void tv_ds_note_gc(struct tv_worker* w, uint64_t t0, uint64_t t1) { (void)w; (void)t0; (void)t1; }
-void tv_ds_note_run(struct tv_worker* w, uint64_t t0, uint64_t t1, struct tv_process* proc) {
-    (void)w; (void)t0; (void)t1; (void)proc;
-}
-struct tv_worker* tv_ds_worker(struct tv_core* core) { (void)core; return NULL; }
-void tv_ds_note_gc_cycle(struct tv_worker* w) { (void)w; }
 #endif

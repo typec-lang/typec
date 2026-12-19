@@ -8,7 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#if !defined(_WIN32)
+#if defined(TV_VENDOR_REGEX)
+#include "vendor/tre/tvre.h"
+#else
 #include <regex.h>
 #endif
 
@@ -314,20 +316,6 @@ static void ffi_str_last_index_of2(tv_core* core, tv_reg* args) {
     }
 }
 
-/* The five regex methods, absent on Windows until an engine is vendored. The
-   slots keep real stubs: a NULL fn makes the loader refuse the whole plugin. */
-#if defined(_WIN32)
-static void regex_absent(const char* name) {
-    fprintf(stderr, "typev: std.string.%s needs POSIX regex, which this build "
-                    "does not have\n", name);
-    abort();
-}
-static void ffi_str_matches(tv_core* c, tv_reg* a)          { (void)c; (void)a; regex_absent("matches"); }
-static void ffi_str_search(tv_core* c, tv_reg* a)           { (void)c; (void)a; regex_absent("search"); }
-static void ffi_str_replace_pattern(tv_core* c, tv_reg* a)  { (void)c; (void)a; regex_absent("replace_pattern"); }
-static void ffi_str_split_by_pattern(tv_core* c, tv_reg* a) { (void)c; (void)a; regex_absent("split_by_pattern"); }
-static void ffi_str_extract_all(tv_core* c, tv_reg* a)      { (void)c; (void)a; regex_absent("extract_all"); }
-#else
 static void ffi_str_matches(tv_core* core, tv_reg* args) {
     tv_string* s = (tv_string*)args[0].ptr;
     tv_string* pattern = (tv_string*)args[1].ptr;
@@ -588,7 +576,6 @@ static void ffi_str_extract_all(tv_core* core, tv_reg* args) {
     TV_FFI_SET_PTR(core, args, 0, arr);
     regfree(&re);
 }
-#endif /* _WIN32 */
 
 static void ffi_str_replace_first(tv_core* core, tv_reg* args) {
     tv_string* s = (tv_string*)args[0].ptr;

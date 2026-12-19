@@ -1,6 +1,7 @@
 /* typec — the compiler.
  *
  *   typec <path> [args…]        compile and run it, here, now
+ *   typec test [dir]           run the package test suites
  *   typec -c <path> [-o out]    compile only, write a .tvbc
  *   typec --check <path>        type-check only, run nothing
  *   typec --run <file.tvbc>     run bytecode, no compiler involved
@@ -18,10 +19,12 @@
 
 #include "cli.h"
 #include "tc_arena.h"
+#include "tv_diagnostics.h"
 
 static void usage(void) {
     fprintf(stderr,
         "usage: typec <path> [args…]      compile and run (a folder with module.json, or a .tc file)\n"
+        "       typec test [dir]         run *_test.tc files in the configured test folder\n"
         "       typec -c <path> [-o out]  compile only, write a .tvbc\n"
         "       typec --check <path>      type-check only\n"
         "       typec --run <file.tvbc>   run bytecode without compiling\n"
@@ -33,8 +36,10 @@ static void usage(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--diagnostics")) return tv_print_diagnostics();
     tc_arena_stats = getenv("TYPEC_MEM") != NULL;   /* before any arena exists */
 
+    char **original = argv;
     while (argc > 1) {
         if (!strcmp(argv[1], "--no-style-warnings")) cli_suppress_style_warnings();
         else if (!strncmp(argv[1], "--spawn-notes=", 14)) {
@@ -64,7 +69,15 @@ int main(int argc, char **argv) {
         return cmd_compile_only(argv[2], out);
     }
 
-    /* Default: compile and run. Everything after the path is the program's own argv.
-     * There is no bare-verb fallback — a path is a path, whatever it is named. */
-    return cmd_run(argv[1], argc - 2, argv + 2);
+    if (!strcmp(argv[1], "test")) {
+        if (argc > 3) { usage(); return TYPEC_EXIT_USAGE; }
+        return cmd_package_test(argc == 3 ? argv[2] : ".", (int)(argv - original), original);
+    }
+
+    /* Internal child invocation, one independent compiler and VM per suite. */
+    if (!strcmp(argv[1], "--test-suite") && argc == 3)
+        return cmd_run(argv[2], 0, NULL, 1);
+
+    /* Use ./test for a program directory named test. */
+    return cmd_run(argv[1], argc - 2, argv + 2, 0);
 }

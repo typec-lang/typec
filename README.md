@@ -3,13 +3,16 @@
 # Type-C
 
 Type-C is a programming language. This repository holds the Type-C compiler, the Type-V virtual
-machine, the standard library and the tests.
+machine and their tests. The [standard library](https://github.com/typec-lang/stdlib)
+is a Git submodule pinned to the version used by the compiler.
 
 ## Build
 
-Needs CMake and a C11 compiler.
+You need Git, CMake and a C11 compiler. From the repository root, initialize the
+standard library before building. Run the first command again when the pin changes.
 
 ```sh
+git submodule update --init -- project/stdlib
 cmake -S project -B project/build -DCMAKE_BUILD_TYPE=Release
 cmake --build project/build -j
 ```

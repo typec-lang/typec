@@ -139,6 +139,8 @@ typedef struct tc_check {
     const void **reset_units; int nreset_units, reset_units_cap;   /* the bodies where that happened */
     int checking_again;           /* only bodies marked body_stale are checked */
     int no_analysis;              /* the analysis of permissions and sharing is not run (compile-an, and dev commands that lower themselves) */
+    _Atomic(struct tc_decl *) gcall_decls_head;
+    _Atomic(struct tc_decl *) *gcall_decls;
 } tc_check;
 
 /* Builtin prototype surfaces (parsed from the embedded builtins .tc files) — used by

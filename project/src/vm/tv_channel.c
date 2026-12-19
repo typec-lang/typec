@@ -1,5 +1,6 @@
 
 
+#include "env/process_env.h"
 #include "tv_channel.h"
 #include "tv_malloc.h"
 #include "tv_process.h"
@@ -2238,8 +2239,7 @@ static void tv_message_pool_release(struct tv_message_pool* pool) {
 static struct tv_message_pool* tv_message_pool_get(tv_channel* channel) {
     static _Thread_local int enabled = -1;
     if (enabled < 0) {
-        const char* v = getenv("TV_MESSAGE_CHANNEL_POOL");
-        enabled = !v || v[0] != '0';
+        enabled = tv_env_first("TV_MESSAGE_CHANNEL_POOL") != '0';
     }
     if (!enabled || !channel) return NULL;
     struct tv_message_pool* pool = atomic_load_explicit(&channel->message_pool, memory_order_acquire);
@@ -2309,10 +2309,8 @@ static void tv_message_reuse_moved(tv_gc* gc) {
 static unsigned tv_message_import_options(void) {
     static _Thread_local int options = -1;
     if (options < 0) {
-        const char* reuse = getenv("TV_MESSAGE_RECYCLE_MOVED");
-        const char* unmarked = getenv("TV_MESSAGE_UNMARKED_IMPORT");
-        options = (reuse && reuse[0] == '1' ? 1 : 0) |
-                  (unmarked && unmarked[0] == '1' ? 2 : 0);
+        options = (tv_env_first("TV_MESSAGE_RECYCLE_MOVED") == '1' ? 1 : 0) |
+                  (tv_env_first("TV_MESSAGE_UNMARKED_IMPORT") == '1' ? 2 : 0);
     }
     return (unsigned)options;
 }
@@ -2325,8 +2323,7 @@ static int message_pool_enabled(void) {
      * every begin/delivery. No ordinary allocation reaches this helper. */
     static _Thread_local int enabled = -1;
     if (enabled < 0) {
-        const char* e = getenv("TV_MESSAGE_POOL");
-        enabled = e && e[0] == '1';
+        enabled = tv_env_first("TV_MESSAGE_POOL") == '1';
     }
     return enabled;
 }
@@ -2383,16 +2380,17 @@ static int tv_message_begin_impl(tv_core* core, tv_channel* channel) {
     core->arena_pending_msg = m;
     tv_gc* gc = m->gc;
     gc->core = core; gc->ctx = core;
-    gc->stress = 0; gc->alloc_trip = INT64_MAX / 2;
+    gc->alloc_trip = INT64_MAX / 2;
     static _Thread_local uint32_t extent_cells;
     static _Thread_local int extent_initialized;
     if (!extent_initialized) {
-        const char* limit = getenv("TV_MESSAGE_ARENA_KIB");
+        char* limit = tv_env_get("TV_MESSAGE_ARENA_KIB");
         if (limit) {
             unsigned long kb = strtoul(limit, NULL, 10);
             if (kb >= 1 && kb <= TVGC_ARENA_SIZE / 1024)
                 extent_cells = (uint32_t)(kb * 1024 / TVGC_CELL_BYTES);
         }
+        tv_env_free(limit);
         extent_initialized = 1;
     }
     gc->message_arena_cells = extent_cells;
@@ -2409,8 +2407,7 @@ static int tv_message_can_compact(tv_core* core, tv_message* m, int flags) {
     if (!(flags & 2) || !m->root.ptr) return 0;
     static _Thread_local int limit = -1;
     if (limit < 0) {
-        const char* v = getenv("TV_MESSAGE_COPY_MAX_BYTES");
-        limit = v ? atoi(v) : 1024;
+        limit = tv_env_int("TV_MESSAGE_COPY_MAX_BYTES", 1024);
         if (limit < 0) limit = 0;
         if (limit > 4096) limit = 4096;
     }
@@ -2487,10 +2484,10 @@ static const tv_string* field_string(const tv_loaded_struct_shape* shape, unsign
  * Byte/string payload follows the envelope; root.u64 is its length. */
 void* tv_value_pack(tv_core* core, void* record) {
     if (!record) return NULL;
-    tv_obj_header* h = record;
-    if (h->type == TV_OBJ_ARRAY || h->type == TV_OBJ_STRING) {
+    uint8_t type = tvgc_hdr_load(record) & TVGC_TYPE_MASK;
+    if (type == TV_OBJ_ARRAY || type == TV_OBJ_STRING) {
         uint64_t len; const void* data; uint8_t kind;
-        if (h->type == TV_OBJ_ARRAY) {
+        if (type == TV_OBJ_ARRAY) {
             tv_array* a = record;
             if (a->isptr || a->esize != 1 || a->nullbm) return NULL;
             len = a->len; data = a->data; kind = 1;
@@ -2501,10 +2498,10 @@ void* tv_value_pack(tv_core* core, void* record) {
         static _Thread_local int single_copy = -1;
         static _Thread_local size_t single_copy_min;
         if (single_copy < 0) {
-            const char* v = getenv("TV_MESSAGE_SINGLE_COPY");
-            single_copy = !v || v[0] != '0';
-            const char* min = getenv("TV_MESSAGE_SINGLE_COPY_MIN_BYTES");
+            single_copy = tv_env_first("TV_MESSAGE_SINGLE_COPY") != '0';
+            char* min = tv_env_get("TV_MESSAGE_SINGLE_COPY_MIN_BYTES");
             single_copy_min = min ? strtoull(min, NULL, 10) : 1024;
+            tv_env_free(min);
         }
         if (kind == 1 && len && len >= single_copy_min && single_copy) {
             tv_message* m = TV_CALLOC(1, sizeof(*m));
@@ -2521,7 +2518,7 @@ void* tv_value_pack(tv_core* core, void* record) {
         if (len) memcpy(m + 1, data, (size_t)len);
         return m;
     }
-    if (h->type != TV_OBJ_STRUCT && h->type != TV_OBJ_STRUCT_PTR) return NULL;
+    if (type != TV_OBJ_STRUCT && type != TV_OBJ_STRUCT_PTR) return NULL;
     tv_struct* s = record;
     if (s->shape_id >= core->program->num_structs) return NULL;
     tv_loaded_struct_shape* shape = &core->program->struct_shapes[s->shape_id];
@@ -2582,15 +2579,15 @@ int tv_message_copy(tv_core* core, uint8_t dest, uint8_t src) {
     tv_obj_header* h = (tv_obj_header*)core->base[src].ptr;
     if (!h) { core->base[dest].u64 = 0; return 0; }
     tv_gc* gc = core->gc;
-    int64_t trip = gc->alloc_trip; uint8_t stress = gc->in_stress;
+    tv_gc_pacing saved = tv_gc_suspend_pacing(gc);
     uint64_t before = gc->cells_allocated;
-    gc->alloc_trip = INT64_MAX / 2; gc->in_stress = 1;
     void* res = NULL;
     int lightweight = 1;
-    if (h->type == TV_OBJ_STRING) {
+    uint8_t type = tvgc_hdr_load(h) & TVGC_TYPE_MASK;
+    if (type == TV_OBJ_STRING) {
         tv_string* str = (tv_string*)h;
         res = tv_string_new_copy(core, str->data, (size_t)str->len);
-    } else if ((h->type == TV_OBJ_STRUCT || h->type == TV_OBJ_STRUCT_PTR) &&
+    } else if ((type == TV_OBJ_STRUCT || type == TV_OBJ_STRUCT_PTR) &&
                ((tv_struct*)h)->shape_id < core->program->num_structs) {
         tv_struct* s = (tv_struct*)h;
         tv_loaded_struct_shape* shape = &core->program->struct_shapes[s->shape_id];
@@ -2609,8 +2606,7 @@ int tv_message_copy(tv_core* core, uint8_t dest, uint8_t src) {
         }
         res = copy;
     } else lightweight = 0;
-    gc->in_stress = stress;
-    gc->alloc_trip = trip - (int64_t)(gc->cells_allocated - before);
+    tv_gc_resume_pacing(gc, saved, (int64_t)(gc->cells_allocated - before));
     if (gc->state != TVGC_PHASE_PAUSE || gc->alloc_trip <= 0) core->safepoint_counter = 1;
     if (!lightweight) { tv_set_capture_copy_error((tv_process*)core->owner_process); return -1; }
     if (!res) { fprintf(stderr, "FATAL: message capture copy allocation failed\n"); abort(); }
@@ -2623,10 +2619,8 @@ void tv_message_deliver(tv_core* core, uint8_t reg) {
     tv_message* m = (tv_message*)core->base[reg].ptr;
     if (m->gc && m->compact) {
         tv_gc* gc = core->gc;
-        int64_t trip = gc->alloc_trip;
+        tv_gc_pacing saved = tv_gc_suspend_pacing(gc);
         uint64_t before = gc->cells_allocated;
-        uint8_t stress = gc->in_stress;
-        gc->alloc_trip = INT64_MAX / 2; gc->in_stress = 1;
         tv_obj_header* src = (void*)m->root.ptr;
         void* copy = NULL;
         if (src->type == TV_OBJ_ARRAY) {
@@ -2645,7 +2639,7 @@ void tv_message_deliver(tv_core* core, uint8_t reg) {
             }
             copy = to;
         }
-        gc->in_stress = stress; gc->alloc_trip = trip - (int64_t)(gc->cells_allocated - before);
+        tv_gc_resume_pacing(gc, saved, (int64_t)(gc->cells_allocated - before));
         if (!copy) { fprintf(stderr, "FATAL: compact message allocation failed\n"); abort(); }
         core->base[reg].ptr = (uintptr_t)copy;
         if (gc->state != TVGC_PHASE_PAUSE || gc->alloc_trip <= 0) core->safepoint_counter = 1;
@@ -2656,11 +2650,9 @@ void tv_message_deliver(tv_core* core, uint8_t reg) {
         /* Delivery may be on the waker's thread with a channel locked. Defer
          * collection to the receiver's next existing safepoint. */
         tv_gc* gc = core->gc;
-        int64_t trip = gc->alloc_trip;
+        tv_gc_pacing saved = tv_gc_suspend_pacing(gc);
         uint64_t before = gc->cells_allocated;
         int64_t external_before = gc->ext_cells;
-        uint8_t stress = gc->in_stress;
-        gc->alloc_trip = INT64_MAX / 2; gc->in_stress = 1;
         void* object;
         if (m->nullable == 3) {
             tv_array* arr = (void*)tv_array_alloc(core, 0);
@@ -2678,7 +2670,8 @@ void tv_message_deliver(tv_core* core, uint8_t reg) {
             object = tv_value_unpack(core, m);
         }
         tv_struct* value = object;
-        gc->in_stress = stress; gc->alloc_trip = trip - (int64_t)(gc->cells_allocated - before) - (gc->ext_cells - external_before);
+        tv_gc_resume_pacing(gc, saved, (int64_t)(gc->cells_allocated - before)
+                                        + (gc->ext_cells - external_before));
         if (!value) { fprintf(stderr,"FATAL: value message allocation failed\n"); abort(); }
         core->base[reg].ptr = (uintptr_t)value;
         if (gc->state != TVGC_PHASE_PAUSE || gc->alloc_trip <= 0) core->safepoint_counter = 1;

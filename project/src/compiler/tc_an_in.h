@@ -60,7 +60,7 @@ enum { AN_BUT_REST = 1, AN_BUT_WHOLE = 2 };
 typedef struct an_source { uint32_t obj; an_set from; } an_source;
 typedef struct an_edge { uint32_t obj, part; an_set to; uint32_t next, flags; } an_edge;
 
-typedef struct an_far { an_set held, near, roots, coarse; } an_far;
+typedef struct an_far { an_set held, nearby, roots, coarse; } an_far;
 
 typedef struct an_run_edge { uint64_t key; uint32_t run; an_edge edge; } an_run_edge;
 typedef struct an_index { uint32_t *slot, cap, live, gen; } an_index;
@@ -214,7 +214,7 @@ typedef struct an_walk {
     uint32_t qscope, qscopes;
     an_set writes, swrites, owrites, okeeps, gave, given, transfers, local_flow;
     uint32_t flags, grow, fold, own_handle;
-    an_far far; uint64_t far_map, maps; uint32_t far_root; int32_t far_first;
+    an_far far_sets; uint64_t far_map, maps; uint32_t far_root; int32_t far_first;
     AN_VEC(an_share) shares;
     AN_VEC(uint32_t) left;
     uint32_t *stamp, stampcap, sepoch, stamped, stampgrow, exits;
@@ -351,7 +351,7 @@ an_set   an_sure_of(an_walk *w, an_set v);
 int      an_one_object(const an_walk *w, uint32_t obj);
 int      an_many(const an_walk *w, an_ref r);
 an_far   an_far_of(an_walk *w, an_set from, int32_t first);
-an_set   an_beyond(an_walk *w, an_far far, int32_t first, uint32_t part);
+an_set   an_beyond(an_walk *w, an_far sets, int32_t first, uint32_t part);
 uint32_t an_rest(an_walk *w, uint32_t root, int32_t first, uint32_t last);
 void     an_walk_begin(an_walk *w, struct tc_an *an, int body, int report);
 void     an_walk_free(an_walk *w);

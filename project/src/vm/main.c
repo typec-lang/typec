@@ -1,9 +1,11 @@
 
+#include "env/process_env.h"
 #include "typev.h"
 #include "tvloader.h"
 #include "tvgc.h"
 #include "tv_malloc.h"
 #include "tv_runtime.h"
+#include "tv_diagnostics.h"
 #include "env/env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +115,7 @@ static void tv_ignore_invalid_param(const wchar_t* expr, const wchar_t* fn,
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--diagnostics")) return tv_print_diagnostics();
 #if defined(_MSC_VER)
     _set_invalid_parameter_handler(tv_ignore_invalid_param);
 #endif
@@ -179,7 +182,7 @@ int main(int argc, char** argv) {
     fflush(stderr);
 
     int ncpu = tv_default_workers();
-    const char* nw = getenv("TV_WORKERS");
+    char* nw = tv_env_get("TV_WORKERS");
     if (nw) {
         char* end = NULL;
         long v = strtol(nw, &end, 10);
@@ -191,6 +194,7 @@ int main(int argc, char** argv) {
                     nw, ncpu);
         }
     }
+    tv_env_free(nw);
     tv_runtime* rt = tv_runtime_create(prog, (uint32_t)ncpu, 4, TV_PID_CAPACITY);
 
     int user_argi = argi + 1;

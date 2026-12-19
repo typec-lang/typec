@@ -1433,17 +1433,17 @@ static int quiet_direct(q_ctx *ctx, const tc_ir_func *f, int i) {
     const tc_ir_program *prog = ctx->prog;
     qset handle = { { 0 }, 0 }, fresh = { { 0 }, 0 };
     q_add(&handle, f->code[i].dest);
-    int far = i, branched = 0;
+    int furthest = i, branched = 0;
     for (int j = i + 1; j < f->ncode && j < i + Q_SCAN; j++) {
         const tc_ir_instr *in = &f->code[j];
         ctx->direct_stop = in;
         ctx->note[0] = 0; ctx->why = "n/a";
-        if (in->op == TC_IROP_PROC_AWAIT && !in->imm && q_has(&handle, in->a)) { if (far > j) q_note(ctx, "await-inside-branch"); return far <= j; }
+        if (in->op == TC_IROP_PROC_AWAIT && !in->imm && q_has(&handle, in->a)) { if (furthest > j) q_note(ctx, "await-inside-branch"); return furthest <= j; }
         if (in->op == TC_IROP_CALL && q_uses(in, &handle)) {          /* a helper that awaits the handle first */
             int k = -1, n = 0;
             for (int a = 0; a < in->nvals; a++) if (q_has(&handle, in->vals[a])) { k = a; n++; }
             int fi = resolve_func(prog, in->name, in->namelen);
-            { int r = n == 1 && far <= j && q_fn_quiet(ctx, fi, NULL, 0) && q_fn_awaits_param(prog, fi, k);
+            { int r = n == 1 && furthest <= j && q_fn_quiet(ctx, fi, NULL, 0) && q_fn_awaits_param(prog, fi, k);
               if (!r) { char inner[200]; snprintf(inner, sizeof inner, "%s", ctx->note); ctx->note[0] = 0; q_note(ctx, "handle-to-call:callee=%.*s,inner=%s", in->namelen, in->name ? in->name : "", inner); }
               return r; }
         }
@@ -1452,7 +1452,7 @@ static int quiet_direct(q_ctx *ctx, const tc_ir_func *f, int i) {
             int t[2], nt = 0;
             if (in->op == TC_IROP_JMP) t[nt++] = q_label(f, (int)in->imm);
             else { t[nt++] = q_label(f, in->label_true); t[nt++] = q_label(f, in->label_false); }
-            for (int k = 0; k < nt; k++) { if (t[k] <= j) { q_note(ctx, "loop-back"); return 0; } if (t[k] > far) far = t[k]; }
+            for (int k = 0; k < nt; k++) { if (t[k] <= j) { q_note(ctx, "loop-back"); return 0; } if (t[k] > furthest) furthest = t[k]; }
             if (in->op != TC_IROP_JMP && in->op != TC_IROP_BR) { q_del(&handle, in->dest); q_del(&fresh, in->dest); }
             branched = 1;
             continue;
@@ -2146,9 +2146,9 @@ static int island_pos(int w, const int *site, const int *pre, int ns) {   /* old
 static int far_jumps(const tc_ir_func *f, uint32_t *out, int outcap, int *n_io, const int *ir_word,
                      const int *label_word, const int *fx_at, const int *fx_lbl, int nfx,
                      int *safept_word, int *safept_word2) {
-    int n = *n_io, far = 0;
-    for (int k = 0; k < nfx && !far; k++) far = !jfits(label_word[fx_lbl[k]] - (fx_at[k] + 1));
-    if (!far) return 0;
+    int n = *n_io, too_far = 0;
+    for (int k = 0; k < nfx && !too_far; k++) too_far = !jfits(label_word[fx_lbl[k]] - (fx_at[k] + 1));
+    if (!too_far) return 0;
     int nl = f->nlabels, ns = 0, rc = -1, total = 0;
     int *site = (int *)malloc(sizeof(int) * (size_t)(n / ISLAND_STRIDE + 2));
     int *lo = (int *)malloc(sizeof(int) * (size_t)nl), *hi = (int *)malloc(sizeof(int) * (size_t)nl);
@@ -2313,6 +2313,14 @@ int tc_emit_func(const tc_ir_func *f, const uint8_t *phys, uint32_t *out, int ou
     int *ir_word = (int *)malloc(sizeof(int) * (size_t)(f->ncode + 1));   /* first word of each instruction */
     int *fx_at = NULL, *fx_lbl = NULL, nfx = 0, capfx = 0;              /* every label-relative branch word */
     #define EMIT(w) do { if (n < outcap) out[n] = (w); n++; } while (0)
+    #define EMIT_TUPLE_RESULTS(ins) do { \
+        for (int di = 0; di < (ins)->ndests; di++) { \
+            int nb = (ins)->dest_nb ? (ins)->dest_nb[di] : 0; \
+            int dst = P((ins)->dests[di]); \
+            EMIT(tv_make_abc(nb == 1 ? TV_MOV_RR_N : TV_MOV_RR, dst, wbase + di, 0)); \
+            if (nb == 2) EMIT(tv_make_ad(TV_CLR_NULL, dst, 0)); \
+        } \
+    } while (0)
     #define FIXUP(lbl) do { if (nfx == capfx) { capfx = capfx ? capfx * 2 : 64; \
             fx_at = (int *)realloc(fx_at, sizeof(int) * (size_t)capfx); fx_lbl = (int *)realloc(fx_lbl, sizeof(int) * (size_t)capfx); } \
             fx_at[nfx] = n; fx_lbl[nfx] = (lbl); nfx++; } while (0)
@@ -2691,11 +2699,7 @@ int tc_emit_func(const tc_ir_func *f, const uint8_t *phys, uint32_t *out, int ou
                 if (in->ndests > 1) {                                 /* tuple result: land at window base, copy out */
                     SAFEPT();
                     EMIT(tv_make_ad(TV_FS_CALL, wbase, k));
-                    for (int i = 0; i < in->ndests; i++) {   /* dest_nb: same encoding as arg_nb */
-                        int dnb = in->dest_nb ? in->dest_nb[i] : 0;
-                        EMIT(tv_make_abc(dnb == 1 ? TV_MOV_RR_N : TV_MOV_RR, P(in->dests[i]), wbase + i, 0));
-                        if (dnb == 2) EMIT(tv_make_ad(TV_CLR_NULL, P(in->dests[i]), 0));
-                    }
+                    EMIT_TUPLE_RESULTS(in);
                 } else {
                     int destr = in->ndests > 0 ? P(in->dests[0]) : 0; /* single result lands here on FS_RET */
                     SAFEPT();
@@ -2754,11 +2758,7 @@ int tc_emit_func(const tc_ir_func *f, const uint8_t *phys, uint32_t *out, int ou
                      * were never meant to exist, so both had to move together. */
                     SAFEPT();
                     EMIT(tv_make_abc(TV_FS_CALL_CL, wbase, P(in->a), 0));   /* A=window base, B=closure */
-                    for (int i = 0; i < in->ndests; i++) {
-                        int dnb = in->dest_nb ? in->dest_nb[i] : 0;   /* dest_nb: same encoding as arg_nb */
-                        EMIT(tv_make_abc(dnb == 1 ? TV_MOV_RR_N : TV_MOV_RR, P(in->dests[i]), wbase + i, 0));
-                        if (dnb == 2) EMIT(tv_make_ad(TV_CLR_NULL, P(in->dests[i]), 0));
-                    }
+                    EMIT_TUPLE_RESULTS(in);
                 } else {
                     int destr = in->ndests > 0 ? P(in->dests[0]) : 0;
                     SAFEPT();
@@ -2991,7 +2991,7 @@ int tc_emit_func(const tc_ir_func *f, const uint8_t *phys, uint32_t *out, int ou
                 if (in->ndests > 1) {                             /* tuple result: land at window base, copy out (as CALL) */
                     SAFEPT();
                     EMIT(tv_make_abc(TV_FS_CALL_R, wbase, scratch, 0));
-                    for (int di = 0; di < in->ndests; di++) EMIT(tv_make_abc(TV_MOV_RR, P(in->dests[di]), wbase + di, 0));
+                    EMIT_TUPLE_RESULTS(in);
                 } else {
                     int destr = in->ndests > 0 ? P(in->dests[0]) : 0;
                     SAFEPT();
@@ -3028,6 +3028,7 @@ int tc_emit_func(const tc_ir_func *f, const uint8_t *phys, uint32_t *out, int ou
         }
     }
     free(rows);
+    #undef EMIT_TUPLE_RESULTS
     #undef EMIT
     #undef FIXUP
     #undef JMP_TO

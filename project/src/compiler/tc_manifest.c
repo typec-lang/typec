@@ -3,6 +3,11 @@
  * manifest can contain (objects, arrays, strings with escapes, numbers, literals) and
  * extracts what its callers need: module lookup wants the `test` folder, `name`, `source`
  * and the KEY SETS of `dependencies` / `testDependencies`, the driver wants `compiler.entry`. Anything unexpected → not found. */
+/* glibc under strict C11 declares realpath only with _DEFAULT_SOURCE (or by chance through
+ * _FORTIFY_SOURCE, which GCC on Ubuntu turns on at -O1 and above, and Clang does not). */
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

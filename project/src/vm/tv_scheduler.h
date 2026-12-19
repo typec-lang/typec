@@ -99,9 +99,7 @@ typedef struct tv_worker {
     _Atomic uint32_t    placed_pending;
     uint64_t            place_rng;        /* xorshift state for the placement's second choice */
 
-    /* TV_DRAIN_STATS=<secs>: per-worker drain timing and counts, printed at
-     * that interval (experiment; off unless set). Histogram buckets are the
-     * edges in tv_io.c. */
+#ifdef TV_IO_DRAIN_STATS
     uint8_t             ds_on;
     uint64_t            ds_last_t0, ds_last_t1, ds_report_ns;
     uint32_t            ds_drains, ds_empty, ds_cqes, ds_cap, ds_max_cqes;
@@ -109,12 +107,10 @@ typedef struct tv_worker {
     uint32_t            ds_runs_since, ds_max_runs;
     uint32_t            ds_gc_n, ds_gc_max_us, ds_gc_max_at_ms, ds_gc_cycles;
     uint32_t            ds_dur[16], ds_gap[16], ds_int[16], ds_runs[16], ds_gc[16];
-    /* single inline runs, and the kernel call (submit + get events) per drain */
-    uint32_t            ds_run[16], ds_kern[16], ds_run_n;
-    /* The single longest inline run and kernel call of the window: what it
-     * was and when, since the histograms cannot say. */
+    uint32_t            ds_run[16], ds_kern[16];
     uint32_t            ds_run_max_us, ds_run_max_pid, ds_run_max_fn, ds_run_max_at_ms;
     uint32_t            ds_kern_max_us, ds_kern_max_sqes, ds_kern_max_at_ms;
+#endif
 
     uintptr_t           stack_limit;
 
@@ -126,6 +122,14 @@ typedef struct tv_worker {
     uint32_t            si_ring_idx;
 #endif
 } tv_worker;
+
+#ifdef TV_IO_DRAIN_STATS
+struct tv_core;
+tv_worker* tv_ds_worker(struct tv_core* core);
+void tv_ds_note_gc(tv_worker* w, uint64_t t0, uint64_t t1);
+void tv_ds_note_gc_cycle(tv_worker* w);
+void tv_ds_note_run(tv_worker* w, uint64_t t0, uint64_t t1, uint32_t pid, uint32_t fn);
+#endif
 
 struct tv_process* tv_scheduler_find_work(tv_worker* worker);
 void tv_scheduler_push_local(tv_worker* worker, struct tv_process* proc);

@@ -43,7 +43,9 @@ void tvgc_retain_only(tvgc* gc, void* const* roots, size_t nroots) {
     gc->mark_done   = saved_md;
     gc->cycle_done  = saved_cd;
 
+#ifdef TVGC_VERIFY
     tvgc_verify_run(gc, "post-retain-only");
+#endif
 }
 
 
@@ -88,7 +90,9 @@ static void reserve_split(uint32_t n, void*** dst, uint32_t* cap) {
 }
 
 void tvgc_detach(tvgc* gc, tvgc_package* pkg) {
+#ifdef TVGC_VERIFY
     tvgc_verify_run(gc, "pre-detach");
+#endif
 
     memset(pkg, 0, sizeof *pkg);
 
@@ -218,7 +222,9 @@ static int adopt_package(tvgc* gc, tvgc_package* pkg, int unmarked) {
     TV_FREE(pkg->immortals);
     memset(pkg, 0, sizeof *pkg);
 
+#ifdef TVGC_VERIFY
     tvgc_verify_run(gc, "post-adopt");
+#endif
     return 1;
 }
 

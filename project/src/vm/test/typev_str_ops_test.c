@@ -971,8 +971,7 @@ static void test_copy_results_keep_the_table(void) {
     tv_core* core = tv_core_init(prog);
     assert(core);
     tv_gc* gc = core->gc;
-    gc->alloc_trip = INT64_MAX / 2;
-    gc->in_stress = 1;
+    tv_gc_suspend_pacing(gc);
 
     static tv_string* keep[KEEP_N];
     char buf[32];
@@ -998,8 +997,8 @@ static void test_copy_results_keep_the_table(void) {
         tv_reg zero; zero.i64 = 0;
         tv_str_binary_dispatch(core, STR_SUB_CHAR_AT, 0, keep[i], zero, 0);
         ASSERT_STR_EQ(core->base[0].ptr, "k", "charAt 0");
-        tv_reg far; far.i64 = 1000;
-        tv_str_binary_dispatch(core, STR_SUB_CHAR_AT, 0, keep[i], far, 0);
+        tv_reg past_end; past_end.i64 = 1000;
+        tv_str_binary_dispatch(core, STR_SUB_CHAR_AT, 0, keep[i], past_end, 0);
         if ((tv_string*)core->base[0].ptr != empty) {
             fprintf(stderr, "  FAIL: charAt out of range %d did not return the interned empty string\n", i);
             failed++; return;
@@ -1056,8 +1055,7 @@ static tv_core* intern_test_core(tv_loaded_program** prog_out) {
     build_function(&prog->functions[0], NULL, 0, code, 1, 0, 10);
     tv_core* core = tv_core_init(prog);
     assert(core);
-    core->gc->alloc_trip = INT64_MAX / 2;
-    core->gc->in_stress = 1;
+    tv_gc_suspend_pacing(core->gc);
     *prog_out = prog;
     return core;
 }
@@ -1277,8 +1275,7 @@ static void test_reset_empties_the_table_and_keeps_its_memory(void) {
             failed++; return;
         }
     }
-    gc->alloc_trip = INT64_MAX / 2;
-    gc->in_stress = 1;
+    tv_gc_suspend_pacing(gc);
     tv_string* again = tv_string_new_copy(core, "rs-7", 4);
     assert(again);
     ASSERT_EQ_I64(gc->strtab_count, 1, "the table takes a string again after the reset");

@@ -1,5 +1,8 @@
+#include "env/process_env.h"
 #include "tv_compat.h"
+#ifdef TV_IO_DRAIN_STATS
 #include "tv_time.h"
+#endif
 #include "tvgc_core.h"
 #include "tv_malloc.h"
 
@@ -28,8 +31,7 @@ static void mark_refused(int no_block_bit, void* obj, size_t cell, size_t bump) 
     { static _Atomic int cached_trap = -1;
       int trap = atomic_load_explicit(&cached_trap, memory_order_relaxed);
       if (trap < 0) {
-          const char* e = getenv("TVGC_REFUSED_TRAP");
-          trap = e && e[0]=='1';
+          trap = tv_env_first("TVGC_REFUSED_TRAP") == '1';
           atomic_store_explicit(&cached_trap, trap, memory_order_relaxed);
       }
       int show = trap;
@@ -157,8 +159,7 @@ size_t tvgc_sweep_step(tvgc* gc, size_t budget) {
         { static _Atomic int cached_dbg = -1;
           int dbg = atomic_load_explicit(&cached_dbg, memory_order_relaxed);
           if (dbg < 0) {
-              const char* e = getenv("TVGC_DBG_IMMORTAL");
-              dbg = e && e[0]=='1';
+              dbg = tv_env_first("TVGC_DBG_IMMORTAL") == '1';
               atomic_store_explicit(&cached_dbg, dbg, memory_order_relaxed);
           }
           if (dbg) {
@@ -197,8 +198,7 @@ size_t tvgc_sweep_step(tvgc* gc, size_t budget) {
         { static _Atomic int cached_on = -1;
           int on = atomic_load_explicit(&cached_on, memory_order_relaxed);
           if (on < 0) {
-              const char* e = getenv("TVGC_ASAN_RESYNC");
-              on = e && e[0]=='1';
+              on = tv_env_first("TVGC_ASAN_RESYNC") == '1';
               atomic_store_explicit(&cached_on, on, memory_order_relaxed);
           }
           if (on) tvgc_asan_resync(a); }
@@ -243,8 +243,9 @@ void tvgc_recover_overflow(tvgc* gc) {
                 size_t span = tvgc_block_span(blk, mrk, cell, end);
                 if (tvgc_bm_test(blk, cell) && tvgc_bm_test(mrk, cell)) {
                     void* obj = tvgc_arena_cell(a, cell);
-                    if (tvgc_is_gray(obj)) {
-                        tvgc_clear_gray(obj);
+                    uint8_t v = tvgc_hdr_load(obj);
+                    if (v & TVGC_REALGRAY_BIT) {
+                        tvgc_hdr_store(obj, (uint8_t)(v & ~(TVGC_REALGRAY_BIT | TVGC_GRAY_BIT)));
                         if (gc->traverse) gc->traverse(gc, obj);
                     }
                 }
@@ -256,8 +257,10 @@ void tvgc_recover_overflow(tvgc* gc) {
             tvgc_huge_ent* e = &gc->huge.slots[i];
             if (!e->addr || e->addr == TVGC_HUGE_TOMB) continue;
             if (e->owner != (void*)gc || !e->mark) continue;
-            if (tvgc_type_traversable(e->type) && tvgc_is_gray(e->addr)) {
-                tvgc_clear_gray(e->addr);
+            if (!tvgc_type_traversable(e->type)) continue;
+            uint8_t v = tvgc_hdr_load(e->addr);
+            if (v & TVGC_REALGRAY_BIT) {
+                tvgc_hdr_store(e->addr, (uint8_t)(v & ~(TVGC_REALGRAY_BIT | TVGC_GRAY_BIT)));
                 if (gc->traverse) gc->traverse(gc, e->addr);
             }
         }
@@ -279,6 +282,7 @@ static void tvgc_set_trip(tvgc* gc) {
 }
 
 void tvgc_pace_for(tvgc* gc, size_t cells) {
+#ifdef TVGC_VERIFY
     if (__builtin_expect(gc->stress, 0) && !gc->in_stress) {
         gc->in_stress = 1;
         if (gc->stress == 2) {
@@ -289,29 +293,25 @@ void tvgc_pace_for(tvgc* gc, size_t cells) {
         }
         gc->in_stress = 0;
     }
+#endif
     gc->alloc_trip -= (int64_t)cells;
     if (gc->alloc_trip <= 0) tvgc_pace(gc);
 }
 
-/* Drain-statistics hooks (TV_DRAIN_STATS) live in the VM; the GC is also
- * linked alone into its tests, so they are weak and absent there. */
+#ifdef TV_IO_DRAIN_STATS
 struct tv_worker;
-#if defined(__ELF__)
 struct tv_worker* tv_ds_worker(struct tv_core* core) __attribute__((weak));
 void tv_ds_note_gc(struct tv_worker* w, uint64_t t0, uint64_t t1) __attribute__((weak));
 void tv_ds_note_gc_cycle(struct tv_worker* w) __attribute__((weak));
-#define TVGC_DS_WORKER(core) (tv_ds_worker ? tv_ds_worker(core) : NULL)
-#else
-#define TVGC_DS_WORKER(core) ((struct tv_worker*)0)
-static inline void tv_ds_note_gc(struct tv_worker* w, uint64_t t0, uint64_t t1) { (void)w; (void)t0; (void)t1; }
-static inline void tv_ds_note_gc_cycle(struct tv_worker* w) { (void)w; }
 #endif
 
 void tvgc_pace(tvgc* gc) {
-    struct tv_worker* dsw = TVGC_DS_WORKER(gc->core);
+#ifdef TV_IO_DRAIN_STATS
+    struct tv_worker* dsw = tv_ds_worker ? tv_ds_worker(gc->core) : NULL;
     uint64_t ds_t0 = dsw ? tv_now_ns() : 0;
     int was_pause = gc->state == TVGC_PHASE_PAUSE;
     int synced = 0;
+#endif
     switch (gc->state) {
         case TVGC_PHASE_PAUSE: {
             /* Two budgets since the last cycle, each sized by what its side
@@ -338,7 +338,9 @@ void tvgc_pace(tvgc* gc) {
                     tvgc_cycle_to_sweep(gc);
                     while (tvgc_sweep_step(gc, 64) > 0) { }
                     tvgc_cycle_end(gc);
+#ifdef TV_IO_DRAIN_STATS
                     synced = 1;
+#endif
                 }
             }
             break;
@@ -356,10 +358,12 @@ void tvgc_pace(tvgc* gc) {
         }
     }
     tvgc_set_trip(gc);
+#ifdef TV_IO_DRAIN_STATS
     if (dsw) {
         if (synced || (was_pause && gc->state != TVGC_PHASE_PAUSE)) tv_ds_note_gc_cycle(dsw);
         if (synced || !was_pause) tv_ds_note_gc(dsw, ds_t0, tv_now_ns());
     }
+#endif
 }
 
 
@@ -445,8 +449,6 @@ void tvgc_stat_register(void) {
     if (!done) { done = 1; atexit(dbg_dump); }
 }
 void tvgc_dbg_scav(unsigned long cells) { dbg_scav_calls++; dbg_scav_cells += cells; }
-#else
-void tvgc_dbg_scav(unsigned long cells) { (void)cells; }
 #endif
 
 /* Empty arenas go back to the cage pool at once; the pool hands them out
@@ -473,7 +475,9 @@ void tvgc_cycle_end(tvgc* gc) {
 #ifdef TVGC_STAT
     dbg_cyc++; if (!gc->is_major) dbg_minor++;
 #endif
+#ifdef TVGC_VERIFY
     tvgc_verify_run(gc, "cycle-end");
+#endif
     const int was_major = gc->is_major;
 
     if (was_major) gc->ext_live_cells = gc->ext_cells;
@@ -502,7 +506,7 @@ void tvgc_cycle_end(tvgc* gc) {
 
     { static _Atomic int cached_pt = -1;            /* every racing thread computes the same value */
       int pt = atomic_load_explicit(&cached_pt, memory_order_relaxed);
-      if (pt < 0) { const char* e = getenv("TVGC_PACE_TRACE"); pt = e && e[0]=='1';
+      if (pt < 0) { pt = tv_env_first("TVGC_PACE_TRACE") == '1';
                     atomic_store_explicit(&cached_pt, pt, memory_order_relaxed); }
       if (pt) fprintf(stderr,
           "[PACE] gc=%p arenas=%u cells_total=%llu seq=%llu was_major=%d next_major=%d live_blocks=%llu "

@@ -1,4 +1,5 @@
 
+#include "env/process_env.h"
 #include "tv_compat.h"
 #include "typev.h"
 #include "tv_malloc.h"
@@ -163,9 +164,14 @@ static inline int64_t tv_find_first_str(const uint64_t* d, uint64_t len,
 }
 
 
+#if defined(TV_TESTING) || defined(TV_DEBUG_COUNTERS)
 static _Atomic uint64_t dbg_select_resume_count = 0;
 static _Atomic uint64_t dbg_select_wait_blocked = 0;
 static _Atomic uint64_t dbg_select_wait_nonblocked = 0;
+#define TV_SELECT_COUNT(counter) atomic_fetch_add_explicit(&(counter), 1, memory_order_relaxed)
+#else
+#define TV_SELECT_COUNT(counter) ((void)0)
+#endif
 
 #ifdef TV_AWAIT_TRACE
 #define TV_TRACE_RING_SIZE      32768u
@@ -308,7 +314,7 @@ static void tv_await_trace_dump(void) {
 }
 
 __attribute__((constructor)) static void tv_await_trace_init(void) {
-    tv_await_trace_enabled = (getenv("TV_AWAIT_TRACE_ENABLED") != NULL);
+    tv_await_trace_enabled = tv_env_has("TV_AWAIT_TRACE_ENABLED");
     if (tv_await_trace_enabled) atexit(tv_await_trace_dump);
 }
 #endif
@@ -340,11 +346,11 @@ __attribute__((constructor)) static void tv_await_trace_init(void) {
 } while(0)
 
 #define TV_REF_STORE(obj, slot, val, store) do {                                   \
-    tv_obj_header* rs_h_ = (tv_obj_header*)(obj);                                  \
-    if (__builtin_expect(rs_h_->_gc_fast, 1)) { store; }                           \
+    uint8_t rs_v_ = tvgc_hdr_load(obj);                                            \
+    if (__builtin_expect(!!(rs_v_ & TVGC_GRAY_BIT), 1)) { store; }                 \
     else {                                                                         \
-        if (TV_UNLIKELY(rs_h_->_shared))                                           \
-            tv_guard_ref(core, (void*)(obj), (const void*)(slot), (uint64_t)(val), pc); \
+        if (TV_UNLIKELY(rs_v_ & TVGC_SHARED_BIT))                                  \
+            TV_GUARD_REF(obj, slot, val);                                          \
         store;                                                                     \
         tvgc_barrier_slow(core->gc, (void*)(obj));                                 \
     }                                                                              \
@@ -738,8 +744,7 @@ tv_proc_wrapper* proc_wrapper_alloc_init(tv_core* core, tv_process* child) {
     static _Atomic int chaos_fail_left = -1;
     int left = atomic_load_explicit(&chaos_fail_left, memory_order_relaxed);
     if (left < 0) {
-        const char* e = getenv("TV_CHAOS_HANDLE_FAIL");
-        left = e ? atoi(e) : 0;
+        left = tv_env_int("TV_CHAOS_HANDLE_FAIL", 0);
         atomic_store_explicit(&chaos_fail_left, left, memory_order_relaxed);
     }
     if (left > 0 && atomic_fetch_sub_explicit(&chaos_fail_left, 1, memory_order_relaxed) > 0)
@@ -1011,7 +1016,7 @@ void tv_ffi_fail(tv_core* core, uint8_t code, const char* msg) {
 void tv_op_throw(tv_core* core, void* msg, uint8_t code) {
     tv_string* str = NULL;
     if (msg && (tv_arena_cage_contains(msg) || tv_program_is_literal(core->program, msg)) &&
-        ((tv_obj_header*)msg)->type == TV_OBJ_STRING)
+        (tvgc_hdr_load(msg) & TVGC_TYPE_MASK) == TV_OBJ_STRING)
         str = (tv_string*)msg;
     fputs("typev: uncaught exception", stderr);
     if (str) {
@@ -1163,8 +1168,7 @@ int tv_core_run(tv_core* core) {
     }
 
     if (core->select_resume_ctx) {
-        atomic_fetch_add_explicit(&dbg_select_resume_count, 1,
-                                  memory_order_relaxed);
+        TV_SELECT_COUNT(dbg_select_resume_count);
         tv_select_ctx* sctx = core->select_resume_ctx;
         core->select_resume_ctx = NULL;
         tv_select_token* tok = sctx->token;
@@ -1284,7 +1288,7 @@ select_resume_done:;
                     pub == -1 ? TV_ERR_GLOBAL_FOREIGN : TV_ERR_GENERIC;
             return -1;
         }
-        if (TV_UNLIKELY(tv_san_on | tv_guard_on) && d < core->n_ptr_globals)
+        if (TV_UNLIKELY(TV_MARKS_ON) && d < core->n_ptr_globals)
             tv_san_publish(core, (void*)R[a].ptr, pc);
     } NEXT;
 
@@ -2178,8 +2182,8 @@ select_resume_done:;
         uint8_t  a = bc_a(inst);
         uint16_t d = bc_d(inst);
         if (R[a].ptr != 0) {
-            tv_obj_header* h = (tv_obj_header*)R[a].ptr;
-            if (h->type == TV_OBJ_CLASS || h->type == TV_OBJ_CLASS_PTR) {
+            uint8_t t = tvgc_hdr_load((void*)R[a].ptr) & TVGC_TYPE_MASK;
+            if (t == TV_OBJ_CLASS || t == TV_OBJ_CLASS_PTR) {
                 tv_class* cls = (tv_class*)R[a].ptr;
                 if (cls->uid == (uint32_t)d) pc++;
             }
@@ -2190,8 +2194,8 @@ select_resume_done:;
         uint8_t  a = bc_a(inst);
         uint16_t d = bc_d(inst);
         if (R[a].ptr != 0) {
-            tv_obj_header* h = (tv_obj_header*)R[a].ptr;
-            if (h->type == TV_OBJ_CLASS || h->type == TV_OBJ_CLASS_PTR) {
+            uint8_t t = tvgc_hdr_load((void*)R[a].ptr) & TVGC_TYPE_MASK;
+            if (t == TV_OBJ_CLASS || t == TV_OBJ_CLASS_PTR) {
                 tv_class* cls = (tv_class*)R[a].ptr;
                 if (cls->method_name_bm != NULL) {
                     uint16_t word_idx = d / 64;
@@ -2294,7 +2298,7 @@ select_resume_done:;
             return -1;
         }
         TV_SAN_WRITE(dest, "an array (copyFrom)");
-        if (TV_UNLIKELY(dest->header._shared) && dest->isptr && src->len > 0) tv_guard_shape(core, dest, "an array (copyFrom)", pc);
+        if (TV_UNLIKELY(tvgc_hdr_load(dest) & TVGC_SHARED_BIT) && dest->isptr && src->len > 0) tv_guard_shape(core, dest, "an array (copyFrom)", pc);
         (void)tv_op_array_extend_from(core, dest, src, start);
     } NEXT;
 
@@ -2390,7 +2394,7 @@ select_resume_done:;
         uint8_t esize = arr->esize;
         uint64_t len = arr->len;
         uint64_t cap = arr->cap;
-        if (TV_UNLIKELY(len >= cap) && arr->header._shared) {
+        if (TV_UNLIKELY(len >= cap) && (tvgc_hdr_load(arr) & TVGC_SHARED_BIT)) {
             if (tv_guard_num_quick(core, arr, 1, R[b].u64, NULL) || tv_guard_push(core, arr, R[b].u64, pc)) NEXT;      /* made in place: the array stays frozen */
             cap = arr->cap;                                         /* read by nobody any more: it has its room back */
         }
@@ -2452,7 +2456,7 @@ select_resume_done:;
             return -1;
         }
         TV_SAN_WRITE(arr, "an array (pop)");
-        if (TV_UNLIKELY(arr->header._shared)) {
+        if (TV_UNLIKELY(tvgc_hdr_load(arr) & TVGC_SHARED_BIT)) {
             if (tv_guard_num_quick(core, arr, 0, 0, &R[a].u64) || tv_guard_pop(core, arr, &R[a].u64)) NEXT;      /* made in place: the array stays frozen */
             tv_guard_shape(core, arr, "an array (pop)", pc);
         }
@@ -2489,7 +2493,7 @@ select_resume_done:;
             return -1;
         }
         TV_SAN_WRITE(arr, "an array (insert)");
-        if (TV_UNLIKELY(arr->header._shared)) { tv_guard_shape(core, arr, "an array (insert)", pc); cap = arr->cap; }
+        if (TV_UNLIKELY(tvgc_hdr_load(arr) & TVGC_SHARED_BIT)) { tv_guard_shape(core, arr, "an array (insert)", pc); cap = arr->cap; }
         if (__builtin_expect(len >= cap, 0)) {
             uint64_t new_cap = cap ? cap * 2 : 8;
             size_t new_size = new_cap * esize;
@@ -2562,7 +2566,7 @@ select_resume_done:;
                     (unsigned long)idx, (unsigned long)old_len); return -1;
         }
         TV_SAN_WRITE(arr, "an array (remove)");
-        if (TV_UNLIKELY(arr->header._shared)) tv_guard_shape(core, arr, "an array (remove)", pc);
+        if (TV_UNLIKELY(tvgc_hdr_load(arr) & TVGC_SHARED_BIT)) tv_guard_shape(core, arr, "an array (remove)", pc);
         ASSERT_WREG(a);
         R[a].u64 = 0;
         memcpy(&R[a], arr->data + idx * esize, esize);
@@ -2598,7 +2602,7 @@ select_resume_done:;
         if (TV_UNLIKELY(!arr2)) goto L_illegal_access;
         uint64_t new_len = arr1->len + arr2->len;
         uint8_t esize = arr1->esize;
-        int arr_type = arr1->header.type;
+        int arr_type = tvgc_hdr_load(arr1) & TVGC_TYPE_MASK;
         size_t data_size = new_len * esize;
         int result_nullable = (arr1->ext_flags | arr2->ext_flags) & TV_ARRAY_EXT_NULLABLE;
         size_t nullbm_bytes = result_nullable ? TV_ARR_NB_BYTES(new_len) : 0;
@@ -2721,7 +2725,7 @@ select_resume_done:;
             }
         } else {
             if (arr->isptr && esize == 8 && R[c].ptr &&
-                ((tv_obj_header*)R[c].ptr)->type == TV_OBJ_STRING) {
+                (tvgc_hdr_load((void*)R[c].ptr) & TVGC_TYPE_MASK) == TV_OBJ_STRING) {
                 result = tv_find_first_str((const uint64_t*)data, len,
                                            (tv_string*)R[c].ptr);
             } else {
@@ -2813,7 +2817,7 @@ select_resume_done:;
             } break;
             }
         } else if (arr->isptr && esize == 8 && R[c].ptr &&
-                   ((tv_obj_header*)R[c].ptr)->type == TV_OBJ_STRING) {
+                   (tvgc_hdr_load((void*)R[c].ptr) & TVGC_TYPE_MASK) == TV_OBJ_STRING) {
             found = tv_find_first_str((const uint64_t*)data, len,
                                       (tv_string*)R[c].ptr) >= 0;
         } else {
@@ -3342,7 +3346,7 @@ select_resume_done:;
         if (TV_UNLIKELY(!cl)) goto L_illegal_access;
         tv_process* child = (tv_process*)tv_op_proc_spawn_cl(core, cl);
         if (TV_UNLIKELY(!child)) goto spawn_full;
-        if (TV_UNLIKELY(tv_san_on)) tv_san_share(core, child, cl, pc);
+        TV_SAN_CHECK(tv_san_share(core, child, cl, pc));
         ASSERT_WREG(a);
         R[a].ptr = (uintptr_t)child;
     } NEXT;
@@ -3376,8 +3380,7 @@ select_resume_done:;
         uint8_t a = bc_a(inst);
         uint8_t b = bc_b(inst);
         uint8_t c = bc_c(inst);
-        if (TV_UNLIKELY(tv_san_on))
-            tv_san_share(core, (tv_process*)R[a].ptr, (void*)R[b].ptr, pc);
+        TV_SAN_CHECK(tv_san_share(core, (tv_process*)R[a].ptr, (void*)R[b].ptr, pc));
         if (TV_UNLIKELY(core->guard_bounce)) tv_guard_note_arg(core, (tv_process*)R[a].ptr, (void*)R[b].ptr);
         tv_op_proc_set_arg_ptr(core, (tv_process*)R[a].ptr, c,
                                (void*)R[b].ptr);
@@ -3571,14 +3574,12 @@ select_resume_done:;
 
         ASSERT_WREG(a);
         R[a] = w_ret->result;
-        if (TV_UNLIKELY(tv_san_on) && w_ret->result_is_ptr)
-            tv_san_result(core, (void*)R[a].ptr, pc);
+        TV_SAN_CHECK(if (w_ret->result_is_ptr) tv_san_result(core, (void*)R[a].ptr, pc));
 #ifdef TVGC_ASAN
         { static _Atomic int cached_dbg = -1;
           int dbg = atomic_load_explicit(&cached_dbg, memory_order_relaxed);
           if (dbg < 0) {
-              const char* e = getenv("TVGC_DBG_IMMORTAL");
-              dbg = e && e[0]=='1';
+              dbg = tv_env_first("TVGC_DBG_IMMORTAL") == '1';
               atomic_store_explicit(&cached_dbg, dbg, memory_order_relaxed);
           }
           if (dbg && w_ret->result_is_ptr && w_ret->result.ptr) {
@@ -3692,8 +3693,7 @@ select_resume_done:;
         R[a].ptr = 0;                                  /* named by the map: no stale value while it allocates */
         void* w = tv_op_shared_spawn(core, (tv_channel*)R[b].ptr, (void*)R[c].ptr, (int)(flags & 1));
         if (TV_UNLIKELY(!w)) { fprintf(stderr, "typev: SHARED_SPAWN failed (out of memory)\n"); return TV_RUN_ERROR; }
-        if (TV_UNLIKELY(tv_san_on))
-            tv_san_share_owner(core, (tv_proc_wrapper*)w, (void*)R[c].ptr, pc);
+        TV_SAN_CHECK(tv_san_share_owner(core, (tv_proc_wrapper*)w, (void*)R[c].ptr, pc));
         R[a].ptr = (uintptr_t)w;
     } NEXT;
 
@@ -3839,8 +3839,8 @@ select_resume_done:;
         tv_ps_dispatch(&child->packed_state);
 
         int child_status = TV_UNLIKELY(tv_guard_on) ? tv_guard_run_child(child_core) : tv_core_run(child_core);
-        if (TV_UNLIKELY(tv_marks_on) && (child_status == TV_RUN_OK || child_status == TV_RUN_ERROR)) {
-            if (tv_san_on || child->guard_reader || child->result_is_ptr || child->guard_nkids) tv_san_end(child, child_status);
+        if (TV_UNLIKELY(TV_MARKS_ON) && (child_status == TV_RUN_OK || child_status == TV_RUN_ERROR)) {
+            if (TV_SAN_ON || child->guard_reader || child->result_is_ptr || child->guard_nkids) tv_san_end(child, child_status);
             else if (child->guard_bare) tv_guard_bare_end(child);
         }
 
@@ -4422,8 +4422,7 @@ select_resume_done:;
 
         if (result == TV_SELECT_BLOCKED) {
             /* The resuming worker may already have finished this process. */
-            atomic_fetch_add_explicit(&dbg_select_wait_blocked, 1,
-                                      memory_order_relaxed);
+            TV_SELECT_COUNT(dbg_select_wait_blocked);
             return TV_BLOCKED;
         }
 
@@ -4451,8 +4450,7 @@ select_resume_done:;
         core->select_resume_ctx = NULL;
         TV_DBG_HOT("[DBG][op] SELECT_WAIT NON_BLOCKED pid=%u result=%d\n",
                 this_proc->pid, result);
-        atomic_fetch_add_explicit(&dbg_select_wait_nonblocked, 1,
-                                  memory_order_relaxed);
+        TV_SELECT_COUNT(dbg_select_wait_nonblocked);
 
         tv_ps_set_token(&this_proc->packed_state, 0);
 
@@ -5760,6 +5758,7 @@ ffi_d_done:;
     return -1;
 }
 
+#if defined(TV_TESTING) || defined(TV_DEBUG_COUNTERS)
 void tv_core_debug_dump_counters(void) {
     fprintf(stderr,
             "TVDBG_CORE select_resume=%llu select_wait_blocked=%llu "
@@ -5772,3 +5771,4 @@ void tv_core_debug_dump_counters(void) {
                                                      memory_order_relaxed));
     fflush(stderr);
 }
+#endif

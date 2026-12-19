@@ -3,7 +3,7 @@
 # tests/README.md carries the why.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-DECL="${DECL:-$ROOT/stdlib/_ffi/json.tc}"
+DECL="${DECL:-$ROOT/stdlib/src/_ffi/json.tc}"
 BIND="${BIND:-$ROOT/src/vm/ffi/ffi_stdjson.c}"
 
 for f in "$DECL" "$BIND"; do

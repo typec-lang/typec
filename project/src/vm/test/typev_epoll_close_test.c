@@ -383,6 +383,86 @@ static int test_reused_number_other_worker(void) {
     return failed;
 }
 
+#if TV_IO_HAS_EPOLL
+static int refused_calls;
+static void fake_stream_recv(tv_core* core, tv_reg* args) {
+    refused_calls++;
+    if (args[0].i64 < 0) { args[0].u64 = 0xE0; return; }
+    core->io_request_pending = 1;
+    core->io_req.op = TV_IO_OP_POLL_READ;
+    core->io_req.fd = (int)args[0].i64;
+    core->io_req.fd_kind = TV_FD_SOCKET;
+    core->io_req.result_type = TV_IO_RES_NONE;
+    core->io_req.status_type = TV_IO_RES_NONE;
+}
+
+static int test_refused_submission_results(void) {
+    printf("\n=== close Test 7: a refused submission sets every result of the call ===\n");
+    int failed = 0;
+
+    tv_core core; memset(&core, 0, sizeof core);
+    tv_reg r[3];
+    r[0].i64 = 5; r[1].u64 = 77; r[2].u64 = 77;
+    core.io_req.result_type = TV_IO_RES_I32;
+    if (tv_io_refused_result(&core, r, 3, 1) != 0 || r[0].i64 != -EBUSY || r[1].u64 != 0 || r[2].u64 != 0) {
+        printf("  FAILED: numeric results got %lld, %llu, %llu\n", (long long)r[0].i64, (unsigned long long)r[1].u64, (unsigned long long)r[2].u64);
+        failed = 1;
+    }
+    r[0].i64 = 5; r[1].u64 = 77;
+    core.io_req.result_type = TV_IO_RES_NONE;
+    if (tv_io_refused_result(&core, r, 1, 1) != 1 || r[0].i64 != -EBUSY || r[1].u64 != 77) {
+        printf("  FAILED: a call that runs again got %lld and lost an argument\n", (long long)r[0].i64);
+        failed = 1;
+    }
+    r[0].i64 = 5;
+    if (tv_io_refused_result(&core, r, 1, 0) != 0 || r[0].i64 != 5) {
+        printf("  FAILED: a call that does not run again was written\n");
+        failed = 1;
+    }
+    core.io_req.result_type = TV_IO_RES_PTR;
+    if (tv_io_refused_result(&core, r, 1, 1) != 0 || r[0].i64 != 5) {
+        printf("  FAILED: a pointer result was written\n");
+        failed = 1;
+    }
+
+    test_ctx ctx;
+    ctx_init(&ctx);
+    tv_worker* w = &ctx.workers[0];
+    free(ctx.prog->functions[0].memory);
+    uint32_t code[] = { make_ad(FFI_CALL_D, 0, 0), make_ad(FS_RET, 0, 1) };
+    build_function(&ctx.prog->functions[0], code, 2, 2);
+    tv_ffi_entry recv_entry = { .fn = fake_stream_recv, .nargs = 1, .nrets = 1 };
+    ctx.prog->ffi_table = &recv_entry;
+    ctx.prog->ffi_table_count = 1;
+    int pair[2];
+    int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    assert(rc == 0);
+    tv_io_attach((intptr_t)pair[0]);
+    tv_process* p = create_proc(&ctx, w);
+    int queue = w->io.ep_fd;
+    int saved = dup(queue);
+    assert(saved >= 0);
+    close(queue);
+    p->core.base[0].i64 = pair[0];
+    refused_calls = 0;
+    rc = tv_core_run(&p->core);
+    if (refused_calls != 2 || p->core.base[0].u64 != 0xE0 || rc == TV_BLOCKED) {
+        printf("  FAILED: run gave %d after %d calls with result 0x%llx; want two calls and the marker of an empty result\n",
+               rc, refused_calls, (unsigned long long)p->core.base[0].u64);
+        failed = 1;
+    }
+    rc = dup2(saved, queue);
+    assert(rc == queue);
+    close(saved);
+    close(pair[0]); close(pair[1]);
+    tv_process_destroy(&ctx.rt, NULL, p);
+    ctx.prog->ffi_table = NULL; ctx.prog->ffi_table_count = 0;
+    ctx_destroy(&ctx);
+    if (!failed) printf("  PASSED\n");
+    return failed;
+}
+#endif
+
 int main(void) {
     printf("=== Type-V close tests (%s) ===\n", TV_IO_HAS_EPOLL ? "epoll" : "kqueue");
     int failed = 0;
@@ -392,6 +472,9 @@ int main(void) {
     failed += test_notice_before_close();
     failed += test_two_workers_one_fd();
     failed += test_reused_number_other_worker();
+#if TV_IO_HAS_EPOLL
+    failed += test_refused_submission_results();
+#endif
     if (failed) { printf("\n%d test(s) FAILED\n", failed); return 1; }
     printf("\nAll close tests PASSED\n");
     return 0;

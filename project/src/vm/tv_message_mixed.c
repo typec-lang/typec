@@ -118,11 +118,8 @@ int tv_message_compact_mixed(tv_core* core, tv_gc* source, tv_reg* root) {
         if (g.bytes > MIXED_BYTES) return 0;
     }
     tv_gc* gc = core->gc;
-    int64_t trip = gc->alloc_trip;
-    uint8_t stress = gc->in_stress;
+    tv_gc_pacing saved = tv_gc_suspend_pacing(gc);
     uint64_t before = gc->cells_allocated;
-    gc->alloc_trip = INT64_MAX / 2;
-    gc->in_stress = 1;
     for (unsigned at = 0; at < g.count; at++) {
         tv_obj_header* h = g.from[at];
         switch (h->type) {
@@ -178,8 +175,7 @@ int tv_message_compact_mixed(tv_core* core, tv_gc* source, tv_reg* root) {
                 ((uintptr_t*)a->data)[i] = mixed_forward(&g, ((uintptr_t*)a->data)[i]);
         }
     }
-    gc->in_stress = stress;
-    gc->alloc_trip = trip - (int64_t)(gc->cells_allocated - before);
+    tv_gc_resume_pacing(gc, saved, (int64_t)(gc->cells_allocated - before));
     root->ptr = (uintptr_t)g.to[0];
 #ifdef TVGC_STAT
     atomic_fetch_add(&mixed_copies, 1);

@@ -97,9 +97,10 @@ static void ffi_sys_homedir(tv_core* core, tv_reg* args) {
         set_str(core, args, "");
     }
 #else
-    const char* home = getenv("HOME");
+    char* home = tvffi_host->env_get("HOME");
     if (home) {
         set_str(core, args, home);
+        tvffi_host->env_free(home);
         return;
     }
     struct passwd* pw = getpwuid(getuid());
@@ -118,13 +119,17 @@ static void ffi_sys_tmpdir(tv_core* core, tv_reg* args) {
         set_str(core, args, "C:\\Temp");
     }
 #else
-    const char* tmp = getenv("TMPDIR");
-    if (!tmp || tmp[0] == '\0') tmp = getenv("TMP");
-    if (!tmp || tmp[0] == '\0') tmp = getenv("TEMP");
-    if (!tmp || tmp[0] == '\0') tmp = "/tmp";
-    size_t len = strlen(tmp);
-    if (len > 1 && tmp[len - 1] == '/') len--;
-    set_str_n(core, args, tmp, len);
+    static const char* const names[] = { "TMPDIR", "TMP", "TEMP" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char* tmp = tvffi_host->env_get(names[i]);
+        if (!tmp) continue;
+        size_t len = strlen(tmp);
+        if (len > 1 && tmp[len - 1] == '/') len--;
+        if (len) set_str_n(core, args, tmp, len);
+        tvffi_host->env_free(tmp);
+        if (len) return;
+    }
+    set_str(core, args, "/tmp");
 #endif
 }
 

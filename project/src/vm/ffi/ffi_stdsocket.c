@@ -294,7 +294,9 @@ static void ffi_socket_read_send(tv_core* core, tv_reg* args) {
 
 static void ffi_socket_close(tv_core* core, tv_reg* args) {
     int32_t fd = args[0].i32;
+#if !defined(_WIN32)
     tv_io_fd_closed((struct tv_worker*)core->current_worker, fd);
+#endif
     int rc = tv_sock_close((tv_fd_t)fd);
     args[0].i64 = (int64_t)rc;
 }
@@ -656,10 +658,6 @@ static void ffi_socket_has_unix(tv_core* core, tv_reg* args) {
 static void ffi_socket_stream_recv(tv_core* core, tv_reg* args) {
     int32_t fd = args[0].i32;
 
-/* Buffer rings are an io_uring feature, not a property of completion-based
-   backends in general. Under the old guard this block reached IOCP, where
-   tv_io_backend has no buf_ring_ok member at all. On Linux and macOS the
-   condition is unchanged. */
 #if TV_IO_HAS_URING
     tv_io_backend* io = &core->current_worker->io;
     if (io->buf_ring_ok) {
@@ -697,6 +695,8 @@ static void ffi_socket_stream_recv(tv_core* core, tv_reg* args) {
         core->io_req.status_type = TV_IO_RES_NONE;
         return;
     }
+#endif
+#if TV_IO_COMPLETION_BASED
     {
         size_t buf_sz = 4096;
         size_t total = sizeof(tv_array) + buf_sz;

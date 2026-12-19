@@ -546,7 +546,11 @@ static int test_bounded_push_against_thieves(void) {
     tv_worker* w = &s.workers[0];
     tv_deque_array* first = atomic_load_explicit(&w->local_deque.array, memory_order_relaxed);
 
+#if defined(_WIN32)
+    tv_process* procs = _aligned_malloc((size_t)OVF_N * sizeof(tv_process), 64);
+#else
     tv_process* procs = aligned_alloc(64, (size_t)OVF_N * sizeof(tv_process));
+#endif
     assert(procs);
     memset(procs, 0, (size_t)OVF_N * sizeof(tv_process));
     for (int i = 0; i < OVF_N; i++) {
@@ -613,7 +617,11 @@ static int test_bounded_push_against_thieves(void) {
     s.global_tail = NULL;
     s.global_count = 0;
     tv_scheduler_destroy(&s);
+#if defined(_WIN32)
+    _aligned_free(procs);
+#else
     free(procs);
+#endif
     test_env_destroy(&env);
     return failures;
 }

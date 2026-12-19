@@ -72,13 +72,9 @@ static void ffi_time_unix_to_local(tv_core *core, tv_reg *args) {
     }
 
     timelib_time *t = timelib_time_ctor();
-    timelib_unixtime2local(t, (timelib_sll)ts);
+    /* Local conversion dispatches on the zone type and sets z for this instant. */
     timelib_set_timezone(t, tzi);
-    timelib_update_ts(t, tzi);
-
-    timelib_time_offset *off = timelib_get_time_zone_info((timelib_sll)ts, tzi);
-    int32_t offset = off ? off->offset : 0;
-    if (off) timelib_time_offset_dtor(off);
+    timelib_unixtime2local(t, (timelib_sll)ts);
 
     args[0].i64 = (int64_t)t->y;
     args[1].i64 = (int64_t)t->m;
@@ -86,7 +82,7 @@ static void ffi_time_unix_to_local(tv_core *core, tv_reg *args) {
     args[3].i64 = (int64_t)t->h;
     args[4].i64 = (int64_t)t->i;
     args[5].i64 = (int64_t)t->s;
-    args[6].i64 = (int64_t)offset;
+    args[6].i64 = (int64_t)t->z;
 
     timelib_time_dtor(t);
 }

@@ -655,6 +655,12 @@ void generic_recheck_args(tc_check *cc, tc_expr *e, tc_sem *sig,
 void record_generic_call(tc_check *cc, tc_decl *callee, tc_gbind *binds, int nb, uint32_t line, uint32_t col) {
     tc_decl *cur = (tc_decl *)cc->cur_decl;
     if (!cur || cur->kind != TC_D_FN || cur->ngenerics == 0 || !callee || callee->kind != TC_D_FN || callee->ngenerics == 0) return;
+    if (!cur->gcalls && cc->gcall_decls) {
+        tc_decl *head = atomic_load_explicit(cc->gcall_decls, memory_order_relaxed);
+        do cur->gcalls_next = head;
+        while (!atomic_compare_exchange_weak_explicit(cc->gcall_decls, &head, cur,
+                                                      memory_order_release, memory_order_relaxed));
+    }
     if (cur->ngcalls == cur->gcalls_cap) {
         cur->gcalls_cap = cur->gcalls_cap ? cur->gcalls_cap * 2 : 4;
         cur->gcalls = realloc(cur->gcalls, sizeof(tc_gcall) * (size_t)cur->gcalls_cap);
@@ -665,6 +671,19 @@ void record_generic_call(tc_check *cc, tc_decl *callee, tc_gbind *binds, int nb,
     gc->args = (tc_sem **)malloc(sizeof(tc_sem *) * (size_t)(nb > 0 ? nb : 1));
     if (!gc->args) abort();
     for (int g = 0; g < nb; g++) gc->args[g] = binds[g].type;
+}
+
+void release_generic_calls(tc_check *cc) {
+    if (!cc->gcall_decls) return;
+    tc_decl *d = atomic_exchange_explicit(cc->gcall_decls, NULL, memory_order_acquire);
+    while (d) {
+        tc_decl *next = d->gcalls_next;
+        tc_gcall *calls = (tc_gcall *)d->gcalls;
+        for (int c = 0; calls && c < d->ngcalls; c++) free(calls[c].args);
+        free(d->gcalls); d->gcalls = NULL; d->ngcalls = d->gcalls_cap = 0;
+        d->gcalls_next = NULL;
+        d = next;
+    }
 }
 
 typedef struct {
@@ -967,6 +986,7 @@ void check_expanding_chains(tc_check *cc, tc_module *m) {
         free(f->gcalls); f->gcalls = NULL; f->ngcalls = f->gcalls_cap = 0;
     }
     free(w.owners); free(w.uses);
+    release_generic_calls(cc);
 }
 
 /* Stamp the call node with the resolved type arguments (declaration order; NULL = unbound) so

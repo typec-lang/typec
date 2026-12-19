@@ -134,7 +134,12 @@ static int test_deferred_destroy_slot(void) {
     tv_process* p = tv_process_create(&rt, NULL, 0);
     assert(p);
     uint32_t pid = p->pid;
-    tv_pid_ref_inc(&rt.pid_table, pid);
+    if (tv_pid_table_get_ref(&rt.pid_table, pid) != p) {
+        printf("  FAILED: could not pin the live process\n");
+        tv_runtime_shutdown(&rt);
+        free_program(prog);
+        return 1;
+    }
 
     set_state(p, TV_PROC_RUNNING);
     tv_proc_kill(p, 1, &rt);

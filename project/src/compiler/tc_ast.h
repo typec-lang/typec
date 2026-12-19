@@ -435,6 +435,7 @@ struct tc_decl {
      * the checker inferred, written over this function's own parameters (tc_gcall, tc_chk.h);
      * the expanding-instantiation pass walks them (check_expanding_chains) */
     void        *gcalls; int ngcalls, gcalls_cap;
+    struct tc_decl *gcalls_next;
     const struct tc_sem_iface *common_origin; /* synthesized interface source pair; lexical ownership stays separate */
 };
 

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE 1
 #endif
 
+#include "env/process_env.h"
 #include "tv_share_san.h"
 #include "tv_guard_num.h"
 #include "tv_compat.h"
@@ -84,24 +85,14 @@ static tv_vm_entry_fn vm_entry_fn = NULL;
 
 extern int tv_safepoint_slow(tv_core* core);
 
+#ifdef TV_ASM_COUNTERS
+static bool asm_diag_enabled;
 static _Atomic uint64_t fallback_total_count;
 static _Atomic uint64_t fallback_ffi_call_count;
 static _Atomic uint64_t fallback_default_count;
 static _Atomic uint64_t fallback_by_op[256];
-static _Atomic int asm_diag_enabled = -1;
-
-static inline int asm_diag(void) {
-    int on = atomic_load_explicit(&asm_diag_enabled, memory_order_relaxed);
-    if (on < 0) {
-        const char* env = getenv("TV_ASM_DIAG");
-        on = (env && env[0] == '1') ? 1 : 0;
-        atomic_store_explicit(&asm_diag_enabled, on, memory_order_relaxed);
-    }
-    return on;
-}
 
 static void tv_asm_dump_diag(void) {
-    if (!asm_diag()) return;
     fprintf(stderr, "[ASM_DIAG] fallback total=%llu FFI_CALL=%llu default=%llu\n",
             (unsigned long long)fallback_total_count,
             (unsigned long long)fallback_ffi_call_count,
@@ -121,6 +112,7 @@ static void tv_asm_dump_diag(void) {
         snap[best] = 0;
     }
 }
+#endif
 
 
 static void* struct_from_shape(tv_struct* s, const tv_loaded_struct_shape* shape) {
@@ -304,7 +296,7 @@ int tv_asm_arr_extend(tv_core* core, uint64_t* arr_reg_ptr, uint64_t new_len) {
     tv_array* arr = (tv_array*)(uintptr_t)*arr_reg_ptr;
     if (TV_UNLIKELY(!arr)) { tv_set_null_deref_error(core, NULL); return -1; }
     if (new_len == arr->len) return 0;
-    if (TV_UNLIKELY(arr->header._shared)) tv_guard_shape(core, arr, "an array (resize)", NULL);
+    if (TV_UNLIKELY(tvgc_hdr_load(arr) & TVGC_SHARED_BIT)) tv_guard_shape(core, arr, "an array (resize)", NULL);
     if (new_len > arr->len) {
         if (arr->esize == 0 || new_len > SIZE_MAX / arr->esize) return -1;
         size_t new_size = new_len * arr->esize;
@@ -352,7 +344,7 @@ void* tv_asm_arr_slice(tv_core* core, tv_array* src, uint64_t start, uint64_t en
     if (end > src->len) end = src->len;
     if (start > end) start = end;
     uint64_t new_len = end - start;
-    int slice_type = src->header.type;
+    int slice_type = tvgc_hdr_load(src) & TVGC_TYPE_MASK;
     size_t slice_data = new_len * src->esize;
     size_t nullbm_bytes = (src->ext_flags & TV_ARRAY_EXT_NULLABLE)
                               ? TV_ARR_NB_BYTES(new_len) : 0;
@@ -405,7 +397,7 @@ int tv_asm_arr_extend_from(tv_core* core, tv_array* dest, tv_array* src, uint64_
     if (TV_UNLIKELY(!dest || !src)) { tv_set_null_deref_error(core, NULL); return -1; }
     if (src->len > 0) {
         if (start > dest->len || src->len > dest->len - start) return -1;
-        if (TV_UNLIKELY(dest->header._shared) && dest->isptr) tv_guard_shape(core, dest, "an array (copyFrom)", NULL);
+        if (TV_UNLIKELY(tvgc_hdr_load(dest) & TVGC_SHARED_BIT) && dest->isptr) tv_guard_shape(core, dest, "an array (copyFrom)", NULL);
         memcpy(dest->data + start * dest->esize, src->data, src->len * src->esize);
         if (dest->isptr) {
             void** ep = (void**)(dest->data + start * dest->esize);
@@ -647,9 +639,10 @@ void tv_drop_hooks_destroy(tv_runtime* rt) {
 
 void* tv_closure_image_make(tv_closure* cl) {
     if (!cl) return NULL;
-    if (cl->header.type == TV_OBJ_IMAGE) return cl;                 /* built as an image: the send takes it as is; whoever
+    uint8_t type = tvgc_hdr_load(cl) & TVGC_TYPE_MASK;
+    if (type == TV_OBJ_IMAGE) return cl;                            /* built as an image: the send takes it as is; whoever
                                                                      * keeps a scratch image takes a copy (tv_channel.c) */
-    if (cl->header.type != TV_OBJ_CLOSURE) return NULL;
+    if (type != TV_OBJ_CLOSURE) return NULL;
     size_t n = cl->envsize;
     for (size_t i = 0; i < n; i++)
         if (TV_CLOSURE_UPVAL_IS_PTR(cl->ptrf, i)) return NULL;   /* a pointer upvalue: export it instead */
@@ -1779,9 +1772,11 @@ static inline int guard_starts_nothing(tv_core* core) {
 }
 
 /* A child started without marks: its parent is noted, for the case that the parent ends first. */
-static inline void guard_unmarked(tv_core* core, tv_process* child, const uint32_t* pc) {
-    if (TV_UNLIKELY(tv_guard_stats_on)) tv_guard_fused(core, child, pc);
-    else if (child->guard_nroots && core->owner_process) tv_guard_bare_add((tv_process*)core->owner_process, child);
+static inline void guard_unmarked(tv_core* core, tv_process* child) {
+#ifdef TV_GUARD_STATS
+    if (TV_UNLIKELY(tv_guard_stats_on)) tv_guard_count_fused(child->guard_nroots);
+#endif
+    if (child->guard_nroots && core->owner_process) tv_guard_bare_add((tv_process*)core->owner_process, child);
 }
 
 /* The owner first: the header of an object of another heap is not read here. Its owner's collector
@@ -1812,7 +1807,7 @@ static void guard_before(tv_core* core, uint32_t* pc, guard_step* g) {
         if (!child || !child->guard_nroots) break;
         /* a starter that is itself run in place acts for its blocked parent and may have put its own
          * objects into that one's heap: its children get marks */
-        if ((bc_d(inst) & 2) && !(core->owner_process && ((tv_process*)core->owner_process)->guard_inplace_of)) { if (child) guard_unmarked(core, child, pc + 1); }
+        if ((bc_d(inst) & 2) && !(core->owner_process && ((tv_process*)core->owner_process)->guard_inplace_of)) { if (child) guard_unmarked(core, child); }
         else tv_guard_start(core, child, pc + 1);
         break;
     }
@@ -1820,7 +1815,7 @@ static void guard_before(tv_core* core, uint32_t* pc, guard_step* g) {
         tv_process* child = (tv_process*)R[g->a].ptr;
         if (child) child->guard_inplace_of = (tv_process*)core->owner_process;
         if (child && (pc[1] & 0xFF) == PROC_GET_RET_PTR && bc_c(pc[1])) child->guard_plain = 1;   /* the compiler's word rides on the GET_RET that follows */
-        if (child && child->guard_nroots) { if (guard_starts_nothing(&child->core)) guard_unmarked(core, child, pc + 1); else tv_guard_start(core, child, pc + 1); }
+        if (child && child->guard_nroots) { if (guard_starts_nothing(&child->core)) guard_unmarked(core, child); else tv_guard_start(core, child, pc + 1); }
         break;
     }
     case PROC_SPAWN_CL: case PROC_GET_RET_PTR: g->saved = (void*)R[g->b].ptr; break;
@@ -1898,17 +1893,22 @@ static int guard_simple_child(tv_core* core) {
 int tv_guard_run_child(tv_core* core) {
     static _Atomic int use_asm = -1;                 /* workers run children in place at once: every one may set it, to the same value */
     int ua = atomic_load_explicit(&use_asm, memory_order_relaxed);
-    if (ua < 0) { const char* e = getenv("TV_NO_ASM"); ua = TV_ENABLE_JIT && !(e && e[0] == '1'); atomic_store_explicit(&use_asm, ua, memory_order_relaxed); }
+    if (ua < 0) {
+        ua = TV_ENABLE_JIT && tv_env_first("TV_NO_ASM") != '1';
+        atomic_store_explicit(&use_asm, ua, memory_order_relaxed);
+    }
     if (guard_simple_child(core)) { core->single_step = 0; core->guard_bounce = 0; return tv_core_run(core); }
     return ua ? tv_core_run_asm(core) : tv_guard_run_c(core);
 }
 
 static int asm_fallback_exec(tv_core* core) {
-    if (asm_diag()) {
+#ifdef TV_ASM_COUNTERS
+    if (asm_diag_enabled) {
         atomic_fetch_add(&fallback_total_count, 1);
         if (core->resume_pc)
             atomic_fetch_add_explicit(&fallback_by_op[*core->resume_pc & 0xFF], 1, memory_order_relaxed);
     }
+#endif
 
     uint32_t* pc = core->resume_pc;
     if (!pc) return TV_RUN_ERROR;
@@ -1927,7 +1927,9 @@ static int asm_fallback_exec(tv_core* core) {
 
 
     case FFI_CALL_D: {
-        if (asm_diag()) atomic_fetch_add(&fallback_ffi_call_count, 1);
+#ifdef TV_ASM_COUNTERS
+        if (asm_diag_enabled) atomic_fetch_add(&fallback_ffi_call_count, 1);
+#endif
         core->gc_saved_pc = pc - 1;
 
         if (d < prog->ffi_table_count) {
@@ -2207,7 +2209,7 @@ static int asm_fallback_exec(tv_core* core) {
         if (end > src->len) end = src->len;
         if (start > end) start = end;
         uint64_t slen = end - start;
-        int stype = src->header.type;
+        int stype = tvgc_hdr_load(src) & TVGC_TYPE_MASK;
         size_t sdata = slen * src->esize;
         size_t snullbm_bytes = (src->ext_flags & TV_ARRAY_EXT_NULLABLE) ? TV_ARR_NB_BYTES(slen) : 0;
         size_t stotal = sizeof(tv_array) + sdata + snullbm_bytes;
@@ -2264,7 +2266,7 @@ static int asm_fallback_exec(tv_core* core) {
         uint64_t start = R[c].u64;
         if (src->len > 0) {
             if (start > dest->len || src->len > dest->len - start) return TV_RUN_ERROR;
-            if (TV_UNLIKELY(dest->header._shared) && dest->isptr) tv_guard_shape(core, dest, "an array (copyFrom)", pc);
+            if (TV_UNLIKELY(tvgc_hdr_load(dest) & TVGC_SHARED_BIT) && dest->isptr) tv_guard_shape(core, dest, "an array (copyFrom)", pc);
             memcpy(dest->data + start * dest->esize, src->data, src->len * src->esize);
             if (dest->isptr) {
                 void** ep = (void**)(dest->data + start * dest->esize);
@@ -2827,7 +2829,7 @@ static int asm_fallback_exec(tv_core* core) {
         uint8_t esize = arr->esize;
         uint64_t len = arr->len;
         uint64_t cap = arr->cap;
-        if (TV_UNLIKELY(arr->header._shared)) {
+        if (TV_UNLIKELY(tvgc_hdr_load(arr) & TVGC_SHARED_BIT)) {
             if (len >= cap) { if (tv_guard_num_quick(core, arr, 1, R[b].u64, NULL) || tv_guard_push(core, arr, R[b].u64, pc)) break; }     /* made in place: the array stays frozen */
             else if (arr->isptr) tv_guard_shape(core, arr, "an object (a reference stored into it)", pc);
             cap = arr->cap;
@@ -2969,7 +2971,7 @@ static int asm_fallback_exec(tv_core* core) {
 
     case PROC_SET_ARG_PTR: {
         tv_process* child = (tv_process*)R[a].ptr;
-        if (TV_UNLIKELY(tv_san_on)) tv_san_share(core, child, (void*)R[b].ptr, pc);
+        TV_SAN_CHECK(tv_san_share(core, child, (void*)R[b].ptr, pc));
         if (__builtin_expect(tv_guard_on, 1)) tv_guard_note_arg(core, child, (void*)R[b].ptr);
         tv_op_proc_set_arg_ptr(core, child, c, (void*)R[b].ptr);
         break;
@@ -3025,11 +3027,13 @@ static int asm_fallback_exec(tv_core* core) {
 
 
     default: {
-        if (asm_diag()) {
+#ifdef TV_ASM_COUNTERS
+        if (asm_diag_enabled) {
             atomic_fetch_add(&fallback_default_count, 1);
             fprintf(stderr, "[ASM_DIAG] default fallback: op=%u pc=%p\n",
                     op, (void*)(pc-1));
         }
+#endif
         core->resume_pc = pc - 1;
         core->single_step = 1;
         int rc = tv_core_run(core);
@@ -3338,7 +3342,7 @@ void** tv_asm_dispatch_init(void) {
 #endif
 
 
-    if (getenv("TV_DUMP_HANDLERS")) {
+    if (tv_env_has("TV_DUMP_HANDLERS")) {
         fprintf(stderr, "=== DynASM handler addresses ===\n");
         fprintf(stderr, "vm_entry:    %p\n", (void*)vm_entry_fn);
         fprintf(stderr, "fallback:    %p\n", fallback);
@@ -3355,7 +3359,7 @@ void** tv_asm_dispatch_init(void) {
     }
 
     {
-        const char* fo = getenv("TV_ASM_FALLBACK_OPS");
+        char* fo = tv_env_get("TV_ASM_FALLBACK_OPS");
         if (fo && fo[0]) {
             const char* q = fo; int n = 0;
             while (*q) {
@@ -3366,6 +3370,7 @@ void** tv_asm_dispatch_init(void) {
             }
             fprintf(stderr, "typev: TV_ASM_FALLBACK_OPS: %d opcode(s) forced to the C fallback\n", n);
         }
+        tv_env_free(fo);
     }
     return asm_dispatch_table;
 }
@@ -3454,8 +3459,9 @@ void tv_null_trap_install(void* stub_addr) {
     if (done) return;
     done = 1;
     g_null_deref_stub = stub_addr;
-    const char* hn = getenv("TV_HARD_NULL");
+    char* hn = tv_env_get("TV_HARD_NULL");
     g_hard_null_env = hn && hn[0] && strcmp(hn, "0") != 0;
+    tv_env_free(hn);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = tv_null_trap_handler;
@@ -3571,8 +3577,9 @@ void tv_null_trap_install(void* stub_addr) {
     if (done) return;
     done = 1;
     g_null_deref_stub = stub_addr;
-    const char* hn = getenv("TV_HARD_NULL");
+    char* hn = tv_env_get("TV_HARD_NULL");
     g_hard_null_env = hn && hn[0] && strcmp(hn, "0") != 0;
+    tv_env_free(hn);
     AddVectoredExceptionHandler(1, tv_null_trap_veh);
 }
 
@@ -3649,6 +3656,9 @@ int tv_core_run_asm(tv_core* core) {
                 core->resume_pc = pc;
                 return TV_UNLIKELY(tv_guard_on) ? tv_guard_run_c(core) : tv_core_run(core);
             }
+#ifdef TV_ASM_COUNTERS
+            asm_diag_enabled = tv_env_first("TV_ASM_DIAG") == '1';
+#endif
             atomic_store_explicit(&asm_init_state, 2, memory_order_release);
         } else {
             while (atomic_load_explicit(&asm_init_state, memory_order_acquire) == 1)
@@ -3663,7 +3673,9 @@ int tv_core_run_asm(tv_core* core) {
 
     tv_null_trap_thread_init();
     int rc = vm_entry_fn(core, pc, dispatch);
-    tv_asm_dump_diag();
+#ifdef TV_ASM_COUNTERS
+    if (asm_diag_enabled) tv_asm_dump_diag();
+#endif
     if (rc == TV_RUN_ERROR && core->owner_process) {
         tv_process* p = (tv_process*)core->owner_process;
         if (p->error_code == TV_ERR_NULL_DEREF && !p->error_msg) {

@@ -1,6 +1,7 @@
 #include "../tv_process.h"
 #include "../tv_runtime.h"
 #include "../tv_channel.h"
+#include "../tv_time.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,7 +138,86 @@ static void inbox_reuse(void) {
     free(rt);
 }
 
+typedef struct {
+    tv_runtime* rt;
+    _Atomic int stop;
+    _Atomic uint32_t pins;
+    _Atomic int mismatch;
+} pin_race;
+
+static void* pin_repeatedly(void* arg) {
+    pin_race* race = arg;
+    tv_pid_table* t = &race->rt->pid_table;
+    while (!atomic_load(&race->stop)) {
+        tv_process* p = tv_pid_table_get_ref(t, 0);
+        if (!p) {
+            tv_thread_yield();
+            continue;
+        }
+        uint32_t gen = p->pid_gen;
+        atomic_fetch_add(&race->pins, 1);
+        tv_thread_yield();
+        if (p->pid_gen != gen || tv_pid_recycled(t, 0, gen))
+            atomic_store(&race->mismatch, 1);
+        tv_pid_ref_dec(race->rt, 0);
+    }
+    return NULL;
+}
+
+static void wait_for_change(_Atomic uint32_t* counter, uint32_t before) {
+    uint64_t start = tv_now_ns();
+    while (atomic_load(counter) == before) {
+        if (tv_now_ns() - start > 10000000000ull) {
+            fprintf(stderr, "  FAIL: timed out waiting for PID pin or reuse\n");
+            abort();
+        }
+        tv_thread_yield();
+    }
+}
+
+static void concurrent_pins(void) {
+    tv_runtime* rt = calloc(1, sizeof *rt);
+    if (!rt) abort();
+    tv_pid_table* t = &rt->pid_table;
+    tv_pid_table_init(t, 1);
+    tv_process* p = fake_process();
+    pin_race race = { .rt = rt };
+    tv_thread_t readers[3];
+    CHECK(!tv_pid_table_get_ref(t, 0));
+    CHECK(!tv_pid_table_get_ref(t, TV_PID_NONE));
+    CHECK(tv_pid_table_alloc(t, p) == 0);
+    /* A lookup must make progress while another thread holds free_lock. */
+    tv_mutex_lock(&t->free_lock);
+    for (unsigned i = 0; i < 3; i++)
+        if (tv_thread_create(&readers[i], pin_repeatedly, &race, 0)) abort();
+    wait_for_change(&race.pins, 0);
+    tv_mutex_unlock(&t->free_lock);
+
+    for (unsigned i = 0; i < 1000; i++) {
+        /* Reuse the same pointer as well as the same slot. Every incarnation
+         * must be observed by a reader before it can end. */
+        wait_for_change(&race.pins, atomic_load(&race.pins));
+        tv_pid_table_on_death(t, 0, 0, p->pid_gen, 0);
+        CHECK(!tv_pid_table_get_ref(t, 0));
+        tv_pid_table_forget(t, p);
+        tv_pid_entry_maybe_recycle(t, 0);
+        wait_for_change(&t->free_count, 0);
+        CHECK(atomic_load(&t->entries[0].refcount) == 0);
+        CHECK(!tv_pid_table_get_ref(t, 0));
+        CHECK(tv_pid_table_alloc(t, p) == 0);
+    }
+    atomic_store(&race.stop, 1);
+    for (unsigned i = 0; i < 3; i++) tv_thread_join(readers[i], NULL);
+    CHECK(!atomic_load(&race.mismatch));
+    end_life(t, p);
+    CHECK(atomic_load(&t->free_count) == 1);
+    tv_pid_table_destroy(t);
+    free(p);
+    free(rt);
+}
+
 int main(void) {
+    concurrent_pins();
     inbox_reuse();
     tv_pid_table t;
     tv_pid_table_init(&t, 8);

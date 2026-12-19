@@ -1,3 +1,4 @@
+#include "env/process_env.h"
 #include "tv_share_san.h"
 #include "tv_chaos.h"
 #include "tv_process.h"
@@ -10,12 +11,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-int tv_san_on;
+
 int tv_guard_on;
-int tv_marks_on;
+
+#ifdef TV_GUARD_STATS
 static _Atomic size_t stat_shares, stat_objs, stat_max, stat_big, stat_ends, stat_fused, stat_stack_words;
 int tv_guard_stats_on;
-static size_t walk_count;
 
 static void guard_stats(void) {
     fprintf(stderr, "GUARD-STATS shares=%zu objects=%zu max=%zu over100=%zu process_ends=%zu foreign=%zu fused=%zu stack_words=%zu\n",
@@ -23,17 +24,28 @@ static void guard_stats(void) {
             atomic_load(&stat_ends), (size_t)0, atomic_load(&stat_fused),
             atomic_load(&stat_stack_words));
 }
-static unsigned long san_delay_us;
-static int guard_probe_on;
 
-enum { SAN_READ = 1, SAN_FROZEN = 2, SAN_GLOBAL = 3 };
+TV_GUARD_CALL void tv_guard_count_fused(uint32_t nroots) {
+    atomic_fetch_add(&stat_fused, nroots);
+}
+#endif
+
+#ifdef TV_GUARD_PROBE
+static int guard_probe_on;
+#endif
+
 #define SAN_ALL UINT64_MAX
 #define SAN_NO_SITE UINT32_MAX
 
+#ifdef TV_TESTING
+int tv_san_on;
+static unsigned long san_delay_us;
+enum { SAN_READ = 1, SAN_FROZEN = 2, SAN_GLOBAL = 3 };
 typedef struct { uint64_t reader, by; uint32_t fn, off; uint8_t kind; } san_mark;
 typedef struct { uintptr_t key; uint32_t n, cap; san_mark* m; uint64_t sig; } san_obj;
 typedef struct { uintptr_t key; uint32_t n, cap; uintptr_t* objs; } san_reader;
 typedef struct { void* e; size_t cap, len; size_t size; } san_map;
+#endif
 
 /* The lock, taken at every spawn that is not proven (the light lock of the platform), and the words of
  * the record tables that are read and written only under it, in one line of the cache: a process
@@ -62,27 +74,29 @@ static inline void g_take(void) {
     }
     tv_fastlock_lock(&g_locked.lock);
 }
+
+#ifdef TV_TESTING
 static san_map objs = { NULL, 0, 0, sizeof(san_obj) };
 static san_map readers = { NULL, 0, 0, sizeof(san_reader) };
 static _Atomic size_t san_marked;
-static uint64_t* dead;
-static size_t dead_len, dead_cap;
 static uintptr_t* stack;
 static size_t stack_len, stack_cap;
+#endif
 
 static void* san_alloc(size_t n) {
     void* p = calloc(1, n);
-    if (!p) { fputs("typev: share sanitizer out of memory\n", stderr); _Exit(TV_EXIT_OOM); }
+    if (!p) { fputs("typev: share guard out of memory\n", stderr); _Exit(TV_EXIT_OOM); }
     return p;
 }
 
 static void* san_grow(void* p, size_t* cap, size_t elem) {
     *cap = *cap ? *cap * 2 : 8;
     void* q = realloc(p, *cap * elem);
-    if (!q) { fputs("typev: share sanitizer out of memory\n", stderr); _Exit(TV_EXIT_OOM); }
+    if (!q) { fputs("typev: share guard out of memory\n", stderr); _Exit(TV_EXIT_OOM); }
     return q;
 }
 
+#ifdef TV_TESTING
 static size_t san_hash(uintptr_t k) {
     uint64_t x = (uint64_t)k;
     x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
@@ -138,27 +152,34 @@ static void map_del(san_map* map, void* entry) {
     }
     map->len--;
 }
+#endif
 
 void tv_guard_store(tvgc* gc, void* container);
 
-void tv_san_init(void) {
-    const char* e = getenv("TV_SHARE_SAN");
-    if (tv_guard_on) return;
-    if (!(e && e[0] == '1') && !tv_san_on) {            /* the guard is part of the VM; the sanitizer takes its place when asked for */
-        tv_fastlock_init(&san_lock);
-        tvgc_guard_hook = tv_guard_store;
-        if (getenv("TV_SHARE_GUARD_STATS")) { tv_guard_stats_on = 1; atexit(guard_stats); }
-        if (getenv("TV_SHARE_GUARD_PROBE")) guard_probe_on = 1;
-        tv_guard_on = 1;
-        tv_marks_on = 1;
+static void init_sharing(void) {
+    tv_fastlock_init(&san_lock);
+#ifdef TV_TESTING
+    if (tv_env_first("TV_SHARE_SAN") == '1') {
+        char* d = tv_env_get("TV_SHARE_SAN_DELAY_MS");
+        if (d) san_delay_us = strtoul(d, NULL, 10) * 1000ul;
+        tv_env_free(d);
+        tv_san_on = 1;
         return;
     }
-    if (!e || e[0] != '1' || tv_san_on) return;
-    const char* d = getenv("TV_SHARE_SAN_DELAY_MS");
-    if (d) san_delay_us = strtoul(d, NULL, 10) * 1000ul;
-    tv_fastlock_init(&san_lock);
-    tv_san_on = 1;
-    tv_marks_on = 1;
+#endif
+    tvgc_guard_hook = tv_guard_store;
+#ifdef TV_GUARD_STATS
+    if (tv_env_has("TV_SHARE_GUARD_STATS")) { tv_guard_stats_on = 1; atexit(guard_stats); }
+#endif
+#ifdef TV_GUARD_PROBE
+    if (tv_env_has("TV_SHARE_GUARD_PROBE")) guard_probe_on = 1;
+#endif
+    tv_guard_on = 1;
+}
+
+void tv_san_init(void) {
+    static tv_once_t once = TV_ONCE_INIT;
+    tv_once(&once, init_sharing);
 }
 
 static void site_of(tv_core* core, const uint32_t* pc, uint32_t* fn, uint32_t* off) {
@@ -183,11 +204,7 @@ static uint64_t self_pid(tv_core* core) {
     return core->owner_process ? ((tv_process*)core->owner_process)->public_pid : 0;
 }
 
-static int is_dead(uint64_t pid) {
-    for (size_t i = 0; i < dead_len; i++) if (dead[i] == pid) return 1;
-    return 0;
-}
-
+#ifdef TV_TESTING
 static void reader_note(uint64_t reader, uintptr_t obj) {
     san_reader* r = map_get(&readers, (uintptr_t)(reader + 1));
     if (r->n == r->cap) {
@@ -199,9 +216,9 @@ static void reader_note(uint64_t reader, uintptr_t obj) {
 }
 
 static uint64_t sig_of(uintptr_t obj) {
-    tv_obj_header* h = (tv_obj_header*)obj;
-    uint64_t sig = (uint64_t)h->type << 48;
-    switch (h->type) {
+    uint8_t type = tvgc_hdr_load((void*)obj) & TVGC_TYPE_MASK;
+    uint64_t sig = (uint64_t)type << 48;
+    switch (type) {
     case TV_OBJ_STRUCT: case TV_OBJ_STRUCT_PTR: return sig | ((tv_struct*)obj)->shape_id;
     case TV_OBJ_CLASS: case TV_OBJ_CLASS_PTR: return sig | ((tv_class*)obj)->uid;
     case TV_OBJ_ARRAY: case TV_OBJ_ARRAY_PTR: return sig | ((uint64_t)((tv_array*)obj)->isptr << 8) | ((tv_array*)obj)->esize;
@@ -226,8 +243,7 @@ static san_obj* obj_live(uintptr_t obj, int create) {
     }
     return o;
 }
-
-
+#endif
 
 static int owned_by(tv_core* core, void* p);
 /* The heap an object is in, as a value to compare (never followed). */
@@ -256,6 +272,7 @@ static tv_guard_reader g_self(tv_core* core) {
     return core->owner_process ? tv_guard_identity(core->owner_process) : g_all;
 }
 
+#ifdef TV_TESTING
 static int mark_add(uintptr_t obj, uint64_t reader, uint64_t by, uint8_t kind, uint32_t fn, uint32_t off) {
     san_obj* o = obj_live(obj, 1);
     for (uint32_t i = 0; i < o->n; i++)
@@ -270,6 +287,7 @@ static int mark_add(uintptr_t obj, uint64_t reader, uint64_t by, uint8_t kind, u
     if (reader != SAN_ALL) reader_note(reader, obj);
     return 1;
 }
+#endif
 
 static int live_cell(void* p) {
     if (!tvgc_in_cage(p)) return 0;
@@ -293,17 +311,20 @@ static uintptr_t* g_defer_array(uintptr_t* stk, size_t* len, size_t* cap,
     return stk;
 }
 
-static void push(uintptr_t p, int precise) {
+#ifdef TV_TESTING
+static void push(tv_core* core, uintptr_t p, int precise) {
     if (!p || (p & (TVGC_CELL_BYTES - 1))) return;
     void* q = (void*)p;
-    if (precise ? !(tvgc_in_cage(q) || tvgc_in_huge(q)) : !live_cell(q)) return;
-    if (((tv_obj_header*)q)->type == TV_OBJ_STRING) return;
+    if (precise) {
+        if (!tvgc_in_cage(q) && !tvgc_in_huge(q)) return;
+    } else if (!tvgc_in_cage(q) || heap_of(q) != core->gc || !live_cell(q)) return;
+    if ((tvgc_hdr_load(q) & TVGC_TYPE_MASK) == TV_OBJ_STRING) return;
     if (stack_len == stack_cap) stack = g_stk_grow(stack, &stack_cap);
     stack[stack_len++] = p;
 }
 
-static void walk(void* root, uint64_t reader, uint64_t by, uint8_t kind, uint32_t fn, uint32_t off) {
-    push((uintptr_t)root, 1);
+static void walk(tv_core* core, void* root, uint64_t reader, uint64_t by, uint8_t kind, uint32_t fn, uint32_t off) {
+    push(core, (uintptr_t)root, 1);
     while (stack_len) {
         uintptr_t p = stack[--stack_len];
         const uintptr_t* elements;
@@ -314,13 +335,12 @@ static void walk(void* root, uint64_t reader, uint64_t by, uint8_t kind, uint32_
             goto array_chunk;
         }
         if (!mark_add(p, reader, by, kind, fn, off)) continue;
-        walk_count++;
-        switch (((tv_obj_header*)p)->type) {
+        switch (tvgc_hdr_load((void*)p) & TVGC_TYPE_MASK) {
         case TV_OBJ_STRUCT_PTR: {
             tv_struct* s = (tv_struct*)p;
             if (!s->data) break;
             for (uint32_t i = 0; i < s->nfields; i++)
-                if ((s->ptrbm[i >> 3] >> (i & 7)) & 1) push((uintptr_t)s->data[i], 1);
+                if ((s->ptrbm[i >> 3] >> (i & 7)) & 1) push(core, (uintptr_t)s->data[i], 1);
             break;
         }
         case TV_OBJ_ARRAY_PTR: {
@@ -335,14 +355,14 @@ static void walk(void* root, uint64_t reader, uint64_t by, uint8_t kind, uint32_
                 elements += start;
                 remaining = G_ARRAY_CHUNK;
             }
-            for (size_t i = 0; i < remaining; i++) push(elements[i], 1);
+            for (size_t i = 0; i < remaining; i++) push(core, elements[i], 1);
             break;
         }
         case TV_OBJ_CLASS_PTR: {
             tv_class* c = (tv_class*)p;
             if (!c->data || !c->ptrbm || !c->foffset) break;
             for (uint32_t i = 0; i < c->nfields; i++)
-                if ((c->ptrbm[i >> 6] >> (i & 63)) & 1ull) push(*(uintptr_t*)(c->data + c->foffset[i]), 1);
+                if ((c->ptrbm[i >> 6] >> (i & 63)) & 1ull) push(core, *(uintptr_t*)(c->data + c->foffset[i]), 1);
             break;
         }
         case TV_OBJ_CLOSURE: {
@@ -350,25 +370,25 @@ static void walk(void* root, uint64_t reader, uint64_t by, uint8_t kind, uint32_
             if (!cl->ups) break;
             for (uint32_t i = 0; i < cl->envsize; i++) {
                 if (cl->ptrf && !TV_CLOSURE_UPVAL_IS_PTR(cl->ptrf, i)) continue;
-                push(cl->ups[i].ptr, cl->ptrf != NULL);
+                push(core, cl->ups[i].ptr, cl->ptrf != NULL);
             }
             break;
         }
         case TV_OBJ_COROUTINE: {
             tv_coroutine* co = (tv_coroutine*)p;
-            push((uintptr_t)co->closure, 1);
+            push(core, (uintptr_t)co->closure, 1);
             if (co->state != TV_COROUTINE_SUSPENDED && co->state != TV_COROUTINE_RUNNING) break;
             if (!co->regfile.regs) break;
             uint32_t hi = co->base_index + co->current_max_reg + 1;
             if (hi > co->regfile.capacity) hi = co->regfile.capacity;
-            for (uint32_t i = 0; i < hi; i++) push(co->regfile.regs[i].ptr, 0);
+            for (uint32_t i = 0; i < hi; i++) push(core, co->regfile.regs[i].ptr, 0);
             break;
         }
         case TV_OBJ_PROC_HANDLE: {
             tv_proc_wrapper* w = (tv_proc_wrapper*)p;
             if (atomic_load_explicit(&w->state, memory_order_acquire) == TV_PROC_WRAPPER_COMPLETED
                     && w->result_is_ptr)
-                push(w->result.ptr, 1);
+                push(core, w->result.ptr, 1);
             break;
         }
         default:
@@ -382,22 +402,12 @@ static void walk(void* root, uint64_t reader, uint64_t by, uint8_t kind, uint32_
     }
 }
 
-static void walk(void* root, uint64_t reader, uint64_t by, uint8_t kind, uint32_t fn, uint32_t off);
-
 static void share(tv_core* core, uint64_t reader, uint64_t by, uint8_t kind, void* root, const uint32_t* pc) {
     uint32_t fn, off;
     site_of(core, pc, &fn, &off);
-    (void)core;
-    walk_count = 0;
-    walk(root, reader, by, kind, fn, off);
-    if (tv_guard_stats_on && kind == SAN_READ) {
-        atomic_fetch_add(&stat_shares, 1);
-        atomic_fetch_add(&stat_objs, walk_count);
-        if (walk_count > atomic_load(&stat_max)) atomic_store(&stat_max, walk_count);
-        if (walk_count > 100) atomic_fetch_add(&stat_big, 1);
-    }
+    walk(core, root, reader, by, kind, fn, off);
 }
-
+#endif
 
 /* ======================================================================================
  * The guard's own marks (guard mode only; the sanitizer keeps the table above).
@@ -439,7 +449,8 @@ typedef struct g_gift {
      * When `bulk_at` objects of a gift nobody reads have been un-frozen, all that still carries
      * that set is un-frozen in one pass (g_bulk): the gift is walked from its root at the next give
      * anyway, and the objects then take the ordinary paths again. 0: never. */
-    uint32_t base_slot, bulk_at;
+    uint32_t base_slot;
+    _Atomic uint32_t bulk_at;
     uint16_t base_gen;
     _Atomic uint32_t nthawed;
     _Atomic uintptr_t thawed[G_THAW];
@@ -452,7 +463,7 @@ typedef struct g_set {
     _Atomic uint16_t gen;
     uint8_t  retired;
     _Atomic uint32_t n;
-    uint64_t walk;                       /* the walk that made it */
+    _Atomic uint64_t walk;               /* the walk that made it */
     _Atomic uint64_t inl[G_INL];         /* gift index | generation << 32 */
     uint64_t* more; uint32_t more_cap;   /* all of them, when n > G_INL */
     uint32_t next;
@@ -494,7 +505,10 @@ static inline _Atomic uint32_t* g_slot(void* obj) { return (_Atomic uint32_t*)((
 /* the generation half of a stamp: read by processes of other heaps, so never through a plain load */
 static inline uint16_t g_gen(const void* obj) { return atomic_load_explicit((_Atomic uint16_t*)&((tv_obj_header*)obj)->_vm, memory_order_relaxed); }
 static inline int g_freezes(uint8_t type) { return type == TV_OBJ_STRUCT_PTR || type == TV_OBJ_CLASS_PTR || type == TV_OBJ_ARRAY || type == TV_OBJ_ARRAY_PTR; }
-static inline int g_stamped(const tv_obj_header* h) { return h->_shared || (h->_reserved && !g_freezes(h->type)); }
+static inline int g_stamped(const void* obj) {
+    uint8_t v = tvgc_hdr_load(obj);
+    return (v & TVGC_SHARED_BIT) || ((v & TVGC_RESERVED_BIT) && !g_freezes(v & TVGC_TYPE_MASK));
+}
 /* The object leaves what a gift froze. */
 static inline uint32_t g_note_thaw(g_gift* g, uint16_t gen, void* obj, int whole) {
     atomic_store(&g->valid, 0);
@@ -616,7 +630,7 @@ static void g_base_free(g_gift* g) {
         atomic_store(&s->n, 0);
         if (gen != 0xFFFF) { s->next = g_set_free; g_set_free = g->base_slot; }
     }
-    g->base_slot = 0; g->bulk_at = 0;
+    g->base_slot = 0; atomic_store_explicit(&g->bulk_at, 0, memory_order_relaxed);
 }
 
 /* The record goes back: its stamps name nothing from here. Called under the lock. */
@@ -704,7 +718,7 @@ static uint32_t g_gift_new(tv_core* core, uint8_t kind, int sticky) {
     }
     g->kind = kind; g->used = 1; g->has_co = 0; g->shallow = 0; g->passed = 0; g->root = 0; g->by = 0; g->fn = SAN_NO_SITE; g->off = 0; g->next = 0;
     g->sticky = (uint8_t)(kind == G_READ && !recent);
-    g->npids = 0; g->nforeign = 0; g->base_slot = 0; g->bulk_at = 0; g->base_gen = 0;
+    g->npids = 0; g->nforeign = 0; g->base_slot = 0; atomic_store_explicit(&g->bulk_at, 0, memory_order_relaxed); g->base_gen = 0;
     atomic_store(&g->broken, 0); atomic_store(&g->nthawed, 0);
     atomic_store(&g->dead, (uint8_t)(kind < G_GLOBAL));
     atomic_store(&g->valid, 0);
@@ -732,7 +746,7 @@ static uint32_t g_set_new(const uint64_t* refs, uint32_t n, uint64_t walk_id, in
     for (int turn = 0; turn < 2 && g_set_head; turn++) {
         uint32_t i = g_set_head; g_set* s = g_set_at(i);
         g_set_head = s->next; if (!g_set_head) g_set_tail = 0;
-        if (s->walk != walk_id && g_set_gone(s)) {
+        if (atomic_load_explicit(&s->walk, memory_order_relaxed) != walk_id && g_set_gone(s)) {
             uint16_t gen = (uint16_t)(atomic_load(&s->gen) + 1);
             atomic_store(&s->gen, gen);
             atomic_store(&s->n, 0);
@@ -752,7 +766,7 @@ static uint32_t g_set_new(const uint64_t* refs, uint32_t n, uint64_t walk_id, in
         if (!atomic_load(&g_set_chunks[i >> G_CHUNK_BITS])) atomic_store(&g_set_chunks[i >> G_CHUNK_BITS], san_alloc(sizeof(g_set) * G_CHUNK));
         s = g_set_at(i);
     }
-    s->walk = walk_id; s->next = 0;
+    atomic_store_explicit(&s->walk, walk_id, memory_order_relaxed); s->next = 0;
     if (n > G_INL) {
         if (s->more_cap < n) { free(s->more); s->more = san_alloc(sizeof(uint64_t) * n); s->more_cap = n; }
         memcpy(s->more, refs, sizeof(uint64_t) * n);
@@ -833,7 +847,7 @@ static int g_join(g_gift* g, tv_guard_reader reader) {
 
 /* nothing in it can change shape and nothing is reached through it */
 static inline int g_leaf(void* obj) {
-    switch (((tv_obj_header*)obj)->type) {
+    switch (tvgc_hdr_load(obj) & TVGC_TYPE_MASK) {
     case TV_OBJ_STRUCT_PTR: case TV_OBJ_ARRAY: case TV_OBJ_ARRAY_PTR: case TV_OBJ_CLASS_PTR: case TV_OBJ_COROUTINE: return 0;
     case TV_OBJ_CLOSURE: return ((tv_closure*)obj)->envsize == 0 || !((tv_closure*)obj)->ups;
     case TV_OBJ_PROC_HANDLE: {                   /* a finished handle whose result its maker's end walked */
@@ -858,11 +872,11 @@ static int g_quiet_starter_owns(tv_core* core, void* obj) {
 
 /* `pid` is about to read an object of another heap: it joins a gift that still holds the object. */
 static uint64_t g_cover(tv_core* core, tv_guard_reader reader, void* obj) {
-    tv_obj_header* h = (tv_obj_header*)obj;
-    if (g_leaf(obj) || h->type == TV_OBJ_PROC_HANDLE) return 0;
+    uint8_t type = tvgc_hdr_load(obj) & TVGC_TYPE_MASK;
+    if (g_leaf(obj) || type == TV_OBJ_PROC_HANDLE) return 0;
     if (core && acts_as_owner(core, obj) && is_self(core, reader.pid)) return 0;
-    if (h->type == TV_OBJ_COROUTINE) g_stop(G_STOP_CO, reader.pid);
-    if (g_stamped(h)) {
+    if (type == TV_OBJ_COROUTINE) g_stop(G_STOP_CO, reader.pid);
+    if (g_stamped(obj)) {
         g_set* s = g_cover_set(g_cover_stamp(obj));
         uint32_t n = s ? atomic_load(&s->n) : 0;
         for (uint32_t k = 0; k < n; k++) {
@@ -887,13 +901,14 @@ static inline void g_freeze(void* obj, uint32_t slot, uint16_t gen, int held) {
     }
     atomic_store_explicit((_Atomic uint16_t*)&h->_vm, gen, memory_order_relaxed);
     atomic_store_explicit(g_slot(obj), slot, memory_order_release);
-    switch (h->type) {
+    uint8_t v = tvgc_hdr_load(obj);
+    switch (v & TVGC_TYPE_MASK) {
     case TV_OBJ_ARRAY: case TV_OBJ_ARRAY_PTR: {
         tv_array* a = (tv_array*)obj;
         /* The room it has beyond its length is kept in the two bufring fields, which an array that is
          * not a lent buffer does not use; `_pad_ext` says that they hold it. Always written here: a
          * copy of a frozen array may carry the byte. */
-        int fresh = !h->_shared;                 /* frozen already: the room it had is noted, or was given up */
+        int fresh = !(v & TVGC_SHARED_BIT);      /* frozen already: the room it had is noted, or was given up */
         if (fresh) a->_pad_ext = 0;
         if (a->cap != a->len) {
             uint64_t spare = a->cap > a->len ? a->cap - a->len : 0;
@@ -903,23 +918,21 @@ static inline void g_freeze(void* obj, uint32_t slot, uint16_t gen, int held) {
             }
             a->cap = a->len;
         }
-        h->_reserved = 0;
-        h->_shared = 1; h->_gc_fast = 0;
+        tvgc_hdr_store(obj, (uint8_t)((v & ~(TVGC_RESERVED_BIT | TVGC_GRAY_BIT)) | TVGC_SHARED_BIT));
         break;
     }
     case TV_OBJ_STRUCT_PTR: case TV_OBJ_CLASS_PTR:
-        h->_reserved = 0;
-        if (!h->_shared) { h->_shared = 1; h->_gc_fast = 0; }
+        tvgc_hdr_store(obj, (uint8_t)((v & ~(TVGC_RESERVED_BIT | TVGC_GRAY_BIT)) | TVGC_SHARED_BIT));
         break;
     default:
-        h->_reserved = 1;                        /* stamped only: the walk has been here */
+        tvgc_hdr_store(obj, (uint8_t)(v | TVGC_RESERVED_BIT));      /* stamped only: the walk has been here */
         break;
     }
 }
 
 static inline void g_unfreeze(void* obj) {
-    tv_obj_header* h = (tv_obj_header*)obj;
-    if (h->type == TV_OBJ_ARRAY || h->type == TV_OBJ_ARRAY_PTR) {
+    uint8_t v = tvgc_hdr_load(obj);
+    if ((v & TVGC_TYPE_MASK) == TV_OBJ_ARRAY || (v & TVGC_TYPE_MASK) == TV_OBJ_ARRAY_PTR) {
         tv_array* a = (tv_array*)obj;
         if (a->_pad_ext) {
             if (a->cap == a->len) a->cap = a->len + ((uint64_t)a->bufring_buf_id | ((uint64_t)a->bufring_worker << 16));
@@ -927,9 +940,8 @@ static inline void g_unfreeze(void* obj) {
             a->bufring_buf_id = 0; a->bufring_worker = 0;
         }
     }
-    h->_shared = 0;
-    h->_reserved = 1;                            /* it was frozen under the stamp it still carries */
-    h->_gc_fast = h->_gc_gray;
+    tvgc_hdr_store(obj, (uint8_t)((v & ~(TVGC_SHARED_BIT | TVGC_GRAY_BIT)) | TVGC_RESERVED_BIT     /* it was frozen under the stamp it still carries */
+                                  | ((v & TVGC_REALGRAY_BIT) ? TVGC_GRAY_BIT : 0u)));
 }
 
 static inline int g_strictly_own(tv_core* core, void* p) {
@@ -1034,11 +1046,13 @@ static uintptr_t* g_stk_grow(uintptr_t* stk, size_t* cap) {
     size_t n = *cap ? *cap * 2 : G_STK_KEEP;
     uintptr_t* raw = realloc(stk ? stk - 1 : NULL, (n + 1) * sizeof(uintptr_t));
     if (!raw) { fputs("typev: share guard out of memory\n", stderr); _Exit(TV_EXIT_OOM); }
+#ifdef TV_GUARD_STATS
     if (tv_guard_stats_on) {
         size_t peak = atomic_load_explicit(&stat_stack_words, memory_order_relaxed);
         while (peak < n && !atomic_compare_exchange_weak_explicit(&stat_stack_words, &peak, n,
                                                                   memory_order_relaxed, memory_order_relaxed)) {}
     }
+#endif
     raw[0] = n; *cap = n;
     return raw + 1;
 }
@@ -1170,14 +1184,11 @@ static size_t g_walk(tv_core* core, void* root, uint32_t gi, tv_guard_reader rea
         else if (tvgc_in_cage(p)) own = G_KNOWN(p) || g_own_arena(core, kind, p, last_arena);     /* one answer per arena */
         else own = kind == G_HOLD ? g_strictly_own(core, p) : acts_as_owner(core, p);
         if (!own) {
-            /* The one look at another heap's header: its type, and through g_cover its frozen bit and
-             * stamp. The owner may be writing the collector's bits in the same byte. The type never
-             * changes after birth; a frozen bit or a stamp read while it changes gives "not frozen",
-             * which stops the reader, or a gift that g_join then finds whole or not, under the lock. */
+            uint8_t ftype = tvgc_hdr_load(p) & TVGC_TYPE_MASK;
             if (g_leaf(p)) continue;
-            if (h->type == TV_OBJ_PROC_HANDLE && kind == G_HOLD) continue;
+            if (ftype == TV_OBJ_PROC_HANDLE && kind == G_HOLD) continue;
             if (soft) { gift->has_co = 1; continue; }
-            if (h->type == TV_OBJ_COROUTINE && kind == G_HOLD) gift->has_co = 1;
+            if (ftype == TV_OBJ_COROUTINE && kind == G_HOLD) gift->has_co = 1;
             /* at a process's end the object is noted, for whoever awaits; otherwise the reader joins a gift
              * that holds it, and that gift is noted, for the readers that come later */
             uintptr_t note = (uintptr_t)p;
@@ -1217,7 +1228,7 @@ static size_t g_walk(tv_core* core, void* root, uint32_t gi, tv_guard_reader rea
         count++;
         if (g_stamped(h)) {
             g_set* s = g_set_of(p);
-            if (s && s->walk == walk_id) continue;               /* this walk was here */
+            if (s && atomic_load_explicit(&s->walk, memory_order_relaxed) == walk_id) continue;      /* this walk was here */
             uint32_t slot = atomic_load_explicit(g_slot(p), memory_order_relaxed), to = 0; uint16_t to_gen = 0;
             /* a stamp that names no set never names one again (a set's generation only grows): no
              * gift holds the object, and no lock is needed to say so */
@@ -1341,6 +1352,8 @@ static inline int g_is_obj(void* root) {
     return key && !(key & (TVGC_CELL_BYTES - 1)) && (tvgc_in_cage(root) || tvgc_in_huge(root));
 }
 
+#ifdef TV_GUARD_STATS
+#define G_STATS(...) __VA_ARGS__
 static void g_count(size_t walked) {
     if (!tv_guard_stats_on) return;
     atomic_fetch_add(&stat_shares, 1);
@@ -1348,11 +1361,15 @@ static void g_count(size_t walked) {
     if (walked > atomic_load(&stat_max)) atomic_store(&stat_max, walked);
     if (walked > 100) atomic_fetch_add(&stat_big, 1);
 }
+#else
+#define G_STATS(...)
+#define g_count(n) ((void)0)
+#endif
 
 /* A few objects were un-frozen under a gift nobody read. They are frozen again, with what they reach
  * now; the rest is as the gift's walk left it. The lock is held on entry and on return; the walk
  * itself runs without it unless `held`. 0: the gift has to be walked from its root. */
-static int g_repair(tv_core* core, uint32_t gi, tv_guard_reader reader, int held, size_t* walked) {
+static int g_repair(tv_core* core, uint32_t gi, tv_guard_reader reader, int held G_STATS(, size_t* walked)) {
     g_gift* g = g_gift_at(gi);
     uint64_t me = G_REF(gi, atomic_load(&g->gen));
     uintptr_t from[G_THAW]; uint32_t from_at[G_THAW]; uint32_t nfrom = 0;
@@ -1378,7 +1395,7 @@ static int g_repair(tv_core* core, uint32_t gi, tv_guard_reader reader, int held
     uintptr_t keep_root = g->root;
     uint64_t walk_id; uint32_t base = g_walk_open(gi, &walk_id, 1);
     if (!held) tv_fastlock_unlock(&san_lock);
-    *walked += g_walk(core, NULL, gi, reader, from, from_at, nfrom, held, base, walk_id);
+    G_STATS(*walked +=) g_walk(core, NULL, gi, reader, from, from_at, nfrom, held, base, walk_id);
     if (!held) g_take();
     g->root = keep_root;
     int ok = !(g->has_co || atomic_load(&g->broken) || atomic_load(&g->nthawed));
@@ -1396,11 +1413,11 @@ static inline void g_bulk_set(g_gift* g, uint32_t base, size_t froze);
  * own objects. */
 static int g_give(tv_core* core, tv_guard_reader reader, uint64_t by, void* root, const uint32_t* pc, uint8_t kind, int held) {
     if (!g_is_obj(root) || g_leaf(root)) return 1;
-    tv_obj_header* h = (tv_obj_header*)root;
-    size_t walked = 0;
-    if (h->type != TV_OBJ_COROUTINE && !acts_as_owner(core, root)) { g_cover(core, reader, root); g_count(0); return 1; }
-    int stamped = g_stamped(h);
-    if (stamped && h->type != TV_OBJ_COROUTINE) {           /* given before, and all of it still frozen: only the record is touched */
+    uint8_t type = tvgc_hdr_load(root) & TVGC_TYPE_MASK;
+    G_STATS(size_t walked = 0;)
+    if (type != TV_OBJ_COROUTINE && !acts_as_owner(core, root)) { g_cover(core, reader, root); g_count(0); return 1; }
+    int stamped = g_stamped(root);
+    if (stamped && type != TV_OBJ_COROUTINE) {              /* given before, and all of it still frozen: only the record is touched */
         g_set* s = g_set_of(root);
         uint32_t n = s ? atomic_load(&s->n) : 0;
         for (uint32_t k = 0; k < n; k++) {
@@ -1408,7 +1425,7 @@ static int g_give(tv_core* core, tv_guard_reader reader, uint64_t by, void* root
             g_gift* g = g_gift_of(r);
             if (!g || g->kind != kind || g->shallow || g->root != (uintptr_t)root) continue;
             if (kind == G_READ && !atomic_load(&g->valid) && !atomic_load(&g->broken) && !atomic_load(&g->pinned)) {
-                if (!g_repair(core, G_REF_IDX(r), reader, held, &walked)) break;
+                if (!g_repair(core, G_REF_IDX(r), reader, held G_STATS(, &walked))) break;
                 if (g_gift_of(r) != g) break;
             }
             if (atomic_load(&g->open)) {            /* the owner gives it again: what it changed in place is seen from here */
@@ -1436,7 +1453,6 @@ static int g_give(tv_core* core, tv_guard_reader reader, uint64_t by, void* root
     }
     if (!held) tv_fastlock_unlock(&san_lock);
     size_t froze = g_walk(core, root, gi, reader, NULL, NULL, 0, held ? 5 : 0, base, walk_id);
-    walked += froze;
     /* What is written below is read by others only once `pinned` is clear (g_queue_look, g_recent,
      * g_base_free) or by the owner itself (g_bulk, g_shape); `valid` and `broken` are atomics. */
     g_bulk_set(g, base, froze);
@@ -1446,11 +1462,22 @@ static int g_give(tv_core* core, tv_guard_reader reader, uint64_t by, void* root
     atomic_store(&g->valid, (uint8_t)whole);
     if (!whole) atomic_store(&g->broken, 1);
     atomic_store(&g->pinned, 0);
-    g_count(walked);
+    g_count(walked + froze);
     return held;
 }
 
-static void probe_report(void);
+#ifdef TV_GUARD_PROBE
+static _Thread_local const void* probe_slot;
+static _Thread_local uint64_t probe_value;
+static void probe_report(void) {
+    if (!probe_slot) return;
+    uint64_t now;
+    memcpy(&now, probe_slot, sizeof now);
+    fprintf(stderr, now == probe_value ? "SHARE-GUARD-PROBE: the slot was written before the check\n"
+                                       : "SHARE-GUARD-PROBE: the slot is unchanged\n");
+}
+#endif
+
 static void g_breach(tv_core* core, void* obj, const char* what, const uint32_t* pc, g_gift* g, uint64_t rd) {
     char at[160], from[160];
     uint32_t fn, off;
@@ -1472,7 +1499,9 @@ static void g_breach(tv_core* core, void* obj, const char* what, const uint32_t*
                 "(given at %s, by process %llu)\n", (unsigned long long)me, what, at,
                 (unsigned long long)rd, from, (unsigned long long)g->by);
     }
+#ifdef TV_GUARD_PROBE
     probe_report();
+#endif
     fflush(stdout);
     fflush(stderr);
     _Exit(TV_EXIT_SHARE_GUARD);
@@ -1480,7 +1509,7 @@ static void g_breach(tv_core* core, void* obj, const char* what, const uint32_t*
 
 static inline void g_bulk_set(g_gift* g, uint32_t base, size_t froze) {
     g->base_slot = base; g->base_gen = atomic_load(&g_set_at(base)->gen);
-    g->bulk_at = froze >= 64 ? (uint32_t)(froze / 8) : 0;        /* small gifts: one by one is cheaper than a pass */
+    atomic_store_explicit(&g->bulk_at, froze >= 64 ? (uint32_t)(froze / 8) : 0, memory_order_relaxed);      /* small gifts: one by one is cheaper than a pass */
 }
 
 /* Many objects of a gift nobody reads have been un-frozen one by one. The gift is no longer whole
@@ -1501,7 +1530,7 @@ static size_t g_bulk_cap;
         if (ct_ == TV_OBJ_ARRAY) { \
             if ((ch_->_shared || ch_->_reserved) && atomic_load_explicit(g_slot(ch_), memory_order_relaxed) == slot && g_gen(ch_) == gen) { \
                 if (ch_->_shared) g_unfreeze(ch_); \
-                ch_->_reserved = 0; \
+                tvgc_hdr_store(ch_, (uint8_t)(tvgc_hdr_load(ch_) & ~TVGC_RESERVED_BIT)); \
             } \
             break; \
         } \
@@ -1540,7 +1569,7 @@ static void g_bulk(tv_core* core, uint64_t ref) {
         if (!(h->_shared || h->_reserved) || type == TV_OBJ_PROC_HANDLE) continue;      /* never stamped, or passed already */
         if (atomic_load_explicit(g_slot(p), memory_order_relaxed) != slot || g_gen(p) != gen) continue;
         if (h->_shared) g_unfreeze(p);
-        h->_reserved = 0;                        /* the pass was here; the gift is walked from its root, so no note is needed */
+        tvgc_hdr_store(p, (uint8_t)(tvgc_hdr_load(p) & ~TVGC_RESERVED_BIT));      /* the pass was here; the gift is walked from its root, so no note is needed */
         switch (type) {
         case TV_OBJ_STRUCT_PTR: {
             tv_struct* st = (tv_struct*)p;
@@ -1597,7 +1626,7 @@ static void g_bulk(tv_core* core, uint64_t ref) {
  * object; otherwise the owner un-freezes it. */
 static void g_shape(tv_core* core, void* obj, const char* what, const uint32_t* pc) {
     tv_obj_header* h = (tv_obj_header*)obj;
-    if (!h->_shared) return;
+    if (!(tvgc_hdr_load(obj) & TVGC_SHARED_BIT)) return;
     tv_check_pending_adoption(core);             /* a result it awaited is its own from here */
     int mine = acts_as_owner(core, obj);
     if (mine) {                                  /* no reader left on any gift that holds it: no lock is taken */
@@ -1624,7 +1653,7 @@ static void g_shape(tv_core* core, void* obj, const char* what, const uint32_t* 
             for (uint32_t k = 0; quick && k < n; k++) { g_gift* g = g_gift_of(refs[k]); if (g && !atomic_load(&g->dead)) quick = 0; }
             if (quick) {
                 g_unfreeze(obj);
-                if (n == 1 && one && nth && nth == one->bulk_at) g_bulk(core, refs[0]);
+                if (n == 1 && one && nth && nth == atomic_load_explicit(&one->bulk_at, memory_order_relaxed)) g_bulk(core, refs[0]);
                 return;
             }
         }
@@ -1679,7 +1708,7 @@ static void g_shape(tv_core* core, void* obj, const char* what, const uint32_t* 
  * array is un-frozen as for any change, and the next give walks all of it. */
 static inline uint64_t g_room(const tv_array* a) { return (uint64_t)a->bufring_buf_id | ((uint64_t)a->bufring_worker << 16); }
 static inline int g_push_fits(const tv_array* a) {
-    return a->header.type == TV_OBJ_ARRAY_PTR && a->isptr && a->esize == sizeof(void*) && !a->nullbm && !a->ext_flags
+    return (tvgc_hdr_load(a) & TVGC_TYPE_MASK) == TV_OBJ_ARRAY_PTR && a->isptr && a->esize == sizeof(void*) && !a->nullbm && !a->ext_flags
         && a->_pad_ext == 1 && a->cap == a->len && g_room(a) && a->data && a->len < UINT32_MAX - 1;
 }
 /* The lock is held, and the array is the process's own. 1: pushed. */
@@ -1836,7 +1865,7 @@ static inline int g_num_keep(tv_core* core, tv_array* a, int push, uint64_t v, u
 }
 
 TV_GUARD_WARM int tv_guard_pop(tv_core* core, tv_array* a, uint64_t* out) {
-    return a->header._shared && g_num_keep(core, a, 0, 0, out, 1);
+    return (tvgc_hdr_load(a) & TVGC_SHARED_BIT) && g_num_keep(core, a, 0, 0, out, 1);
 }
 
 /* The assembler's push found no room in a frozen array (->push_full): called without the
@@ -1844,12 +1873,13 @@ TV_GUARD_WARM int tv_guard_pop(tv_core* core, tv_array* a, uint64_t* out) {
  * nothing changed; the instruction goes to C. */
 int tv_guard_push_asm(tv_core* core, tv_array* a, uint64_t v) {
     if (tv_guard_num_quick(core, a, 1, v, NULL)) return 1;
-    return a->header.type == TV_OBJ_ARRAY && g_num_keep(core, a, 1, v, NULL, 0);
+    return (tvgc_hdr_load(a) & TVGC_TYPE_MASK) == TV_OBJ_ARRAY && g_num_keep(core, a, 1, v, NULL, 0);
 }
 
 TV_GUARD_WARM int tv_guard_push(tv_core* core, tv_array* a, uint64_t v, const uint32_t* pc) {
-    if (a && a->header._shared && a->header.type == TV_OBJ_ARRAY && g_num_keep(core, a, 1, v, NULL, 1)) return 1;
-    if (a && core && core->owner_process && a->header._shared && g_push_fits(a) && g_push_may(a)) {
+    uint8_t hv = a ? tvgc_hdr_load(a) : 0;
+    if ((hv & TVGC_SHARED_BIT) && (hv & TVGC_TYPE_MASK) == TV_OBJ_ARRAY && g_num_keep(core, a, 1, v, NULL, 1)) return 1;
+    if (a && core && core->owner_process && (tvgc_hdr_load(a) & TVGC_SHARED_BIT) && g_push_fits(a) && g_push_may(a)) {
         tv_check_pending_adoption(core);         /* a result it awaited is its own from here */
         if (owned_by(core, a)) {                 /* its own heap only: the barrier below is this heap's */
             int done = g_push_again(a, v);
@@ -1870,7 +1900,7 @@ static void g_hold(tv_process* proc) {
     void* result = (void*)proc->result.ptr;
     tv_proc_wrapper* w = proc->wrapper;
     if (w) { w->guard_pure = 1; w->guard_gift = 0; }
-    if (!w || !g_is_obj(result) || ((tv_obj_header*)result)->type == TV_OBJ_STRING) return;
+    if (!w || !g_is_obj(result) || (tvgc_hdr_load(result) & TVGC_TYPE_MASK) == TV_OBJ_STRING) return;
     if (g_leaf(result)) { w->guard_pure = (uint8_t)g_strictly_own(&proc->core, result); return; }
     g_take();
     uint32_t gi = g_gift_new(&proc->core, G_HOLD, 1);
@@ -1946,26 +1976,36 @@ static void g_await(tv_core* core, void* result, tv_proc_wrapper* w) {
 void tv_san_share(tv_core* core, const tv_process* reader, void* root, const uint32_t* pc) {
     if (!root) return;
     g_take();
-    if (tv_guard_on) { if (g_give(core, reader ? tv_guard_identity(reader) : g_all, self_pid(core), root, pc, G_READ, 0)) tv_fastlock_unlock(&san_lock); return; }
-    share(core, reader ? reader->public_pid : 0, self_pid(core), SAN_READ, root, pc);
+#ifdef TV_TESTING
+    if (tv_san_on) share(core, reader ? reader->public_pid : 0, self_pid(core), SAN_READ, root, pc);
+    else
+#endif
+    if (!g_give(core, reader ? tv_guard_identity(reader) : g_all, self_pid(core), root, pc, G_READ, 0)) return;
     tv_fastlock_unlock(&san_lock);
 }
 
 void tv_san_share_owner(tv_core* core, const tv_proc_wrapper* owner, void* thunk, const uint32_t* pc) {
     if (!thunk || owner->pid == TV_PID_NONE) return;
+    tv_guard_reader r = { owner->public_pid, &((tv_runtime*)core->runtime)->pid_table.guard_ended[owner->pid] };
     g_take();
-    if (tv_guard_on) {
-        tv_guard_reader r = { owner->public_pid, &((tv_runtime*)core->runtime)->pid_table.guard_ended[owner->pid] };
-        if (!tv_guard_ended_get(r.pid, r.slot) && !g_give(core, r, self_pid(core), thunk, pc, G_READ, 0)) return;
-    } else if (!is_dead(owner->public_pid)) share(core, owner->public_pid, self_pid(core), SAN_READ, thunk, pc);
+    if (!tv_guard_ended_get(r.pid, r.slot)) {
+#ifdef TV_TESTING
+        if (tv_san_on) share(core, r.pid, self_pid(core), SAN_READ, thunk, pc);
+        else
+#endif
+        if (!g_give(core, r, self_pid(core), thunk, pc, G_READ, 0)) return;
+    }
     tv_fastlock_unlock(&san_lock);
 }
 
 void tv_san_publish(tv_core* core, void* value, const uint32_t* pc) {
     if (!value) return;
     g_take();
-    if (tv_guard_on) { if (g_give(core, g_all, self_pid(core), value, pc, G_GLOBAL, 0)) tv_fastlock_unlock(&san_lock); return; }
-    share(core, SAN_ALL, self_pid(core), SAN_GLOBAL, value, pc);
+#ifdef TV_TESTING
+    if (tv_san_on) share(core, SAN_ALL, self_pid(core), SAN_GLOBAL, value, pc);
+    else
+#endif
+    if (!g_give(core, g_all, self_pid(core), value, pc, G_GLOBAL, 0)) return;
     tv_fastlock_unlock(&san_lock);
 }
 
@@ -1996,6 +2036,7 @@ void tv_guard_result(tv_core* core, void* result, const uint32_t* pc, void* hand
     g_await(core, result, (tv_proc_wrapper*)handle);
 }
 
+#ifdef TV_TESTING
 void tv_san_result(tv_core* core, void* result, const uint32_t* pc) {
     if (!result) return;
     if (!tv_guard_on) {
@@ -2088,6 +2129,7 @@ static void drop_reader(uint64_t reader) {
     free(r->objs);
     map_del(&readers, r);
 }
+#endif
 
 void tv_san_end(tv_process* proc, int status) {
     if (!proc) return;
@@ -2134,13 +2176,14 @@ void tv_san_end(tv_process* proc, int status) {
             proc->guard_nkids = 0;
             tv_fastlock_unlock(&san_lock);
         }
-    }
-    if (tv_guard_on && proc->guard_nrecent) tv_guard_recent_flush(proc);     /* before its end is told: its records are its own until then */
-    if (tv_guard_on) tv_guard_ended_set(proc->public_pid, tv_guard_identity(proc).slot);    /* its marks are dropped by whoever looks next */
-    if (tv_guard_on) {
+        if (proc->guard_nrecent) tv_guard_recent_flush(proc);
+        tv_guard_ended_set(proc->public_pid, tv_guard_identity(proc).slot);
+#ifdef TV_GUARD_STATS
         if (tv_guard_stats_on) atomic_fetch_add(&stat_ends, 1);
+#endif
         return;
     }
+#ifdef TV_TESTING
     if (san_delay_us && proc->parent) tv_sleep_us(san_delay_us);
     g_take();
     int owner = atomic_load_explicit(&proc->owned_mb, memory_order_relaxed) != NULL;
@@ -2149,25 +2192,12 @@ void tv_san_end(tv_process* proc, int status) {
         /* the sanitizer keeps the value alive so its marks cannot meet a new object at the same
            address; the guard tells a new object by its header bit and needs no such hold */
         if (tvgc_resolve(proc->core.gc, value)) tvgc_note_immortal(proc->core.gc, value);
-        walk(value, SAN_ALL, proc->public_pid, SAN_FROZEN, SAN_NO_SITE, 0);
+        walk(&proc->core, value, SAN_ALL, proc->public_pid, SAN_FROZEN, SAN_NO_SITE, 0);
     }
     drop_reader(proc->public_pid);
-    if (tv_guard_stats_on) atomic_fetch_add(&stat_ends, 1);
-    if (owner) {
-        if (dead_len == dead_cap) dead = san_grow(dead, &dead_cap, sizeof(uint64_t));
-        dead[dead_len++] = proc->public_pid;
-    }
+    if (owner) tv_guard_ended_set(proc->public_pid, tv_guard_identity(proc).slot);
     tv_fastlock_unlock(&san_lock);
-}
-
-static _Thread_local const void* probe_slot;
-static _Thread_local uint64_t probe_value;
-static void probe_report(void) {
-    if (!probe_slot) return;
-    uint64_t now;
-    memcpy(&now, probe_slot, sizeof now);
-    fprintf(stderr, now == probe_value ? "SHARE-GUARD-PROBE: the slot was written before the check\n"
-                                       : "SHARE-GUARD-PROBE: the slot is unchanged\n");
+#endif
 }
 
 /* A change of shape of an object that carries `_shared`: stop the writer while another process may
@@ -2177,11 +2207,13 @@ TV_GUARD_CALL void tv_guard_shape(tv_core* core, void* obj, const char* what, co
     g_shape(core, obj, what, pc);
 }
 
+#ifdef TV_GUARD_PROBE
 TV_GUARD_CALL void tv_guard_ref(tv_core* core, void* obj, const void* slot, uint64_t value, const uint32_t* pc) {
     if (TV_UNLIKELY(guard_probe_on)) { probe_slot = slot; probe_value = value; }
     tv_guard_shape(core, obj, "an object (a reference stored into it)", pc);
     probe_slot = NULL;
 }
+#endif
 
 void tv_guard_store(tvgc* gc, void* container) {
     if (!gc || !gc->core) return;
@@ -2224,17 +2256,7 @@ TV_GUARD_CALL void tv_guard_start(tv_core* core, tv_process* child, const uint32
     if (locked) tv_fastlock_unlock(&san_lock);
 }
 
-/* A child started without marks: the compiler proved its parent quiet and the child unable to change
- * or give away its data (PROC_START operand 2), or its parent runs it in place and it starts no
- * process. Its parent is noted, for the case that the parent ends before it. */
-TV_GUARD_CALL void tv_guard_fused(tv_core* core, tv_process* child, const uint32_t* pc) {
-    (void)pc;
-    if (!child || !child->guard_nroots) return;
-    if (tv_guard_stats_on) atomic_fetch_add(&stat_fused, child->guard_nroots);
-    if (core && core->owner_process) tv_guard_bare_add((tv_process*)core->owner_process, child);
-}
-
-
+#ifdef TV_TESTING
 unsigned long tv_san_delay_us(void) {
     return san_delay_us;
 }
@@ -2244,3 +2266,4 @@ int tv_san_run(tv_core* core) {
     if (status != TV_PREEMPT && status != TV_BLOCKED) tv_san_end((tv_process*)core->owner_process, status);
     return status;
 }
+#endif

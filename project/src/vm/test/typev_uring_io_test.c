@@ -890,6 +890,50 @@ static int test_unknown_operation_takes_no_entry(void) {
     return failed;
 }
 
+static int ptr_calls;
+static void* ptr_array;
+static void fake_ptr_recv(tv_core* core, tv_reg* args) {
+    ptr_calls++;
+    args[0].ptr = (uintptr_t)ptr_array;
+    core->io_request_pending = 1;
+    memset(&core->io_req, 0, sizeof core->io_req);
+    core->io_req.op = 250;
+    core->io_req.fd = -1;
+    core->io_req.fd_kind = TV_FD_SOCKET;
+    core->io_req.result_type = TV_IO_RES_PTR;
+    core->io_req.status_type = TV_IO_RES_NONE;
+}
+
+static int test_refused_pointer_result_keeps_the_array(void) {
+    printf("\n=== io_uring IO Test 12: a refused submission leaves a pointer result in its register ===\n");
+    int failed = 0;
+    test_ctx ctx;
+    ctx_init(&ctx);
+    free(ctx.prog->functions[0].memory);
+    uint32_t code[] = { make_ad(FFI_CALL_D, 0, 0), make_ad(FS_RET, 0, 1) };
+    build_function(&ctx.prog->functions[0], code, 2, 2);
+    tv_ffi_entry entry = { .fn = fake_ptr_recv, .nargs = 1, .nrets = 1 };
+    ctx.prog->ffi_table = &entry;
+    ctx.prog->ffi_table_count = 1;
+    tv_process* p = ctx_create_proc(&ctx);
+    ptr_array = tv_gc_alloc(p->core.gc, 48, TV_OBJ_ARRAY);
+    assert(ptr_array);
+    memset((char*)ptr_array + 8, 0, 40);
+    p->core.base[0].i64 = 0;
+    ptr_calls = 0;
+    int rc = tv_core_run(&p->core);
+    if (ptr_calls != 1 || p->core.base[0].ptr != (uintptr_t)ptr_array || rc == TV_BLOCKED) {
+        printf("  FAILED: run gave %d after %d calls; register holds %p, want %p after one call\n",
+               rc, ptr_calls, (void*)p->core.base[0].ptr, ptr_array);
+        failed = 1;
+    }
+    tv_process_destroy(&ctx.rt, NULL, p);
+    ctx.prog->ffi_table = NULL; ctx.prog->ffi_table_count = 0;
+    ctx_destroy(&ctx);
+    if (!failed) printf("  PASSED\n");
+    return failed;
+}
+
 int main(void) {
     printf("=== Type-V io_uring IO Tests ===\n");
     int failed = 0;
@@ -904,6 +948,7 @@ int main(void) {
     failed += test_dead_process_slab_stays_until_the_flush();
     failed += test_dead_process_waits_for_its_completion();
     failed += test_unknown_operation_takes_no_entry();
+    failed += test_refused_pointer_result_keeps_the_array();
     if (failed) {
         printf("\n%d test(s) FAILED\n", failed);
         return 1;

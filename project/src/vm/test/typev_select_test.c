@@ -596,6 +596,11 @@ int main(void) {
     failures += test_select_more_than_4_cases();
     failures += test_select_partial_closed();
 
+#ifdef TV_TESTING
+    extern void tv_core_debug_dump_counters(void);
+    tv_core_debug_dump_counters();
+#endif
+
     printf("\n============================================\n");
     if (failures == 0) {
         printf("All select tests PASSED!\n");

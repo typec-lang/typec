@@ -24,15 +24,6 @@
 #include "tcffi/tvffi_host.h"
 extern const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host);
 
-/* The plugin is linked into this test rather than dlopened, so the test plays
-   the host and hands over the same vtable tvffi.c would. */
-static const tvffi_host_api test_host = {
-    TVFFI_HOST_ABI_VERSION, 0,
-    tv_gc_alloc_nogc, tv_gc_calloc_nogc,
-    tvgc_register_finalizer, tv_io_release_bufring_array,
-    tv_io_attach, tv_ffi_fail, tv_ffi_struct_new, tv_gc_write_barrier_ptr_fn,
-};
-
 static void build_function(tv_loaded_function* fn,
                            const uint32_t* const_pool, uint16_t const_count,
                            const uint32_t* code, uint32_t code_count,
@@ -152,7 +143,7 @@ static void make_temp_file(void) {
 static int test_open_close(void) {
     printf("\n=== File FFI Test 1: Open + Close ===\n");
 
-    const tvffi_plugin_library_desc* plugin = typev_ffi_open(&test_host);
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
     assert(plugin && plugin->num_methods >= 6);
     tv_ffi_func ffi_open  = plugin->methods[0].fn;
     tv_ffi_func ffi_close = plugin->methods[3].fn;
@@ -176,8 +167,13 @@ static int test_open_close(void) {
     assert(core->io_request_pending == 1);
     assert(core->io_req.op == TV_IO_OP_OPEN);
     assert(core->io_req.fd_kind == TV_FD_FILE);
+#if defined(_WIN32)
+    if (!(core->io_req.len & _O_NOINHERIT)) {
+        printf("  FAILED: the open request lacks _O_NOINHERIT\n");
+#else
     if (!(core->io_req.len & O_CLOEXEC)) {
         printf("  FAILED: the open request lacks O_CLOEXEC\n");
+#endif
         return 1;
     }
     printf("  file_open correctly set io_request (async, Linux)\n");
@@ -213,7 +209,7 @@ static int test_open_close(void) {
 static int test_stat(void) {
     printf("\n=== File FFI Test 2: file_stat ===\n");
 
-    const tvffi_plugin_library_desc* plugin = typev_ffi_open(&test_host);
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
     tv_ffi_func ffi_stat = plugin->methods[5].fn;
 
     test_env env;
@@ -255,7 +251,7 @@ static int test_stat(void) {
 static int test_write_io_request(void) {
     printf("\n=== File FFI Test 3: file_write io_request ===\n");
 
-    const tvffi_plugin_library_desc* plugin = typev_ffi_open(&test_host);
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
     tv_ffi_func ffi_write = plugin->methods[2].fn;
 
     test_env env;
@@ -305,7 +301,7 @@ static int test_write_io_request(void) {
 static int test_read_io_request(void) {
     printf("\n=== File FFI Test 4: file_read io_request ===\n");
 
-    const tvffi_plugin_library_desc* plugin = typev_ffi_open(&test_host);
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
     tv_ffi_func ffi_read = plugin->methods[1].fn;
 
     test_env env;
@@ -355,7 +351,7 @@ static int test_read_io_request(void) {
 static int test_fsync_io_request(void) {
     printf("\n=== File FFI Test 5: file_fsync io_request ===\n");
 
-    const tvffi_plugin_library_desc* plugin = typev_ffi_open(&test_host);
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
     tv_ffi_func ffi_fsync = plugin->methods[4].fn;
 
     test_env env;

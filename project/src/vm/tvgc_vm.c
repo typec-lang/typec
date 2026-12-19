@@ -7,33 +7,40 @@
 #include "tvobj.h"
 
 #include "tvgc_core.h"
+#ifdef TVGC_VERIFY
+#include "env/process_env.h"
+#include "tv_thread.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 
-/* read once from the environment; every thread that races here computes the same value */
-static int paranoid_roots(void) {
-    static _Atomic int cached = -1;
-    int mode = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (mode < 0) {
-        const char* e = getenv("TV_PARANOID_ROOTS");
-        mode = 0;
-        if (e && e[0]) {
-            char* end = NULL;
-            long v = strtol(e, &end, 10);
-            if (end != e && *end == '\0' && v >= 0) {
-                mode = (int)v;
-            } else {
-                fprintf(stderr, "typev: TV_PARANOID_ROOTS='%s' is not a "
-                                "mode number; staying off\n", e);
-            }
+#ifdef TVGC_VERIFY
+static int root_mode;
+
+static void read_root_mode(void) {
+    char* e = tv_env_get("TV_PARANOID_ROOTS");
+    if (e && e[0]) {
+        char* end = NULL;
+        long v = strtol(e, &end, 10);
+        if (end == e || *end != '\0' || v < 0) {
+            fprintf(stderr, "typev: TV_PARANOID_ROOTS='%s' is not a "
+                            "mode number; staying off\n", e);
+        } else if (v == 1 || v == 2 || v == 4) {
+            root_mode = (int)v;
         }
-        atomic_store_explicit(&cached, mode, memory_order_relaxed);
     }
-    return mode;
+    tv_env_free(e);
 }
+
+static int paranoid_roots(void) {
+    static tv_once_t once = TV_ONCE_INIT;
+    tv_once(&once, read_root_mode);
+    return root_mode;
+}
+#endif
 
 static void* conservative_pointer(uintptr_t word) {
     return word && !(word & (TVGC_CELL_BYTES - 1)) ? (void*)word : NULL;
@@ -50,6 +57,7 @@ static void scan_frame(tvgc* gc, tv_regfile* rf, uint32_t base,
                          : conservative_pointer(rf->regs[base + r].ptr);
         if (p) tvgc_mark(gc, p);
     }
+#ifdef TVGC_VERIFY
     int pr;
     if (bitmap && ((pr = paranoid_roots()) == 2 || pr == 4)) {
         for (uint32_t r = 0; r <= (uint32_t)fn->max_reg; r++) {
@@ -69,6 +77,7 @@ static void scan_frame(tvgc* gc, tv_regfile* rf, uint32_t base,
             if (pr == 2) tvgc_mark(gc, p);
         }
     }
+#endif
 }
 
 static const uint8_t* map_for(tv_loaded_function* fn, const uint32_t* pc) {
@@ -93,7 +102,11 @@ static void scan_caller_frames(tvgc* gc, tv_loaded_program* prog,
             tv_loaded_function* fn = &prog->functions[caller_func];
             const uint32_t* spc = (const uint32_t*)(uintptr_t)saved_pc_val;
             const uint8_t* bm = map_for(fn, spc - 1);
+#ifdef TVGC_VERIFY
             scan_frame(gc, rf, caller_base, fn, bm, paranoid_roots() == 1);
+#else
+            scan_frame(gc, rf, caller_base, fn, bm, 0);
+#endif
         }
 
         base = caller_base;
@@ -186,11 +199,14 @@ void tvgc_vm_scan_roots(tvgc* gc, void* ctx) {
             core->current_func_idx < prog->num_functions
                 ? &prog->functions[core->current_func_idx] : NULL;
 
+#ifdef TVGC_VERIFY
         if (paranoid_roots() == 1) {
             scan_regfile_conservative(gc, rf, base,
                                       fn ? (uint32_t)fn->max_reg
                                          : (uint32_t)core->current_max_reg);
-        } else {
+        } else
+#endif
+        {
             const uint8_t* bm = map_for(fn, core->gc_saved_pc);
 
             scan_frame(gc, rf, base, fn, bm, 1);

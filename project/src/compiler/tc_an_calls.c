@@ -1075,10 +1075,10 @@ void an_map_node(an_walk *w, const an_site *s, int body, const an_facts *f, uint
         case AN_K_REST:
             if (n->b == AN_P_ANY) { out = below(w, w->sets.at[map + (uint32_t)n->a]); break; }
             if (w->far_map != w->maps || w->far_root != map + (uint32_t)n->a || w->far_first != n->fn) {
-                w->far = an_far_of(w, w->sets.at[map + (uint32_t)n->a], n->fn);
+                w->far_sets = an_far_of(w, w->sets.at[map + (uint32_t)n->a], n->fn);
                 w->far_map = w->maps; w->far_root = map + (uint32_t)n->a; w->far_first = n->fn;
             }
-            out = an_beyond(w, w->far, n->fn, (uint32_t)n->b);
+            out = an_beyond(w, w->far_sets, n->fn, (uint32_t)n->b);
             break;
         case AN_K_GLOBAL: out = an_one(w, an_mk(an_object(w, AN_K_GLOBAL, n->a, 0, 0), AN_CONST)); break;
         case AN_K_GIVEN: out = w->sets.at[map + i]; break;

@@ -417,7 +417,16 @@ def main():
     p.add_argument("--seed", type=int, default=1, help="random seed")
     p.add_argument("--keep-hints", type=int, default=200, help="refused programs that never hit to keep")
     p.add_argument("--seeds", nargs="*", default=[], help="more folders of seed programs")
-    h = Hunter(p.parse_args())
+    args = p.parse_args()
+    vm = os.path.join(args.bin, "typev")
+    try:
+        probe = subprocess.run([vm, "--diagnostics"], stdout=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        p.error(f"cannot run {vm} --diagnostics: {e}")
+    modes = [line for line in probe.stdout.splitlines() if line.startswith(b"share-san=")]
+    if probe.returncode or modes != [b"share-san=available"]:
+        p.error(f"{vm} did not confirm sharing sanitizer support (build with -DTV_TESTING=ON)")
+    h = Hunter(args)
     if not h.seeds:
         print("hunter: no seed program found", file=sys.stderr)
         sys.exit(2)

@@ -32,6 +32,10 @@ typedef struct tv_pending_adopt_data {
 #define TVGC_STATE_MARK   TVGC_PHASE_MARK
 #define TVGC_CELL_SIZE    TVGC_CELL_BYTES
 
+#ifdef TVGC_VERIFY
+uint8_t tv_gc_stress_mode(void);
+#endif
+
 tv_gc* tv_gc_init(void);
 /* Non-collecting builder: same allocator ABI, no normal heap pacing setup. */
 tv_gc* tv_gc_init_message(const tv_gc* parent);
@@ -46,6 +50,34 @@ void*  tv_gc_calloc_nogc(tv_gc* gc, size_t size, int type);
 int    tvgc_register_finalizer(tv_gc* gc, void* obj);
 size_t tvgc_run_finalizers_all(tv_gc* gc);
 int    tvgc_note_immortal(tv_gc* gc, void* obj);
+
+/* Keep partially built objects out of a collection. The caller decides which
+ * allocations to charge to the next safepoint. */
+typedef struct tv_gc_pacing {
+    int64_t trip;
+#ifdef TVGC_VERIFY
+    uint8_t in_stress;
+#endif
+} tv_gc_pacing;
+
+static inline tv_gc_pacing tv_gc_suspend_pacing(tv_gc* gc) {
+    tv_gc_pacing saved;
+    saved.trip = gc->alloc_trip;
+    gc->alloc_trip = INT64_MAX / 2;
+#ifdef TVGC_VERIFY
+    saved.in_stress = gc->in_stress;
+    gc->in_stress = 1;
+#endif
+    return saved;
+}
+
+static inline void tv_gc_resume_pacing(tv_gc* gc, tv_gc_pacing saved, int64_t cells) {
+#ifdef TVGC_VERIFY
+    gc->in_stress = saved.in_stress;
+#endif
+    gc->alloc_trip = saved.trip - cells;
+}
+
 /* Warm the lines the next small allocation on this collector will touch: the
  * current arenas' headers, then (once those are cached) the block-bitmap word
  * and the cell at the bump cursor. Used by the io_uring drain's prefetch. */

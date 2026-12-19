@@ -149,11 +149,13 @@ typedef struct tv_io_request {
  * ConnectEx. The guard asked "is this kqueue or io_uring" where it meant "does
  * this backend do sockets", so the field was missing on the one arm that had
  * never been compiled. */
-#if TV_IO_HAS_KQUEUE || TV_IO_HAS_URING || TV_IO_HAS_IOCP || TV_IO_HAS_EPOLL
-    struct sockaddr_in6 addr;
-#endif
 #if TV_IO_HAS_URING
-    struct iovec iov[2];
+    union {
+        struct sockaddr_in6 addr;
+        struct iovec iov[2];
+    };
+#elif TV_IO_HAS_KQUEUE || TV_IO_HAS_IOCP || TV_IO_HAS_EPOLL
+    struct sockaddr_in6 addr;
 #endif
 } tv_io_request;
 
@@ -161,7 +163,6 @@ typedef struct tv_io_request {
 #if TV_IO_HAS_IOCP
 typedef struct tv_overlapped {
     OVERLAPPED          ov;
-    struct tv_process*  process;
     uint32_t            io_gen;
     uint32_t            pid;        /* looked up on completion; the process may be gone */
     uint32_t            submit_worker;  /* whose pending count this completion belongs to */
@@ -270,6 +271,9 @@ typedef struct tv_io_backend {
     LPFN_CONNECTEX       fn_connect_ex;
     _Atomic(tv_io_file_completion*) file_completions;
     _Atomic uint32_t pending_io_count;
+    tv_io_timer*     timers;
+    uint32_t         timer_n;
+    uint32_t         timer_cap;
 #elif TV_IO_HAS_URING
     struct io_uring ring;
     int             wake_eventfd;
@@ -367,5 +371,9 @@ int  tv_io_attach(intptr_t fd);
 
 /* The nearest sleep deadline on this worker's ring, 0 when there is none. */
 uint64_t tv_io_next_deadline_ns(struct tv_worker* worker);
+
+#if TV_IO_HAS_IOCP
+int tv_io_fire_timers(struct tv_worker* worker);
+#endif
 
 #endif

@@ -36,7 +36,7 @@ struct tv_struct;
 
 /* Bumped whenever this struct changes shape. A plugin built against an older
  * host refuses to load rather than calling through a moved slot. */
-#define TVFFI_HOST_ABI_VERSION 4u
+#define TVFFI_HOST_ABI_VERSION 6u
 
 /* One per field of a struct a binding builds. */
 enum { TVFFI_FIELD_VALUE, TVFFI_FIELD_STRING, TVFFI_FIELD_REF };
@@ -55,6 +55,15 @@ typedef struct tvffi_host_api {
     void  (*fail)(struct tv_core* core, uint8_t code, const char* msg);
     struct tv_struct* (*struct_new)(struct tv_core* core, uint32_t nfields, const uint8_t* kinds);
     void  (*gc_write_barrier)(struct tv_gc* gc, void* container, void* target);
+
+    /* env_get returns NULL on a miss. Release each value or whole snapshot
+     * with env_free, including when the plugin uses a different allocator. */
+    char* (*env_get)(const char* name);
+    int   (*env_has)(const char* name);
+    int   (*env_set)(const char* name, const char* value);
+    int   (*env_unset)(const char* name);
+    char** (*env_snapshot)(size_t* count);
+    void  (*env_free)(void* copy);
 } tvffi_host_api;
 
 /* Each plugin DLL holds one of these, set by its typev_ffi_open before any

@@ -8,7 +8,9 @@
 #include "../tvgc_asan.h"
 #include "../tv_export.h"
 #include "../tv_share_san.h"
+#include "../tv_diagnostics.h"
 #include "../tv_adopt.h"
+#include "gc_stress.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,6 +235,28 @@ static void* race_guard_slot(void* arg) {
     return NULL;
 }
 
+/* The owner can finish before the starter marks its captures. */
+static void check_late_owner(tv_runtime* rt, tv_process* root) {
+    tv_process* owner = tv_process_create(rt, root, 0);
+    CHECK(owner, "could not create the shared owner");
+    if (!owner) return;
+    tv_channel mailbox = {0};
+    tv_proc_wrapper handle = { .pid = owner->pid, .public_pid = owner->public_pid };
+    atomic_store(&owner->owned_mb, &mailbox);
+    tv_san_end(owner, TV_RUN_ERROR);
+    CHECK(tv_guard_ended_get(handle.public_pid, &rt->pid_table.guard_ended[handle.pid]),
+          "owner end missing from the slot before destruction");
+    atomic_store(&owner->owned_mb, NULL);
+
+    tv_array* capture = tv_gc_calloc_nogc(root->core.gc, sizeof *capture, TV_OBJ_ARRAY);
+    capture->esize = 8;
+    tv_san_share_owner(&root->core, &handle, capture, NULL);
+    CHECK(!capture->header._shared, "ended owner received a gift");
+    TV_SAN_CHECK(tv_san_write(&root->core, capture, "a late capture", NULL));
+    tv_ps_dispatch(&owner->packed_state);
+    handle_completion(owner, TV_RUN_ERROR);
+}
+
 static void check_guard_reuse_race(void) {
     guard_race race = {0};
     /* Only slot zero returns to the free list. Allow one fresh slot per round. */
@@ -247,11 +271,126 @@ static void check_guard_reuse_race(void) {
     tv_pid_table_destroy(&race.table);
 }
 
+typedef struct {
+    tv_gc* gc;
+    tvgc_arena* arena;
+    _Atomic int walked;
+    size_t binned;
+} foreign_sweep;
+
+static void* sweep_foreign(void* arg) {
+    foreign_sweep* s = arg;
+    while (!atomic_load_explicit(&s->walked, memory_order_relaxed)) tv_thread_yield();
+    s->gc->is_major = 1;
+    tvgc_collect_now(s->gc);
+    s->binned = tvgc_scavenge(s->arena, TVGC_ARENA_CELLS);
+    return NULL;
+}
+
+static void check_foreign_sweep(tv_runtime* rt, tv_process* root) {
+    tv_process* owner = tv_process_create(rt, root, 0);
+    tv_process* reader = tv_process_create(rt, root, 0);
+    if (!owner || !reader) abort();
+    tv_gc* gc = owner->core.gc;
+    tv_class* dead = tv_gc_calloc_nogc(gc, sizeof *dead, TV_OBJ_CLASS);
+    tv_class* keep = tv_gc_calloc_nogc(gc, sizeof *keep, TV_OBJ_CLASS);
+    if (!dead || !keep || !tvgc_note_immortal(gc, keep)) abort();
+    foreign_sweep s = { .gc = gc, .arena = tvgc_arena_of(dead) };
+    tv_reg scalar = { .u64 = (uintptr_t)dead };
+    tv_coroutine* co = tv_gc_calloc_nogc(root->core.gc, sizeof *co, TV_OBJ_COROUTINE);
+    tv_closure* cl = tv_gc_calloc_nogc(root->core.gc, sizeof *cl, TV_OBJ_CLOSURE);
+    if (!co || !cl) abort();
+    co->state = TV_COROUTINE_SUSPENDED;
+    co->regfile.regs = &scalar;
+    co->regfile.capacity = 1;
+    co->closure = cl;
+    cl->ups = &scalar;
+    cl->envsize = 1;
+
+    tv_thread_t thread;
+    if (tv_thread_create(&thread, sweep_foreign, &s, 0)) abort();
+    tv_san_share(&root->core, TV_SAN_ON ? reader : root, co, NULL);
+    atomic_store_explicit(&s.walked, 1, memory_order_relaxed);
+    tv_thread_join(thread, NULL);
+    CHECK(s.binned > 0, "collector did not reclaim the foreign cell");
+    co->regfile.regs = NULL;
+    cl->ups = NULL;
+    tv_san_end(reader, TV_RUN_OK);
+}
+
+typedef struct {
+    tv_gc* gc;
+    _Atomic int done;
+    _Atomic unsigned cycles;
+} foreign_mark;
+
+static void* mark_foreign(void* arg) {
+    foreign_mark* m = arg;
+    while (!atomic_load_explicit(&m->done, memory_order_relaxed)) {
+        m->gc->is_major = 1;
+        tvgc_collect_now(m->gc);
+        atomic_fetch_add_explicit(&m->cycles, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void check_foreign_mark(tv_runtime* rt, tv_process* root) {
+    tv_process* owner = tv_process_create(rt, root, 0);
+    tv_process* reader = tv_process_create(rt, root, 0);
+    if (!owner || !reader) abort();
+    tv_gc* gc = owner->core.gc;
+    tv_array* inner = tv_gc_calloc_nogc(gc, sizeof *inner, TV_OBJ_ARRAY_PTR);
+    if (!inner || !tvgc_note_immortal(gc, inner)) abort();
+    inner->isptr = 1;
+    inner->esize = sizeof(void*);
+    tv_san_share(&owner->core, root, inner, NULL);
+    CHECK(tvgc_is_gray(inner), "the owner's array was not born gray");
+
+    foreign_mark m = { .gc = gc };
+    tv_thread_t thread;
+    if (tv_thread_create(&thread, mark_foreign, &m, 0)) abort();
+    unsigned walks = 0, frozen = 0;
+    while (walks < 64 || atomic_load_explicit(&m.cycles, memory_order_relaxed) < 8) {
+        tv_array* outer = tv_gc_calloc_nogc(root->core.gc, sizeof *outer + sizeof(void*), TV_OBJ_ARRAY_PTR);
+        if (!outer) abort();
+        outer->isptr = 1;
+        outer->esize = sizeof(void*);
+        outer->len = outer->cap = 1;
+        outer->data = (uint8_t*)(outer + 1);
+        ((void**)outer->data)[0] = inner;
+        tv_san_share(&root->core, reader, outer, NULL);
+        frozen += outer->header._shared;
+        walks++;
+    }
+    atomic_store_explicit(&m.done, 1, memory_order_relaxed);
+    tv_thread_join(thread, NULL);
+    CHECK(atomic_load(&m.cycles) >= 8 && !tvgc_is_gray(inner), "the owner's collector did not traverse its array");
+    if (tv_guard_on) CHECK(frozen == walks && inner->header._shared, "the walks did not freeze their roots and join the owner's gift");
+    tv_san_end(reader, TV_RUN_OK);
+    tv_san_end(owner, TV_RUN_OK);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--diagnostics")) return tv_print_diagnostics();
+    if (test_gc_stress() < 0) return 2;
     printf("Type-V — death rows forward the adoption queue\n\n");
     tv_loaded_program* prog = create_min_program();
     tv_runtime* rt = tv_runtime_create(prog, 1, 0, 64);
     tv_process* root = rt->root_process;
+
+    if (argc == 2 && strcmp(argv[1], "--foreign-sweep") == 0) {
+        check_foreign_sweep(rt, root);
+        tv_runtime_destroy(rt, 1);
+        free_program(prog);
+        return failures ? 1 : 0;
+    }
+
+    if (argc == 2 && strcmp(argv[1], "--foreign-mark") == 0) {
+        check_foreign_mark(rt, root);
+        tv_runtime_destroy(rt, 1);
+        free_program(prog);
+        return failures ? 1 : 0;
+    }
 
     if (argc == 2 && strcmp(argv[1], "--result-cover") == 0) {
         CHECK(tv_guard_on, "result cover requires the share guard");
@@ -385,6 +524,7 @@ int main(int argc, char** argv) {
     printf("   ok — slot %u served %u processes\n", slot, (unsigned)lives);
 
     check_guard_reuse_race();
+    check_late_owner(rt, root);
 
     printf("4. the foreign-ref index engages, grows, rebuilds and drops\n");
     tv_process* holder = tv_process_create(rt, root, 0);

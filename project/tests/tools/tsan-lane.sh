@@ -3,7 +3,7 @@
 # test set, repeated, with zero tolerance for reports.
 #
 # Needs the TSAN build:
-#   cmake -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHRD_SAN=ON
+#   cmake -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHRD_SAN=ON -DTV_TESTING=ON
 #   cmake --build build-tsan -j"$(nproc)"
 # This script builds nothing itself; it refuses to run without the binaries.
 #
@@ -27,6 +27,11 @@ mkdir -p "$(dirname "$OUT")"
 # surface lands (the JIT will bring some).
 TESTS=(
     typev_concurrency_test
+    typev_pid_gen_wrap_test
+    foreign_sweep_guard
+    foreign_sweep_sanitizer
+    foreign_mark_guard
+    foreign_mark_sanitizer
     typev_race_test
     typev_channel_test
     typev_chan_thru_chan_test
@@ -54,12 +59,28 @@ if [ -z "$(ls "$BUILD_DIR"/typev_* 2>/dev/null)" ]; then
     echo "tsan-lane: no TSAN test binaries under $BUILD_DIR — build build-tsan first" >&2
     exit 2
 fi
+source "$ROOT/tests/tools/vm-diagnostics.sh"
+gc_stress_available "$BUILD_DIR/typev" || exit 2
+vm_require_diagnostic "$BUILD_DIR/typev_adoption_queue_test" share-san || exit 2
 
 : > "$OUT"; : > "$WARN_LOG"
 total_warn=0; total_badrc=0; ran=0; missing=0
 printf "%-32s %6s %9s %8s\n" TEST RUNS WARNINGS BAD-EXIT
 for t in "${TESTS[@]}"; do
     bin="$BUILD_DIR/$t"
+    run=("$bin")
+    case "$t" in
+        typev_p10_visibility_m1|typev_p10_visibility_m3)
+            run=(env TV_GC_STRESS=1 "$bin") ;;
+        foreign_sweep_*|foreign_mark_*)
+            bin="$BUILD_DIR/typev_adoption_queue_test"
+            san=0
+            case "$t" in *_sanitizer) san=1 ;; esac
+            flag=--foreign-sweep
+            case "$t" in foreign_mark_*) flag=--foreign-mark ;; esac
+            run=(env TV_SHARE_SAN="$san" "$bin" "$flag")
+            ;;
+    esac
     if [ ! -x "$bin" ]; then
         echo "tsan-lane: MISSING binary: $t" >&2
         printf "%s\t0\tMISSING\n" "$t" >> "$OUT"
@@ -68,7 +89,7 @@ for t in "${TESTS[@]}"; do
     warn=0; badrc=0
     for ((i=1; i<=REPEATS; i++)); do
         err="$(mktemp)"
-        "$bin" >/dev/null 2>"$err"; rc=$?
+        "${run[@]}" >/dev/null 2>"$err"; rc=$?
         w=$(grep -c "WARNING: ThreadSanitizer" "$err" || true)
         if [ "$w" -gt 0 ]; then
             warn=$((warn+w))

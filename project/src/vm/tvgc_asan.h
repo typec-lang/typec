@@ -13,6 +13,7 @@
 #endif
 
 #ifdef TVGC_ASAN
+#  include "env/process_env.h"
 #  include <sanitizer/asan_interface.h>
 #  include <stdatomic.h>
 #  include <stdlib.h>
@@ -24,8 +25,7 @@ static inline void tvgc_asan_fill(void* p, size_t n) {
     static _Atomic int cached = -1;
     int on = atomic_load_explicit(&cached, memory_order_relaxed);
     if (on < 0) {
-        const char* e = getenv("TVGC_ASAN_NOFILL");
-        on = !(e && e[0] == '1');
+        on = tv_env_first("TVGC_ASAN_NOFILL") != '1';
         atomic_store_explicit(&cached, on, memory_order_relaxed);
     }
     if (on) memset(p, 0xA5, n);

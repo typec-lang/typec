@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Build typev with -DTV_TEST_SMALL_PID_TABLE=ON (main plus two children).
+# Build typev with -DTV_TESTING=ON -DTV_TEST_SMALL_PID_TABLE=ON (main plus two children).
 # BUILD_DIR=build-small/bin bash tests/tools/process-table-full.sh
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-small/bin}"
+source "$ROOT/tests/tools/vm-diagnostics.sh"
+gc_stress_available "$BUILD_DIR/typev" || exit 2
+vm_require_diagnostic "$BUILD_DIR/typev" asm-diag || exit 2
 export TYPEC_STDLIB="$ROOT/stdlib"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

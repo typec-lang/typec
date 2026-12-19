@@ -8,12 +8,9 @@ TYPEC="${TYPEC:-}"
 [ -n "$TYPEC" ] || { echo "gc-verify-sweep: TYPEC is not set — pass TYPEC=<path>/typec explicitly (no default; stale trees have shadowed fresh ones)" >&2; exit 3; }
 [ -x "$TYPEC" ] || { echo "gc-verify-sweep: not executable: $TYPEC" >&2; exit 3; }
 
-# The report is a compiled-in literal. Without it this build cannot produce a
-# violation at all, so a clean sweep would mean nothing.
-grep -q "TVGC_VERIFY:" "$TYPEC" || {
-    echo "gc-verify-sweep: $TYPEC carries no TVGC_VERIFY report — it cannot report a violation, so a clean run would be vacuous" >&2
-    exit 2
-}
+# These programs run in typec's embedded VM.
+source "$ROOT/tests/tools/vm-diagnostics.sh" || exit 2
+vm_require_diagnostic "$TYPEC" gc-verify || exit 2
 
 CORPUS="${LAYERED_ROOT:-$ROOT/tests/layered/corpus}"
 LAYERS="${LAYERS:-layer0 layer1 layer2 layer3}"

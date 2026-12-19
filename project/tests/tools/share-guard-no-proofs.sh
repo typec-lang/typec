@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BUILD_DIR=build/bin bash tests/tools/share-guard-no-proofs.sh
+# BUILD_DIR=build-testing/bin bash tests/tools/share-guard-no-proofs.sh
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build/bin}"
@@ -13,6 +13,9 @@ die() { echo "share-guard-no-proofs: $*" >&2; exit 2; }
 for bin in "$DEV" "$TYPEV"; do
     [ -x "$bin" ] || die "missing executable $bin"
 done
+source "$ROOT/tests/tools/vm-diagnostics.sh"
+gc_stress_available "$TYPEV" || exit 2
+vm_require_diagnostic "$TYPEV" guard-stats || exit 2
 shopt -s nullglob
 cases=("$CASES"/share_guard_*.tc)
 [ "${#cases[@]}" -gt 0 ] || die "no guard tests under $CASES"
@@ -55,10 +58,8 @@ for src in "${cases[@]}"; do
                 grep -Eq '^GUARD-STATS .* max=1000003 .* stack_words=256( |$)' "$tmp/log" ||
                     failed "$mode expected the full array walk on the initial stack"
             fi
-            if [[ "$name" == share_guard_push_num_* && "$want" == 73 ]]; then
-                grep -q '^SHARE-GUARD:.*(push)' "$tmp/log" || failed "$mode missing push stop"
-            elif [ "$want" -eq 73 ]; then
-                grep -q '^SHARE-GUARD:' "$tmp/log" || failed "$mode missing guard stop"
+            if [ "$want" -eq 73 ]; then
+                vm_guard_refusal "$name" "$tmp/log" || failed "$mode missing guard stop"
             fi
             grep -Eq "$sanitizer" "$tmp/log" && failed "$mode sanitizer report"
         done

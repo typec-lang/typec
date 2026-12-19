@@ -299,8 +299,8 @@ int iface_has_method(cg_ctx *cg, const tc_type *it, const char *m, int mlen);
 tc_decl *reresolve_overload(cg_ctx *cg, tc_expr *e, tc_decl *cur);
 const tc_method *repick_operator_overload(cg_ctx *cg, const tc_expr *e, tc_sem *ls, tc_sem *rs, const char *opn, int opl);
 int op_dispatch(cg_ctx *cg, tc_expr *e, tc_sem *rs, const char *opn, int opl, int arity, const char **mname, int *mlen);
-tc_ir_instr *emit_op_call(cg_ctx *cg, int kind, const char *mname, int mlen, const char *opn, int opl,
-                                 tc_vreg *args, int nargs, tc_ir_type rty);
+tc_ir_instr *emit_op_call(cg_ctx *cg, tc_expr *call, tc_sem *rsem, int kind, const char *mname, int mlen,
+                          const char *opn, int opl, tc_vreg *args, int nargs, tc_ir_type rty);
 tc_vreg op_call_result(cg_ctx *cg, tc_ir_instr *in, tc_expr *e);
 tc_vreg binary_operator_on(cg_ctx *cg, tc_expr *e, tc_vreg lv);
 tc_vreg string_concat_on(cg_ctx *cg, tc_expr *e, tc_vreg lv);

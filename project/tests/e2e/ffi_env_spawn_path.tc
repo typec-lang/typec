@@ -1,0 +1,50 @@
+//@exit 42
+//@both
+// Two launchers share a PATH writer. Only one child inherits the environment.
+from std.common import expectDone, unwrap
+from std.concurrent.primitives import ChannelStatus, ProcessStatus
+from std.os import env
+from std.subprocess.subprocess import Command
+from std.sys import sys
+
+fn changePath(ready: sender<int>, stop: receiver<int>) {
+    ready.send(1)
+    foreach i in 0u, 16384u {
+        expectDone(env.set("PATH", "/bin:/usr/bin"))
+        expectDone(env.set("PATH", "/usr/bin:/bin"))
+        if i % 32u == 0u {
+            let (_, status) = stop.tryRecv()
+            if status == ChannelStatus.Ok { return }
+        }
+    }
+}
+
+fn launch(explicit: bool) -> int {
+    foreach i in 0u, 6u {
+        let cmd = new Command("sh").args(["-c", "printf %s \"$TYPEC_TEST_ENV_SPAWN\""])
+        if explicit { cmd.envVar("TYPEC_TEST_ENV_SPAWN", "child").envVar("PATH", "/child-only") }
+        let output = unwrap(cmd.output())
+        let expected = if explicit => "child" else "parent"
+        if output.status.code != 0 || string(output.stdout) != expected { return 2 }
+    }
+    return 0
+}
+
+fn main() -> int {
+    if sys.platform() == "windows" { return 42 }
+    expectDone(env.set("PATH", "/bin:/usr/bin"))
+    expectDone(env.set("TYPEC_TEST_ENV_SPAWN", "parent"))
+    let ready = channel<int>(1u)
+    let stop = channel<int>(1u)
+    let writer = spawn changePath(ready.getSender(), stop.getReceiver())
+    let (_, gate) = ready.recv()
+    if gate != ChannelStatus.Ok { return 1 }
+    let other = spawn launch(true)
+    let localResult = launch(false)
+    let (otherResult, launched) = other.await()
+    stop.send(1)
+    let (_, status) = writer.await()
+    if status != ProcessStatus.Ok || launched != ProcessStatus.Ok { return 3 }
+    if localResult != 0 || otherResult != 0 { return 4 }
+    return 42
+}

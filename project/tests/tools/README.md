@@ -4,13 +4,26 @@ Runners and instruments. An **instrument** asserts a property of the compiler ra
 one program, so most own no test data — they read a corpus from `../e2e`, `../checker`,
 `../stress` or `../layered`. Everything here runs on this repository alone.
 
+Use `-DTV_TESTING=ON` for GC stress and the sharing sanitizer.
+`vm-diagnostics.sh` checks the chosen VM with
+`--diagnostics` before `layered-stress.sh`, `share-owner.sh`, `process-table-full.sh`,
+`share-guard-no-proofs.sh`, `diffgate.sh`, `tsan-lane.sh` and `../gc/run.sh`.
+`vm-tests.sh` also supports production builds and reports skipped stress checks.
+`--stress` adds the separate I/O soak test.
+
+Run `BIN=build-testing/bin bash tests/tools/sanitizer-tests.sh` for the race tests.
+The runner and the race hunter require `share-san=available` from the chosen VM.
+`share-owner.sh` and `tsan-lane.sh` also check the native adoption test they run
+with `TV_SHARE_SAN=1`.
+
 | | |
 |---|---|
 | `layered-suite.sh` | the 5,694-program corpus, compiled and run |
 | `layered-stress.sh` | the same corpus on the sanitizer VM, collection forced per allocation — the GC-liveness acceptance lane |
 | `lsan-lane.sh` | the VM test binaries under LeakSanitizer on a mimalloc-off ASan tree, with `lsan.supp` naming the one deliberate class — the leak lane |
 | `keep-local-lane.sh` | the VM built with `TV_PLACED_KEEP_LOCAL`, which is off by default, then the whole C battery on that tree — the only lane that compiles and runs the code behind the define |
-| `vm-tests.sh` | the VM's own 65 C test binaries (66 with `--stress`; the kqueue test is macOS-only) — GC, scheduler, channels, IO, FFI, and the x86/arm64 ASM parity fuzzer |
+| `vm-profiles.py` | Run `python3 tests/tools/vm-profiles.py` to build and check the default and `TV_TESTING` Release profiles in temporary directories. Checks both VM drivers, e2e VM selection, GC stress on fresh and recycled heaps, the FFI share guard, select counters, process teardown and the standalone collector. |
+| `vm-tests.sh` | The VM's native tests cover GC, scheduler, channels, IO, FFI and x86/arm64 ASM parity. The kqueue test is macOS-only. |
 | `tsan-lane.sh` | the VM concurrency set under ThreadSanitizer, 25 repeats per test — zero reports is the bar; a single run is not evidence |
 | `tsan-compiler-lane.sh` | the COMPILER under ThreadSanitizer — it checks and lowers one job per decl on many threads, and nothing covered that. It found the two-locks-one-arena bug that miscompiled a class field about 1 run in 400; `mt-check` was green throughout, because one run per program cannot see a rare race. Phase 2 runs the conformance runner (`typec-dev test`) under TSan: the CLI loader entered from every pool thread, a shape no single compile takes — it was racing its registries and manifest (a glibc heap abort) while 200 compiles read CLEAN |
 | `layered-barrier.sh` | the corpus on the sanitizer VM with the ASM interpreter ON and pacing NORMAL — the only configuration in which the incremental write barrier actually executes. Both other sanitized lanes measured **zero** barrier arm executions. Refuses to start if `TV_NO_ASM` or `TV_GC_STRESS` is set |
@@ -23,7 +36,7 @@ one program, so most own no test data — they read a corpus from `../e2e`, `../
 | `audit/opcode-drift.sh` | the compiler's explicit `TV_*` opcode numbers against BOTH VM sources — `tvbc.h`'s positional enum and `dispatch.h`'s label table — position by position. Opcodes are an ABI kept in lockstep by hand, and a renumber that misses one copy assembles, loads and runs the wrong instruction (it happened once: "+2 shift for every opcode >= 107"). Static, under a second; 221 constants today |
 | `isel-coverage.sh` | instruction selection's other blind spot: a table row nothing ever selects looks like coverage, and a predicate that refuses everything is invisible to `diffgate` (OFF and ON agree perfectly when ON does nothing). Compiles the corpus with every selectable switch on (`PASSES`, default `fold,layout,coalesce,isel,forloop` -- a row must be able to fire before it is default-on) and `TYPEC_DEBUG_ISEL=1`, sums the per-opcode counts, fails on any zero row or compile failure. Needs `TYPEC` explicitly |
 | `audit/allocator-safepoints.sh` | the other half: every opcode that can ALLOCATE is a safepoint. Static, instant. gcmap-audit cannot ask this — it derives its safepoint list from the opcodes that already are one. Follows direct calls from the collector's pacing entry AND a call through the FFI plugin pointer (`FFI_CALL_D` allocated with no anchor on any engine). Was dark from the cutover to 2026-08-28: a stale seed made it refuse with exit 2, and nothing checked |
-| `gc-verify-sweep.sh` | the heap verifier over the layered corpus. Reads stderr, not exit codes — `tvgc_verify_run` reports and returns void, so an exit-code harness cannot see it at all. Needs `TYPEC` explicitly; refuses if no program ran |
+| `gc-verify-sweep.sh` | Runs the heap verifier over the layered corpus. Set `TYPEC` to a testing compiler. The runner requires `gc-verify=available` from its embedded VM, checks stderr for violations and fails if no program ran. |
 | `mem-ownership.sh` | compiler arenas still have an owner at exit |
 | `conform-self-check.sh` | the checker harness against itself: each case under `conform-self/` must give its `expected` line-exact counts and exit status (cases and rules in `../checker/README.md`) |
 | `e2e-result-check.sh` | runs `typec-dev e2e` with a fake VM to check printed results, child exit codes and signals, including GC stress and interpreter runs. Set `TYPEC` to the `typec-dev` binary or use `BUILD_DIR` |

@@ -1,12 +1,13 @@
 #!/bin/bash
 # tests/gc/run.sh — the dedicated GC stress corpus. Every program is
 # self-verifying (//@exit 42, distinct exit per failed invariant) and runs
-# in FOUR modes, because this session's bugs each hid from three of them:
+# in four modes and an optional load round. Build typev with -DTV_TESTING=ON.
 #
 #   asm       the shipping DynASM engine       (lea-vs-ldr class)
 #   interp    TV_NO_ASM=1                      (engine-independent classes)
 #   gcstress  TV_NO_ASM=1 TV_GC_STRESS=1       (collect per allocation:
 #             born-black windows, missed barriers, unrooted intermediates)
+#   gcstep    TV_NO_ASM=1 TV_GC_STRESS=2       (one step per allocation)
 #   load      W copies of the asm binary at once (the load class:
 #             machine load lands collections inside windows single runs miss)
 #
@@ -25,6 +26,8 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 [ -n "${TYPEV:-}" ] || { echo "gc-suite: TYPEV is not set — pass TYPEV=<path>/typev explicitly" >&2; exit 3; }
 [ -x "$TYPEC" ] || { echo "gc-suite: no typec at $TYPEC" >&2; exit 3; }
 [ -x "$TYPEV" ] || { echo "gc-suite: no typev at $TYPEV" >&2; exit 3; }
+source "$ROOT/tests/tools/vm-diagnostics.sh"
+gc_stress_available "$TYPEV" 1 && gc_stress_available "$TYPEV" 2 || exit 3
 PROGS=$ROOT/tests/gc/programs
 FILTER=${1:-}
 LOAD_W=${LOAD_W:-8}

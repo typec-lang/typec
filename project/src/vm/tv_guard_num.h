@@ -40,7 +40,7 @@ static inline void tv_guard_num_change(tv_array* a, int push, uint64_t v, uint64
 /* The array may change in place: a frozen array of numbers, with room left for a push, of this
  * process's heap. Stamp, set and gifts are not looked at here. */
 static inline int tv_guard_num_fits(tv_core* core, const tv_array* a, int push) {
-    if (a->header.type != TV_OBJ_ARRAY || a->nullbm || a->ext_flags || !a->data || a->esize == 0 || a->esize > 8
+    if ((tvgc_hdr_load(a) & TVGC_TYPE_MASK) != TV_OBJ_ARRAY || a->nullbm || a->ext_flags || !a->data || a->esize == 0 || a->esize > 8
             || (a->esize & (a->esize - 1)))
         return 0;
     uint32_t room = 0;

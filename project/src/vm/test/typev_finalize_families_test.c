@@ -17,13 +17,6 @@
 /* This test calls the tvapi.h inlines directly instead of loading a plugin,
    so it defines the host pointer itself and supplies the host vtable. */
 TVFFI_PLUGIN_HOST_STORAGE
-static const tvffi_host_api test_host = {
-    TVFFI_HOST_ABI_VERSION, 0,
-    tv_gc_alloc_nogc, tv_gc_calloc_nogc,
-    tvgc_register_finalizer, tv_io_release_bufring_array,
-    tv_io_attach, tv_ffi_fail, tv_ffi_struct_new, tv_gc_write_barrier_ptr_fn,
-};
-
 extern void* tv_asm_coro_alloc(tv_gc* gc, tv_loaded_program* prog,
                                uint32_t* const_base, uint16_t d);
 
@@ -258,7 +251,7 @@ static int test_bufring_arm_releases_bitmap(void) {
 }
 
 int main(void) {
-    tvffi_host = &test_host;
+    tvffi_host = tv_ffi_host_table();
 
     printf("=== Type-V finalize families ===\n");
 

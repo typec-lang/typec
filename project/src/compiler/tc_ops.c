@@ -103,7 +103,7 @@ static int pool_take(ops_lower *L, int mark) {
     int n = L->ntmp - mark, at = L->npool;
     L->pool = grow(L->pool, &L->cappool, sizeof *L->pool, L->npool + n + 1);
     L->pool[L->npool++] = n;
-    memcpy(L->pool + L->npool, L->tmp + mark, sizeof *L->pool * (size_t)n);
+    if (n) memcpy(L->pool + L->npool, L->tmp + mark, sizeof *L->pool * (size_t)n);
     L->npool += n;
     L->ntmp = mark;
     return at - L->cur->pool0;
@@ -126,7 +126,7 @@ int ops_part(ops_lower *L, int v, int k) {
 static int slot_in(ops_lower *L, ops_ctx *c, int kind, const char *name, int len, int flags, uint32_t line) {
     ops_slots *s = &L->slots[c->depth];
     s->at = grow(s->at, &s->cap, sizeof *s->at, s->n + 1);
-    s->at[s->n] = (tc_ops_slot){ name, len, (uint8_t)kind, (uint8_t)flags, TC_OPS_NONE, line, TC_OPS_NONE, NULL };
+    s->at[s->n] = (tc_ops_slot){ name, len, (uint8_t)kind, (uint8_t)flags, TC_OPS_NONE, line, TC_OPS_NONE };
     return s->n++;
 }
 

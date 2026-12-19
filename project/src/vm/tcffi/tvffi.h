@@ -30,6 +30,7 @@ typedef struct tv_ffi_state {
 } tv_ffi_state;
 
 
+const struct tvffi_host_api* tv_ffi_host_table(void);
 tv_ffi_state*  tv_ffi_init(void);
 void           tv_ffi_free(tv_ffi_state* state);
 

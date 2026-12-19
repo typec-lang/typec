@@ -49,6 +49,8 @@ TYPECDEV="${TYPECDEV:-$(dirname "$TYPEC")/typec-dev}"
 [ -x "$TYPEC" ]    || { echo "diffgate: no typec at $TYPEC" >&2; exit 3; }
 [ -x "$TYPEV" ]    || { echo "diffgate: no typev at $TYPEV" >&2; exit 3; }
 [ -x "$TYPECDEV" ] || { echo "diffgate: no typec-dev at $TYPECDEV" >&2; exit 3; }
+source "$ROOT/tests/tools/vm-diagnostics.sh"
+gc_stress_available "$TYPEV" || exit 3
 export TYPEV
 SET=${SET:-"$ROOT/tests/layered/corpus/layer2 $ROOT/tests/stress/programs"}
 LIMIT=${LIMIT:-0}

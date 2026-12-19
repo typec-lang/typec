@@ -100,7 +100,7 @@ static uint32_t order(an_walk *w, uint32_t *node) {
         qsort(keys, n, sizeof *keys, key_cmp);
         for (uint32_t i = 0; i < n; i++) { node[keys[i].obj] = done; sorted[done++] = keys[i].obj; }
     }
-    memcpy(w->work.at, sorted, sizeof *sorted * kept);
+    if (kept) memcpy(w->work.at, sorted, sizeof *sorted * kept);
     free(keys); free(sorted);
     return done;
 }
@@ -354,7 +354,7 @@ void an_facts_take(an_walk *w, an_facts *out) {
         if (sh->handle && sh->handle != UINT32_MAX) l.handle = node[sh->handle];
         AN_PUSH(an->flefts, l);
     }
-    qsort(an->flefts.at + out->lefts, out->nlefts, sizeof(an_left), left_cmp);
+    if (out->nlefts) qsort(an->flefts.at + out->lefts, out->nlefts, sizeof(an_left), left_cmp);
     out->runs = an->fruns.n; out->nruns = w->runs.n;
     for (uint32_t r = 0; r < w->runs.n; r++) {
         an_run run = w->runs.at[r];
@@ -384,7 +384,7 @@ void an_facts_take(an_walk *w, an_facts *out) {
         }
         AN_PUSH(an->fruns, run);
     }
-    qsort(an->fruns.at + out->runs, out->nruns, sizeof(an_run), run_cmp);
+    if (out->nruns) qsort(an->fruns.at + out->runs, out->nruns, sizeof(an_run), run_cmp);
     out->needs = an->fneeds.n; out->nneeds = w->needs.n;
     for (uint32_t i = 0; i < w->needs.n; i++) {
         an_need need = w->needs.at[i];
@@ -392,7 +392,7 @@ void an_facts_take(an_walk *w, an_facts *out) {
         for (uint32_t k = 0; k < need.nargs; k++) { an_set s = put_set(w, w->needargs.at[w->needs.at[i].args + k], node, &seen, 0); AN_PUSH(an->fsets, s); }
         AN_PUSH(an->fneeds, need);
     }
-    qsort(an->fneeds.at + out->needs, out->nneeds, sizeof(an_need), need_cmp);
+    if (out->nneeds) qsort(an->fneeds.at + out->needs, out->nneeds, sizeof(an_need), need_cmp);
     for (uint32_t i = 0; i < w->work.n; i++) w->objs.at[w->work.at[i]].flags &= (uint8_t)~AN_F_KEEP;
     w->work.n = 0;
     free(node); free(seen.slot);
@@ -493,7 +493,7 @@ void an_facts_join(an_walk *w, const an_facts *old) {
 }
 
 static int set_same(const struct tc_an *an, an_set a, an_set b) {
-    return a.n == b.n && !memcmp(an->frefs.at + a.at, an->frefs.at + b.at, sizeof(uint32_t) * a.n);
+    return a.n == b.n && (!a.n || !memcmp(an->frefs.at + a.at, an->frefs.at + b.at, sizeof(uint32_t) * a.n));
 }
 
 int an_facts_same(const struct tc_an *an, const an_facts *a, const an_facts *b) {

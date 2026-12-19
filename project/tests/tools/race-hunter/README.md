@@ -5,8 +5,11 @@ from the race tests, asks the analysis, and runs every program it accepts under 
 sanitizer. A `SHARE-RACE` in an accepted
 program is a bug of the analysis.
 
-```
-python3 tests/tools/race-hunter/hunter.py --minutes 60 --out /some/scratch/hunt
+Use a VM built with `-DTV_TESTING=ON`. The hunter checks for `share-san=available`
+with `typev --diagnostics` before making any programs.
+
+```sh
+python3 tests/tools/race-hunter/hunter.py --bin build-testing/bin --minutes 60 --out /some/scratch/hunt
 ```
 
 | Option | Default | Meaning |
@@ -79,8 +82,9 @@ A line every minute, then `FINAL` and one `RACE` line for each race found:
 | `refused_hit` | refused programs with a `SHARE-RACE`: the refusal was right |
 | `refused_never_hit` | refused programs with no `SHARE-RACE` in their runs: precision hints, the first `--keep-hints` kept in `hints/` |
 
-`report.json` holds the counts and the races. The exit code is 1 when a race was found, 2 when
-there was no seed program or no program was run, 0 otherwise.
+`report.json` holds the counts and the races. The exit code is 1 when a race was found,
+2 when the VM cannot confirm sanitizer support, no seed exists or no program ran,
+and 0 otherwise.
 
 A refused program that never hit is not a false refusal by itself: the sanitizer sees only the
 writes a run makes, so a race that needs another schedule, or a write that never happens, leaves

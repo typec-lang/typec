@@ -20,4 +20,6 @@ export ASAN_OPTIONS="${ASAN_OPTIONS:-handle_segv=0:allow_user_segv_handler=1:det
 export TIMEOUT="${TIMEOUT:-1800}"
 export OUT="${OUT:-$ROOT/tests/layered/results-stress.tsv}"
 [ -x "$TYPEV" ] || { echo "layered-stress: no sanitizer VM at $TYPEV (build build-asan first)" >&2; exit 2; }
+source "$ROOT/tests/tools/vm-diagnostics.sh"
+gc_stress_available "$TYPEV" "$TV_GC_STRESS" || exit 2
 exec bash "$ROOT/tests/tools/layered-suite.sh" "$@"

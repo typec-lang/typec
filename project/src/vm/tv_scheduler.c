@@ -2,6 +2,7 @@
 #define _GNU_SOURCE 1
 #endif
 
+#include "env/process_env.h"
 #include "tv_compat.h"
 #include "tv_scheduler.h"
 #include "tv_malloc.h"
@@ -41,8 +42,7 @@ static inline uint32_t sched_load(tv_worker* w) {
     static _Atomic int cached_weight = -1;
     int weight = atomic_load_explicit(&cached_weight, memory_order_relaxed);
     if (weight < 0) {
-        const char* e = getenv("TV_PLACE_QUEUE_WEIGHT");
-        weight = e ? atoi(e) : 64;
+        weight = tv_env_int("TV_PLACE_QUEUE_WEIGHT", 64);
         if (weight < 0) weight = 64;
         atomic_store_explicit(&cached_weight, weight, memory_order_relaxed);
     }
@@ -68,8 +68,7 @@ static inline int tv_should_use_asm(void) {
 #else
     int use = atomic_load_explicit(&tv_use_asm, memory_order_relaxed);
     if (use < 0) {
-        const char* env = getenv("TV_NO_ASM");
-        use = (env && env[0] == '1') ? 0 : 1;
+        use = tv_env_first("TV_NO_ASM") != '1';
         atomic_store_explicit(&tv_use_asm, use, memory_order_relaxed);
     }
     return use;
@@ -83,11 +82,14 @@ static inline int tv_should_use_asm_for_core(const tv_core* core) {
 /* With the guard, the usual engine runs, and a process that ended gives up its marks before its end
  * is published, as under the sanitizer. */
 static inline int tv_guard_core_run(tv_core* core) {
+#ifdef TV_TESTING
+    if (tv_san_on) return tv_san_run(core);
+#endif
     int status = tv_should_use_asm_for_core(core) ? tv_core_run_asm(core) : tv_guard_run_c(core);
     if (status != TV_PREEMPT && status != TV_BLOCKED) tv_san_end((tv_process*)core->owner_process, status);
     return status;
 }
-#define TV_CORE_RUN(core) (TV_UNLIKELY(tv_marks_on) ? (tv_san_on ? tv_san_run((core)) : tv_guard_core_run((core))) \
+#define TV_CORE_RUN(core) (TV_UNLIKELY(TV_MARKS_ON) ? tv_guard_core_run((core)) \
     : tv_should_use_asm_for_core((core)) ? tv_core_run_asm((core)) : tv_core_run((core)))
 
 #if TV_IO_HAS_KQUEUE
@@ -120,9 +122,10 @@ static void tv_chaos_report(void) {
 }
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void tv_chaos_register(void) {
-    const char* delay = getenv("TV_CHAOS_DELAY_MS");
+    char* delay = tv_env_get("TV_CHAOS_DELAY_MS");
     if (delay && (!strcmp(delay, "1") || !strcmp(delay, "2") || !strcmp(delay, "5")))
         chaos_delay_ms = strtoul(delay, NULL, 10);
+    tv_env_free(delay);
     atexit(tv_chaos_report);
 }
 #endif
@@ -164,12 +167,13 @@ static inline int sched_drain_blocking(tv_worker* w, int timeout_ms) {
 
 uintptr_t tv_thread_stack_limit(void) {
     size_t floor_bytes = TV_INLINE_STACK_FLOOR;
-    const char* env = getenv("TV_INLINE_STACK_FLOOR");
+    char* env = tv_env_get("TV_INLINE_STACK_FLOOR");
     if (env && env[0]) {
         char* end = NULL;
         unsigned long long v = strtoull(env, &end, 10);
         if (end != env && v > 0) floor_bytes = (size_t)v;
     }
+    tv_env_free(env);
 #if defined(__APPLE__)
     pthread_t self = pthread_self();
     uint8_t* top = (uint8_t*)pthread_get_stackaddr_np(self);
@@ -839,12 +843,11 @@ static void* worker_thread(void* arg) {
         atomic_store_explicit(&worker->io_ready, 1, memory_order_release);
     }
 
+    tv_mutex_lock(&sched->init_mutex);
     if (atomic_fetch_sub_explicit(&sched->init_pending, 1,
-                                    memory_order_acq_rel) == 1) {
-        tv_mutex_lock(&sched->init_mutex);
+                                    memory_order_acq_rel) == 1)
         tv_cond_signal(&sched->init_cond);
-        tv_mutex_unlock(&sched->init_mutex);
-    }
+    tv_mutex_unlock(&sched->init_mutex);
 
     if (io_rc != 0) {
         return NULL;
@@ -948,7 +951,9 @@ dispatch:
     worker->running = NULL;
         TV_DBG_HOT("[DBG][sched] worker=%u DONE pid=%u status=%d\n",
                 worker->id, proc->pid, status);
+#ifdef TV_IO_DRAIN_STATS
         if (worker->ds_on) { worker->ds_loop_runs++; worker->ds_runs_since++; }
+#endif
 
         if (++worker->io_check_tick >= TV_IO_CHECK_INTERVAL
                 || deque_empty(worker)) {
@@ -961,6 +966,9 @@ dispatch:
                 tv_io_flush(worker);
             }
         }
+#if TV_IO_HAS_IOCP
+        if (worker->io.timer_n) tv_io_fire_timers(worker);
+#endif
 
 #ifdef TV_SCHED_INSTRUMENT
         if (sched->si_inst) {
@@ -1076,7 +1084,7 @@ int tv_inline_dispatch_budget(void) {
     static _Atomic int cached = -1;
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
-        const char* e = getenv("TV_INLINE_DISPATCH");
+        char* e = tv_env_get("TV_INLINE_DISPATCH");
         if (!e || !e[0]) v = TV_IO_DRAIN_BATCH;
         else if (e[0] == '0') v = 0;
         else {
@@ -1084,6 +1092,7 @@ int tv_inline_dispatch_budget(void) {
             long n = strtol(e, &end, 10);
             v = (end && *end == '\0' && n > 0 && n < 100000) ? (int)n : TV_IO_DRAIN_BATCH;
         }
+        tv_env_free(e);
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v;
@@ -1092,10 +1101,17 @@ int tv_inline_dispatch_budget(void) {
 /* Runs one READY process on this worker's thread for one quantum, as the
  * loop's dispatch would, and disposes of it by its status. The drain calls it
  * with no process running, so nothing here checks IO. */
-void tv_ds_note_run(struct tv_worker* w, uint64_t t0, uint64_t t1, struct tv_process* proc);
 void tv_scheduler_run_inline(tv_worker* worker, struct tv_process* proc) {
-    if (worker->ds_on) worker->ds_inline_runs++;
-    uint64_t ds_t0 = worker->ds_on ? tv_now_ns() : 0;
+#ifdef TV_IO_DRAIN_STATS
+    const bool collect_stats = worker->ds_on;
+    uint64_t ds_t0;
+    uint32_t ds_pid, ds_fn;
+    if (collect_stats) {
+        ds_t0 = tv_now_ns();
+        ds_pid = proc->pid;
+        ds_fn = proc->core.current_func_idx;
+    }
+#endif
     tv_scheduler* sched = worker->scheduler;
     assert(!(proc->main_thread_affinity && sched->main_worker
              && worker != sched->main_worker));
@@ -1115,7 +1131,9 @@ void tv_scheduler_run_inline(tv_worker* worker, struct tv_process* proc) {
     int status = TV_CORE_RUN(&proc->core);
     worker->running = NULL;
     worker->in_inline_run = 0;
-    if (worker->ds_on) tv_ds_note_run(worker, ds_t0, tv_now_ns(), proc);
+#ifdef TV_IO_DRAIN_STATS
+    if (collect_stats) tv_ds_note_run(worker, ds_t0, tv_now_ns(), ds_pid, ds_fn);
+#endif
     steal_profile_note(sched, site, status);
 
     switch (status) {
@@ -1531,8 +1549,7 @@ void tv_scheduler_submit_local_spawn(tv_worker* worker,
     static _Atomic int cached_place_by_load = -1;
     int place_by_load = atomic_load_explicit(&cached_place_by_load, memory_order_relaxed);
     if (place_by_load < 0) {
-        const char* e = getenv("TV_PLACE_BY_LOAD");
-        place_by_load = e ? atoi(e) != 0 : 1;
+        place_by_load = tv_env_int("TV_PLACE_BY_LOAD", 1) != 0;
         atomic_store_explicit(&cached_place_by_load, place_by_load, memory_order_relaxed);
     }
     if (place_by_load && worker->in_inline_run && !proc->has_chan_arg && sched->num_workers > 0) {
@@ -1693,6 +1710,7 @@ static struct tv_process* main_recover(tv_worker* mw) {
     return taken;
 }
 
+#ifdef TV_TESTING
 static void san_grace(tv_scheduler* sched, tv_worker* mw, tv_runtime* rt) {
     unsigned long us = tv_san_delay_us();
     if (!us || atomic_load_explicit(&rt->live_count, memory_order_acquire) == 0) return;
@@ -1702,6 +1720,7 @@ static void san_grace(tv_scheduler* sched, tv_worker* mw, tv_runtime* rt) {
     tv_scheduler_notify_work(sched);
     tv_sleep_us(us);
 }
+#endif
 
 void tv_scheduler_wait(tv_scheduler* sched) {
     tv_runtime* rt = (tv_runtime*)sched->runtime;
@@ -1814,6 +1833,9 @@ void tv_scheduler_wait(tv_scheduler* sched) {
                 && !(TV_IO_HAS_IOCP && deque_empty(&main_w))) {
             sched_drain(&main_w);
         }
+#if TV_IO_HAS_IOCP
+        if (main_w.io.timer_n) tv_io_fire_timers(&main_w);
+#endif
 
 #ifdef TV_SCHED_INSTRUMENT
         if (sched->si_inst) {
@@ -1916,7 +1938,7 @@ void tv_scheduler_wait(tv_scheduler* sched) {
     }
 
 done:
-    if (TV_UNLIKELY(tv_san_on)) san_grace(sched, &main_w, rt);
+    TV_SAN_CHECK(san_grace(sched, &main_w, rt));
 #ifdef TV_PROC_STATS
     sched->main_proc_cache_hit = main_w.proc_cache_hit;
     sched->main_proc_cache_miss = main_w.proc_cache_miss;

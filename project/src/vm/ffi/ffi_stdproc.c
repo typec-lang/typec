@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#if !defined(_WIN32)
+#include <limits.h>
+#include <paths.h>
+#include <sys/stat.h>
+#endif
 
 static void child_finalizer(void *ptr) {
     if (ptr) tv_subprocess_destroy((tv_subprocess *)ptr);
@@ -17,10 +22,11 @@ static const char *read_str(tv_core *core, tv_reg *args, int idx) {
     return (s && s->data) ? tvffi_cstr(core, s) : "";
 }
 
-static const char **build_argv(tv_core *core, tv_array *arr, size_t *out_count, int *refused) {
-    size_t n = arr ? (size_t)arr->len : 0;
+static const char **build_argv(tv_core *core, tv_array *arr, int *refused) {
+    size_t n = (size_t)arr->len;
+    if (n >= SIZE_MAX / sizeof(char *)) return NULL;
     const char **v = (const char **)malloc((n + 1) * sizeof(char *));
-    if (!v) { *out_count = 0; return NULL; }
+    if (!v) return NULL;
     for (size_t i = 0; i < n; i++) {
         tv_string *s = (tv_string *)(uintptr_t)((uintptr_t *)arr->data)[i];
         v[i] = (s && s->header.type == TV_OBJ_STRING && s->data)
@@ -28,13 +34,100 @@ static const char **build_argv(tv_core *core, tv_array *arr, size_t *out_count, 
         if (!v[i]) *refused = 1;
     }
     v[n] = NULL;
-    *out_count = n;
     return v;
 }
 
 static tv_subprocess *get_child(tv_reg *args, int idx) {
     tv_uobj *hdl = (tv_uobj *)(uintptr_t)args[idx].ptr;
     return hdl ? (tv_subprocess *)hdl->ptr : NULL;
+}
+
+#if !defined(_WIN32)
+/* Use the parent's PATH even when the child gets a replacement environment.
+ * Keep argv[0] as supplied and let posix_spawn apply the child's cwd. */
+static tv_subprocess *spawn_on_path(tv_subprocess_options *opts, const char **argv,
+                                    const char *path, tv_subprocess_error *err) {
+    const char *name = argv[0];
+    size_t n = strlen(name);
+    char file[PATH_MAX];
+    if (!n) {
+        *err = TV_SP_ERR_NOTFOUND;
+        return NULL;
+    }
+#if defined(__GLIBC__)
+    /* glibc searches CS_PATH in this order when PATH is absent. */
+    if (!path) path = "/bin:/usr/bin";
+#else
+    if (!path) path = _PATH_DEFPATH;
+#endif
+
+    opts->argv0 = name;
+    tv_subprocess_error failure = TV_SP_ERR_NOTFOUND;
+    const char *next;
+    for (const char *dir = path; dir; dir = next) {
+        size_t len = strcspn(dir, ":");
+        next = dir[len] ? dir + len + 1 : NULL;
+        size_t prefix = len ? len + 1 : 0;
+        if (prefix >= sizeof file || n >= sizeof file - prefix) continue;
+        if (len) {
+            memcpy(file, dir, len);
+            file[len] = '/';
+        }
+        memcpy(file + prefix, name, n + 1);
+
+        /* Skip missing files before creating pipes. With a custom cwd, only
+         * the child can interpret relative paths. Spawn decides executability. */
+        struct stat st;
+        if ((!opts->cwd || file[0] == '/') && stat(file, &st) < 0 &&
+            (errno == ENOENT || errno == ENOTDIR)) continue;
+
+        argv[0] = file;
+        tv_subprocess *child = tv_subprocess_spawn(opts, err);
+        argv[0] = name;
+        if (child) return child;
+        if (*err == TV_SP_ERR_PERM) failure = TV_SP_ERR_PERM;
+        else if (*err != TV_SP_ERR_NOTFOUND) return NULL;
+    }
+    *err = failure;
+    return NULL;
+}
+#endif
+
+static tv_subprocess *spawn_child(tv_subprocess_options *opts, const char **argv,
+                                  tv_subprocess_error *err) {
+    opts->argv = argv;
+#if defined(_WIN32)
+    opts->inherit_env = !opts->envp;
+    opts->search_path = 1;
+    return tv_subprocess_spawn(opts, err);
+#else
+    int search = !strchr(argv[0], '/');
+    if (opts->envp) {
+        if (!search) return tv_subprocess_spawn(opts, err);
+        char *path = tvffi_host->env_get("PATH");
+        tv_subprocess *child = spawn_on_path(opts, argv, path, err);
+        tvffi_host->env_free(path);
+        return child;
+    }
+
+    /* Inheritance and lookup must observe the same environment version. */
+    char **inherited = tvffi_host->env_snapshot(NULL);
+    opts->envp = (const char *const *)inherited;
+    const char *path = NULL;
+    if (search) {
+        for (size_t i = 0; inherited[i]; i++) {
+            if (strncmp(inherited[i], "PATH=", 5) == 0) {
+                path = inherited[i] + 5;
+                break;
+            }
+        }
+    }
+    tv_subprocess *child = search ? spawn_on_path(opts, argv, path, err)
+                                  : tv_subprocess_spawn(opts, err);
+    opts->envp = NULL;
+    tvffi_host->env_free(inherited);
+    return child;
+#endif
 }
 
 static void ffi_proc_spawn(tv_core *core, tv_reg *args) {
@@ -53,34 +146,25 @@ static void ffi_proc_spawn(tv_core *core, tv_reg *args) {
 
     int refused = !program || !cwd;
 
-    size_t argc;
-    const char **argv = build_argv(core, argv_arr, &argc, &refused);
+    int has_args = argv_arr && argv_arr->len;
+    int has_env = envp_arr && envp_arr->len;
+    const char **argv = has_args ? build_argv(core, argv_arr, &refused) : NULL;
+    const char **envp = has_env ? build_argv(core, envp_arr, &refused) : NULL;
 
-    size_t envc;
-    const char **envp = build_argv(core, envp_arr, &envc, &refused);
-
-    if (refused) {
+    if (refused || (has_args && !argv) || (has_env && !envp)) {
         free(argv);
         free(envp);
         args[0].ptr = 0;
-        args[1].i64 = (int64_t)TV_SP_ERR_INVALID;
+        args[1].i64 = refused ? TV_SP_ERR_INVALID : TV_SP_ERR_NOMEM;
         return;
     }
 
     tv_subprocess_options opts;
     memset(&opts, 0, sizeof(opts));
 
-    if (argc == 0) {
-        const char *fallback[2] = { program, NULL };
-        opts.argv = fallback;
-    } else {
-        opts.argv = argv;
-    }
-
-    opts.envp        = (envc > 0) ? envp : NULL;
-    opts.inherit_env = (envc == 0);
+    const char *fallback[2] = { program, NULL };
+    opts.envp = envp;
     opts.cwd         = (cwd && cwd[0]) ? cwd : NULL;
-    opts.search_path = 1;
 
     opts.in.kind  = (flags & 0x01) ? TV_SP_STDIO_PIPE    : TV_SP_STDIO_INHERIT;
     opts.out.kind = (flags & 0x02) ? TV_SP_STDIO_PIPE    : TV_SP_STDIO_INHERIT;
@@ -88,7 +172,7 @@ static void ffi_proc_spawn(tv_core *core, tv_reg *args) {
     opts.combine_stderr = (flags & 0x08) ? 1 : 0;
 
     tv_subprocess_error err = TV_SP_OK;
-    tv_subprocess *child = tv_subprocess_spawn(&opts, &err);
+    tv_subprocess *child = spawn_child(&opts, argv ? argv : fallback, &err);
 
     free(argv);
     free(envp);

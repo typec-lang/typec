@@ -276,6 +276,7 @@ void generic_recheck_args(tc_check *cc, tc_expr *e, tc_sem *sig,
 void stamp_call_targs(tc_check *cc, tc_expr *e, tc_gbind *binds, int nb);
 typedef struct { tc_decl *callee; tc_sem **args; int nargs; uint32_t line, col; } tc_gcall;   /* one generic call out of a generic fn body */
 void record_generic_call(tc_check *cc, tc_decl *callee, tc_gbind *binds, int nb, uint32_t line, uint32_t col);
+void release_generic_calls(tc_check *cc);
 void check_expanding_chains(tc_check *cc, tc_module *m);   /* TCE06008: f<T> needing f<T[]>, directly or through other functions, methods and generic types */
 int strict_generic_ret(tc_check *cc, tc_expr *e, tc_sem *from, tc_sem *to);
 int method_ret_self_depth(const tc_method *me);

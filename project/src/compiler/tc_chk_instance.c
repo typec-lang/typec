@@ -874,6 +874,7 @@ void tc_check_instances_drain(tc_check *cc) {
         tc_check isolated;
         tc_check_init(&isolated, cc->sem, cc->global_scope ? cc->global_scope : cc->scope, cc->path);
         isolated.scratch = &job->arena;
+        isolated.gcall_decls = cc->gcall_decls;
         isolated.module = cc->module; isolated.builtins = cc->builtins;
         isolated.writes = cc->writes;
         if (job->method) job->method_body = tc_check_method_instance(&isolated, job->original, job->method, job->args, job->nargs);

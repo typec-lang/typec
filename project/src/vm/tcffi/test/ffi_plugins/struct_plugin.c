@@ -122,6 +122,7 @@ static void clear_note(tv_core* core, tv_reg* args) {
     tvffi_struct_set_field(core, (tv_struct*)args[0].ptr, 9, 0);
 }
 
+#ifdef TV_GUARD_PROBE
 static const tvffi_host_api* real_host;
 static tvffi_host_api probe_host;
 static _Thread_local const tv_struct* watched;
@@ -135,6 +136,7 @@ static void probe_barrier(struct tv_gc* gc, void* container, void* target) {
     }
     real_host->gc_write_barrier(gc, container, target);
 }
+#endif
 
 /* Item: 0 id, 1 name, 2 note, 3 next. The new string has no other holder. */
 static void store_note(tv_core* core, tv_reg* args) {
@@ -142,12 +144,16 @@ static void store_note(tv_core* core, tv_reg* args) {
     int n = snprintf(text, sizeof text, "note-%lld", (long long)args[1].i64);
     tv_struct* item = (tv_struct*)args[0].ptr;
     uint64_t value = (uint64_t)(uintptr_t)tvffi_string_new(core, text, (size_t)n);
+#ifdef TV_GUARD_PROBE
     if (tvffi_host == &probe_host) {
         old_note = slot(item, 2);
         watched = item;
     }
+#endif
     tvffi_struct_set_field(core, item, 2, value);
+#ifdef TV_GUARD_PROBE
     watched = NULL;
+#endif
 }
 
 /* An element of a struct array is the struct's object. */
@@ -252,11 +258,13 @@ TVFFI_PLUGIN_HOST_STORAGE
 
 DYNLIB_EXPORT const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host) {
     TVFFI_PLUGIN_BIND_HOST(host);
+#ifdef TV_GUARD_PROBE
     if (getenv("TV_SHARE_GUARD_PROBE")) {
         real_host = host;
         probe_host = *host;
         probe_host.gc_write_barrier = probe_barrier;
         tvffi_host = &probe_host;
     }
+#endif
     return &k_lib;
 }

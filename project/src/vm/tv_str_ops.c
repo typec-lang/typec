@@ -1,4 +1,5 @@
 
+#include "env/process_env.h"
 #include "tv_compat.h"
 #include "tv_str_ops.h"
 #include "tv_malloc.h"
@@ -105,8 +106,7 @@ static void tv_intern_rehash_dense(tv_gc* gc) {
     { static _Atomic int cached_tr = -1;
       int tr = atomic_load_explicit(&cached_tr, memory_order_relaxed);
       if (tr < 0) {
-          const char* e = getenv("TV_INTERN_TRACE");
-          tr = (e && e[0] == '1') ? 1 : 0;
+          tr = tv_env_first("TV_INTERN_TRACE") == '1';
           atomic_store_explicit(&cached_tr, tr, memory_order_relaxed);
       }
       if (tr) fprintf(stderr, "intern: dense hashing on (%u collisions, %u entries)\n",
@@ -375,10 +375,9 @@ static tv_struct* detach_struct(tv_core* core, const tv_struct* s) {
  * own copy of it, in the three shapes the checker admits. No cycle runs while it is half built. */
 static void* detach_copy(tv_core* core, void* obj) {
     tv_gc* gc = core->gc;
-    int type = ((tv_obj_header*)obj)->type;
-    int64_t trip = gc->alloc_trip; uint8_t stress = gc->in_stress;
+    int type = tvgc_hdr_load(obj) & TVGC_TYPE_MASK;
+    tv_gc_pacing saved = tv_gc_suspend_pacing(gc);
     uint64_t before = gc->cells_allocated;
-    gc->alloc_trip = INT64_MAX / 2; gc->in_stress = 1;
     void* res = NULL;
     if (type == TV_OBJ_STRUCT || type == TV_OBJ_STRUCT_PTR) {
         res = detach_struct(core, (tv_struct*)obj);
@@ -395,8 +394,7 @@ static void* detach_copy(tv_core* core, void* obj) {
             }
         }
     }
-    gc->in_stress = stress;
-    gc->alloc_trip = trip - (int64_t)(gc->cells_allocated - before);
+    tv_gc_resume_pacing(gc, saved, (int64_t)(gc->cells_allocated - before));
     if (gc->state != TVGC_PHASE_PAUSE || gc->alloc_trip <= 0) core->safepoint_counter = 1;
     return res;
 }

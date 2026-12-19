@@ -1,4 +1,5 @@
 
+#include "env/process_env.h"
 #include "tv_compat.h"
 #include "vm_asm.h"
 #include "tv_runtime.h"
@@ -7,7 +8,9 @@
 #include "tv_io_platform.h"
 #include "tvgc.h"
 #include "tvgc_core.h"
+#ifdef TV_PG_TRACE
 #include "tv_time.h"
+#endif
 #include "tcffi/tvffi.h"
 #include "tv_debug.h"
 void tvgc_vm_finalize(tv_gc* gc, void* obj);
@@ -41,7 +44,7 @@ static int tv_verify_teardown_on(void) {
     static _Atomic int cached = -1;
     int on = atomic_load_explicit(&cached, memory_order_relaxed);
     if (on < 0) {
-        on = getenv("TV_VERIFY_TEARDOWN") ? 1 : 0;
+        on = tv_env_has("TV_VERIFY_TEARDOWN");
         atomic_store_explicit(&cached, on, memory_order_relaxed);
     }
     return on;
@@ -517,6 +520,9 @@ static void free_owned_but_exports(tv_process* proc) {
         proc->img_scratch = NULL;
     }
     if (proc->foreign_refs) {
+        for (uint32_t i = 0; i < proc->num_foreign_refs; i++)
+            tv_export_control_release(proc->foreign_refs[i].export_control);
+        proc->num_foreign_refs = 0;
         TV_FREE(proc->foreign_refs);
         proc->foreign_refs = NULL;
     }
@@ -550,6 +556,16 @@ void tv_process_free_owned(tv_process* proc) {
 static void tv_pid_entry_maybe_recycle_generation(tv_pid_table* table,
                                                    uint32_t pid,
                                                    uint32_t expected_gen);
+
+enum { TV_PIN_OPEN = 1, TV_PIN_READER = 2 };
+
+static void tv_pid_close_pins(tv_pid_entry* e) {
+    uint32_t old = atomic_fetch_and_explicit(&e->pin_gate, ~TV_PIN_OPEN,
+                                              memory_order_acq_rel);
+    if (old >= TV_PIN_READER)
+        while (atomic_load_explicit(&e->pin_gate, memory_order_acquire))
+            tv_cpu_pause();
+}
 
 void tv_process_destroy(tv_runtime* rt, struct tv_worker* worker,
                          tv_process* proc) {
@@ -595,6 +611,7 @@ void tv_process_destroy(tv_runtime* rt, struct tv_worker* worker,
                                 "lost while the destroyer runs\n", proc->pid);
                 abort();
             }
+            tv_pid_close_pins(e);
             if (cur == proc)
                 atomic_store_explicit(&e->proc, (tv_process*)NULL,
                                       memory_order_relaxed);
@@ -662,6 +679,9 @@ void tv_process_finalize_struct(tv_runtime* rt, struct tv_worker* worker,
         TV_FREE(proc->core.G);
     tv_mutex_destroy(&proc->notify_mutex);
     tv_gc_destroy(proc->core.gc);
+    free(proc->guard_roots);
+    free(proc->guard_kids);
+    TV_FREE(proc->core.catbuf.b);
     TV_FREE(TV_PROC_SLAB_BASE(proc));
 }
 
@@ -705,9 +725,11 @@ void tv_pid_table_forget(tv_pid_table* table, tv_process* proc) {
     tv_mutex_lock(&table->free_lock);
     tv_process* cur = atomic_load_explicit(&table->entries[proc->pid].proc,
                                             memory_order_relaxed);
-    if (cur == proc)
+    if (cur == proc) {
+        tv_pid_close_pins(&table->entries[proc->pid]);
         atomic_store_explicit(&table->entries[proc->pid].proc,
                               (tv_process*)NULL, memory_order_relaxed);
+    }
     tv_mutex_unlock(&table->free_lock);
 }
 
@@ -777,6 +799,8 @@ static void tv_pid_entry_reset(tv_pid_table* table, uint32_t pid,
                                          memory_order_relaxed);
     atomic_store_explicit(&table->entries[pid].redirect_to, pid,
                           memory_order_release);
+    atomic_store_explicit(&table->entries[pid].pin_gate, TV_PIN_OPEN,
+                          memory_order_release);
 }
 
 uint32_t tv_pid_table_alloc(tv_pid_table* table, tv_process* proc) {
@@ -808,17 +832,20 @@ uint32_t tv_pid_table_alloc(tv_pid_table* table, tv_process* proc) {
 
 tv_process* tv_pid_table_get_ref(tv_pid_table* table, uint32_t pid) {
     if (pid >= table->capacity) return NULL;
-    tv_mutex_lock(&table->free_lock);
+    tv_pid_entry* e = &table->entries[pid];
+    uint32_t gate = atomic_load_explicit(&e->pin_gate, memory_order_acquire);
+    do {
+        if (!(gate & TV_PIN_OPEN)) return NULL;
+    } while (!atomic_compare_exchange_weak_explicit(
+        &e->pin_gate, &gate, gate + TV_PIN_READER,
+        memory_order_acquire, memory_order_acquire));
+
     tv_process* p = NULL;
-    if (atomic_load_explicit(&table->entries[pid].redirect_to,
-                             memory_order_acquire) == pid) {
-        p = atomic_load_explicit(&table->entries[pid].proc,
-                                 memory_order_relaxed);
-        if (p)
-            atomic_fetch_add_explicit(&table->entries[pid].refcount, 1,
-                                       memory_order_relaxed);
+    if (atomic_load_explicit(&e->redirect_to, memory_order_acquire) == pid) {
+        p = atomic_load_explicit(&e->proc, memory_order_relaxed);
+        if (p) tv_pid_ref_inc(table, pid);
     }
-    tv_mutex_unlock(&table->free_lock);
+    atomic_fetch_sub_explicit(&e->pin_gate, TV_PIN_READER, memory_order_release);
     return p;
 }
 
@@ -1451,6 +1478,7 @@ static void append_export_root(void* ctx, void* ptr) {
     roots->items[roots->count++] = ptr;
 }
 
+#ifdef TV_PG_TRACE
 typedef struct pg_census {
     uint32_t arenas;
     uint32_t huge;
@@ -1458,14 +1486,16 @@ typedef struct pg_census {
     uint64_t blocks;
 } pg_census;
 
-static int pg_trace_on(void) {
-    static _Atomic int cached = -1;
-    int on = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (on < 0) {
-        on = getenv("TV_PG_TRACE") ? 1 : 0;
-        atomic_store_explicit(&cached, on, memory_order_relaxed);
-    }
-    return on;
+static int pg_trace_active;
+
+static void read_pg_trace(void) {
+    pg_trace_active = tv_env_has("TV_PG_TRACE");
+}
+
+int tv_pg_trace_enabled(void) {
+    static tv_once_t once = TV_ONCE_INIT;
+    tv_once(&once, read_pg_trace);
+    return pg_trace_active;
 }
 
 static pg_census pg_take_census(tv_gc* gc) {
@@ -1483,7 +1513,7 @@ static pg_census pg_take_census(tv_gc* gc) {
 
 static void pg_trace(tv_process* proc, const char* path, const pg_census* before,
                      uint64_t donor_ns) {
-    if (!pg_trace_on()) return;
+    if (!tv_pg_trace_enabled()) return;
     pg_census now = pg_take_census(proc->core.gc);
     fprintf(stderr, "[pg] pid=%u path=%s result_ptr=%u arenas=%u->%u used_cells=%llu->%llu "
                     "blocks=%llu->%llu huge=%u->%u donor_ns=%llu\n",
@@ -1492,10 +1522,15 @@ static void pg_trace(tv_process* proc, const char* path, const pg_census* before
             (unsigned long long)before->blocks, (unsigned long long)now.blocks,
             before->huge, now.huge, (unsigned long long)donor_ns);
 }
+#else
+#define pg_trace(proc, path, before, donor_ns) ((void)0)
+#endif
 
 tv_pending_adopt_data* tv_pg_full(tv_process* proc, tv_process* parent) {
+#ifdef TV_PG_TRACE
     pg_census c0 = {0, 0, 0, 0};
-    if (pg_trace_on()) c0 = pg_take_census(proc->core.gc);
+    if (tv_pg_trace_enabled()) c0 = pg_take_census(proc->core.gc);
+#endif
     if (!parent) {
         tv_runtime* rt = (tv_runtime*)proc->core.runtime;
         tv_foreign_ref_cleanup_on_death(proc, NULL, rt, NULL);
@@ -1521,7 +1556,9 @@ tv_pending_adopt_data* tv_pg_full(tv_process* proc, tv_process* parent) {
 
     tv_gc* gc = proc->core.gc;
     tv_runtime* rt = (tv_runtime*)proc->core.runtime;
-    uint64_t t0 = pg_trace_on() ? tv_now_ns() : 0;
+#ifdef TV_PG_TRACE
+    uint64_t t0 = tv_pg_trace_enabled() ? tv_now_ns() : 0;
+#endif
 
     tv_pg_mark_for_foreign_ref_classification(proc);
 
@@ -1871,8 +1908,10 @@ static void hc_execute_pg(tv_process* proc, tv_process* parent,
     }
 
     hc_drain_adoption_queue(proc, parent, rt);
+#ifdef TV_PG_TRACE
     pg_census c0 = {0, 0, 0, 0};
-    if (pg_trace_on()) c0 = pg_take_census(proc->core.gc);
+    if (tv_pg_trace_enabled()) c0 = pg_take_census(proc->core.gc);
+#endif
 
     if (!(proc->features & (TV_FEAT_PG_FP1 | TV_FEAT_PUBLISHED_GLOBAL))
         && tv_process_exports_all_empty(proc)
@@ -1900,7 +1939,9 @@ static void hc_execute_pg(tv_process* proc, tv_process* parent,
 
     if (proc->core.gc->arena_count <= TV_PG_SKIP_PRUNE_THRESHOLD) {
         if (parent) {
-            uint64_t t0 = pg_trace_on() ? tv_now_ns() : 0;
+#ifdef TV_PG_TRACE
+            uint64_t t0 = tv_pg_trace_enabled() ? tv_now_ns() : 0;
+#endif
             tv_pg_mark_for_foreign_ref_classification(proc);
             pg_trace(proc, "classify-graft", &c0, t0 ? tv_now_ns() - t0 : 0);
             tv_pending_adopt_data* pdata =

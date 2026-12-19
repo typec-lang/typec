@@ -1,9 +1,12 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #include "tvffi.h"
 #include "tvffi_plugin.h"
 #include "env/env.h"
+#include "tvffi_host.h"
 
 static int check_int(int cond, const char* msg) {
     if (!cond) {
@@ -61,6 +64,41 @@ static int check_invalid_plugin_rejected(tv_ffi_state* st) {
                      "invalid plugin descriptor should be rejected on first get");
 }
 
+static int check_environment(void) {
+    const tvffi_host_api* host = tv_ffi_host_table();
+    const char* key = "TYPEV_TEST_ENV_COPY";
+    char* original = host->env_get(key);
+    int ok = check_int(host->env_set(key, "first=value") == 0, "set environment variable");
+    const char* observed = getenv(key);
+    ok &= check_int(observed && !strcmp(observed, "first=value"), "native environment sees host changes");
+    char* value = host->env_get(key);
+    size_t count = 0;
+    char** snapshot = host->env_snapshot(&count);
+
+    ok &= check_int(host->env_set(key, "second") == 0, "overwrite environment variable");
+    ok &= check_int(host->env_unset(key) == 0, "unset environment variable");
+    ok &= check_int(value && !strcmp(value, "first=value"), "lookup owns a stable copy");
+    ok &= check_int(snapshot[count] == NULL, "snapshot is NULL-terminated");
+    size_t matches = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!strcmp(snapshot[i], "TYPEV_TEST_ENV_COPY=first=value")) matches++;
+    }
+    ok &= check_int(matches == 1, "snapshot owns the original entry");
+    host->env_free(snapshot);
+    host->env_free(value);
+
+    char* absent = host->env_get(key);
+    ok &= check_int(!host->env_has(key) && !absent, "missing value is NULL");
+    host->env_free(absent);
+    ok &= check_int(host->env_set("", "invalid") == -EINVAL, "empty name rejected");
+    ok &= check_int(host->env_unset("bad=name") == -EINVAL, "invalid unset rejected");
+    if (original) {
+        ok &= check_int(host->env_set(key, original) == 0, "restore environment variable");
+        host->env_free(original);
+    }
+    return ok;
+}
+
 int main(void) {
     int ok = 1;
     typev_env_init();
@@ -75,6 +113,7 @@ int main(void) {
     ok &= check_name_match(st);
     ok &= check_missing_open_rejected(st);
     ok &= check_invalid_plugin_rejected(st);
+    ok &= check_environment();
 
     tv_ffi_free(st);
     if (!ok) return 1;

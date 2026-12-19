@@ -123,7 +123,7 @@ static inline int tv_array_data_is_embedded(const tv_array* arr) {
 }
 
 static inline int tv_array_is_ptr_array(const tv_array* arr) {
-    return arr && arr->header.type == TV_OBJ_ARRAY_PTR
+    return arr && (tvgc_hdr_load(arr) & TVGC_TYPE_MASK) == TV_OBJ_ARRAY_PTR
                && arr->esize == sizeof(uintptr_t);
 }
 

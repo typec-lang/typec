@@ -478,12 +478,12 @@ tc_vreg lower_e_assign(cg_ctx *cg, tc_expr *e) {
             int rn = fill_operator_defaults(cg, e->a, rsem, rop, rol, rarity, rargs, n + 1, rcap, 0);
             tc_ir_type ety = expr_irtype(cg, e->a);
             tc_sem *esem = expr_sem(cg, e->a);
-            tc_vreg cur = op_call_result(cg, emit_op_call(cg, rkind, rnm, rnl, rop, rol, rargs, rn, ety), e->a);
+            tc_vreg cur = op_call_result(cg, emit_op_call(cg, e->a, rsem, rkind, rnm, rnl, rop, rol, rargs, rn, ety), e->a);
             tc_vreg val = lower_assign_rhs(cg, e, esem, ety, cur);
             if (val == TC_VREG_NONE) return TC_VREG_NONE;
             int wn = fill_operator_defaults(cg, e, rsem, wop, wol, warity, wargs, n + 1, wcap - 1, 1);
             wargs[wn++] = val;
-            emit_op_call(cg, wkind, wnm, wnl, wop, wol, wargs, wn, tc_ir_void_t());
+            emit_op_call(cg, e, rsem, wkind, wnm, wnl, wop, wol, wargs, wn, tc_ir_void_t());
             return val;
         }
     }
@@ -510,7 +510,7 @@ tc_vreg lower_e_assign(cg_ctx *cg, tc_expr *e) {
             if (xv == TC_VREG_NONE) return TC_VREG_NONE;
             int na = fill_operator_defaults(cg, e->a, rsem, opn, opl, arity, oargs, n + 1, cap - 1, 1);
             oargs[na++] = xv;
-            emit_op_call(cg, okind, onm, onl, opn, opl, oargs, na, tc_ir_void_t());
+            emit_op_call(cg, e->a, rsem, okind, onm, onl, opn, opl, oargs, na, tc_ir_void_t());
             return xv;
         }
     }
@@ -811,7 +811,7 @@ tc_vreg lower_e_index(cg_ctx *cg, tc_expr *e) {
                 if ((oargs[i + 1] = lower_expr_as(cg, ixe, operator_param_sem(cg, e, rsem, opn, opl, n, i))) == TC_VREG_NONE) return TC_VREG_NONE;
             }
             int na = fill_operator_defaults(cg, e, rsem, opn, opl, n, oargs, n + 1, cap, 0);
-            return op_call_result(cg, emit_op_call(cg, okind, onm, onl, opn, opl, oargs, na, expr_irtype(cg, e)), e);
+            return op_call_result(cg, emit_op_call(cg, e, rsem, okind, onm, onl, opn, opl, oargs, na, expr_irtype(cg, e)), e);
         }
     }
     if (e->nlist != 1) return TC_VREG_NONE;

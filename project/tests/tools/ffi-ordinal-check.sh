@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # FFI ordinal gate for the positional plugins: the extern block's `fn` order in
-# the guest declaration must equal the host table's order. Covers stdsocket
-# (k_methods[] rows) and string (libstring_method_names[]); stdjson has its
-# own script of the same shape. tests/README.md carries the why.
+# the guest declaration must equal the host table's order. Covers all plugins
+# except stdjson, which has its own check.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 fail=0
@@ -18,14 +17,16 @@ decl_names() { # file
 }
 
 # Host side, two table shapes: rows `{ n, 0, { "name", ... } }` (stdsocket) and a
-# plain array of string literals (string). Both: the first quoted name per line
+# plain array of string literals (string). Both: all quoted names per line
 # between the array's opening line and its `};`. The start regex reaches awk through
 # the environment: `-v` processes backslash escapes, so `\[` would become `[`.
 bind_names() { # file, array-start regex
   START="$2" awk '$0 ~ ENVIRON["START"] { inblk = 1; next }
        inblk && /^\};/ { inblk = 0 }
-       inblk && match($0, /"[A-Za-z_][A-Za-z_0-9]*"/) {
-           s = substr($0, RSTART + 1, RLENGTH - 2); print s }' "$1"
+       inblk { while (match($0, /"[A-Za-z_][A-Za-z_0-9]*"/)) {
+           print substr($0, RSTART + 1, RLENGTH - 2)
+           $0 = substr($0, RSTART + RLENGTH)
+       } }' "$1"
 }
 
 check() { # label, decl file, bind file, array-start regex
@@ -43,6 +44,7 @@ check() { # label, decl file, bind file, array-start regex
   fi
   echo "ffi-ordinal-check: $label: decl=$nd methods, bind=$nb methods"
   [ "$nd" -ne "$nb" ] && { echo "MISMATCH: $label: method count differs (decl=$nd, bind=$nb)" >&2; fail=1; }
+  [ "$d" = "$b" ] && return 0
   n="$nd"; [ "$nb" -lt "$n" ] && n="$nb"
   i=1
   while [ "$i" -le "$n" ]; do
@@ -54,8 +56,14 @@ check() { # label, decl file, bind file, array-start regex
 
 # SOCKET_DECL/SOCKET_BIND and STRING_DECL/STRING_BIND point the check at other
 # files, so its failure mode can be exercised on a copy.
-check stdsocket "${SOCKET_DECL:-$ROOT/stdlib/_ffi/stdsocket.tc}" "${SOCKET_BIND:-$ROOT/src/vm/ffi/ffi_stdsocket.c}" '^static const tvffi_plugin_method_desc k_methods\[\]'
-check string    "${STRING_DECL:-$ROOT/stdlib/_ffi/string.tc}"    "${STRING_BIND:-$ROOT/src/vm/ffi/ffi_libstring.c}" '^static const char\* libstring_method_names\['
+check stdsocket "${SOCKET_DECL:-$ROOT/stdlib/src/_ffi/stdsocket.tc}" "${SOCKET_BIND:-$ROOT/src/vm/ffi/ffi_stdsocket.c}" '^static const tvffi_plugin_method_desc k_methods\[\]'
+check string    "${STRING_DECL:-$ROOT/stdlib/src/_ffi/string.tc}"    "${STRING_BIND:-$ROOT/src/vm/ffi/ffi_libstring.c}" '^static const char\* libstring_method_names\['
+
+for plugin in stdcrypto stdenv stdfile stdfs stdio stdproc stdrandom stdsignal stdsys stdtime; do
+  check "$plugin" "$ROOT/stdlib/src/_ffi/$plugin.tc" "$ROOT/src/vm/ffi/ffi_$plugin.c" '^static const tvffi_plugin_method_desc k_methods\[\]'
+done
+check stdmath "$ROOT/stdlib/src/_ffi/stdmath.tc" "$ROOT/src/vm/ffi/ffi_stdmath.c" '^static const char\* stdmath_method_names\['
+check term "$ROOT/stdlib/src/_ffi/term.tc" "$ROOT/src/vm/ffi/ffi_libterm.c" '^static const char\* libterm_method_names\['
 
 if [ "$fail" -ne 0 ]; then echo "ffi-ordinal-check: FAILED" >&2; exit 1; fi
 echo "ffi-ordinal-check: OK"

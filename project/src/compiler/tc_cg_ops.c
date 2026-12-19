@@ -157,7 +157,7 @@ tc_vreg binary_operator_on(cg_ctx *cg, tc_expr *e, tc_vreg lv) {
     if (lv == TC_VREG_NONE || rv == TC_VREG_NONE) return TC_VREG_NONE;
     tc_vreg *args = (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg) * 2);
     args[0] = lv; args[1] = rv;
-    return op_call_result(cg, emit_op_call(cg, okind, onm, onl, opn, opl, args, 2, expr_irtype(cg, e)), e);
+    return op_call_result(cg, emit_op_call(cg, e, expr_sem(cg, e->a), okind, onm, onl, opn, opl, args, 2, expr_irtype(cg, e)), e);
 }
 
 static tc_vreg binary_operator_method(cg_ctx *cg, tc_expr *e) { return binary_operator_on(cg, e, TC_VREG_NONE); }
@@ -624,7 +624,7 @@ static tc_vreg step_operator(cg_ctx *cg, tc_expr *e, int okind, const char *onm,
     tc_vreg nv;
     if (okind) {
         tc_vreg *args = (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg)); args[0] = old;
-        nv = op_call_result(cg, emit_op_call(cg, okind, onm, onl, opn, 2, args, 1, expr_irtype(cg, e)), e);
+        nv = op_call_result(cg, emit_op_call(cg, e, NULL, okind, onm, onl, opn, 2, args, 1, expr_irtype(cg, e)), e);
     } else {
         tc_ir_type ty = expr_irtype(cg, t);
         tc_vreg unit = emit_unit(cg, ty);
@@ -700,7 +700,7 @@ tc_vreg lower_e_unary(cg_ctx *cg, tc_expr *e) {
                 tc_vreg uv = lower_expr(cg, e->a);
                 if (uv == TC_VREG_NONE) return TC_VREG_NONE;
                 tc_vreg *args = (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg)); args[0] = uv;
-                return op_call_result(cg, emit_op_call(cg, okind, onm, onl, uop, 1, args, 1, expr_irtype(cg, e)), e);
+                return op_call_result(cg, emit_op_call(cg, e, us, okind, onm, onl, uop, 1, args, 1, expr_irtype(cg, e)), e);
             }
         }
     }

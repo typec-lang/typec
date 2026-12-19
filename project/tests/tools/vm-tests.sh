@@ -57,10 +57,10 @@ done
 # (build-release first so a stale build/ doesn't shadow a fresh release build —
 # the previous order silently ran Apr-22 binaries when build-release/ from
 # Apr-28 was sitting next to it.)
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [ -z "${BUILD_DIR:-}" ]; then
     # The union puts every binary in build/bin. Refuse rather than "pass" with nothing to run:
     # this script reported "SUCCESS - All tests passed!" with Passed: 0 after the port.
-    ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     BUILD_DIR="$ROOT/build/bin"
 fi
 if [ -z "$(ls "$BUILD_DIR"/typev_* 2>/dev/null)" ]; then
@@ -77,6 +77,23 @@ echo "Using build directory: $BUILD_DIR"
 # (illegal-access conversion), so ASan must not claim SEGV; GC arenas are
 # intentionally alive at exit, so leak detection is off.
 export ASAN_OPTIONS="${ASAN_OPTIONS:-handle_segv=0:allow_user_segv_handler=1:detect_leaks=0:abort_on_error=1}"
+
+source "$ROOT/tests/tools/vm-diagnostics.sh" || exit 2
+# GC stress and paranoid root scanning both require TVGC_VERIFY.
+if gc_stress_available "$BUILD_DIR/typev"; then
+    gc_stress=1
+    root_modes=(0 1 2 4)
+else
+    [ "$?" -eq 1 ] && [ "${TV_GC_STRESS:-0}" = 0 ] || exit 2
+    if [ "${TV_PARANOID_ROOTS:-0}" != 0 ]; then
+        echo "vm-tests: TV_PARANOID_ROOTS requires -DTV_TESTING=ON" >&2
+        exit 2
+    fi
+    echo "vm-tests: skipping GC stress modes 1 and 2, running ordinary collection checks"
+    echo "vm-tests: skipping TV_PARANOID_ROOTS modes 1, 2 and 4, running ordinary root scans"
+    gc_stress=0
+    root_modes=(0)
+fi
 
 if [ -z "${TV_NO_SCRIBBLE:-}" ]; then
     if [ "$(uname)" = "Darwin" ]; then
@@ -109,6 +126,7 @@ TEST_EXECUTABLES=(
     "typevgc_final_test"
     "typevgc_xfer_test"
     "typev_gc_roots_test"
+    "typev_gc_stress_test"
     "typev_finalize_families_test"  # the four finalize families, and reclamation at heap death
     "typevgc_alloc_test_1m"   # same allocator, 1 MB arenas — guards width truncation
     "typevgc_gray_test_1m"    # same gray stack at 1 MB — the count meets 65536 there
@@ -216,6 +234,25 @@ PASSED_TESTS=0
 FAILED_TESTS=0
 FAILED_TEST_NAMES=()
 
+# The native binary checks marking. Verify its mode and the report-only path too.
+check_root_scan() {
+    local binary=$1 mode=$2 output rc misses pattern
+    output=$(TV_GC_STRESS=$gc_stress TV_PARANOID_ROOTS=$mode "${TIMEOUT_CMD[@]}" "$binary" 2>&1)
+    rc=$?
+    printf '%s\n' "$output"
+    [ "$rc" -eq 0 ] || return "$rc"
+    output=${output//$'\r'/}
+    grep -Fxq "Root scan mode $mode passed" <<< "$output" || return 1
+    misses=$(grep '^\[MAPMISS\]' <<< "$output")
+    if [ "$mode" = 0 ] || [ "$mode" = 1 ]; then
+        [ -z "$misses" ]
+    else
+        pattern='^\[MAPMISS\] fn_base=[^ ]+ reg=0 base=0 obj=[^ ]+ type=[0-9]+'
+        [ "$mode" = 4 ] && pattern+=' \(not marked, mode 4\)'
+        [[ $misses =~ ${pattern}$ ]]
+    fi
+}
+
 # Run each test
 for test_name in "${TEST_EXECUTABLES[@]}"; do
     test_path="$BUILD_DIR/$test_name"
@@ -231,10 +268,10 @@ for test_name in "${TEST_EXECUTABLES[@]}"; do
     fi
     
     if [ "$test_name" = "typev_gc_roots_test" ]; then
-        for root_mode in 0 1 2 4; do
+        for root_mode in "${root_modes[@]}"; do
             TOTAL_TESTS=$((TOTAL_TESTS + 1))
-            echo "Running: $test_name (TV_GC_STRESS=1, TV_PARANOID_ROOTS=$root_mode)"
-            TV_GC_STRESS=1 TV_PARANOID_ROOTS="$root_mode" "${TIMEOUT_CMD[@]}" "$test_path"
+            echo "Running: $test_name (TV_GC_STRESS=$gc_stress, TV_PARANOID_ROOTS=$root_mode)"
+            check_root_scan "$test_path" "$root_mode"
             EXIT_CODE=$?
             if [ $EXIT_CODE -eq 0 ]; then
                 echo -e "${GREEN}✓ PASSED${NC}: $test_name (mode $root_mode)"
@@ -257,6 +294,11 @@ for test_name in "${TEST_EXECUTABLES[@]}"; do
     # Run the test and capture exit code
     "${TIMEOUT_CMD[@]}" "$test_path"
     EXIT_CODE=$?
+    if [ "$test_name" = typev_gc_stress_test ] && [ "$gc_stress" = 1 ] && [ "$EXIT_CODE" = 0 ]; then
+        for mode in 1 2; do
+            "${TIMEOUT_CMD[@]}" "$test_path" "$mode" || { EXIT_CODE=$?; break; }
+        done
+    fi
     
     # Check exit code
     if [ $EXIT_CODE -eq 0 ]; then

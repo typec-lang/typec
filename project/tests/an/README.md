@@ -78,10 +78,16 @@ its first line says what the sharing sanitizer shows when it runs.
 | `// @Sanitizer(SHARE-RACE)` | compiled with `typec-dev compile-an` and run with `TV_SHARE_SAN=1`, it ends with `SHARE-RACE` (exit code 72) |
 | `// @Sanitizer(none: reason)` | a race the sanitizer cannot show, with the reason; also programs that are no race once errors are only certain |
 
+Use a VM built with `-DTV_TESTING=ON`. The runner checks for `share-san=available`
+with `typev --diagnostics` before compiling any program.
+
+```sh
+BIN=build-testing/bin bash tests/tools/sanitizer-tests.sh
+BIN=build-testing/bin bash tests/tools/sanitizer-tests.sh -all tests/an/races
 ```
-tests/tools/sanitizer-tests.sh                 every marked program of tests/an/races
-tests/tools/sanitizer-tests.sh -all <path>     every program, marked or not, and what it gave
-```
+
+The first command runs marked programs. The second runs every program and prints
+what each gave.
 
 The runner tries each program with the default workers, one worker, two and four, and the
 sanitizer delay at 0 and 20 ms (`TV_SHARE_SAN_DELAY_MS`), up to three times through that list,

@@ -1,5 +1,6 @@
 /* Experimental bounded compaction BEFORE publication. Receiver roots never
  * contain source addresses. No GC, finalizers, or user code may run here. */
+#include "env/process_env.h"
 #include "typev.h"
 #include "tvgc_core.h"
 #include <stdlib.h>
@@ -20,7 +21,8 @@ static void graph_dump(void) {
 int tv_message_compact_graph(tv_core* core, tv_gc* source, tv_reg* root) {
     static _Thread_local int enabled = -1;
     if (enabled < 0) {
-        const char* e = getenv("TV_MESSAGE_GRAPH_COPY"); enabled = e && e[0] == '2' ? 2 : e && e[0] == '1';
+        int mode = tv_env_first("TV_MESSAGE_GRAPH_COPY");
+        enabled = mode == '2' ? 2 : mode == '1';
 #ifdef TVGC_STAT
         if (enabled) atexit(graph_dump); /* diagnostic builds: one worker only */
 #endif
@@ -57,9 +59,8 @@ int tv_message_compact_graph(tv_core* core, tv_gc* source, tv_reg* root) {
     }
 
     tv_gc* gc = core->gc;
-    int64_t trip = gc->alloc_trip; uint8_t stress = gc->in_stress;
+    tv_gc_pacing saved = tv_gc_suspend_pacing(gc);
     uint64_t before = gc->cells_allocated;
-    gc->alloc_trip = INT64_MAX / 2; gc->in_stress = 1;
     for (unsigned at = 0; at < count; at++) {
         tv_struct* s = from[at];
         tv_loaded_struct_shape* shape = &core->program->struct_shapes[s->shape_id];
@@ -77,8 +78,7 @@ int tv_message_compact_graph(tv_core* core, tv_gc* source, tv_reg* root) {
             s->data[i] = (uintptr_t)to[j];
         }
     }
-    gc->in_stress = stress;
-    gc->alloc_trip = trip - (int64_t)(gc->cells_allocated - before);
+    tv_gc_resume_pacing(gc, saved, (int64_t)(gc->cells_allocated - before));
     root->ptr = (uintptr_t)to[0];
 #ifdef TVGC_STAT
     graph_copies++; graph_objects += count; graph_bytes += bytes;

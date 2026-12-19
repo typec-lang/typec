@@ -753,7 +753,7 @@ static void below(an_walk *w, an_ref r, int steps) {
 static an_far compute_far(an_walk *w, an_set from, int32_t first) {
     an_set layer = from;
     uint32_t coarse = w->tmp2.n, roots = w->work.n;
-    an_far far = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    an_far sets = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
     for (int steps = 0; steps < AN_DEPTH && layer.n; steps++) {
         uint32_t mark = w->tmp.n;
         for (uint32_t i = 0; i < layer.n; i++) {
@@ -764,21 +764,21 @@ static an_far compute_far(an_walk *w, an_set from, int32_t first) {
         if (!steps) {
             for (uint32_t i = roots; i < w->work.n; i++) AN_PUSH(w->tmp, w->work.at[i]);
             w->work.n = roots;
-            far.near = an_seal(w, mark);
+            sets.nearby = an_seal(w, mark);
         }
     }
     uint32_t kept = w->work.n;
-    far.held = closure(w, layer, 0, 0, (an_set){ 0, 0 }, 0, 0);
+    sets.held = closure(w, layer, 0, 0, (an_set){ 0, 0 }, 0, 0);
     w->work.n = kept;
-    for (uint32_t i = 0; i < far.held.n; i++) below(w, w->refs.at[far.held.at + i], AN_DEPTH);
+    for (uint32_t i = 0; i < sets.held.n; i++) below(w, w->refs.at[sets.held.at + i], AN_DEPTH);
     uint32_t mark = w->tmp.n;
     for (uint32_t i = roots; i < w->work.n; i++) AN_PUSH(w->tmp, w->work.at[i]);
     w->work.n = roots;
-    far.roots = an_seal(w, mark);
+    sets.roots = an_seal(w, mark);
     for (uint32_t i = coarse; i < w->tmp2.n; i++) AN_PUSH(w->tmp, w->tmp2.at[i]);
     w->tmp2.n = coarse;
-    far.coarse = an_seal(w, mark);
-    return far;
+    sets.coarse = an_seal(w, mark);
+    return sets;
 }
 
 typedef struct an_far_query {
@@ -803,19 +803,19 @@ an_far an_far_of(an_walk *w, an_set from, int32_t first) {
     return result;
 }
 
-an_set an_beyond(an_walk *w, an_far far, int32_t first, uint32_t part) {
+an_set an_beyond(an_walk *w, an_far sets, int32_t first, uint32_t part) {
     uint32_t mark = w->tmp.n;
-    for (uint32_t i = 0; i < far.held.n; i++) held(w, w->refs.at[far.held.at + i], part);
-    for (uint32_t i = 0; i < far.near.n; i++) {
-        an_ref r = w->refs.at[far.near.at + i];
+    for (uint32_t i = 0; i < sets.held.n; i++) held(w, w->refs.at[sets.held.at + i], part);
+    for (uint32_t i = 0; i < sets.nearby.n; i++) {
+        an_ref r = w->refs.at[sets.nearby.at + i];
         int32_t own = first_of(w, an_obj_of(r));
         AN_PUSH(w->tmp, an_mk(an_rest(w, an_root(w, an_obj_of(r)), own < 0 ? first : own, part), r & AN_MARKS));
     }
-    for (uint32_t i = 0; i < far.roots.n; i++) {
-        an_ref r = w->refs.at[far.roots.at + i];
+    for (uint32_t i = 0; i < sets.roots.n; i++) {
+        an_ref r = w->refs.at[sets.roots.at + i];
         AN_PUSH(w->tmp, an_mk(an_rest(w, an_obj_of(r), -1, part), r & AN_MARKS));
     }
-    for (uint32_t i = 0; i < far.coarse.n; i++) AN_PUSH(w->tmp, w->refs.at[far.coarse.at + i]);
+    for (uint32_t i = 0; i < sets.coarse.n; i++) AN_PUSH(w->tmp, w->refs.at[sets.coarse.at + i]);
     an_set out = an_seal(w, mark);
     return part == AN_P_ANY ? an_reach(w, out) : out;
 }
@@ -950,7 +950,7 @@ void an_walk_begin(an_walk *w, struct tc_an *an, int body, int report) {
         w->init = realloc(w->init, sizeof *w->init * w->slotcap);
         if (!w->init) abort();
     }
-    memset(w->val, 0, sizeof *w->val * (size_t)b->nvalues);
+    if (b->nvalues) memset(w->val, 0, sizeof *w->val * (size_t)b->nvalues);
     AN_PUSH(w->refs, 0);
     an_object(w, AN_K_UNKNOWN, 0, 0, 0);
     slots_begin(w);

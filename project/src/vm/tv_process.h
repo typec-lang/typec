@@ -315,6 +315,7 @@ typedef struct tv_process {
 
 typedef struct tv_pid_entry {
     _Atomic uint32_t   redirect_to;
+    _Atomic uint32_t   pin_gate;
     _Atomic(tv_process*) proc;
     _Atomic uint32_t   chain_refcount;
     _Atomic uint32_t   refcount;
@@ -470,6 +471,10 @@ void tv_notify_abandon_all(tv_process* proc, struct tv_runtime* rt);
 
 #ifndef TV_PG_SKIP_PRUNE_THRESHOLD
 #define TV_PG_SKIP_PRUNE_THRESHOLD 4
+#endif
+
+#ifdef TV_PG_TRACE
+int tv_pg_trace_enabled(void);
 #endif
 
 tv_pending_adopt_data* tv_pg_detach_for_adoption(tv_gc* gc);

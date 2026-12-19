@@ -348,10 +348,13 @@ int op_dispatch(cg_ctx *cg, tc_expr *e, tc_sem *rs, const char *opn, int opl, in
     return 2;
 }
 
+static const tc_method *operator_method(cg_ctx *cg, tc_expr *call, tc_sem *rs, const char *opn, int opl, int arity);
+static signed char *method_arg_nb(cg_ctx *cg, const tc_method *me, const method_ctx *mc, tc_vreg *vals, int nvals);
+
 /* Emit the operator call op_dispatch decided (`args[0]` = the receiver); returns the instruction so
  * the caller attaches a dest when the operator yields a value. */
-tc_ir_instr *emit_op_call(cg_ctx *cg, int kind, const char *mname, int mlen, const char *opn, int opl,
-                                 tc_vreg *args, int nargs, tc_ir_type rty) {
+tc_ir_instr *emit_op_call(cg_ctx *cg, tc_expr *call, tc_sem *rsem, int kind, const char *mname, int mlen,
+                          const char *opn, int opl, tc_vreg *args, int nargs, tc_ir_type rty) {
     tc_ir_instr *in;
     if (kind == 1) { in = tc_ir_emit(cg->fn, TC_IROP_CALL); in->name = mname; in->namelen = mlen; }
     else {                                                  /* mname carries the interface method's dispatch key */
@@ -359,6 +362,14 @@ tc_ir_instr *emit_op_call(cg_ctx *cg, int kind, const char *mname, int mlen, con
         in->imm = cg->prog ? tc_ir_method_slot(cg->prog, mname, mlen) : -1;
     }
     in->vals = args; in->nvals = nargs; in->type = rty;
+    /* A user-defined operator passes nullable scalars just like a named method. */
+    tc_sem *rs = rsem && rsem->kind == TCS_NULLABLE ? rsem->elem : rsem;
+    if (rs && nargs > 1) {
+        const tc_method *me = operator_method(cg, call, rs, opn, opl, nargs - 1);
+        tc_gbind binds[TC_MAX_GENERICS];
+        method_ctx mc = { binds, rs->kind == TCS_NOMINAL ? recv_class_binds(rs, binds, TC_MAX_GENERICS) : 0, NULL, 0, class_decl_of(rs) };
+        in->arg_nb = method_arg_nb(cg, me, &mc, args, nargs);
+    }
     return in;
 }
 
@@ -2157,7 +2168,7 @@ static tc_vreg lower_call_op_paren(cg_ctx *cg, tc_expr *e) {
         if (!ook) return TC_VREG_NONE;
         int onargs = fill_operator_defaults(cg, e, expr_sem(cg, e->a), "()", 2, e->nlist, oargs, e->nlist + 1, ocap, 0);
         tc_ir_type orty = expr_irtype(cg, e);
-        tc_ir_instr *oin = emit_op_call(cg, okind, onm, onl, "()", 2, oargs, onargs, orty);
+        tc_ir_instr *oin = emit_op_call(cg, e, expr_sem(cg, e->a), okind, onm, onl, "()", 2, oargs, onargs, orty);
         tc_vreg od = alloc_dests_sem(cg, oin, 1, NULL);
         tc_sem *ors = expr_sem(cg, e->a);
         tc_sem *ors0 = ors && ors->kind == TCS_NULLABLE ? ors->elem : ors;

@@ -71,6 +71,7 @@ static inline int tv_sock_getopt(tv_fd_t s, int level, int name,
 /* 2. A socket is closed with closesocket, not close. Passing a SOCKET to
  *    _close corrupts the CRT's descriptor table rather than failing. */
 static inline int tv_sock_close(tv_fd_t s) {
+    (void)CancelIoEx((HANDLE)s, NULL);
     return closesocket((SOCKET)s);
 }
 
