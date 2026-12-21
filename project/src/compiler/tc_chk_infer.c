@@ -510,6 +510,7 @@ void generic_infer_binds(tc_check *cc, tc_expr *e, tc_sem **members, int nmember
     for (int g = 0; g < nb; g++) {
         if (g < nexplicit) continue;                             /* explicit type arg → no inference conflict */
         tc_sem *lub = NULL, *named_wit = NULL; int bad = 0, lenient = 0, nempty = 0, nlit = 0;
+        unsigned char *unused = NULL;
         for (int i = 0; i < na && i < nmembers; i++) {           /* pass 1: LUB of the non-literal args */
             tc_sem *pm = members[i], *wit = at[i];
             if (pm->kind == TCS_NULLABLE) {
@@ -528,7 +529,7 @@ void generic_infer_binds(tc_check *cc, tc_expr *e, tc_sem **members, int nmember
             }
             if (!lub) lub = wit;
             else {
-                tc_sem *common = join_types(cc, lub, wit);
+                tc_sem *common = join_more_types(cc, lub, wit, &unused, NULL);
                 if (common->kind == TCS_ERROR) {
                     tc_sem *nominal = join_nominals(cc, lub, wit);
                     if (!nominal) { bad = 1; break; }
@@ -1016,6 +1017,9 @@ int strict_generic_ret(tc_check *cc, tc_expr *e, tc_sem *from, tc_sem *to) {
     if (from->kind == TCS_ANY || from->kind == TCS_NEVER || from->kind == TCS_ERROR) return 1;
     if (to->kind == TCS_ARRAY && from->kind == TCS_ARRAY) return strict_generic_ret(cc, NULL, from->elem, to->elem);
     if (to->kind == TCS_NULLABLE) return from->kind == TCS_NULL || strict_generic_ret(cc, NULL, from->kind == TCS_NULLABLE ? from->elem : from, to->elem);
+    /* A narrowed variant exposes only its selected fields, even in a generic return. */
+    if (from->kind == TCS_NOMINAL && from->ctor && to->kind == TCS_NOMINAL)
+        return assignable_ctx(cc, e, from, to);
     /* Compare the whole callable so input variance uses conversion-free scoped proof. */
     if (to->kind == TCS_FUNCTION) return assignable_ctx(cc, NULL, from, to);
     if (to->kind == TCS_STRUCT && from->kind == TCS_STRUCT) {

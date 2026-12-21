@@ -1,0 +1,77 @@
+//@exit 42
+// A shared owner exits when its last handle is collected. Keep the set live throughout:
+// removing, clearing and growing past an element must each drop the set's reference.
+from std.collections.set.hashset import HashSet
+from std.concurrent.shared import Shared
+from std.concurrent.primitives import ProcessStatus
+from std.core import Hashable, Equatable
+
+type Item = class {
+    let value: int
+    mut fn init(n: int) { this.value = n }
+}
+
+type Holder = class Hashable, Equatable<Holder> {
+    let id: uint
+    let handle: Shared<Item>?
+    mut fn init(id: uint, *handle: Shared<Item>?) {
+        this.id = id
+        this.handle = handle
+    }
+    fn hash() -> uint = this.id
+    fn eq(other: Holder) -> bool = this.id == other.id
+}
+
+fn makeItem() -> Item = new Item(42)
+
+fn release(mut set: HashSet<Holder>, mode: int) -> process<Item> {
+    let handle = shared spawn makeItem()
+    let value = when handle as item => item.value
+    if value != 42 { throw "unexpected initial value" }
+    if mode == 0 {
+        set.add(new Holder(1u, handle))
+        set.remove(new Holder(1u, null))
+    } else if mode == 1 {
+        set.add(new Holder(1u, handle))
+        set.add(new Holder(5u, handle))
+        set.clear()
+    } else {
+        set.add(new Holder(1u, handle))
+        foreach i in 2u, 6u { set.add(new Holder(i, null)) }
+        set.remove(new Holder(1u, null))
+    }
+    return handle.p
+}
+
+fn churn(depth: int) -> int {
+    let a = depth + 1
+    let b = a + 1
+    let c = b + 1
+    if depth == 0 { return a + b + c }
+    return churn(depth - 1) + a
+}
+
+fn collected(owner: process<Item>) -> bool {
+    foreach round: int in 0, 40 {
+        foreach i: int in 0, 10000 {
+            let item = new Item(i)
+            if item.value != i { throw "lost live item" }
+        }
+        process.yield()
+        let (result, status) = owner.tryAwait()
+        if status == ProcessStatus.Ok { return result.value == 42 }
+    }
+    owner.kill(1u)
+    return false
+}
+
+fn main() -> int {
+    foreach mode: int in 0, 3 {
+        let set = new HashSet<Holder>(4u)
+        let owner = release(set, mode)
+        if churn(60) == 0 || !collected(owner) { return mode + 1 }
+        let expect: uint = if mode == 2 => 4u else 0u
+        if set.size() != expect { return mode + 10 }
+    }
+    return 42
+}

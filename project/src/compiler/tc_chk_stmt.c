@@ -395,19 +395,22 @@ static void check_s_return(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret) 
         diag_explain(cc, t, ret);
     }
     if (cc->collecting && flow_reachable(cc, s->flow)) {
+        if (cc->in_do && ret && t->kind != TCS_NEVER) t = ret;
         int lit = is_int_literal(s->expr) || is_float_literal(s->expr);
-        tc_sem *acc = (tc_sem *)cc->collected;
+        tc_sem *acc = cc->collected ? cc->collected->type : NULL;
         if (acc && t->kind == TCS_ERROR) return;             /* spec 2.5.1: an error reported elsewhere takes no part */
         if (acc && acc->kind == TCS_ERROR && untyped_empty(s->expr)) return;   /* nor does `[]` give a type the others did not */
         if (!acc || acc->kind == TCS_ERROR) {
-            cc->collected = t; cc->collected_lit = lit ? s->expr : NULL;
+            if (!cc->collected) cc->collected = tc_arena_alloc(cc->scratch, sizeof(*cc->collected));
+            *cc->collected = (tc_inferred_result){.type = t};
+            cc->collected_lit = lit ? s->expr : NULL;
             cc->collected_empty = untyped_empty(s->expr) ? s->expr : NULL;
             return;
         }
         tc_expr *ue = (tc_expr *)cc->collected_empty;
         tc_sem *j = join_untyped_empty(cc, &ue, acc, s->expr, t);
         cc->collected_empty = ue;
-        if (!j) j = join_types(cc, acc, t);
+        if (!j) j = join_more_types(cc, acc, t, &cc->collected->unused, NULL);
         if (j->kind == TCS_ERROR) {
             tc_sem *ad = num_literal_join((tc_expr *)cc->collected_lit, acc, s->expr, t);
             if (ad) { j = ad; check_literal_range(cc, s->expr, ad->kind); }
@@ -417,7 +420,7 @@ static void check_s_return(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret) 
             if (cc->in_do) cc->do_clash = 1;
             else diag_at(cc, s->line, s->col, TC_RULE_FUNCTION_NO_COMMON_RESULT_TYPE, "returned values have no common type - the result type cannot be inferred");
         }
-        cc->collected = j;
+        cc->collected->type = j;
         cc->collected_lit = (cc->collected_lit && lit) ? (is_float_literal((tc_expr *)cc->collected_lit) ? cc->collected_lit : s->expr) : NULL;
     }
 }
@@ -607,7 +610,7 @@ static void check_s_foreach(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret)
     }
     tc_sem *elem = s->is_range ? (rng ? rng : P(cc, TCS_INT))
                  : (iter && iter->kind == TCS_ARRAY) ? read_through(cc, iter, iter->elem)
-                 : (iter && iter->kind == TCS_STRING) ? iter : P(cc, TCS_ANY);
+                 : is_string_sem(iter) ? P(cc, TCS_STRING) : P(cc, TCS_ANY);
     if (!s->is_range && iter && iter->kind == TCS_ARRAY && iter->elem->kind == TCS_VOID)
         diag(cc, s->iter, TC_RULE_EXPR_VOID_VALUE, "'void' has no value - a 'void[]' has no element to read");
     if (!s->is_range) unchecked_element(cc, s->iter, NULL);
@@ -631,7 +634,7 @@ static void check_s_foreach(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret)
     tc_sem *kty = NULL, *vty = NULL;              /* a custom `Iterable<U, V>` yields key/value via getIterator */
     tc_sem *found_gi = NULL;
     tc_sem *iterb = iter && iter->kind == TCS_NULLABLE ? iter->elem : iter;   /* narrowed-nullable iterables */
-    if (!s->is_range && !iter_coro && iterb && iterb->kind == TCS_NOMINAL) {
+    if (!s->is_range && !iter_coro && iterb && iterb->kind == TCS_NOMINAL && !is_strenum_sem(iterb)) {
         tc_sem *gi = member_type(cc, NULL, iterb, "getIterator", 11);
         if (gi && gi->kind == TCS_FUNCTION) found_gi = gi;
         if (gi && gi->kind == TCS_FUNCTION && gi->elem && gi->elem->kind == TCS_NOMINAL && gi->elem->nmembers >= 2)
@@ -655,18 +658,14 @@ static void check_s_foreach(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret)
         if (stepper && !iterator_protocol_complete(cc, stepper))
             diag_at(cc, s->line, s->col, TC_RULE_FOREACH_NOT_ITERABLE, "an iterator needs hasNext() -> bool and next() -> (K, V)");
     }
-    if (!s->is_range && !iter_coro && iter) {     /* confirmed non-iterables: scalars/strings, classes without getIterator */
+    if (!s->is_range && !iter_coro && iter) {
         tc_sem *it = iter->kind == TCS_NULLABLE ? iter->elem : iter;
         int bad = iter->kind == TCS_NULLABLE ||
                   it->kind == TCS_INT || it->kind == TCS_UINT || it->kind == TCS_BYTE ||
                   it->kind == TCS_F32 || it->kind == TCS_F64 || it->kind == TCS_BOOL ||
-                  it->kind == TCS_NULL ||
+                  it->kind == TCS_NULL || it->kind == TCS_FUNCTION ||
                   it->kind == TCS_STRUCT || it->kind == TCS_TUPLE;   /* foreach over a struct emitted a HANG */
-        if (!bad && it->kind == TCS_NOMINAL && !found_gi) {
-            tc_decl *idc = (tc_decl *)it->decl;
-            if (idc && idc->kind == TC_D_TYPE && idc->aliased &&
-                (idc->aliased->kind == TC_T_CLASS || idc->aliased->kind == TC_T_INTERFACE)) bad = 1;
-        }
+        if (!bad && it->kind == TCS_NOMINAL && !found_gi && !is_strenum_sem(it)) bad = 1;
         if (bad) diag_general(cc, s->line, s->col, TC_RULE_FOREACH_NOT_ITERABLE, "type is not iterable in a foreach");
     }
     /* an explicit value-var annotation (`foreach x : T in …`) pins the element type */
@@ -799,12 +798,13 @@ static void check_stmt(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret) {
 
 /* The result of a cfn with no annotation: its yields and its returns have one type */
 tc_sem *cfn_result(tc_check *cc) {
-    tc_sem *y = (tc_sem *)cc->yield_lub, *c = (tc_sem *)cc->collected;
-    if (!c) return y;
+    tc_sem *y = cc->yield_lub->type;
+    if (!cc->collected) return y;
+    tc_sem *c = cc->collected->type;
     tc_expr *ue = (tc_expr *)cc->yield_empty;
     tc_sem *j = join_untyped_empty(cc, &ue, y, (tc_expr *)cc->collected_empty, c);
     cc->yield_empty = ue;
-    if (!j) j = join_types(cc, y, c);
+    if (!j) j = join_more_types(cc, y, c, &cc->yield_lub->unused, cc->collected->unused);
     if (j->kind == TCS_ERROR) {
         tc_sem *ad = num_literal_join((tc_expr *)cc->yield_lit, y, (tc_expr *)cc->collected_lit, c);
         if (ad) j = ad;
@@ -1009,9 +1009,11 @@ void check_method(tc_check *cc, tc_decl *clsdecl, tc_method *m, tc_scope *parent
         check_block_in(cc, m->body_block, ms, ret);
         if (!result_names_nothing(ms, m->ret, ret)) check_body_end(cc, ret ? ret : end_result(infer_method_ret(cc, clsdecl, m), m->ret_empty), 0, m->end_flow, m->line, m->col);
     } else if (m->body_expr) {
+        if (ret && ret->kind != TCS_ANY && joins_branches(m->body_expr)) cc->join_expected = ret;
         if (ret) { cc->expect_node = m->body_expr; cc->expect_type = ret; }
         cc->tail_node = m->body_expr;
         tc_sem *t = type_of(cc, m->body_expr);
+        cc->join_expected = NULL;
         if (cc->in_init && !ret && t->kind != TCS_VOID && t->kind != TCS_ANY && t->kind != TCS_ERROR && t->kind != TCS_NEVER)
             diag(cc, m->body_expr, TC_RULE_CLASS_BAD_INIT, "'init' returns nothing: its body is a statement block, not a value");
         if (ret && ret->kind != TCS_ANY && !assignable_ctx(cc, m->body_expr, t, ret))
@@ -1084,7 +1086,7 @@ tc_sem *infer_fn_ret(tc_check *cc, tc_decl *d) {
         int sc_collecting = cc->collecting; void *sc_collected = cc->collected, *sc_clit = cc->collected_lit, *sc_clit_e = cc->collected_empty;
         cc->collecting = 1; cc->collected = NULL; cc->collected_lit = NULL; cc->collected_empty = NULL;
         check_block_in(cc, d->body_block, fs, NULL);           /* ret=NULL: no TCE30001 here */
-        acc = d->is_cfn && cc->yield_lub ? cfn_result(cc) : cc->collected ? (tc_sem *)cc->collected : P(cc, TCS_VOID);
+        acc = d->is_cfn && cc->yield_lub ? cfn_result(cc) : cc->collected ? cc->collected->type : P(cc, TCS_VOID);
         d->ret_empty = untyped_empty(d->is_cfn && cc->yield_lub ? cc->yield_empty : cc->collected ? cc->collected_empty : NULL);
         cc->collecting = sc_collecting; cc->collected = sc_collected; cc->collected_lit = sc_clit; cc->collected_empty = sc_clit_e;
     } else {

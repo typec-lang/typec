@@ -8,7 +8,7 @@ ALLOW="$ROOT/tests/tools/ffi-blocking-allowlist.txt"
 
 fail=0
 
-# ---- PIN: the five known-blocking methods ---------------------------------
+# ---- PIN: the six known-blocking methods ---------------------------------
 pin() { # file, pattern, label
   if ! grep -qE "$2" "$FFI/$1"; then
     echo "PIN MISSING: $3 ($1)" >&2
@@ -20,6 +20,7 @@ pin ffi_libterm.c   'TVFFI_SIG_FLAG_BLOCKING,[[:space:]]*/\* read_bytes \*/'    
 pin ffi_libterm.c   'TVFFI_SIG_FLAG_BLOCKING,[[:space:]]*/\* read_byte_timeout \*/' "libterm read_byte_timeout flag"
 pin ffi_stdsocket.c '"socket_sendfile",.*TVFFI_SIG_FLAG_BLOCKING'                   "stdsocket sendfile flag"
 pin ffi_stdio.c     '"read_line",.*TVFFI_SIG_FLAG_BLOCKING'                         "stdio read_line flag"
+pin ffi_stdproc.c   '"proc_read_output",.*TVFFI_SIG_FLAG_BLOCKING'                  "stdproc read_output flag"
 
 # ---- SWEEP: new blocking primitives in unflagged, unlisted functions ------
 # Track the enclosing static function; report fn names whose bodies call a

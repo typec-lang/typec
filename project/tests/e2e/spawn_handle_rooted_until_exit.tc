@@ -1,50 +1,59 @@
 // Runtime guard: a spawned process's handle must stay ROOTED for the rest of the function, even
-// when the program never reads it again.
+// when the program never reads it again after its last use.
 //
 // `spawn` allocates a tv_proc_wrapper in the PARENT's GC heap and hands back a pointer. When the
 // child finishes, tv_deliver_result writes its result, exit status and error message THROUGH that
-// pointer. typev roots wrappers from exactly one place — the parent's GC-mapped registers
+// pointer. typev roots wrappers from exactly one place: the parent's GC-mapped registers
 // (tvgc_mark_roots covers globals, the export table, the remembered set and the register file;
 // a live child's wrapper is in none of the first three). So the register PROC_START wrote it into
 // is the only thing keeping it alive.
 //
-// `let p = spawn producer(...)` never reads `p`, so ordinary last-use liveness killed it on the
-// instruction right after PROC_START:
+// `p.pid()` is the handle's only read, so the handle object exists (a handle that is never read
+// gets none: spawn_handle_unused.tc) and ordinary last-use liveness would free its register right
+// after that read. The children wait on a gate, so they are alive while main allocates `acc` and
+// `fill`. A collected wrapper's cell goes to one of those allocations, and the child that ends
+// later would write its result on top of it.
 //
-//     11: PROC_START  r2        ; r2 = the wrapper
-//     12: MOV_RI      r2 d=1    ; ...recycled immediately
-//
-// The wrapper was then collected, its cell handed to the next allocation — here `acc`, which is
-// created AFTER the spawns — and the dying child wrote its result on top of `acc`, zeroing the
-// struct's `data` pointer. The next `acc.sum` read segfaulted in STRUCT_GET_I. That ordering is
-// what made this look mysterious: moving `acc` above the spawn loop made the same program pass,
-// because then it no longer landed on a freed wrapper's cell.
-//
-// Both tc_regalloc.c (physical register) and tc_tvbc.c (GC map) now pin a SPAWN dest to the end
-// of the function, via tc_ir_op_pins_dest_to_end(). The e2e harness re-runs every case under
-// TV_GC_STRESS=1, which is what actually exercises this — at default GC settings the collection
-// usually does not land in the fatal window.
+// Both tc_regalloc.c (physical register) and tc_tvbc.c (GC map) pin a SPAWN dest to the end of
+// the function, via tc_ir_op_pins_dest_to_end(). The e2e harness re-runs every case under
+// TV_GC_STRESS=1, which is what exercises this: at default GC settings the collection usually
+// does not land in the fatal window. tests/tools/spawn-handle-check.sh checks that this program
+// does allocate its handles.
 //
 //
 //@exit 42
 
+from std.concurrent.primitives import ChannelStatus
+
 type Msg = struct { sum: int }
 type Acc = struct { sum: int, hits: int }
 
-fn producer(ch: channel<Msg>, base: int) -> void {
+fn producer(gate: channel<int>, ch: channel<Msg>, base: int) -> void {
+    let (go, st) = gate.recv()
+    if st != ChannelStatus.Ok { return }
+    if go != 1 { return }
     let i: int = 0
     while i < 3 { ch.send({sum: base + i})  i = i + 1 }
 }
 
 fn main() -> int {
+    let gate = channel<int>(8)
     let ch = channel<Msg>(64)
 
-    // handles are bound and then never touched again — the shape that used to free the wrapper
+    // each handle is read once and then never touched again; the children wait on the gate
     let k: int = 0
-    while k < 3 { let p = spawn producer(ch, k * 100)  k = k + 1 }
+    let ids: uint = 0u
+    while k < 3 { let p = spawn producer(gate, ch, k * 100)  ids = ids + p.pid()  k = k + 1 }
 
-    // allocated AFTER the spawns, so it is the natural candidate to reuse a freed wrapper's cell
+    // allocated AFTER the spawns and while every child is still alive, so these are the natural
+    // candidates to reuse a freed wrapper's cell
     let acc: Acc = {sum: 0, hits: 0}
+    let fill: Acc[] = []
+    let n: uint = 0u
+    while n < 64u { fill.push({sum: n as int, hits: 7})  n = n + 1u }
+
+    k = 0
+    while k < 3 { gate.send(1)  k = k + 1 }
 
     while acc.hits < 9 {
         select { s << ch { acc = {sum: acc.sum + s.sum, hits: acc.hits + 1} } }
@@ -53,6 +62,13 @@ fn main() -> int {
     // (0+1+2) + (100+101+102) + (200+201+202)
     if acc.sum != 909 { return 1 }
     if acc.hits != 9 { return 2 }
+    if ids == 0u { return 3 }
+    n = 0u
+    while n < 64u {
+        if fill[n].sum != n as int { return 4 }
+        if fill[n].hits != 7 { return 5 }
+        n = n + 1u
+    }
 
     return 42
 }

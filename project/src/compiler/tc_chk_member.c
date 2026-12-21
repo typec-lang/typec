@@ -160,7 +160,7 @@ tc_sem *infer_method_ret(tc_check *cc, tc_decl *cls, tc_method *m) {
         int sc_collecting = cc->collecting; void *sc_collected = cc->collected, *sc_clit = cc->collected_lit, *sc_clit_e = cc->collected_empty;
         cc->collecting = 1; cc->collected = NULL; cc->collected_lit = NULL; cc->collected_empty = NULL;
         check_block_in(cc, m->body_block, ms, NULL);
-        acc = cc->collected ? (tc_sem *)cc->collected : P(cc, TCS_VOID);
+        acc = cc->collected ? cc->collected->type : P(cc, TCS_VOID);
         m->ret_empty = untyped_empty(cc->collected ? cc->collected_empty : NULL);
         cc->collecting = sc_collecting; cc->collected = sc_collected; cc->collected_lit = sc_clit; cc->collected_empty = sc_clit_e;
     }
@@ -667,6 +667,7 @@ tc_sem *union_bound_operator(tc_check *cc, tc_expr *e, tc_sem *recv, const char 
     }
     if (optional && !declared) return NULL;
     tc_sem *first = NULL, *res = NULL, *res_alt = NULL, *contracts = NULL; tc_method *fme = NULL;
+    unsigned char *unused = NULL;
     for (int i = 0; i < bound->nmembers; i++) {
         tc_sem *alt = bound->members[i];
         tc_gbind tb; tb.name = rb->name; tb.len = rb->namelen; tb.type = alt;
@@ -727,7 +728,7 @@ tc_sem *union_bound_operator(tc_check *cc, tc_expr *e, tc_sem *recv, const char 
                             nl, nm, res_alt->namelen, res_alt->name, alt->namelen, alt->name, rb->namelen, rb->name);
                 return P(cc, TCS_ERROR);
             }
-        tc_sem *j = join_types(cc, res, r);
+        tc_sem *j = join_more_types(cc, res, r, &unused, NULL);
         if (!j || j->kind == TCS_ERROR) {
             if (e) diag(cc, e, TC_RULE_CALL_NO_OVERLOAD_FOR_MEMBER, "operator '%.*s' gives incompatible results in '%.*s' and '%.*s', alternatives of the bound of '%.*s'",
                         nl, nm, res_alt->namelen, res_alt->name, alt->namelen, alt->name, rb->namelen, rb->name);
@@ -912,7 +913,7 @@ static tc_sem *member_type_at(tc_check *cc, tc_expr *e, tc_sem *base, const char
         if (e) diag_general(cc, e->line, e->col, TC_RULE_MEMBER_UNKNOWN, "member '%.*s' not found", nl, nm);   /* e==NULL: capability probe (e.g. getIterator) — no diag */   /* unknown builtin: hard error, never a silent any */
         return P(cc, TCS_ERROR);
     }
-    if (base->kind == TCS_STRING) {                        /* the closed string surface, from builtins/string.tc */
+    if (is_string_sem(base)) {                             /* the closed string surface, from builtins/string.tc */
         tc_sem *m = builtin_proto_member(cc, "string", 6, nm, nl, NULL);
         if (m) return mode == MEMBER_TYPE ? P(cc, TCS_ANY) : m;
         if (e) diag_general(cc, e->line, e->col, TC_RULE_MEMBER_UNKNOWN, "member '%.*s' not found", nl, nm);   /* e==NULL: capability probe (e.g. getIterator) — no diag */
@@ -1379,6 +1380,17 @@ static void member_check_receiver(tc_check *cc, tc_expr *e, tc_sem *base) {
 /* THE member lookup for `a.b` once the base is typed: instance receiver vs class name, the lookup itself
  * (member_type_r), a generic receiver resolved through its constraint, and the not-found / not-visible
  * diagnostics (TCE33010/201 for `local` members, TCE09011 for an unknown member). */
+static int type_name_lacks_member(tc_check *cc, tc_decl *qualifier, tc_sem *base, const char *nm, int nl) {
+    if (base->kind == TCS_STRUCT) return 1;
+    tc_decl *d = base->kind == TCS_NOMINAL ? (tc_decl *)base->decl : qualifier;
+    if (!d || d->kind != TC_D_TYPE || !d->aliased) return 0;
+    if (d->aliased->kind == TC_T_STRUCT) return 1;
+    if (d->aliased->kind != TC_T_VARIANT) return 0;
+    for (int i = 0; i < d->aliased->nctors; i++)
+        if (name_eq(d->aliased->ctors[i].name, d->aliased->ctors[i].namelen, nm, nl)) return 0;
+    return !nominal_member(cc, d, nm, nl, MEMBER_ANY, NULL);
+}
+
 static void member_lookup(tc_check *cc, tc_expr *e, tc_sem *base, int was_callee, tc_sem **rp) {
     tc_decl *qualifier = member_type_receiver(cc, e->a);
     int mode = qualifier ? MEMBER_TYPE : MEMBER_INSTANCE;
@@ -1403,6 +1415,11 @@ static void member_lookup(tc_check *cc, tc_expr *e, tc_sem *base, int was_callee
             *rp = P(cc, TCS_ERROR);
             return;
         }
+    }
+    if (mode == MEMBER_TYPE && (*rp)->kind == TCS_ANY && type_name_lacks_member(cc, qualifier, base, e->name, e->namelen)) {
+        diag_general(cc, e->line, e->col, TC_RULE_MEMBER_UNKNOWN, "member '%.*s' not found", e->namelen, e->name);
+        *rp = P(cc, TCS_ERROR);
+        return;
     }
     if (method && !method->is_property && !e->is_callee)
         diag(cc, e, TC_RULE_MEMBER_METHOD_VALUE, "'%.*s' is a method: a call target, not a value - write a lambda that calls it", e->namelen, e->name);
@@ -1483,7 +1500,7 @@ static void member_lookup(tc_check *cc, tc_expr *e, tc_sem *base, int was_callee
     }
     { tc_sem *bb = base->kind == TCS_NULLABLE ? base->elem : base;   /* a builtin proto METHOD is not a
          value: bare `s.length` has no runtime representation (property members lower to their type) */
-      if (!e->is_callee && (*rp) && (*rp)->kind == TCS_FUNCTION && (bb->kind == TCS_STRING || bb->kind == TCS_ARRAY))
+      if (!e->is_callee && (*rp) && (*rp)->kind == TCS_FUNCTION && (is_string_sem(bb) || bb->kind == TCS_ARRAY))
           diag(cc, e, TC_RULE_MEMBER_METHOD_VALUE, "'%.*s' is a builtin method, not a value - call it: '%.*s()'",
                e->namelen, e->name, e->namelen, e->name);
     }

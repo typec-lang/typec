@@ -31,6 +31,7 @@ typedef struct tc_typerec {
 struct tc_instance_registry;
 
 typedef struct { tc_expr *lit; void *decl; } tc_big_lit;
+typedef struct { tc_sem *type; unsigned char *unused; } tc_inferred_result;
 
 typedef struct tc_check {
     tc_sem_ctx *sem;
@@ -51,13 +52,13 @@ typedef struct tc_check {
     tc_module  *builtins;         /* parsed builtin prototype surfaces (builtins dir; lazy — see load_builtins) */
 
     int         collecting;                    /* 1 while gathering a body's return types */
-    void       *collected;                     /* tc_sem* LUB accumulator during collection */
+    tc_inferred_result *collected;             /* return types within this body */
     tc_big_lit *big_lits; int nbig_lits, big_lit_cap;   /* integer literals above int's maximum, context not yet known */
     tc_expr   **ovl_args;                      /* the call's argument expressions while an overload is picked */
     int         ovl_literal_ambiguous;         /* the pick left a literal argument with several numeric types */
     void       *collected_lit;                 /* tc_expr*: the last return while every one so far was a bare literal */
     void       *collected_empty;               /* tc_expr*: the returned value so far, while every one was an untyped empty array */
-    void       *join_expected;                 /* tc_sem*: the target type of the next if/match/select/array literal, which then
+    void       *join_expected;                 /* tc_sem*: the target type of the next if/match/select/do/array expression, which then
                                                 * checks each branch against it instead of needing a common type (spec 3.4.4) */
     const void *join_hint_node;                /* tc_expr*: join_expected adapts this node's literals only; it is not an expected type */
     void       *this_type;                     /* tc_sem* bound to `this` in a method body */
@@ -68,7 +69,7 @@ typedef struct tc_check {
     void       *cur_method;                     /* tc_method* being checked or inferred: its generics join the class's for operator checks */
     void       *coro_input;                      /* tc_sem*: what a `yield` of the current cfn evaluates to */
     const void *destructured;                    /* the initializer of the `let (…) =` being checked */
-    void       *yield_lub;                       /* tc_sem* accumulated yield type of the current cfn */
+    tc_inferred_result *yield_lub;              /* yield types within this coroutine */
     void       *yield_lit;                       /* tc_expr*: the literal that lub came from, while every yield so far is one */
     void       *yield_empty;                     /* tc_expr*: the yielded value so far, while every one was an untyped empty array */
     /* The context of the expression `expect_node`: its expected type, NULL when it has none. A generic call

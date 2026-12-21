@@ -223,16 +223,40 @@ static void* race_guard_slot(void* arg) {
         _Atomic uint64_t* word = &t->guard_ended[p.pid];
         uint64_t prior = atomic_load(word);
         if (p.pid == 0 && prior) atomic_fetch_add(&race->reuses, 1);
-        if (prior > p.public_pid || tv_guard_ended_get(p.public_pid, word) ||
-            (prior && !tv_guard_ended_get(prior - 1, word)))
+        if (prior + 1 != p.guard_generation || tv_guard_ended_get(p.guard_generation, word) ||
+            (prior && !tv_guard_ended_get(prior, word)))
             atomic_fetch_add(&race->errors, 1);
-        tv_guard_ended_set(p.public_pid, word);
-        if (atomic_load(word) != p.public_pid + 1) atomic_fetch_add(&race->errors, 1);
+        tv_guard_ended_set(p.guard_generation, word);
+        if (atomic_load(word) != p.guard_generation) atomic_fetch_add(&race->errors, 1);
         tv_pid_table_on_death(t, p.pid, p.pid, p.pid_gen, 0);
         tv_pid_table_forget(t, &p);
         if (p.pid == 0) tv_pid_entry_maybe_recycle(t, p.pid);
     }
     return NULL;
+}
+
+/* Force one rollover while the root still occupies its slot. */
+static void check_reversed_owner(tv_runtime* rt, tv_process* root) {
+    uint64_t previous = 0;
+    uint32_t slot = 1;
+    atomic_store(&rt->pid_table.entries[slot].guard_generation, rt->pid_table.public_rows - 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        tv_process* owner = tv_process_create(rt, root, 0);
+        if (!owner) abort();
+        if (i == 1) {
+            CHECK(owner->pid == slot && owner->public_pid < previous, "expected reversed slot reuse");
+            tv_proc_wrapper handle = { .pid = owner->pid, .public_pid = owner->public_pid,
+                                       .guard_generation = owner->guard_generation };
+            tv_array* capture = tv_gc_calloc_nogc(root->core.gc, sizeof *capture, TV_OBJ_ARRAY);
+            capture->esize = 8;
+            tv_san_share_owner(&root->core, &handle, capture, NULL);
+            CHECK(capture->header._shared, "live owner lost its capture after PID reversal");
+        }
+        slot = owner->pid;
+        previous = owner->public_pid;
+        tv_ps_dispatch(&owner->packed_state);
+        handle_completion(owner, TV_RUN_OK);
+    }
 }
 
 /* The owner can finish before the starter marks its captures. */
@@ -241,10 +265,10 @@ static void check_late_owner(tv_runtime* rt, tv_process* root) {
     CHECK(owner, "could not create the shared owner");
     if (!owner) return;
     tv_channel mailbox = {0};
-    tv_proc_wrapper handle = { .pid = owner->pid, .public_pid = owner->public_pid };
+    tv_proc_wrapper handle = { .pid = owner->pid, .public_pid = owner->public_pid, .guard_generation = owner->guard_generation };
     atomic_store(&owner->owned_mb, &mailbox);
     tv_san_end(owner, TV_RUN_ERROR);
-    CHECK(tv_guard_ended_get(handle.public_pid, &rt->pid_table.guard_ended[handle.pid]),
+    CHECK(tv_guard_ended_get(handle.guard_generation, &rt->pid_table.guard_ended[handle.pid]),
           "owner end missing from the slot before destruction");
     atomic_store(&owner->owned_mb, NULL);
 
@@ -267,7 +291,7 @@ static void check_guard_reuse_race(void) {
     tv_thread_join(a, NULL);
     tv_thread_join(b, NULL);
     CHECK(atomic_load(&race.reuses) >= 512, "too few slot zero reuses");
-    CHECK(!atomic_load(&race.errors), "public IDs out of order or wrong guard mark");
+    CHECK(!atomic_load(&race.errors), "slot generations out of order or wrong guard mark");
     tv_pid_table_destroy(&race.table);
 }
 
@@ -401,6 +425,9 @@ int main(int argc, char** argv) {
         return failures ? 1 : 0;
     }
 
+    /* Start before the first child claims slot 1. */
+    if (tv_guard_on) check_reversed_owner(rt, root);
+
     printf("1. heapless middle dies while its parent lives: the packages travel\n");
     tv_process* mid     = tv_process_create(rt, root, 0);
     tv_process* grand_a = tv_process_create(rt, mid, 0);
@@ -497,13 +524,13 @@ int main(int argc, char** argv) {
         tv_process* leaf = tv_process_create(rt, root, 0);
         if (!i) { slot = leaf->pid; word = &rt->pid_table.guard_ended[slot]; }
         CHECK(leaf->pid == slot, "retired slot %u was not recycled (got %u)", slot, leaf->pid);
-        retired[i] = leaf->public_pid;
+        retired[i] = leaf->guard_generation;
         if (tv_guard_on) {
             for (unsigned j = 0; j < i; j++)
                 CHECK(tv_guard_ended_get(retired[j], word), "reader %u revived on reuse %u", j, i);
             if (i) {
-                CHECK(retired[i] > retired[i - 1], "public ID went backwards on reuse %u", i);
-                CHECK(atomic_load(word) == retired[i - 1] + 1, "creation changed the mark on reuse %u", i);
+                CHECK(retired[i] > retired[i - 1], "guard generation went backwards on reuse %u", i);
+                CHECK(atomic_load(word) == retired[i - 1], "creation changed the mark on reuse %u", i);
             }
             CHECK(!tv_guard_ended_get(retired[i], word), "live reader %u marked ended", i);
         }
@@ -515,11 +542,11 @@ int main(int argc, char** argv) {
             tv_san_end(leaf, TV_RUN_OK);
             CHECK(atomic_load(&rt->pid_table.entries[slot].proc) == leaf,
                   "early guard end released slot %u", slot);
-            CHECK(atomic_load(word) == retired[i] + 1, "early end missed reader %u", i);
+            CHECK(atomic_load(word) == retired[i], "early end missed reader %u", i);
         }
         handle_completion(leaf, 0);
         if (tv_guard_on)
-            CHECK(atomic_load(word) == retired[i] + 1, "reader %u missing after completion", i);
+            CHECK(atomic_load(word) == retired[i], "reader %u missing after completion", i);
     }
     printf("   ok — slot %u served %u processes\n", slot, (unsigned)lives);
 
@@ -678,7 +705,7 @@ int main(int argc, char** argv) {
             tv_foreign_ref_cleanup_on_death(par, NULL, rt, NULL);
             CHECK(atomic_load_explicit(
                       &rt->pid_table.entries[owner_pid].refcount,
-                      memory_order_acquire) == base,
+                      memory_order_acquire) == base - 1,   /* the owner's own pin went with its destroy */
                   "releasing the parent's pin did not restore the count");
         } else {
             tv_process_destroy(rt, NULL, owner);

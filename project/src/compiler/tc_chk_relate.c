@@ -186,7 +186,9 @@ tc_sem *fn_value_want(tc_check *cc, const tc_expr *e) {
 }
 
 int joins_branches(const tc_expr *e) {
-    return e && (e->kind == TC_E_IF || e->kind == TC_E_MATCH || e->kind == TC_E_SELECT || e->kind == TC_E_ARRAY);
+    while (e && e->kind == TC_E_LETIN) e = e->a;
+    return e && (e->kind == TC_E_IF || e->kind == TC_E_MATCH || e->kind == TC_E_SELECT ||
+                 e->kind == TC_E_DO || e->kind == TC_E_ARRAY);
 }
 int join_unknown(tc_check *cc, tc_sem *t) {
     return !t || t->kind == TCS_ANY || t->kind == TCS_ERROR || (t->kind == TCS_NAMED && !scope_param_in(cc, t, 0));
@@ -839,7 +841,7 @@ static tc_sem *numeric_operand(tc_check *cc, tc_sem *t) {
 
 static int is_open_operand(tc_sem_kind k) { return k == TCS_ANY || k == TCS_NAMED || k == TCS_ERROR; }
 
-int is_strenum_sem(tc_sem *s) {
+int is_strenum_sem(const tc_sem *s) {
     return s && s->kind == TCS_NOMINAL && s->decl && !sem_is_builtin_decl(s->decl) && tc_is_strenum_decl((tc_decl *)s->decl);
 }
 
@@ -847,16 +849,16 @@ int is_strenum_sem(tc_sem *s) {
 int has_text_form(tc_check *cc, tc_sem *s) {
     (void)cc;
     if (!s) return 0;
-    return is_num(s->kind) || s->kind == TCS_BOOL || s->kind == TCS_STRING || is_enum_sem(s) || is_strenum_sem(s);
+    return is_num(s->kind) || s->kind == TCS_BOOL || is_string_sem(s) || is_enum_sem(s);
 }
 
-int joins_text(tc_sem *s) { return s && (s->kind == TCS_STRING || is_strenum_sem(s)); }
+int is_string_sem(const tc_sem *s) { return s && (s->kind == TCS_STRING || is_strenum_sem(s)); }
 
 tc_sem *check_arith(tc_check *cc, tc_expr *e, tc_sem *a, tc_sem *b) {
     if (a->kind == TCS_NEVER || b->kind == TCS_NEVER) return P(cc, TCS_NEVER);  /* bottom absorbs */
-    if (e->op == TC_TOK_PLUS && (joins_text(a) || joins_text(b))) {   /* concat */
+    if (e->op == TC_TOK_PLUS && (is_string_sem(a) || is_string_sem(b))) {   /* concat */
         if (a->kind == TCS_NAMED || b->kind == TCS_NAMED) { tc_sem *oc = generic_operator(cc, e, a, b); if (oc) return oc; }
-        tc_sem *other = joins_text(a) ? b : a;
+        tc_sem *other = is_string_sem(a) ? b : a;
         if (has_text_form(cc, other) || is_open_operand(other->kind)) return P(cc, TCS_STRING);
         char on[128]; tc_sem_to_string(other, on, sizeof on);
         diag(cc, e, TC_RULE_EXPR_BAD_CONCATENATION, "'%s' has no text form: a string is joined with a string, a number, a bool, an enum or a string union", on);
@@ -1098,24 +1100,6 @@ int opcon_satisfied(tc_check *cc, tc_expr *e, tc_gbind *b, int nb) {
                op_ok_on(cc, l, e->op, 1) && op_right_fits(cc, l, rr, e->op);
     }
     return 1;
-}
-
-/* The common type of two joined values (`if` branches, `match` arms, `??`, collected `return`s, array
- * elements), with the rule for a type parameter of the body being checked: it joins with itself, its
- * nullable and (through `tc_sem_common`) its bound, never with a primitive, a literal's type or another
- * parameter, since no single type holds for every instantiation. Anything else is `tc_sem_common`'s. */
-tc_sem *join_types(tc_check *cc, tc_sem *a, tc_sem *b) {
-    if (!a || !b) return tc_sem_prim(cc->sem, TCS_ERROR);
-    tc_sem *n = NULL, *o = NULL;
-    if (a->kind == TCS_NAMED && scope_param_in(cc, a, 0)) { n = a; o = b; }
-    else if (b->kind == TCS_NAMED && scope_param_in(cc, b, 0)) { n = b; o = a; }
-    if (!n) return tc_sem_common(cc->sem, a, b);
-    if (o == n) return n;
-    if (o->kind == TCS_NULLABLE && o->elem == n) return o;
-    if (o->kind == TCS_NULL) return tc_sem_nullable(cc->sem, n);
-    if (o->kind == TCS_ANY || o->kind == TCS_NEVER || o->kind == TCS_ERROR) return tc_sem_common(cc->sem, a, b);
-    if (o->kind == TCS_NAMED || is_num(o->kind) || o->kind == TCS_STRING || o->kind == TCS_BOOL) return tc_sem_prim(cc->sem, TCS_ERROR);
-    return tc_sem_common(cc->sem, a, b);
 }
 
 /* Is `t` (possibly nullable) a nominal interface type? Used to pick the right
@@ -1698,11 +1682,10 @@ static tc_decl *scoped_variant_decl(tc_sem *type) {
     return decl_is(decl, TC_T_VARIANT) ? decl : NULL;
 }
 
-/* Only an absent parameter in the selected constructor permits an uninferred never argument. */
-static int scoped_variant_unused_never(scoped_proof *p, tc_sem *from, int index) {
+/* Only the active constructor's fields constrain the argument in a value join. */
+static int scoped_variant_unused(scoped_proof *p, tc_sem *from, int index) {
     tc_decl *decl = scoped_variant_decl(from);
-    if (!decl || !from->ctor || index < 0 || index >= from->nmembers || index >= decl->ngenerics ||
-        from->members[index]->kind != TCS_NEVER) return 0;
+    if (!decl || !from->ctor || index < 0 || index >= from->nmembers || index >= decl->ngenerics) return 0;
     tc_vctor *ctor = NULL;
     for (int i = 0; i < decl->aliased->nctors; i++)
         if (name_eq(decl->aliased->ctors[i].name, decl->aliased->ctors[i].namelen,
@@ -1715,6 +1698,65 @@ static int scoped_variant_unused_never(scoped_proof *p, tc_sem *from, int index)
         if (sem_mentions_named(field, decl->generics[index].name, decl->generics[index].namelen, 0)) return 0;
     }
     return 1;
+}
+
+/* The active payload on either side fixes a used argument. If both tags omit
+ * it, neither value supplies a type and the constructor keeps an empty slot. */
+static tc_sem *join_variant_arguments(scoped_proof *proof, tc_sem *a, tc_sem *b,
+                                      unsigned char **unused, const unsigned char *other) {
+    tc_check *cc = proof->cc;
+    tc_decl *decl = scoped_variant_decl(a);
+    if (!decl || decl->ngenerics != a->nmembers || a->nmembers != b->nmembers) return P(cc, TCS_ERROR);
+    int same = a->ctor && b->ctor && name_eq(a->ctor, a->ctorlen, b->ctor, b->ctorlen);
+    unsigned char *prior = unused ? *unused : NULL, *open = NULL;
+    /* After distinct tags widen, the type alone cannot distinguish an omitted
+     * argument from a genuine never. A pre-existing whole variant pins every slot. */
+    if (unused && !same && (a->ctor || prior) && (b->ctor || other))
+        open = prior ? prior : tc_arena_alloc(cc->scratch, (size_t)a->nmembers);
+    tc_sem *local[16], **args = a->nmembers <= 16 ? local :
+        tc_arena_alloc(cc->scratch, (size_t)a->nmembers * sizeof(*args));
+    for (int i = 0; i < a->nmembers; i++) {
+        tc_sem *left = a->members[i], *right = b->members[i];
+        int equal = same_type_ctx(cc, left, right);
+        if (equal && !open) { args[i] = left; continue; }
+        int unused_a = prior ? prior[i] : scoped_variant_unused(proof, a, i);
+        int unused_b = other ? other[i] : scoped_variant_unused(proof, b, i);
+        if (!equal && (unused_a <= 0 && unused_b <= 0)) return P(cc, TCS_ERROR);
+        if (open) open[i] = unused_a > 0 && unused_b > 0;
+        args[i] = equal || unused_a <= 0 ? left : unused_b <= 0 ? right : P(cc, TCS_NEVER);
+    }
+    if (unused) *unused = open;
+    return tc_sem_vctor(cc->sem, decl, decl->name, decl->namelen, args, a->nmembers,
+                        same ? a->ctor : NULL, same ? a->ctorlen : 0);
+}
+
+/* Scope can supply a parameter bound or the active payloads of two constructors.
+ * Neither allows widening a type argument used in writable storage. */
+tc_sem *join_more_types(tc_check *cc, tc_sem *a, tc_sem *b, unsigned char **unused, const unsigned char *other) {
+    if (!a || !b) return P(cc, TCS_ERROR);
+    tc_sem *left = a->kind == TCS_NULLABLE ? a->elem : a;
+    tc_sem *right = b->kind == TCS_NULLABLE ? b->elem : b;
+    tc_sem *result;
+    if (left->kind == TCS_NOMINAL && right->kind == TCS_NOMINAL && left->decl == right->decl &&
+        left->nmembers && (left->ctor || right->ctor || (unused && *unused) || other)) {
+        scoped_proof proof = {.cc = cc, .caller = cc->scope,
+            .global = cc->global_scope ? cc->global_scope : cc->scope, .source = tc_scope_cur_src()};
+        result = join_variant_arguments(&proof, left, right, unused, other);
+        if (proof.arena_ready) tc_arena_destroy(&proof.temporary);
+        if (result->kind == TCS_ERROR && unused) *unused = NULL;
+        if (tc_sem_is_const(left) || tc_sem_is_const(right)) result = tc_sem_const(cc->sem, result);
+    } else {
+        if (unused && b->kind != TCS_NEVER && b->kind != TCS_NULL) *unused = NULL;
+        result = tc_sem_common(cc->sem, a, b);
+        if (result->kind != TCS_ERROR) return result;
+        if (left->kind == TCS_NAMED && prove_type_ctx(cc, left, right, TC_REL_CONVERSION_FREE)) result = right;
+        else if (right->kind == TCS_NAMED && prove_type_ctx(cc, right, left, TC_REL_CONVERSION_FREE)) result = left;
+    }
+    return (left != a || right != b) && result->kind != TCS_ERROR ? tc_sem_nullable(cc->sem, result) : result;
+}
+
+tc_sem *join_types(tc_check *cc, tc_sem *a, tc_sem *b) {
+    return join_more_types(cc, a, b, NULL, NULL);
 }
 
 static int scoped_variant_identity(scoped_proof *p, tc_sem *from, tc_sem *to, int *unavailable) {
@@ -1740,11 +1782,10 @@ static int scoped_variant_matches(scoped_proof *p, tc_sem *from, tc_sem *to,
     int previous_unavailable = p->unavailable;
     p->unavailable = 0;
     int arguments_fit = 1, unavailable = 0;
-    if (fd == td) for (int i = 0; i < from->nmembers; i++) {
+    /* A known tag can only expose its own payload, which the row proof checks below.
+     * A whole variant still requires identical arguments for every alternative. */
+    if (fd == td && !from->ctor) for (int i = 0; i < from->nmembers; i++) {
         if (from->members[i] == to->members[i]) continue;
-        int unused = scoped_variant_unused_never(p, from, i);
-        if (unused < 0) { unavailable = 1; arguments_fit = 0; break; }
-        if (unused) continue;
         if (!scoped_variant_identity(p, from->members[i], to->members[i], &unavailable)) {
             arguments_fit = 0; break;
         }
@@ -2222,12 +2263,13 @@ static int assignable_by_shape(tc_check *cc, tc_expr *e, tc_sem *from, tc_sem *f
             const tc_decl *result_decl = ff->kind == TCS_FUNCTION && ff->elem && ff->elem->kind == TCS_NOMINAL
                                       ? (const tc_decl *)ff->elem->decl : NULL;
             if (ff->kind == TCS_FUNCTION && ff->elem && tt->elem && tt->elem->kind != TCS_ANY &&
-                tt->elem->kind != TCS_NAMED && !tc_sem_assignable(cc->sem, ff->elem, tt->elem) &&
+                (tt->elem->kind != TCS_NAMED || names_scope_param(cc, tt->elem, 0)) &&
+                !prove_type_ctx(cc, ff->elem, tt->elem, TC_REL_CONVERSION_FREE) &&
                 num_literal_join(e->a, ff->elem, NULL, tt->elem) != tt->elem) {
                 int variant_ok = result_decl && result_decl->kind == TC_D_TYPE && result_decl->aliased &&
                     result_decl->aliased->kind == TC_T_VARIANT && tt->elem->kind == TCS_NOMINAL &&
                     ff->elem->decl == tt->elem->decl;
-                if (variant_ok && (ff->elem->contains_const || tt->elem->contains_const)) {
+                if (variant_ok) {
                     variant_ok = e->a ? assignable_ctx(cc, e->a, ff->elem, tt->elem) :
                         e->block && stmt_has_return(e->block) && do_returns_adapt(cc, e->block, tt->elem);
                 }
@@ -2429,7 +2471,7 @@ static int named_proof_push(named_proof *p, tc_sem *from, tc_sem *to, unsigned c
 static int variant_unused_never(tc_check *cc, tc_sem *from, int index) {
     scoped_proof context = {.cc = cc, .caller = cc->scope,
         .global = cc->global_scope ? cc->global_scope : cc->scope, .source = tc_scope_cur_src()};
-    int result = scoped_variant_unused_never(&context, from, index);
+    int result = from->members[index]->kind == TCS_NEVER && scoped_variant_unused(&context, from, index) > 0;
     if (context.arena_ready) tc_arena_destroy(&context.temporary);
     return result > 0;
 }
@@ -2629,7 +2671,7 @@ int assignable_ctx(tc_check *cc, tc_expr *e, tc_sem *from, tc_sem *to) {
     tc_sem *ff = (from->kind == TCS_NULLABLE) ? from->elem : from;
     if (e && is_int(tt->kind) && int_literal_fits(e, tt->kind)) check_literal_range(cc, e, tt->kind);
     if (e && e->kind == TC_E_DO && e->block && stmt_has_return(e->block))   /* a do-expr's returns adapt to the target */
-        return do_returns_adapt(cc, e->block, to);
+        return from == to || do_returns_adapt(cc, e->block, to);
     if (e && e->kind == TC_E_IF && e->b && e->c)        /* an if-expr's branches adapt to the target */
         return from == to || (assignable_ctx(cc, e->b, type_of(cc, e->b), to) && assignable_ctx(cc, e->c, type_of(cc, e->c), to));
     if (e && (e->kind == TC_E_MATCH || e->kind == TC_E_SELECT) && e->ncases > 0) {   /* the arms adapt to the target too */

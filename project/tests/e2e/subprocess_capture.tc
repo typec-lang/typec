@@ -1,0 +1,112 @@
+//@exit 0
+//@both
+// One free blocking thread must be enough to drain either pipe first.
+from std.common import Result, unwrapOptOr
+from std.concurrent.primitives import ProcessStatus
+from std.subprocess.subprocess import Command
+from std.sys import sys
+from std.time import time, fromMillis, fromSecs
+from std.timer import timeout
+
+type P = opaque<ptr>
+extern fixture from "tvffi_test_plugin" = {
+    fn noop() -> void
+    fn make_handle(v: uint) -> uint
+    fn fixed_ptr() -> P
+    fn other_ptr() -> P
+    fn null_ptr() -> P?
+    fn gate_wait(epoch: uint) -> bool
+    fn gate_status(release: bool) -> (uint, uint)
+}
+
+fn command(errFirst: bool) -> Command {
+    if sys.platform() == "windows" {
+        let out = "[Console]::OpenStandardOutput().Write([Text.Encoding]::ASCII.GetBytes(('o'*200000)),0,200000)"
+        let err = "[Console]::OpenStandardError().Write([Text.Encoding]::ASCII.GetBytes(('e'*200000)),0,200000)"
+        let script = if errFirst => err + "; " + out else out + "; " + err
+        return new Command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script + "; exit 7"])
+    }
+    let out = "head -c 200000 /dev/zero | tr '\\000' o"
+    let err = "head -c 200000 /dev/zero | tr '\\000' e >&2"
+    let script = if errFirst => err + "; " + out else out + "; " + err
+    return new Command("/bin/sh").args(["-c", script + "; exit 7"])
+}
+
+fn capture(errFirst: bool) -> int {
+    match command(errFirst).output() {
+        Result.Err(_) { return 1 }
+        Result.Ok(r) {
+            if r.status.code != 7 || r.status.signaled { return 2 }
+            if r.stdout.length != 200000u || r.stderr.length != 200000u { return 3 }
+            foreach i in 0u, 200000u {
+                if r.stdout[i] != 111 as byte || r.stderr[i] != 101 as byte { return 4 }
+            }
+        }
+    }
+    return 0
+}
+
+fn parallel() -> int {
+    let jobs: process<int>[] = []
+    foreach i in 0u, 6u {
+        let job = spawn capture(i % 2u == 0u)
+        jobs.push(job)
+    }
+    let result = 0
+    foreach job in jobs {
+        let (code, status) = job.await()
+        if status != ProcessStatus.Ok || code != 0 { result = 5 }
+    }
+    return result
+}
+
+fn captures(held: bool) -> int {
+    foreach order in [true, false] {
+        let code = capture(order)
+        if code != 0 { return code }
+        let (count, _) = fixture.gate_status(false)
+        if held && count != 3u { return 7 }
+    }
+    return if held => parallel() else 0
+}
+
+fn hold(epoch: uint) -> bool = fixture.gate_wait(epoch)
+
+fn deadline(*job: process<int>) -> int {
+    return unwrapOptOr(timeout(fromSecs(10u), fn() -> int {
+        let (code, status) = job.await()
+        return if status == ProcessStatus.Ok => code else 11
+    }), 8)
+}
+
+fn main() -> int {
+    let start = spawn captures(false)
+    let idle = deadline(start)
+    if idle != 0 { return idle }
+
+    let (_, epoch) = fixture.gate_status(false)
+    let holds: process<bool>[] = []
+    let until = time.monotonic().nanos + fromSecs(5u).nanos
+    foreach i in 0u, 3u {
+        let waiter = spawn hold(epoch)
+        holds.push(waiter)
+        while time.monotonic().nanos < until {
+            let (count, _) = fixture.gate_status(false)
+            if count == i + 1u { break }
+            time.sleep(fromMillis(1u))
+        }
+    }
+    let (active, _) = fixture.gate_status(false)
+    let busy = spawn captures(true)
+    let result = deadline(busy)
+    let (stillWaiting, _) = fixture.gate_status(true)
+    if result == 8 { let _ = deadline(busy) }
+    foreach waiter in holds {
+        let (released, status) = waiter.await()
+        if status != ProcessStatus.Ok || !released { return 9 }
+    }
+    if active != 3u || stillWaiting != 3u { return 10 }
+    if result != 0 { return result }
+    let concurrent = spawn parallel()
+    return deadline(concurrent)
+}

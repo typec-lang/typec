@@ -30,8 +30,7 @@ static json_parse_result* resolve_doc(const tv_reg* reg) {
     json_parse_result* r;
     if (!reg) return NULL;
     u = (tv_uobj*)reg->ptr;
-    if (!u) return NULL;
-    if (u->header.type != TV_OBJ_UOBJ) return NULL;
+    if (!tvffi_host->object_has_type(u, TV_OBJ_UOBJ)) return NULL;
     if (u->dealloc != json_parse_result_dealloc) return NULL;
     r = (json_parse_result*)u->ptr;
     if (!r || r->magic != JSON_DOC_MAGIC) return NULL;
@@ -450,7 +449,7 @@ static const tvffi_plugin_library_desc k_lib = {
 TVFFI_PLUGIN_HOST_STORAGE
 
 DYNLIB_EXPORT const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host) {
-    TVFFI_PLUGIN_BIND_HOST(host);
+    TVFFI_PLUGIN_BIND_HOST_IF(host, host->object_has_type);
 
     return &k_lib;
 }

@@ -184,6 +184,8 @@ TEST_EXECUTABLES=(
     "typev_ffi_direct_test"
     "typev_ffi_blocking_test"
     "typev_file_ffi_test"
+    "typev_proc_ffi_test"
+    "typev_signal_queue_test"
     "tvffi_runtime_test"
     # Runtime checks
     "typev_lifecycle_stress_test"
@@ -191,6 +193,10 @@ TEST_EXECUTABLES=(
     "typev_str_ops_test"
     "typev_socket_test"
 )
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) TEST_EXECUTABLES+=("typev_term_mode_test" "typev_term_input_test" "typev_signal_console_test") ;;
+esac
 
 # Platform-conditional: the kqueue backend test only builds on macOS (CMake if(APPLE)).
 # Listing it elsewhere would count it as a missing-binary FAILURE on Linux.
@@ -267,6 +273,36 @@ for test_name in "${TEST_EXECUTABLES[@]}"; do
         continue
     fi
     
+    # The VM selects its share checker once per process. Exercise production
+    # scheduling on both engines and sanitizer scheduling in a fresh VM.
+    if [ "$test_name" = "typev_concurrency_test" ]; then
+        for mode in default c sanitizer; do
+            if [ "$mode" = sanitizer ]; then
+                vm_require_diagnostic "$BUILD_DIR/typev" share-san
+                san_rc=$?
+                [ "$san_rc" -eq 2 ] && exit 2
+                if [ "$san_rc" -eq 1 ]; then
+                    echo "vm-tests: skipping $test_name sanitizer spawn paths"
+                    continue
+                fi
+            fi
+            TOTAL_TESTS=$((TOTAL_TESTS + 1))
+            echo "Running: $test_name (spawn paths, $mode)"
+            case "$mode" in
+                default) TV_SHARE_SAN=0 TV_NO_ASM=0 "${TIMEOUT_CMD[@]}" "$test_path" --spawn-paths ;;
+                c) TV_SHARE_SAN=0 TV_NO_ASM=1 "${TIMEOUT_CMD[@]}" "$test_path" --spawn-paths ;;
+                sanitizer) TV_SHARE_SAN=1 "${TIMEOUT_CMD[@]}" "$test_path" --sanitized-spawn ;;
+            esac
+            EXIT_CODE=$?
+            if [ $EXIT_CODE -eq 0 ]; then
+                PASSED_TESTS=$((PASSED_TESTS + 1))
+            else
+                FAILED_TESTS=$((FAILED_TESTS + 1))
+                FAILED_TEST_NAMES+=("$test_name (spawn paths, $mode, exit code: $EXIT_CODE)")
+            fi
+        done
+    fi
+
     if [ "$test_name" = "typev_gc_roots_test" ]; then
         for root_mode in "${root_modes[@]}"; do
             TOTAL_TESTS=$((TOTAL_TESTS + 1))

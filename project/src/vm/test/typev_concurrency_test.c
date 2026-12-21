@@ -3,6 +3,8 @@
 #include "../tvbc.h"
 #include "../tvloader.h"
 #include "../tv_runtime.h"
+#include "../tv_share_san.h"
+#include "../tv_ffi_raw.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +69,7 @@ static void free_program(tv_loaded_program* prog) {
     free(prog->functions);
     free(prog->globals);
     free(prog->strings);
+    free(prog->ffi_table);
     free(prog);
 }
 
@@ -614,7 +617,177 @@ static int test_child_outlives_parent(void) {
 }
 
 
-int main(void) {
+/* An immediate child can donate its count to the next start. A yielding
+ * child keeps its own count. The parent must flush any unused reservation
+ * on preemption and on exit, including when there are no other workers. */
+static int test_nested_live_count(void) {
+    tv_loaded_program* prog = create_program(3, 2, 0);
+    uint32_t fast[] = { make_ad(MOV_RI, 0, 42), make_ad(FS_RET, 0, 1) };
+    uint32_t slow[] = { make_ad(PROC_YIELD, 0, 0), make_ad(MOV_RI, 0, 42),
+                        make_ad(FS_RET, 0, 1) };
+    uint32_t constants[] = { 1, 0 };  /* indexed backwards from code */
+    uint32_t root[] = {
+        make_ad(PROC_SPAWN, 0, 1), make_ad(PROC_START, 0, 1),
+        make_ad(PROC_SPAWN, 0, 1), make_ad(PROC_START, 0, 1),
+        make_ad(PROC_YIELD, 0, 0),
+        make_ad(PROC_SPAWN, 0, 1), make_ad(PROC_START, 0, 1),
+        make_ad(PROC_SPAWN, 1, 2), make_ad(PROC_START, 1, 0),
+        make_abc(PROC_AWAIT, 2, 1, 3), make_abc(PROC_GET_RET, 2, 1, 2),
+        make_ad(PROC_SPAWN, 0, 1), make_ad(PROC_START, 0, 1),
+        make_ad(FS_RET, 2, 1)
+    };
+    build_function(&prog->functions[0], NULL, 0, fast, 2, 0, 1);
+    build_function(&prog->functions[1], NULL, 0, slow, 3, 0, 1);
+    build_function(&prog->functions[2], constants, 2, root, sizeof(root)/sizeof(root[0]), 0, 3);
+    tv_runtime* rt = tv_runtime_create(prog, 0, 0, 256);
+    tv_runtime_wait(rt);
+    uint32_t live = atomic_load(&rt->live_count);
+    int failed = rt->root_exit_status || rt->root_result.u64 != 42 || live != 0;
+    if (failed) fprintf(stderr, "nested spawn accounting: result=%llu live=%u\n",
+                        (unsigned long long)rt->root_result.u64, live);
+    tv_runtime_destroy(rt, 0);
+    free_program(prog);
+    return failed;
+}
+
+/* Observe actual interpreter transitions. A queued child can still run on
+ * the main thread, so thread IDs and elapsed time cannot identify nesting.
+ * Only the sanitizer case can run concurrently. The guard snapshot is
+ * used exclusively by the zero-worker shared-array case. */
+enum spawn_case { FIRST, TINY, QUEUED, BLOCK, QUANTUM, SHARED, SANITIZED };
+static struct spawn_probe {
+    _Atomic int entry, resumed;
+    int at_parent, workers, guard_live, guard_done;
+    tv_guard_reader reader;
+} probe;
+
+enum { NESTED = 1, OUTSIDE = 2 };
+
+static void child_entry(tv_core* core, tv_reg* args) {
+    (void)args;
+    tv_process* child = core->owner_process;
+    if (tv_guard_on && child->guard_reader) probe.reader = tv_guard_identity(child);
+    atomic_store(&probe.entry, core->current_worker->spawn_nested ? NESTED : OUTSIDE);
+}
+
+static void parent_after_start(tv_core* core, tv_reg* args) {
+    (void)args;
+    probe.workers = atomic_load(&core->current_worker->scheduler->workers_started);
+    probe.at_parent = atomic_load(&probe.entry);
+    if (atomic_load(&probe.resumed)) probe.at_parent = -1;
+    if (tv_guard_on && probe.reader.slot)
+        probe.guard_live = !tv_guard_ended_get(probe.reader.generation, probe.reader.slot);
+}
+
+static void child_resumed(tv_core* core, tv_reg* args) {
+    (void)args;
+    atomic_store(&probe.resumed, core->current_worker->spawn_nested ? NESTED : OUTSIDE);
+}
+
+static void parent_after_await(tv_core* core, tv_reg* args) {
+    (void)core;
+    (void)args;
+    if (tv_guard_on && probe.reader.slot)
+        probe.guard_done = tv_guard_ended_get(probe.reader.generation, probe.reader.slot);
+}
+
+static int spawn_path(enum spawn_case which, const char* name) {
+    const int shared = which == SHARED;
+    const int blocked = which == BLOCK || shared;
+    const int sanitized = which == SANITIZED;
+    const int queued = which == QUEUED || sanitized;
+    /* A channel argument avoids starting workers for ordinary placement.
+     * This makes the sanitizer's eager startup observable independently. */
+    const int workers = sanitized || which == TINY || which == FIRST;
+    tv_loaded_program* prog = create_program(2, 1, 0);
+    prog->ffi_table = calloc(4, sizeof(tv_ffi_entry));
+    prog->ffi_table_count = 4;
+    prog->ffi_table[0].fn = child_entry;
+    prog->ffi_table[1].fn = parent_after_start;
+    prog->ffi_table[2].fn = child_resumed;
+    prog->ffi_table[3].fn = parent_after_await;
+
+    uint32_t child[16], parent[24], constants[] = {0};
+    unsigned n = 0;
+    child[n++] = make_ad(FFI_CALL_D, 8, 0);
+    if (blocked) {
+        child[n++] = make_abc(CHAN_RECV, 2, 0, 3);
+        child[n++] = make_ad(FFI_CALL_D, 8, 2);
+        if (shared) {
+            child[n++] = make_ad(MOV_RI, 3, 0);
+            child[n++] = make_abc(ARRAY_GET_N_R, 2, 1, 3);
+        }
+    } else if (which == QUANTUM) {
+        /* Real backedge safepoints, no explicit yield or blocking op. */
+        child[n++] = make_ad(MOV_RI, 2, 0);
+        child[n++] = make_ad(MOV_RI, 3, 1);
+        child[n++] = make_ad(MOV_RI, 4, 25000);
+        child[n++] = make_abc(ADD_IU_RR, 2, 2, 3);
+        child[n++] = make_abc(LT_I, 2, 4, 0);
+        child[n++] = make_aj(JMP, 0, 1);
+        child[n++] = make_aj(JMP, 0, -4);
+        child[n++] = make_ad(FFI_CALL_D, 8, 2);
+    } else {
+        child[n++] = make_ad(MOV_RI, 2, 42);
+    }
+    child[n++] = make_ad(FS_RET, 2, 1);
+    build_function(&prog->functions[0], NULL, 0, child, n, shared ? 2 : 1, 9);
+
+    n = 0;
+    parent[n++] = make_ad(MOV_RI, 1, 0);
+    parent[n++] = make_abc(CHAN_NEW, 0, 1, 0);
+    if (shared) {
+        parent[n++] = make_ad(MOV_RI, 6, 1);
+        parent[n++] = make_abc(ARRAY_ALLOC, 7, 6, 16);
+        parent[n++] = make_ad(MOV_RI, 6, 73);
+        parent[n++] = make_abc(ARRAY_SET_N_RR, 7, 1, 6);
+    }
+    parent[n++] = make_ad(PROC_SPAWN, 2, 1);
+    parent[n++] = make_abc(PROC_SET_ARG_CHAN, 2, 0, 0);
+    if (shared) parent[n++] = make_abc(PROC_SET_ARG_PTR, 2, 7, 1);
+    parent[n++] = make_ad(PROC_START, 2, 0);
+    parent[n++] = make_ad(FFI_CALL_D, 8, 1);
+    if (blocked) {
+        parent[n++] = make_ad(MOV_RI, 3, 42);
+        parent[n++] = make_abc(CHAN_SEND, 0, 6, 3);
+    }
+    parent[n++] = make_abc(PROC_AWAIT, 4, 2, 5);
+    parent[n++] = make_abc(PROC_GET_RET, 4, 2, 4);
+    if (shared) parent[n++] = make_ad(FFI_CALL_D, 8, 3);
+    parent[n++] = make_ad(FS_RET, 4, 1);
+    build_function(&prog->functions[1], constants, 1, parent, n, 0, 9);
+
+    probe = (struct spawn_probe){0};
+    tv_runtime* rt = tv_runtime_create(prog, workers, 0, 256);
+    if (which != FIRST) atomic_store(&rt->scheduler.tiny_profile[0], which == QUEUED ? -1 : 1);
+    tv_runtime_wait(rt);
+    int ok = !!TV_SAN_ON == sanitized && rt->root_exit_status == 0
+        && rt->root_result.u64 == (which == QUANTUM ? 25000u : shared ? 73u : 42u)
+        && probe.entry == (queued ? OUTSIDE : NESTED)
+        && (sanitized || probe.at_parent == (queued ? 0 : NESTED))
+        && (!workers || probe.workers == (sanitized ? TV_WORKERS_STARTED : TV_WORKERS_NONE))
+        && probe.resumed == (blocked || which == QUANTUM ? OUTSIDE : 0)
+        && (!shared || (probe.guard_live && probe.guard_done));
+    printf("Spawn %s: %s (entry=%d parent=%d resume=%d workers=%d guard=%d/%d result=%llu)\n",
+           name, ok ? "PASS" : "FAIL", probe.entry, probe.at_parent, probe.resumed,
+           probe.workers, probe.guard_live, probe.guard_done, (unsigned long long)rt->root_result.u64);
+    tv_runtime_destroy(rt, 0);
+    free_program(prog);
+    return !ok;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--sanitized-spawn"))
+        return spawn_path(SANITIZED, "sanitizer");
+    if (argc == 2 && !strcmp(argv[1], "--spawn-paths")) {
+        int failed = spawn_path(FIRST, "unseen");
+        failed += spawn_path(TINY, "tiny");
+        failed += spawn_path(QUEUED, "queued control");
+        failed += spawn_path(BLOCK, "channel");
+        failed += spawn_path(QUANTUM, "preemption");
+        failed += spawn_path(SHARED, "shared array");
+        return failed != 0;
+    }
     printf("============================================\n");
     printf("   Type-V Concurrency Integration Tests\n");
     printf("============================================\n");
@@ -628,6 +801,7 @@ int main(void) {
 
     int failures = 0;
 
+    failures += test_nested_live_count();
     failures += test_spawn_await_scalar();
     failures += test_multiple_children();
     failures += test_nested_spawn();

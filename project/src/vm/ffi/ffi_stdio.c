@@ -1,5 +1,6 @@
 
 #include "tvapi.h"
+#include "../tv_utf8.h"
 #include "../tv_ffi_raw.h"
 #include "../tcffi/tvffi_desc.h"
 #include <stdio.h>
@@ -39,47 +40,97 @@ static void ffi_stdio_flush_stderr(tv_core *core, tv_reg *args) {
     fflush(stderr);
 }
 
-#define READ_LINE_INIT_CAP  256u
+#if defined(_WIN32)
+#define STDIN_LOCK()      _lock_file(stdin)
+#define STDIN_UNLOCK()    _unlock_file(stdin)
+#define STDIN_GETC()      _getc_nolock(stdin)
+#define STDIN_UNGETC(c)   _ungetc_nolock((c), stdin)
+#else
+#define STDIN_LOCK()      flockfile(stdin)
+#define STDIN_UNLOCK()    funlockfile(stdin)
+#define STDIN_GETC()      getc_unlocked(stdin)
+#define STDIN_UNGETC(c)   ungetc((c), stdin)
+#endif
+
+#define READ_LINE_STACK_CAP 256u
 #define READ_LINE_MAX_CAP   (64u * 1024u * 1024u)
 
-static void ffi_stdio_read_line(tv_core *core, tv_reg *args) {
-    size_t cap = READ_LINE_INIT_CAP;
-    size_t len = 0;
-    char  *buf = (char *)malloc(cap);
-    if (!buf) goto eof;
+static size_t incomplete_suffix(const char *buf, size_t len) {
+    for (size_t n = 1; n <= 3 && n <= len; ++n) {
+        uint8_t c = (uint8_t)buf[len - n];
+        if ((c & 0xC0) == 0x80) continue;
+        if (c < 0xC2 || c > 0xF4) return 0;
+        return (size_t)tv_utf8_seq_len(c) > n ? n : 0;
+    }
+    return 0;
+}
 
+static void ffi_stdio_read_line(tv_core *core, tv_reg *args) {
+    static char pending[3];
+    static size_t pending_len;
+    char   stack_buf[READ_LINE_STACK_CAP];
+    char  *buf = stack_buf;
+    size_t cap = READ_LINE_STACK_CAP;
+    size_t len = 0;
+    int    any = 0;
+
+    STDIN_LOCK();
+    if (pending_len) {
+        memcpy(buf, pending, pending_len);
+        len = pending_len;
+        pending_len = 0;
+        any = 1;
+    }
     for (;;) {
-        int ch = fgetc(stdin);
+        int ch = STDIN_GETC();
         if (ch == EOF) break;
+        any = 1;
         if (ch == '\n') {
             if (len > 0 && buf[len - 1] == '\r') len--;
             break;
         }
         buf[len++] = (char)ch;
-        if (len == cap - 1) {
-            if (cap >= READ_LINE_MAX_CAP) break;
-            size_t new_cap = cap * 2;
-            if (new_cap > READ_LINE_MAX_CAP) new_cap = READ_LINE_MAX_CAP;
-            char *tmp = (char *)realloc(buf, new_cap);
-            if (!tmp) break;
-            buf = tmp;
-            cap = new_cap;
+        if (len == cap) {
+            if (cap < READ_LINE_MAX_CAP) {
+                size_t new_cap = cap * 2 > READ_LINE_MAX_CAP ? READ_LINE_MAX_CAP : cap * 2;
+                char *tmp = buf == stack_buf ? (char *)malloc(new_cap) : (char *)realloc(buf, new_cap);
+                if (tmp) {
+                    if (buf == stack_buf) memcpy(tmp, stack_buf, len);
+                    buf = tmp;
+                    cap = new_cap;
+                    continue;
+                }
+            }
+            int next = STDIN_GETC();
+            if (next == '\n') {
+                if (buf[len - 1] == '\r') len--;
+            } else if (next == '\r') {
+                int after = STDIN_GETC();
+                if (after != '\n') {
+                    pending[0] = '\r';
+                    pending_len = 1;
+                    if (after != EOF) STDIN_UNGETC(after);
+                }
+            } else if (next != EOF) {
+                if ((next & 0xC0) == 0x80) {
+                    pending_len = incomplete_suffix(buf, len);
+                    len -= pending_len;
+                    memcpy(pending, buf + len, pending_len);
+                }
+                STDIN_UNGETC(next);
+            }
+            break;
         }
     }
+    STDIN_UNLOCK();
 
-    {
-        tv_string *str = tvffi_string_new_lossy(core, buf, len);
-        free(buf);
-        TV_FFI_SET_PTR(core, args, 0, str);
+    tv_string *str = any ? tvffi_string_new_lossy(core, buf, len) : NULL;
+    if (buf != stack_buf) free(buf);
+    if (any && !str) {
+        tvffi_host->fail(core, TV_ERR_FFI_ERROR, "read_line: out of memory for the line");
         return;
     }
-
-eof:
-    if (buf) free(buf);
-    {
-        tv_string *empty = tvffi_string_new(core, "", 0);
-        TV_FFI_SET_PTR(core, args, 0, empty);
-    }
+    TV_FFI_SET_PTR(core, args, 0, str);
 }
 
 

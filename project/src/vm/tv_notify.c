@@ -53,7 +53,10 @@ int tv_proc_notify(tv_process* self, tv_proc_wrapper* w,
     return 0;
 }
 
+/* A registration needs the target's handle (tv_proc_notify takes the wrapper). A process started
+ * without one has no handle anywhere, so its list is empty for good and its lock has no taker. */
 void tv_notify_deliver_all(tv_process* proc, tv_runtime* rt) {
+    if (!proc->wrapper) { proc->notify_delivered = 1; return; }
     tv_mutex_lock(&proc->notify_mutex);
     proc->notify_delivered = 1;
     tv_notify_node* head = proc->notify_head;
@@ -76,6 +79,7 @@ void tv_notify_deliver_all(tv_process* proc, tv_runtime* rt) {
 }
 
 void tv_notify_abandon_all(tv_process* proc, tv_runtime* rt) {
+    if (!proc->wrapper) { proc->notify_delivered = 1; return; }
     tv_mutex_lock(&proc->notify_mutex);
     tv_notify_node* head = proc->notify_head;
     proc->notify_head = NULL;

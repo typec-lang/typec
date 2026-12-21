@@ -163,7 +163,7 @@ int tc_arena_scalar(tc_sem *t) {
 static int lightweight_field(tc_sem *t) {
     if (!t) return 0;
     if (t->kind == TCS_NULLABLE) t = t->elem;
-    if (t->kind == TCS_ERROR || tc_arena_scalar(t) || t->kind == TCS_STRING || is_strenum_sem(t)) return 1;
+    if (t->kind == TCS_ERROR || tc_arena_scalar(t) || is_string_sem(t)) return 1;
     return t->kind == TCS_NAMED ? 2 : 0;
 }
 
@@ -831,7 +831,7 @@ static tc_sem *type_of_binary(tc_check *cc, tc_expr *e) {
                                                      * already handled overloaded ones) → TCE09019 */
         if (ad && ad->kind == TC_D_TYPE && ad->aliased &&
             (ad->aliased->kind == TC_T_CLASS || ad->aliased->kind == TC_T_INTERFACE)) {
-            if (e->op == TC_TOK_PLUS && joins_text(b))
+            if (e->op == TC_TOK_PLUS && is_string_sem(b))
                 diag(cc, e, TC_RULE_EXPR_BAD_CONCATENATION, "'%.*s' has no text form: a string is joined with a string, a number, a bool, an enum or a string union", a->namelen, a->name);
             else diag(cc, e, TC_RULE_EXPR_BAD_OPERAND, "type '%.*s' does not implement this operator", a->namelen, a->name);
             r = P(cc, TCS_ERROR); return r;
@@ -922,7 +922,7 @@ static tc_sem *type_of_binary(tc_check *cc, tc_expr *e) {
 static void check_assign_target_shape(tc_check *cc, tc_expr *e) {
     if (e->a && e->a->kind == TC_E_INDEX && e->a->a) {     /* `s[i] = v` on a STRING: immutable (was a segv) */
         tc_sem *ib = type_of(cc, e->a->a);
-        if (ib && (ib->kind == TCS_NULLABLE ? ib->elem : ib)->kind == TCS_STRING)
+        if (ib && is_string_sem(ib->kind == TCS_NULLABLE ? ib->elem : ib))
             diag(cc, e, TC_RULE_INDEX_IMMUTABLE_STRING, "strings are immutable — index assignment is not allowed");
     }
     if (e->a && e->a->kind == TC_E_MEMBER && e->a->a &&    /* `a.length = n`: read-only property */
@@ -1084,7 +1084,9 @@ static tc_sem *type_of_assign(tc_check *cc, tc_expr *e) {
         if (onm) fn_args_context(cc, e, t, onm, onl, &e->b, 1);
     }
     if (e->op == TC_TOK_ASSIGN || !e->b || !e->b->fn_want) { cc->expect_node = e->b; cc->expect_type = t; }
+    if (e->op == TC_TOK_ASSIGN && !setter && joins_branches(e->b)) cc->join_expected = dt;
     tc_sem *v = type_of(cc, e->b);
+    cc->join_expected = NULL;
     check_assign_permission(cc, e, t, v);
     int op_handled = 0;        /* `a op= b` is `a = a op b` (spec 2.9.19): on a class, interface, prototype'd struct or type
                                 * parameter the operator method is resolved as for `a op b`, stamped on the built node `e->c`
@@ -1396,13 +1398,32 @@ static tc_sem *type_of_is(tc_check *cc, tc_expr *e) {
     return r;
 }
 
+/* A literal's target applies to its own values, never to a sibling's expression. */
+static tc_sem *type_of_element(tc_check *cc, tc_expr *value, tc_sem *target) {
+    if (!target || !value) return type_of(cc, value);
+    const void *node = cc->expect_node;
+    void *expected = cc->expect_type, *lambda = cc->lam_expected, *join = cc->join_expected;
+    cc->expect_node = value;
+    cc->expect_type = target;
+    if (joins_branches(value)) cc->join_expected = target;
+    if (value->kind == TC_E_LAMBDA && target->kind == TCS_FUNCTION) cc->lam_expected = target;
+    tc_sem *type = type_of(cc, value);
+    cc->expect_node = node;
+    cc->expect_type = expected;
+    cc->lam_expected = lambda;
+    cc->join_expected = join;
+    return type;
+}
+
 /* `TC_E_TUPLE` */
 static tc_sem *type_of_tuple(tc_check *cc, tc_expr *e) {
     tc_sem *m[256]; int n = e->nlist > 256 ? 256 : e->nlist;
     const void *outer = cc->await_all_tuple;
     if (cc->await_all_seen) await_all_tuple(cc, e);
+    tc_sem *target = fn_value_want(cc, e);
     for (int i = 0; i < n; i++) {
-        m[i] = type_of(cc, e->list[i]);
+        tc_sem *want = target && target->kind == TCS_TUPLE && i < target->nmembers ? target->members[i] : NULL;
+        m[i] = type_of_element(cc, e->list[i], want);
         if (m[i]->kind == TCS_TUPLE) { diag(cc, e->list[i], TC_RULE_TUPLE_NESTED, "a tuple's elements are never tuples"); m[i] = P(cc, TCS_ERROR); }
         if (void_not_a_value(cc, e->list[i], m[i], "it cannot be a tuple element")) m[i] = P(cc, TCS_ERROR);
     }
@@ -1439,9 +1460,19 @@ static tc_sem *type_of_struct(tc_check *cc, tc_expr *e) {
     tc_sem **ty = malloc(sizeof(*ty) * TC_MAX_STRUCT_FIELDS);
     unsigned char *copied = calloc(TC_MAX_STRUCT_FIELDS, 1);   /* the field's type came from a spread */
     if (!fn || !fl || !ty || !copied) abort();
+    tc_sem *target = fn_value_want(cc, e);
+    if (target && target->kind == TCS_NOMINAL && sem_is_value_struct(target))
+        target = tc_lower_struct_instance(cc->sem, target);
     for (int i = 0; i < n; i++) {
         tc_expr *el = e->list[i];
-        tc_sem *vt = type_of(cc, el);
+        tc_sem *want = NULL;
+        if (target && target->kind == TCS_STRUCT && e->fnames && e->fnames[i])
+            for (int k = 0; k < target->nmembers; k++)
+                if (name_eq(e->fnames[i], e->fnamelens[i], target->fnames[k], target->fnamelens[k])) {
+                    want = target->members[k];
+                    break;
+                }
+        tc_sem *vt = type_of_element(cc, el, want);
         if (vt->kind == TCS_TUPLE && e->fnames && e->fnames[i])   /* TCE05018: no tuple-typed fields */
             diag(cc, el, tuple_value_rule(el), el->kind == TC_E_TUPLE ? "a tuple value cannot initialize a struct field"
                                                                     : "a tuple cannot initialize a struct field - destructure it first");
@@ -1504,23 +1535,18 @@ static int array_has_float_literal(tc_expr *x) {
 static tc_sem *type_of_array(tc_check *cc, tc_expr *e) {
     tc_sem *r = P(cc, TCS_ERROR);
     tc_sem *want = (tc_sem *)cc->join_expected; cc->join_expected = NULL;   /* the target array type, when there is one */
+    if (want && want->kind == TCS_NULLABLE) want = want->elem;
     if (want && want->kind != TCS_ARRAY) want = NULL;
     if (e->nlist == 0) { r = tc_sem_array(cc->sem, P(cc, TCS_NEVER)); return r; }
     /* LUB of the non-literal, non-deferred elements; int literals adapt to it.
      * `null` elements are collected separately (`T` + `null` → `T?`), so a mix like
      * `[null, 5]` yields `int?[]` rather than failing to unify null with int. */
     tc_sem *base = NULL; int has_unknown = 0, has_null = 0, base_nums = 0, base_lit = 0, all_fit = 1, nempty = 0;
-    tc_sem *elem_ctx = want && !tc_sem_contains_named(want->elem) ? want->elem : NULL;   /* each element is typed against the target's element type */
-    const void *own_expect_node = cc->expect_node; void *own_expect_type = cc->expect_type;
+    unsigned char *unused = NULL;
     for (int i = 0; i < e->nlist; i++) {
         tc_expr *el = e->list[i];
-        if (elem_ctx && !(el->kind == TC_E_UNARY && el->op == TC_TOK_ELLIPSIS)) {
-            cc->expect_node = el; cc->expect_type = elem_ctx;
-            if (joins_branches(el)) cc->join_expected = elem_ctx;
-            if (el->kind == TC_E_LAMBDA && elem_ctx->kind == TCS_FUNCTION) cc->lam_expected = elem_ctx;
-        }
-        tc_sem *t = type_of(cc, el);
-        if (elem_ctx) { cc->lam_expected = NULL; cc->join_expected = NULL; cc->expect_node = own_expect_node; cc->expect_type = own_expect_type; }
+        int spread = el->kind == TC_E_UNARY && el->op == TC_TOK_ELLIPSIS;
+        tc_sem *t = type_of_element(cc, el, want && !spread ? want->elem : NULL);
         if (untyped_empty(el)) { nempty++; continue; }         /* `[]` takes the other elements' type */
         if (!cc->concrete_instance && void_not_a_value(cc, el, t, "it cannot be an array element")) { has_unknown = 1; continue; }
         if (t->kind == TCS_TUPLE)             /* TCE05020: a tuple has no value representation */
@@ -1536,8 +1562,7 @@ static tc_sem *type_of_array(tc_check *cc, tc_expr *e) {
         if (t->kind == TCS_ANY || t->kind == TCS_ERROR) { has_unknown = 1; continue; }   /* a type parameter element joins like any other: `[x, y]` with `x: T`, `y: U` has no element type */
         if (is_int_literal(el) || is_float_literal(el)) continue;
         if (!base) { base = t; base_nums = array_of_num_literals(el); base_lit = el->kind == TC_E_ARRAY || el->kind == TC_E_STRUCT; continue; }
-        tc_sem *cm = join_types(cc, base, t);         /* nominals LUB by decl+args (`Result.Ok`+`Result.Err` → `Result<…>`); a type
-                                                       * parameter joins with itself, its nullable or its bound only */
+        tc_sem *cm = join_more_types(cc, base, t, &unused, NULL);
         if (cm->kind == TCS_ERROR && base_nums && array_of_num_literals(el)) {
             if (array_has_float_literal(el)) base = t;   /* nested literals: `[[1, 2], [2.5]]` is f64[][] */
         }
@@ -1545,8 +1570,8 @@ static tc_sem *type_of_array(tc_check *cc, tc_expr *e) {
             base = join_nominals(cc, base, t);           /* two classes: their common interface */
         else if (cm->kind == TCS_ERROR && want && all_fit)
             { base = want->elem; has_unknown = 1; }      /* a target checks each element instead of a common type */
-        else if (cm->kind == TCS_ERROR && base_lit && (el->kind == TC_E_ARRAY || el->kind == TC_E_STRUCT))
-            { TC_LENIENT("nested literals are typed by the target, if any"); has_unknown = 1; }   /* `[[a, b?], [c, d]]` into `T?[][]` */
+        else if (cm->kind == TCS_ERROR && want && base_lit && (el->kind == TC_E_ARRAY || el->kind == TC_E_STRUCT))
+            { TC_LENIENT("the target checks nested literals individually"); has_unknown = 1; }   /* `[[a, b?], [c, d]]` into `T?[][]` */
         else { base = cm; base_nums = base_nums && array_of_num_literals(el); base_lit = base_lit && (el->kind == TC_E_ARRAY || el->kind == TC_E_STRUCT); }
     }
     int typed = base != NULL;                    /* some element has a type of its own */
@@ -1633,6 +1658,10 @@ static tc_sem *type_of_index(tc_check *cc, tc_expr *e) {
         return r;
     }
     tc_sem *ib = base->kind == TCS_NULLABLE ? base->elem : base;
+    if (is_strenum_sem(ib)) {   /* Check indices as on string without widening the receiver expression. */
+        ib = P(cc, TCS_STRING);
+        if (base->kind != TCS_NULLABLE) base = ib;
+    }
     {   /* the operator's parameters are the context of its indices, and of the stored value */
         int wr = cc->assign_index == (const void *)e && cc->assign_value != NULL;
         tc_expr *xa[9]; int xn = e->nlist > 8 ? 8 : e->nlist;
@@ -2013,7 +2042,7 @@ static int spawns_named_method(tc_check *cc, tc_expr *callee) {
     if (t && t->kind == TCS_NULLABLE) t = t->elem;
     if (t && t->kind == TCS_NAMED && scope_param_in(cc, t, 0)) t = bound_receiver(cc, t, callee->name, callee->namelen);
     if (!t) return 0;
-    if (t->kind == TCS_ARRAY || t->kind == TCS_STRING) return 1;
+    if (t->kind == TCS_ARRAY || is_string_sem(t)) return 1;
     if (t->kind == TCS_STRUCT) {
         for (int i = 0; i < t->nmembers; i++)
             if (name_eq(t->fnames[i], t->fnamelens[i], callee->name, callee->namelen)) return 0;
@@ -2171,7 +2200,9 @@ static tc_sem *type_of_yield(tc_check *cc, tc_expr *e) {
     tc_sem *yt = (tc_sem *)cc->cur_ret;
     if (e->a) {
         cc->tail_node = e->a;
+        if (yt && yt->kind != TCS_VOID && yt->kind != TCS_ANY && joins_branches(e->a)) cc->join_expected = yt;
         tc_sem *vt = type_of(cc, e->a);
+        cc->join_expected = NULL;
         if (yt && yt->kind != TCS_VOID && yt->kind != TCS_ANY && yt->kind != TCS_NAMED &&
             !assignable_ctx(cc, e->a, vt, yt))
             diag(cc, e, TC_RULE_TYPE_MISMATCH, "yield value type does not match the coroutine's yield type");
@@ -2183,18 +2214,24 @@ static tc_sem *type_of_yield(tc_check *cc, tc_expr *e) {
             int lit = is_int_literal(e->a) || is_float_literal(e->a);
             if (cc->yield_lub) {
                 tc_expr *ue = (tc_expr *)cc->yield_empty;
-                tc_sem *lub = join_untyped_empty(cc, &ue, (tc_sem *)cc->yield_lub, e->a, vt);
+                tc_sem *prior = cc->yield_lub->type;
+                tc_sem *lub = join_untyped_empty(cc, &ue, prior, e->a, vt);
                 cc->yield_empty = ue;
-                if (!lub) lub = join_types(cc, (tc_sem *)cc->yield_lub, vt);
+                if (!lub) lub = join_more_types(cc, prior, vt, &cc->yield_lub->unused, NULL);
                 if (lub->kind == TCS_ERROR) {
-                    tc_sem *ad = num_literal_join((tc_expr *)cc->yield_lit, (tc_sem *)cc->yield_lub, e->a, vt);
+                    tc_sem *ad = num_literal_join((tc_expr *)cc->yield_lit, prior, e->a, vt);
                     if (ad) { lub = ad; check_literal_range(cc, e->a, ad->kind); }
                 }
-                if (lub->kind == TCS_ERROR) { tc_sem *ci = join_nominals(cc, (tc_sem *)cc->yield_lub, vt); if (ci) lub = ci; }
+                if (lub->kind == TCS_ERROR) { tc_sem *ci = join_nominals(cc, prior, vt); if (ci) lub = ci; }
                 if (lub->kind == TCS_ERROR) diag(cc, e, TC_RULE_FUNCTION_NO_COMMON_RESULT_TYPE, "yielded values have no common type - the yield type cannot be inferred");
-                else cc->yield_lub = lub;
+                else cc->yield_lub->type = lub;
                 cc->yield_lit = cc->yield_lit && lit ? (is_float_literal((tc_expr *)cc->yield_lit) ? cc->yield_lit : e->a) : NULL;
-            } else { cc->yield_lub = vt; cc->yield_lit = lit ? e->a : NULL; cc->yield_empty = untyped_empty(e->a) ? e->a : NULL; }
+            } else {
+                cc->yield_lub = tc_arena_alloc(cc->scratch, sizeof(*cc->yield_lub));
+                *cc->yield_lub = (tc_inferred_result){.type = vt};
+                cc->yield_lit = lit ? e->a : NULL;
+                cc->yield_empty = untyped_empty(e->a) ? e->a : NULL;
+            }
         }
     } else if (yt && yt->kind != TCS_VOID && yt->kind != TCS_ANY)
         diag(cc, e, TC_RULE_COROUTINE_MISSING_YIELD_VALUE, "coroutine must yield a value");
@@ -2204,22 +2241,22 @@ static tc_sem *type_of_yield(tc_check *cc, tc_expr *e) {
     return r;
 }
 
-/* `TC_E_DO`: `do { … }` expression: its value = LUB of its returns */
+/* A do block checks each return against the target or infers their common type (§2.9.22). */
 static tc_sem *type_of_do(tc_check *cc, tc_expr *e) {
-    tc_sem *r = P(cc, TCS_ERROR);
-    r = P(cc, TCS_ANY);
+    tc_branch_join join = branch_context(cc, e);
+    tc_sem *r = P(cc, TCS_ANY);
     if (e->block) {
         int sc = cc->collecting; void *scd = cc->collected, *scl = cc->collected_lit, *scl_e = cc->collected_empty;
         cc->collecting = 1; cc->collected = NULL; cc->collected_empty = NULL;    /* a do-expr `return` *yields* the do-expr value */
         int sav_depth = cc->loopdepth, sav_in_do = cc->in_do, sav_do_tail = cc->do_tail, sav_clash = cc->do_clash;
         cc->loopdepth = 0; cc->in_do = 1; cc->do_tail = cc->tail_node == (const void *)e; cc->do_clash = 0;
         void *dead = flow_enter_body(cc, e->block->flow);   /* a dead do block still has the type of its returns */
-        check_block(cc, e->block, cc->scope, NULL);
+        check_block(cc, e->block, cc->scope, join.hint ? NULL : join.target);
         if (cc->do_clash) diag(cc, e, TC_RULE_EXPR_NO_COMMON_TYPE, "the do-expression's returned values have no common type");
         cc->loopdepth = sav_depth; cc->in_do = sav_in_do; cc->do_tail = sav_do_tail; cc->do_clash = sav_clash;
         int falls_off = flow_reachable(cc, e->end_flow);
         flow_leave_body(cc, dead);
-        r = cc->collected ? (tc_sem *)cc->collected                 /* no `return`: no value */
+        r = cc->collected ? cc->collected->type                 /* no `return`: no value */
           : !falls_off ? P(cc, TCS_NEVER) : P(cc, TCS_VOID);
         e->empty_lit = untyped_empty(cc->collected ? cc->collected_empty : NULL);
         cc->collecting = sc; cc->collected = scd; cc->collected_lit = scl; cc->collected_empty = scl_e;
@@ -2247,7 +2284,8 @@ static tc_sem *type_of_lambda(tc_check *cc, tc_expr *e) {
     /* contextual typing: an inferred param adopts the expected fn's param type (set by the
      * caller before type_of), so the body sees concrete field types (`p.x` → f32, not any) */
     tc_sem *lexp = (tc_sem *)cc->lam_expected; cc->lam_expected = NULL;
-    if (!lexp && cc->expect_node == (const void *)e) lexp = fn_context((tc_sem *)cc->expect_type);
+    tc_sem *declared = cc->expect_node == e ? fn_context(cc->expect_type) : NULL;
+    if (!lexp) lexp = declared;
     tc_scope *save = cc->scope;
     tc_scope *ls = tc_scope_new(cc->scratch, save);
     ls->arena_body = e->mode == 9 ? e->mode : 0;
@@ -2271,10 +2309,11 @@ static tc_sem *type_of_lambda(tc_check *cc, tc_expr *e) {
     cc->scope = save;
     tc_sem *ret = e->type ? tc_lower_type_scoped(cc->sem, ls, e->type) :
         (e->mode == 9 && lexp ? lexp->elem : NULL);
-    if (!ret && lexp && lexp->kind == TCS_FUNCTION && lexp->elem &&           /* contextual typing: a block body's returns
-                                                                              * are checked against the expected result */
-        lexp->elem->kind != TCS_NAMED && lexp->elem->kind != TCS_ANY && lexp->elem->kind != TCS_ERROR &&
-        !tc_sem_contains_named(lexp->elem) && e->block)
+    /* A named result from an explicit enclosing function type is fixed,
+     * unlike the still-open parameter of a call inferring its arguments. */
+    if (!ret && lexp && lexp->kind == TCS_FUNCTION && lexp->elem &&
+        lexp->elem->kind != TCS_ANY && lexp->elem->kind != TCS_ERROR &&
+        (tc_sem_contains_named(lexp->elem) ? lexp == declared : e->block != NULL))
         ret = lexp->elem;
     cc->scope = ls;
     void *savret = cc->cur_ret; cc->cur_ret = ret;
@@ -2304,8 +2343,12 @@ static tc_sem *type_of_lambda(tc_check *cc, tc_expr *e) {
     if (e->a) {                                 /* `= expr` body → TCE30001 */
         tc_mark_inbox_use(e->a, 2);
         cc->tail_node = e->a;
-        fn_value_context(cc, e->a, ret ? ret : lexp && lexp->kind == TCS_FUNCTION ? lexp->elem : NULL);
+        tc_sem *body_target = ret ? ret : lexp && lexp->kind == TCS_FUNCTION ? lexp->elem : NULL;
+        fn_value_context(cc, e->a, body_target);
+        if (joins_branches(e->a) && body_target && (ret || !tc_sem_contains_named(body_target)))
+            cc->join_expected = body_target;
         tc_sem *bt = type_of(cc, e->a);
+        cc->join_expected = NULL;
         if (ret && ret->kind != TCS_ANY && !assignable_ctx(cc, e->a, bt, ret))
             diag(cc, e->a, e->mode == 9 ? TC_RULE_TYPE_MISMATCH : fit_code(cc, e->a, bt, ret, TC_RULE_TYPE_MISMATCH), "lambda body not assignable to the declared return type");
         else if (ret && names_scope_param(cc, ret, 0) && !strict_generic_ret(cc, e->a, bt, ret)) {   /* `-> T` is a T for every instantiation */
@@ -2324,7 +2367,7 @@ static tc_sem *type_of_lambda(tc_check *cc, tc_expr *e) {
         void *dead = flow_enter_body(cc, e->block->flow);   /* a lambda made in dead code is checked like any other */
         check_block_in(cc, e->block, ls, ret);  /* returns checked inside (TCE30001) */
         if (!rret) rret = e->is_cfn && cc->yield_lub ? cfn_result(cc)
-                        : cc->collected ? (tc_sem *)cc->collected
+                        : cc->collected ? cc->collected->type
                         : !flow_reachable(cc, e->end_flow) ? P(cc, TCS_NEVER) : P(cc, TCS_VOID);
         if (e->mode != 9)      /* a message builder reports its own missing return */
             check_body_end(cc, rret, e->is_cfn, e->end_flow, e->line, e->col);
@@ -2358,55 +2401,29 @@ static tc_sem *type_of_letin(tc_check *cc, tc_expr *e) {
     tc_scope *ls = tc_scope_new(cc->scratch, save);
     cc->scope = ls;
     int tail = cc->tail_node == (const void *)e;
+    tc_sem *target = cc->join_expected ? cc->join_expected : cc->expect_node == e ? cc->expect_type : NULL;
+    const void *hint = cc->join_hint_node;
+    cc->join_expected = NULL;
     if (e->block) check_s_let(cc, e->block, ls, NULL);
     if (tail) cc->tail_node = e->a;
-    r = e->a ? type_of(cc, e->a) : P(cc, TCS_ANY);
+    if (hint == e) cc->join_hint_node = e->a;
+    r = e->a ? type_of_element(cc, e->a, target) : P(cc, TCS_ANY);
+    cc->join_hint_node = hint;
     e->empty_lit = untyped_empty(e->a);
     if (!tail && r->kind == TCS_TUPLE) tuple_kept(cc, e->a);
     cc->scope = save;
     return r;
 }
 
-/* `TC_E_IF`: if-expr: LUB of branches (+ flow narrowing) */
+/* The bound control-flow edges supply narrowing for each branch. */
 static tc_sem *type_of_if(tc_check *cc, tc_expr *e) {
-    tc_sem *r = P(cc, TCS_ERROR);
-    tc_sem *want = (tc_sem *)cc->join_expected; cc->join_expected = NULL;   /* the target, when the branches have one */
-    int hint = cc->join_hint_node == (const void *)e;
+    tc_branch_join join = branch_context(cc, e);
     int tail = cc->tail_node == (const void *)e;
     if (e->a) cond_operand_ok(cc, e->a, type_of(cc, e->a), "a condition", TC_RULE_EXPR_NULLABLE_BASIC_CONDITION);
-    if (tail) cc->tail_node = e->b;
-    if (e->b && e->b->kind == TC_E_LAMBDA && fn_context(want)) cc->lam_expected = fn_context(want);
-    tc_sem *t = type_of(cc, e->b);      /* each branch's uses sit on their own edge */
-    if (!tail && t->kind == TCS_TUPLE) tuple_kept(cc, e->b);
+    check_branch(cc, &join, e->b, tail);
     if (!e->c) diag(cc, e, TC_RULE_EXPR_IF_MISSING_ELSE, "an 'if' expression ends with 'else'");
-    if (e->c) {
-        if (tail) cc->tail_node = e->c;
-        if (e->c->kind == TC_E_LAMBDA && fn_context(want)) cc->lam_expected = fn_context(want);
-        tc_sem *et2 = type_of(cc, e->c);
-        if (!tail && et2->kind == TCS_TUPLE) tuple_kept(cc, e->c);
-        tc_expr *ue = untyped_empty(e->b) ? e->b : NULL;
-        tc_sem *lub = join_untyped_empty(cc, &ue, t, e->c, et2);
-        e->empty_lit = untyped_empty(lub && lub->kind != TCS_ERROR ? ue : NULL);
-        if (!lub) lub = join_types(cc, t, et2);
-        if (lub->kind == TCS_ERROR) {
-            tc_sem *ad = num_literal_join(e->b, t, e->c, et2);
-            if (ad) { lub = ad; check_literal_range(cc, e->b, ad->kind); check_literal_range(cc, e->c, ad->kind); }
-        }
-        if (lub->kind == TCS_ERROR) { tc_sem *ci = join_nominals(cc, t, et2); if (ci) lub = ci; }
-        if (lub->kind == TCS_ERROR && want && !hint) {       /* an expected type checks each branch instead of a common type */
-            if (t->kind != TCS_ERROR && !assignable_ctx(cc, e->b, t, want))
-                diag(cc, e->b, fit_code(cc, e->b, t, want, TC_RULE_TYPE_MISMATCH), "branch not assignable to the expected type");
-            if (et2->kind != TCS_ERROR && !assignable_ctx(cc, e->c, et2, want))
-                diag(cc, e->c, fit_code(cc, e->c, et2, want, TC_RULE_TYPE_MISMATCH), "branch not assignable to the expected type");
-            lub = want;
-        } else if (lub->kind == TCS_ERROR && want &&         /* a hint adapts the branches' literals; the common type stays the rule */
-                   assignable_ctx(cc, e->b, t, want) && assignable_ctx(cc, e->c, et2, want)) lub = want;
-        if (lub->kind == TCS_ERROR && t->kind != TCS_ERROR && et2->kind != TCS_ERROR)
-            diag(cc, e, TC_RULE_EXPR_NO_COMMON_TYPE, "if-expression branches have no common type");
-        t = lub;
-    }
-    r = t; return r;
-    return r;
+    else check_branch(cc, &join, e->c, tail);
+    return branch_result(cc, &join, e, "if-expression branches have no common type");
 }
 
 /* Is the code being checked inside a `when` body, so that its owner runs it? A lambda spawned

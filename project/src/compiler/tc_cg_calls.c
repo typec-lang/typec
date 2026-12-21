@@ -1693,6 +1693,80 @@ static tc_vreg lower_call_string_builtin(cg_ctx *cg, tc_expr *e) {
     return CG_UNHANDLED;
 }
 
+static void emit_array_search(cg_ctx *cg, tc_vreg dst, tc_vreg arr, tc_vreg needle, int contains) {
+    tc_ir_instr *in = tc_ir_emit(cg->fn, contains ? TC_IROP_ARRAY_CONTAINS : TC_IROP_ARRAY_INDEX_OF);
+    in->dest = dst; in->a = arr; in->b = needle;
+    in->type = tc_ir_scalar_t(contains ? TC_IRS_BOOL : TC_IRS_U64);
+}
+
+/* The VM scans equal-width floats and integers by bits. Only NaN and
+ * signed zero differ from that comparison, and only lowering knows the type. */
+static tc_vreg lower_array_search(cg_ctx *cg, tc_expr *e, int contains) {
+    tc_ir_func *f = cg->fn;
+    tc_sem *elem = array_elem_sem(cg, e->a->a);
+    tc_ir_type ty = tc_codegen_irtype(elem);
+    tc_vreg arr = lower_expr(cg, e->a->a);
+    if (arr == TC_VREG_NONE) return TC_VREG_NONE;
+    tc_vreg val = tc_ir_is_float(ty) ? lower_value_with_bit(cg, e->list[0], elem) : lower_expr(cg, e->list[0]);
+    if (val == TC_VREG_NONE) return TC_VREG_NONE;
+    tc_vreg d = tc_ir_new_reg(f);
+    if (!tc_ir_is_float(ty)) {
+        emit_array_search(cg, d, arr, val, contains);
+        return d;
+    }
+
+    int Lsearch = tc_ir_new_label(f), Lmiss = tc_ir_new_label(f), Ldone = tc_ir_new_label(f);
+    tc_vreg isnull = TC_VREG_NONE;
+    if (sem_scalar_nullable(elem)) {
+        int Lnumber = tc_ir_new_label(f);
+        isnull = emit_null_test(cg, val, ty);
+        emit_br(cg, isnull, Lsearch, Lnumber);
+        emit_label(cg, Lnumber);
+    }
+    tc_vreg ordered = tc_ir_new_reg(f);
+    tc_ir_instr *eq = tc_ir_emit(f, TC_IROP_CMP_EQ);
+    eq->dest = ordered; eq->a = val; eq->b = val; eq->type = ty;
+    emit_br(cg, ordered, Lsearch, Lmiss);
+    emit_label(cg, Lmiss);
+    tc_ir_instr *miss = tc_ir_emit(f, contains ? TC_IROP_CONST_BOOL : TC_IROP_CONST_INT);
+    miss->dest = d; miss->imm = contains ? 0 : -1;
+    miss->type = tc_ir_scalar_t(contains ? TC_IRS_BOOL : TC_IRS_U64);
+    emit_jmp(cg, Ldone);
+
+    emit_label(cg, Lsearch);
+    emit_array_search(cg, d, arr, val, contains);
+    if (isnull != TC_VREG_NONE) {
+        int Lcheck = tc_ir_new_label(f);
+        emit_br(cg, isnull, Ldone, Lcheck);
+        emit_label(cg, Lcheck);
+    }
+    int Lzero = tc_ir_new_label(f), Lother = tc_ir_new_label(f);
+    truthy_reg_br(cg, val, NULL, ty, Ldone, Lzero);
+    emit_label(cg, Lzero);
+    /* A hit for contains or an index of zero is already definitive.
+     * Otherwise take the earlier of the two zero signs. A miss is UINT64_MAX. */
+    emit_br(cg, d, contains ? Ldone : Lother, contains ? Lother : Ldone);
+    emit_label(cg, Lother);
+    tc_vreg opposite = tc_ir_new_reg(f);
+    tc_ir_instr *neg = tc_ir_emit(f, TC_IROP_NEG);
+    neg->dest = opposite; neg->a = val; neg->type = ty;
+    if (isnull != TC_VREG_NONE) tc_ir_emit(f, TC_IROP_CLEAR_NULL)->dest = opposite;
+    if (contains) {
+        emit_array_search(cg, d, arr, opposite, 1);
+    } else {
+        tc_vreg other = tc_ir_new_reg(f), earlier = tc_ir_new_reg(f);
+        int Ltake = tc_ir_new_label(f);
+        emit_array_search(cg, other, arr, opposite, 0);
+        tc_ir_instr *lt = tc_ir_emit(f, TC_IROP_CMP_LT);
+        lt->dest = earlier; lt->a = other; lt->b = d; lt->type = tc_ir_scalar_t(TC_IRS_U64);
+        emit_br(cg, earlier, Ltake, Ldone);
+        emit_label(cg, Ltake);
+        emit_mov(cg, d, other, tc_ir_scalar_t(TC_IRS_U64));
+    }
+    emit_label(cg, Ldone);
+    return d;
+}
+
 /* one shape of `obj.m(args)` (the callee is a MEMBER with a receiver): array builtin methods (closed surface; checker rejects unknowns) */
 static tc_vreg lower_call_array_builtin(cg_ctx *cg, tc_expr *e) {
     tc_ir_func *f = cg->fn;
@@ -1778,20 +1852,10 @@ static tc_vreg lower_call_array_builtin(cg_ctx *cg, tc_expr *e) {
         tc_ir_instr *in = tc_ir_emit(f, TC_IROP_ARRAY_COPYFROM); in->a = arr; in->b = src; in->c = start;
         return TC_VREG_NONE;                  /* copyFrom returns void */
     }
-    if (al == 7 && memcmp(an, "indexOf", 7) == 0 && e->nlist == 1) {
-        tc_vreg arr = lower_expr(cg, e->a->a), val = lower_expr(cg, e->list[0]);
-        if (arr == TC_VREG_NONE || val == TC_VREG_NONE) return TC_VREG_NONE;
-        tc_vreg d = tc_ir_new_reg(f);
-        tc_ir_instr *in = tc_ir_emit(f, TC_IROP_ARRAY_INDEX_OF); in->dest = d; in->a = arr; in->b = val; in->type = tc_ir_scalar_t(TC_IRS_U64);
-        return d;
-    }
-    if (al == 8 && memcmp(an, "contains", 8) == 0 && e->nlist == 1) {
-        tc_vreg arr = lower_expr(cg, e->a->a), val = lower_expr(cg, e->list[0]);
-        if (arr == TC_VREG_NONE || val == TC_VREG_NONE) return TC_VREG_NONE;
-        tc_vreg d = tc_ir_new_reg(f);
-        tc_ir_instr *in = tc_ir_emit(f, TC_IROP_ARRAY_CONTAINS); in->dest = d; in->a = arr; in->b = val; in->type = expr_irtype(cg, e);
-        return d;
-    }
+    if (al == 7 && memcmp(an, "indexOf", 7) == 0 && e->nlist == 1)
+        return lower_array_search(cg, e, 0);
+    if (al == 8 && memcmp(an, "contains", 8) == 0 && e->nlist == 1)
+        return lower_array_search(cg, e, 1);
     return CG_UNHANDLED;
 }
 

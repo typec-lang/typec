@@ -5,9 +5,6 @@
 #
 # GNU extensions stay ON here: this is the seam, and it includes the VM's headers, which reach
 # for syscall() and friends. The compiler library on the other side stays strict ISO C11.
-#
-# ENABLE_EXPORTS mirrors the typev binary: dlopen'd FFI plugins resolve VM internals out of the
-# running executable, so its symbols have to be dynamic.
 
 add_library(typec_cli STATIC cli.c)
 target_include_directories(typec_cli PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -33,7 +30,6 @@ target_link_libraries(typec PRIVATE typec_cli)
 if(MSVC)
     target_link_options(typec PRIVATE /STACK:8388608)
 endif()
-set_target_properties(typec PROPERTIES ENABLE_EXPORTS TRUE)
 if(MSVC)
     target_compile_options(typec PRIVATE /W4 /wd4100)
 else()
@@ -49,7 +45,6 @@ add_executable(typec_compile_error_child ../../tests/tools/compile-error-child.c
 if(MSVC)
     target_link_options(typec-dev PRIVATE /STACK:8388608)
 endif()
-set_target_properties(typec-dev PROPERTIES ENABLE_EXPORTS TRUE)
 if(MSVC)
     target_compile_options(typec-dev PRIVATE /W4 /wd4100)
 else()

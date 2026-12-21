@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <errno.h>
+#include <float.h>
 
 
 
@@ -356,7 +357,8 @@ static double tv_str_to_float_pure(const tv_string* s) {
     double val;
     errno = 0;
     val = strtod((const char*)s->data, &endp);
-    if (endp == (const char*)s->data || errno == ERANGE) return 0.0;
+    if (endp == (const char*)s->data) return 0.0;
+    if (errno == ERANGE && (val >= DBL_MAX || val <= -DBL_MAX)) return 0.0;
     return val;
 }
 

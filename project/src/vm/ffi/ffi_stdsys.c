@@ -113,7 +113,8 @@ static void ffi_sys_tmpdir(tv_core* core, tv_reg* args) {
     char buf[MAX_PATH];
     DWORD len = GetTempPathA((DWORD)sizeof(buf), buf);
     if (len > 0 && len < sizeof(buf)) {
-        if (len > 1 && buf[len - 1] == '\\') buf[--len] = '\0';
+        int drive_root = len == 3 && buf[1] == ':';
+        if (len > 1 && !drive_root && buf[len - 1] == '\\') buf[--len] = '\0';
         set_str(core, args, buf);
     } else {
         set_str(core, args, "C:\\Temp");
@@ -134,14 +135,8 @@ static void ffi_sys_tmpdir(tv_core* core, tv_reg* args) {
 }
 
 static void ffi_sys_cpu_count(tv_core* core, tv_reg* args) {
-#if defined(_WIN32)
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    args[0].u64 = (uint64_t)si.dwNumberOfProcessors;
-#else
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = tv_cpu_count();
     args[0].u64 = (n > 0) ? (uint64_t)n : 1;
-#endif
 }
 
 static void ffi_sys_total_memory(tv_core* core, tv_reg* args) {
@@ -172,13 +167,7 @@ static void ffi_sys_total_memory(tv_core* core, tv_reg* args) {
 }
 
 static void ffi_sys_page_size(tv_core* core, tv_reg* args) {
-#if defined(_WIN32)
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    args[0].u64 = (uint64_t)si.dwPageSize;
-#else
     args[0].u64 = (uint64_t)tv_page_size();
-#endif
 }
 
 static void ffi_sys_monotonic_nanos(tv_core* core, tv_reg* args) {

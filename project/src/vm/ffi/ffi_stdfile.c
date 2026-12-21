@@ -91,8 +91,13 @@ static void ffi_file_fsync(tv_core* core, tv_reg* args) {
 
 static void ffi_file_stat(tv_core* core, tv_reg* args) {
     int32_t fd = args[0].i32;
+#if defined(_WIN32)
+    struct _stat64 st;
+    int rc = _fstat64(fd, &st);
+#else
     struct stat st;
     int rc = fstat(fd, &st);
+#endif
     if (rc < 0) {
         args[0].u64 = 0;
         args[1].i64 = (int64_t)-errno;

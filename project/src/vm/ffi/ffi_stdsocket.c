@@ -6,9 +6,9 @@
 
 #include "tvapi.h"
 #include "tv_io_platform.h"
-#include "tv_scheduler.h"
 #include "vendor/sha1/sha1.h"
 #include "tv_sock.h"
+#include "tv_socket_span.h"
 #include "tv_memmem.h"
 #include <errno.h>
 #ifdef __linux__
@@ -38,6 +38,9 @@ static void ffi_socket_tcp(tv_core* core, tv_reg* args) {
     if (fd >= 0) {
         set_nonblocking(fd);
         tvffi_io_attach(fd);
+#if TV_IO_HAS_EPOLL
+        tvffi_host->io_fd_stream(fd);
+#endif
         int opt = 1;
         if (tv_sock_setopt((tv_fd_t)fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
             fprintf(stderr, "ffi_socket_tcp: SO_REUSEADDR failed: %s\n",
@@ -50,7 +53,7 @@ static void ffi_socket_tcp(tv_core* core, tv_reg* args) {
         }
 #endif
     }
-    args[0].i64 = (int64_t)fd;
+    args[0].i64 = fd >= 0 ? (int64_t)fd : -(int64_t)tv_sock_errno();
 }
 
 static void ffi_socket_bind(tv_core* core, tv_reg* args) {
@@ -65,7 +68,7 @@ static void ffi_socket_bind(tv_core* core, tv_reg* args) {
     addr.sin_port = htons(port);
 
     int rc = bind(fd, (struct sockaddr*)&addr, sizeof(addr));
-    args[0].i64 = (int64_t)rc;
+    args[0].i64 = rc < 0 ? -(int64_t)tv_sock_errno() : 0;
 }
 
 static void ffi_socket_listen(tv_core* core, tv_reg* args) {
@@ -73,7 +76,7 @@ static void ffi_socket_listen(tv_core* core, tv_reg* args) {
     int32_t backlog = args[1].i32;
 
     int rc = listen(fd, backlog);
-    args[0].i64 = (int64_t)rc;
+    args[0].i64 = rc < 0 ? -(int64_t)tv_sock_errno() : 0;
 }
 
 static void ffi_socket_accept(tv_core* core, tv_reg* args) {
@@ -118,6 +121,9 @@ static void ffi_socket_accept(tv_core* core, tv_reg* args) {
         set_nonblocking(client_fd);
 #endif
         tvffi_io_attach(client_fd);
+#if TV_IO_HAS_EPOLL
+        tvffi_host->io_fd_stream(client_fd);
+#endif
         int opt = 1;
         tv_sock_setopt((tv_fd_t)client_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 #ifdef TCP_QUICKACK
@@ -129,22 +135,45 @@ static void ffi_socket_accept(tv_core* core, tv_reg* args) {
 
 static void ffi_socket_read(tv_core* core, tv_reg* args) {
     int32_t  fd  = args[0].i32;
-    uintptr_t buf = args[1].ptr;
-    uint32_t len = args[2].u32;
-
-    tv_array* arr = (tv_array*)buf;
-    if (len > (uint32_t)arr->len) len = (uint32_t)arr->len;
+    tv_array* arr = (tv_array*)args[1].ptr;
+    uint32_t len = span_len(0, args[2].u64, arr->len);
 
 #if TV_IO_COMPLETION_BASED
     tvffi_io_submit_request(core, TV_IO_OP_READ, fd,
         arr->data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
 #else
+#if TV_IO_HAS_EPOLL
+    int tracked = fd >= 0 && core->io_req.wait_first_fd == fd + 1;
+    if (tracked && core->io_req.short_read == 2 && core->io_req.wait_first_left) {
+        core->io_req.short_read = 0;
+        core->io_req.wait_first_left--;
+        tvffi_io_submit_request(core, TV_IO_OP_READ, fd,
+            arr->data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
+        return;
+    }
+#endif
     ssize_t n = tv_sock_recv((tv_fd_t)fd, arr->data, (int)len);
     if (n >= 0) {
+#if TV_IO_HAS_EPOLL
+        if (n > 0 && (uint32_t)n < len && tvffi_host->io_fd_is_stream(fd)) {
+            if (!tracked) {
+                core->io_req.wait_first_fd = fd + 1;
+                core->io_req.wait_first_left = 0;
+            }
+            core->io_req.short_read = 1;
+        } else if (tracked) {
+            core->io_req.short_read = 0;
+        }
+#endif
         args[0].i64 = (int64_t)n;
         return;
     }
     if (tv_sock_would_block(tv_sock_errno())) {
+#if TV_IO_HAS_EPOLL
+        if (tracked && core->io_req.short_read == 2)
+            core->io_req.wait_first_left = TV_IO_WAIT_FIRST_RUNS;
+        if (tracked) core->io_req.short_read = 0;
+#endif
         tvffi_io_submit_request(core, TV_IO_OP_READ, fd,
             arr->data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
         return;
@@ -153,53 +182,55 @@ static void ffi_socket_read(tv_core* core, tv_reg* args) {
 #endif
 }
 
-static void ffi_socket_write(tv_core* core, tv_reg* args) {
-    int32_t  fd  = args[0].i32;
-    uintptr_t buf = args[1].ptr;
-    uint32_t len = args[2].u32;
-
-    tv_array* arr = (tv_array*)buf;
-    if (len > (uint32_t)arr->len) len = (uint32_t)arr->len;
-
+static void send_span(tv_core* core, tv_reg* args, int32_t fd, uint8_t* data, uint32_t len) {
 #if TV_IO_COMPLETION_BASED
+    (void)args;
     tvffi_io_submit_request(core, TV_IO_OP_WRITE, fd,
-        arr->data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
+        data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
 #else
-    ssize_t n = tv_sock_send((tv_fd_t)fd, arr->data, (int)len);
+#if TV_IO_HAS_EPOLL
+    if (core->io_req.short_read == 1 && fd >= 0 && core->io_req.wait_first_fd == fd + 1)
+        core->io_req.short_read = 2;
+#endif
+    ssize_t n = tv_sock_send((tv_fd_t)fd, data, (int)len);
     if (n >= 0) {
         args[0].i64 = (int64_t)n;
         return;
     }
     if (tv_sock_would_block(tv_sock_errno())) {
         tvffi_io_submit_request(core, TV_IO_OP_WRITE, fd,
-            arr->data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
+            data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
         return;
     }
     args[0].i64 = -(int64_t)tv_sock_errno();
 #endif
 }
 
-static void ffi_socket_writev(tv_core* core, tv_reg* args) {
-    int32_t  fd   = args[0].i32;
-    uintptr_t buf1 = args[1].ptr;
-    uint32_t len1 = args[2].u32;
-    uintptr_t buf2 = args[3].ptr;
-    uint32_t len2 = args[4].u32;
+static void ffi_socket_write(tv_core* core, tv_reg* args) {
+    tv_array* arr = (tv_array*)args[1].ptr;
+    send_span(core, args, args[0].i32, arr->data, span_len(0, args[2].u64, arr->len));
+}
 
-    tv_array* arr1 = (tv_array*)buf1;
-    tv_array* arr2 = (tv_array*)buf2;
-    if (len1 > (uint32_t)arr1->len) len1 = (uint32_t)arr1->len;
-    if (len2 > (uint32_t)arr2->len) len2 = (uint32_t)arr2->len;
+static void ffi_socket_write_from(tv_core* core, tv_reg* args) {
+    tv_array* arr = (tv_array*)args[1].ptr;
+    uint64_t start = args[2].u64;
+    uint32_t len = span_len(start, args[3].u64, arr->len);
+    send_span(core, args, args[0].i32, len ? arr->data + start : arr->data, len);
+}
+
+static void ffi_socket_writev(tv_core* core, tv_reg* args) {
+    int32_t fd = args[0].i32;
+    tv_socket_spans pair = tv_socket_pair_spans(args, TV_IO_OP_WRITEV);
 
 #if TV_IO_COMPLETION_BASED
     tvffi_io_submit_requestv(core, TV_IO_OP_WRITEV, fd,
-        arr1->data, len1, arr2->data, len2, 0, TV_IO_RES_I32, TV_FD_SOCKET);
+        pair.buf, pair.len, pair.buf2, pair.len2, 0, TV_IO_RES_I32, TV_FD_SOCKET);
 #else
     struct iovec iov[2];
-    iov[0].iov_base = arr1->data;
-    iov[0].iov_len  = len1;
-    iov[1].iov_base = arr2->data;
-    iov[1].iov_len  = len2;
+    iov[0].iov_base = pair.buf;
+    iov[0].iov_len  = pair.len;
+    iov[1].iov_base = pair.buf2;
+    iov[1].iov_len  = pair.len2;
 
     ssize_t n = writev(fd, iov, 2);
     if (n >= 0) {
@@ -208,7 +239,7 @@ static void ffi_socket_writev(tv_core* core, tv_reg* args) {
     }
     if (tv_sock_would_block(tv_sock_errno())) {
         tvffi_io_submit_requestv(core, TV_IO_OP_WRITEV, fd,
-            arr1->data, len1, arr2->data, len2, 0, TV_IO_RES_I32, TV_FD_SOCKET);
+            pair.buf, pair.len, pair.buf2, pair.len2, 0, TV_IO_RES_I32, TV_FD_SOCKET);
         return;
     }
     args[0].i64 = -(int64_t)tv_sock_errno();
@@ -219,6 +250,10 @@ static void ffi_socket_sendfile(tv_core* core, tv_reg* args) {
     (void)core;
     int sock      = args[0].i32;
     int filefd    = args[1].i32;
+    if (args[2].u64 > (uint64_t)INT64_MAX || args[3].u64 > (uint64_t)INT64_MAX) {
+        args[0].i64 = -EINVAL;
+        return;
+    }
     off_t offset  = (off_t)args[2].u64;
     off_t count   = (off_t)args[3].u64;
     off_t total   = 0;
@@ -229,52 +264,53 @@ static void ffi_socket_sendfile(tv_core* core, tv_reg* args) {
         int r = sendfile(filefd, sock, offset + total, &len, NULL, 0);
         total += len;
         if (r == 0) { break; }
-        if (tv_sock_would_block(tv_sock_errno())) {
-            if (count > 0 && total >= count) { break; }
+        int err = errno;
+        if (count > 0 && total >= count) { break; }
+        if (err == EINTR) { continue; }
+        if (tv_sock_would_block(err)) {
             struct pollfd pfd; pfd.fd = sock; pfd.events = POLLOUT; pfd.revents = 0;
             tv_sock_poll(&pfd, 1, 5000);
             continue;
         }
-        args[0].i64 = -1; return;
+        args[0].i64 = total > 0 ? (int64_t)total : -(int64_t)err; return;
 #elif defined(__linux__)
         size_t want = (count > 0) ? (size_t)(count - total) : (size_t)(1 << 20);
+        if (want > (size_t)0x7ffff000) want = (size_t)0x7ffff000;
         off_t off = offset + total;
         ssize_t n = sendfile(sock, filefd, &off, want);
         if (n > 0) { total += n; if (count > 0 && total >= count) break; continue; }
         if (n == 0) { break; }
-        if (tv_sock_would_block(tv_sock_errno())) {
+        int err = errno;
+        if (err == EINTR) { continue; }
+        if (tv_sock_would_block(err)) {
             struct pollfd pfd; pfd.fd = sock; pfd.events = POLLOUT; pfd.revents = 0;
             tv_sock_poll(&pfd, 1, 5000);
             continue;
         }
-        args[0].i64 = -1; return;
+        args[0].i64 = total > 0 ? (int64_t)total : -(int64_t)err; return;
 #else
-        args[0].i64 = -1; return;
+        (void)sock; (void)filefd; (void)offset; (void)count;
+        args[0].i64 = -ENOTSUP; return;
 #endif
     }
     args[0].i64 = (int64_t)total;
 }
 
 static void ffi_socket_read_send(tv_core* core, tv_reg* args) {
-    int32_t  fd      = args[0].i32;
-    tv_array* rb     = (tv_array*)args[1].ptr;
-    uint32_t recv_len = args[2].u32;
-    tv_array* sb     = (tv_array*)args[3].ptr;
-    uint32_t send_len = args[4].u32;
-    if (recv_len > (uint32_t)rb->len) recv_len = (uint32_t)rb->len;
-    if (send_len > (uint32_t)sb->len) send_len = (uint32_t)sb->len;
+    int32_t fd = args[0].i32;
+    tv_socket_spans pair = tv_socket_pair_spans(args, TV_IO_OP_RECV_SEND_LINKED);
 
 #if TV_IO_HAS_IOCP
     /* The inline read almost never finds data here; see the IO guide. */
     tvffi_io_submit_requestv(core, TV_IO_OP_RECV_SEND_LINKED, fd,
-        rb->data, recv_len, sb->data, send_len, 0,
+        pair.buf, pair.len, pair.buf2, pair.len2, 0,
         TV_IO_RES_I32, TV_FD_SOCKET);
     return;
 #endif
     /* Try the read inline first; only EAGAIN goes to the backend as the pair. */
-    ssize_t n = tv_sock_recv((tv_fd_t)fd, rb->data, (int)recv_len);
+    ssize_t n = tv_sock_recv((tv_fd_t)fd, pair.buf, (int)pair.len);
     if (n > 0) {
-        long s = tv_sock_send((tv_fd_t)fd, sb->data, (int)send_len);
+        long s = tv_sock_send((tv_fd_t)fd, pair.buf2, (int)pair.len2);
         (void)s;
         args[0].i64 = (int64_t)n;
         return;
@@ -285,7 +321,7 @@ static void ffi_socket_read_send(tv_core* core, tv_reg* args) {
     }
     if (tv_sock_would_block(tv_sock_errno())) {
         tvffi_io_submit_requestv(core, TV_IO_OP_RECV_SEND_LINKED, fd,
-            rb->data, recv_len, sb->data, send_len, 0,
+            pair.buf, pair.len, pair.buf2, pair.len2, 0,
             TV_IO_RES_I32, TV_FD_SOCKET);
         return;
     }
@@ -294,11 +330,14 @@ static void ffi_socket_read_send(tv_core* core, tv_reg* args) {
 
 static void ffi_socket_close(tv_core* core, tv_reg* args) {
     int32_t fd = args[0].i32;
+#if TV_IO_HAS_EPOLL
+    if (fd >= 0 && core->io_req.wait_first_fd == fd + 1) core->io_req.wait_first_fd = 0;
+#endif
 #if !defined(_WIN32)
-    tv_io_fd_closed((struct tv_worker*)core->current_worker, fd);
+    tvffi_host->io_fd_closed(core, fd);
 #endif
     int rc = tv_sock_close((tv_fd_t)fd);
-    args[0].i64 = (int64_t)rc;
+    args[0].i64 = rc < 0 ? -(int64_t)tv_sock_errno() : 0;
 }
 
 static void ffi_socket_setopt(tv_core* core, tv_reg* args) {
@@ -314,7 +353,7 @@ static void ffi_socket_setopt(tv_core* core, tv_reg* args) {
 #ifdef SO_REUSEPORT
             optname = SO_REUSEPORT;
 #else
-            args[0].i64 = -1;
+            args[0].i64 = -ENOTSUP;
             return;
 #endif
             break;
@@ -342,7 +381,7 @@ static void ffi_socket_setopt(tv_core* core, tv_reg* args) {
             }
             optname = SO_INCOMING_CPU;
 #else
-            args[0].i64 = -1;
+            args[0].i64 = -ENOTSUP;
             return;
 #endif
             break;
@@ -354,17 +393,17 @@ static void ffi_socket_setopt(tv_core* core, tv_reg* args) {
             level = IPPROTO_TCP;
             optname = TCP_DEFER_ACCEPT;
 #else
-            args[0].i64 = -1;
+            args[0].i64 = -ENOTSUP;
             return;
 #endif
             break;
         default:
-            args[0].i64 = -1;
+            args[0].i64 = -ENOTSUP;
             return;
     }
 
     int rc = tv_sock_setopt((tv_fd_t)fd, level, optname, &val, sizeof(val));
-    args[0].i64 = (int64_t)rc;
+    args[0].i64 = rc < 0 ? -(int64_t)tv_sock_errno() : 0;
 }
 
 static void ffi_socket_connect(tv_core* core, tv_reg* args) {
@@ -435,7 +474,7 @@ static void ffi_socket_shutdown(tv_core* core, tv_reg* args) {
         case 1: native_how = SHUT_WR; break;
         case 2: native_how = SHUT_RDWR; break;
         default:
-            args[0].i64 = -1;
+            args[0].i64 = -EINVAL;
             return;
     }
 
@@ -480,18 +519,15 @@ static void ffi_socket_udp(tv_core* core, tv_reg* args) {
         set_nonblocking(fd);
         tvffi_io_attach(fd);
     }
-    args[0].i64 = (int64_t)fd;
+    args[0].i64 = fd >= 0 ? (int64_t)fd : -(int64_t)tv_sock_errno();
 }
 
 static void ffi_socket_sendto(tv_core* core, tv_reg* args) {
     int32_t  fd   = args[0].i32;
-    uintptr_t buf  = args[1].ptr;
-    uint32_t len  = args[2].u32;
+    tv_array* arr = (tv_array*)args[1].ptr;
+    uint32_t len  = span_len(0, args[2].u64, arr->len);
     uint32_t ip   = args[3].u32;
     uint16_t port = (uint16_t)args[4].u16;
-
-    tv_array* arr = (tv_array*)buf;
-    if (len > (uint32_t)arr->len) len = (uint32_t)arr->len;
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -501,22 +537,27 @@ static void ffi_socket_sendto(tv_core* core, tv_reg* args) {
 
     ssize_t n = sendto(fd, arr->data, len, 0,
                        (struct sockaddr*)&addr, sizeof(addr));
-    args[0].i64 = (int64_t)n;
+    args[0].i64 = n < 0 ? -(int64_t)tv_sock_errno() : (int64_t)n;
 }
 
 static void ffi_socket_recvfrom(tv_core* core, tv_reg* args) {
     int32_t  fd  = args[0].i32;
-    uintptr_t buf = args[1].ptr;
-    uint32_t len = args[2].u32;
-
-    tv_array* arr = (tv_array*)buf;
-    if (len > (uint32_t)arr->len) len = (uint32_t)arr->len;
+    tv_array* arr = (tv_array*)args[1].ptr;
+    uint32_t len = span_len(0, args[2].u64, arr->len);
 
 #if TV_IO_COMPLETION_BASED
     struct sockaddr_in sender;
     socklen_t sender_len = sizeof(sender);
     ssize_t n = recvfrom(fd, arr->data, len, 0,
                          (struct sockaddr*)&sender, &sender_len);
+    if ((n < 0 && tv_sock_would_block(tv_sock_errno())) || (n == 0 && sender_len == 0)) {
+        args[0].i64 = -EINTR;
+        args[1].u64 = 0;
+        args[2].u64 = 0;
+        tvffi_io_submit_request(core, TV_IO_OP_POLL_READ, fd,
+            NULL, 0, 1, TV_IO_RES_NONE, TV_FD_SOCKET);
+        return;
+    }
     if (n < 0) {
         args[0].i64 = (int64_t)(-tv_sock_errno());
         args[1].u64 = 0;
@@ -532,7 +573,7 @@ static void ffi_socket_recvfrom(tv_core* core, tv_reg* args) {
     ssize_t n = recvfrom(fd, arr->data, len, 0,
                          (struct sockaddr*)&sender, &sender_len);
 
-    if (n < 0 && (tv_sock_would_block(tv_sock_errno()))) {
+    if ((n < 0 && tv_sock_would_block(tv_sock_errno())) || (n == 0 && sender_len == 0)) {
         tvffi_io_submit_request(core, TV_IO_OP_READ, fd,
             arr->data, len, 0, TV_IO_RES_I32, TV_FD_SOCKET);
         return;
@@ -557,8 +598,11 @@ static void ffi_socket_unix(tv_core* core, tv_reg* args) {
     if (fd >= 0) {
         set_nonblocking(fd);
         tvffi_io_attach(fd);
+#if TV_IO_HAS_EPOLL
+        tvffi_host->io_fd_stream(fd);
+#endif
     }
-    args[0].i64 = (int64_t)fd;
+    args[0].i64 = fd >= 0 ? (int64_t)fd : -(int64_t)tv_sock_errno();
 #else
     args[0].i64 = -1;
 #endif
@@ -573,14 +617,16 @@ static void ffi_socket_unix_bind(tv_core* core, tv_reg* args) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
 
-    if (!tvffi_cstr(core, path) || path->len >= sizeof(addr.sun_path)) {
+    if (!tvffi_cstr(core, path)) {
         args[0].i64 = -1;
+        return;
+    }
+    if (path->len >= sizeof(addr.sun_path)) {
+        args[0].i64 = -ENAMETOOLONG;
         return;
     }
     memcpy(addr.sun_path, path->data, path->len);
     addr.sun_path[path->len] = '\0';
-
-    unlink(addr.sun_path);
 
     int rc = bind(fd, (struct sockaddr*)&addr, sizeof(addr));
     args[0].i64 = (int64_t)(int32_t)(rc < 0 ? -tv_sock_errno() : 0);
@@ -599,8 +645,12 @@ static void ffi_socket_unix_connect(tv_core* core, tv_reg* args) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (!tvffi_cstr(core, path) || path->len >= sizeof(addr.sun_path)) {
+    if (!tvffi_cstr(core, path)) {
         args[0].i64 = -1;
+        return;
+    }
+    if (path->len >= sizeof(addr.sun_path)) {
+        args[0].i64 = -ENAMETOOLONG;
         return;
     }
     memcpy(addr.sun_path, path->data, path->len);
@@ -611,8 +661,12 @@ static void ffi_socket_unix_connect(tv_core* core, tv_reg* args) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (!tvffi_cstr(core, path) || path->len >= sizeof(addr.sun_path)) {
+    if (!tvffi_cstr(core, path)) {
         args[0].i64 = -1;
+        return;
+    }
+    if (path->len >= sizeof(addr.sun_path)) {
+        args[0].i64 = -ENAMETOOLONG;
         return;
     }
     memcpy(addr.sun_path, path->data, path->len);
@@ -659,10 +713,8 @@ static void ffi_socket_stream_recv(tv_core* core, tv_reg* args) {
     int32_t fd = args[0].i32;
 
 #if TV_IO_HAS_URING
-    tv_io_backend* io = &core->current_worker->io;
-    if (io->buf_ring_ok) {
-        tv_array* arr = (tv_array*)tvffi_host->gc_alloc_nogc(core->gc,
-                            sizeof(tv_array), TV_OBJ_ARRAY);
+    if (tvffi_host->io_has_bufring(core)) {
+        tv_array* arr = (tv_array*)tvffi_host->gc_alloc(core, sizeof(tv_array), TV_OBJ_ARRAY);
         if (!arr) { args[0].ptr = 0; return; }
         arr->len = 0;
         arr->cap = 0;
@@ -675,7 +727,7 @@ static void ffi_socket_stream_recv(tv_core* core, tv_reg* args) {
         arr->bufring_buf_id = 0;
         arr->bufring_worker = 0;
         arr->data = NULL;
-        if (!tvffi_host->gc_register_finalizer(core->gc, arr)) {
+        if (!tvffi_host->gc_register_finalizer(core, arr)) {
             args[0].ptr = 0;
             return;
         }
@@ -700,7 +752,7 @@ static void ffi_socket_stream_recv(tv_core* core, tv_reg* args) {
     {
         size_t buf_sz = 4096;
         size_t total = sizeof(tv_array) + buf_sz;
-        tv_array* arr = (tv_array*)tvffi_host->gc_alloc_nogc(core->gc, total, TV_OBJ_ARRAY);
+        tv_array* arr = (tv_array*)tvffi_host->gc_alloc(core, total, TV_OBJ_ARRAY);
         if (!arr) { args[0].ptr = 0; return; }
         arr->len = 0;
         arr->cap = (uint64_t)buf_sz;
@@ -724,11 +776,28 @@ static void ffi_socket_stream_recv(tv_core* core, tv_reg* args) {
         core->io_req.result_type = TV_IO_RES_PTR;
         core->io_req.status_type = TV_IO_RES_NONE;
     }
+#elif TV_IO_HAS_EPOLL
+    {
+        /* A readiness retry owns nothing. Keep scratch local even if a parked
+         * process is cancelled or the descriptor number is reused. */
+        uint8_t scratch[4096];
+        ssize_t n = tv_sock_recv((tv_fd_t)fd, scratch, (int)sizeof scratch);
+        if (n < 0 && tv_sock_would_block(tv_sock_errno())) {
+            tvffi_io_submit_request(core, TV_IO_OP_POLL_READ, fd,
+                NULL, 0, 0, TV_IO_RES_NONE, TV_FD_SOCKET);
+            return;
+        }
+
+        /* Preserve the empty-array result for EOF and permanent errors.
+         * The caller may retain this array across later reads. */
+        tv_array* arr = tvffi_bytes_new(core, scratch, n > 0 ? (size_t)n : 0);
+        args[0].ptr = (uintptr_t)arr;
+    }
 #else
     {
         size_t buf_sz = 4096;
         size_t total = sizeof(tv_array) + buf_sz;
-        tv_array* arr = (tv_array*)tvffi_host->gc_alloc_nogc(core->gc, total, TV_OBJ_ARRAY);
+        tv_array* arr = (tv_array*)tvffi_host->gc_alloc(core, total, TV_OBJ_ARRAY);
         if (!arr) { args[0].ptr = 0; return; }
         arr->len = 0;
         arr->cap = (uint64_t)buf_sz;
@@ -758,7 +827,7 @@ static void ffi_socket_stream_recv(tv_core* core, tv_reg* args) {
 static void ffi_socket_stream_release(tv_core* core, tv_reg* args) {
     tv_array* arr = (tv_array*)args[0].ptr;
     if (!arr) return;
-    tvffi_host->io_release_bufring_array((struct tv_worker*)core->current_worker, arr);
+    tvffi_host->io_release_bufring_array(core, arr);
 }
 
 /* The head of one HTTP/1.1 request at buf[start, end): the request line and
@@ -948,18 +1017,18 @@ static const unsigned char k_ws_guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 static void ffi_socket_ws_accept(tv_core* core, tv_reg* args) {
     (void)core;
     tv_array* keya  = (tv_array*)args[0].ptr;
-    uint32_t  start = args[1].u32;
-    uint32_t  len   = args[2].u32;
+    uint64_t  start = args[1].u64;
+    uint64_t  len   = args[2].u64;
     tv_array* outa  = (tv_array*)args[3].ptr;
     if ((uint64_t)outa->len < 28) { args[0].i64 = -1; return; }
 
     const size_t guid_len = sizeof(k_ws_guid) - 1;
     uint64_t klen = (uint64_t)keya->len;
-    if ((uint64_t)start > klen)       start = (uint32_t)klen;
-    if ((uint64_t)start + len > klen) len   = (uint32_t)(klen - start);
+    if (start > klen)       start = klen;
+    if (len > klen - start) len   = klen - start;
 
     unsigned char msg[160];
-    if (len > sizeof(msg) - guid_len) len = (uint32_t)(sizeof(msg) - guid_len);
+    if (len > sizeof(msg) - guid_len) len = sizeof(msg) - guid_len;
     memcpy(msg, (const unsigned char*)keya->data + start, len);
     memcpy(msg + len, k_ws_guid, guid_len);
 
@@ -1022,12 +1091,13 @@ static const tvffi_plugin_method_desc k_methods[] = {
     { 26, 0, { "socket_sendfile",     TVFFI_SIG_FLAG_BLOCKING, 4, 1 }, ffi_socket_sendfile },
     { 27, 0, { "http_head_scan",      0, 4, 1 }, ffi_http_head_scan },
     { 28, 0, { "http_chunked_decode", 0, 5, 1 }, ffi_http_chunked_decode },
+    { 29, 0, { "socket_write_from",   0, 4, 1 }, ffi_socket_write_from },
 };
 
 static const tvffi_plugin_library_desc k_lib = {
     .abi_version = TVFFI_PLUGIN_ABI_VERSION,
     .library_name = "stdsocket",
-    .num_methods = 29,
+    .num_methods = 30,
     .reserved = 0,
     .methods = k_methods
 };
@@ -1035,11 +1105,13 @@ static const tvffi_plugin_library_desc k_lib = {
 TVFFI_PLUGIN_HOST_STORAGE
 
 DYNLIB_EXPORT const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host) {
+#if TV_IO_HAS_EPOLL
+    TVFFI_PLUGIN_BIND_HOST_IF(host, host->io_fd_stream && host->io_fd_is_stream);
+#elif TV_IO_HAS_URING
+    TVFFI_PLUGIN_BIND_HOST_IF(host, host->io_has_bufring);
+#else
     TVFFI_PLUGIN_BIND_HOST(host);
-
-    /* The plugin creates its own sockets and is its own translation unit, so it
-       starts Winsock for itself. WSAStartup refcounts, so doing it here as well
-       as in the IO backend is correct rather than merely harmless. */
+#endif
     tv_sock_startup();
 
     return &k_lib;

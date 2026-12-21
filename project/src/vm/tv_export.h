@@ -68,11 +68,18 @@ static inline uint32_t tv_export_published_mask(uint32_t n) {
 }
 
 tv_export_control* tv_export_control_create(tv_export_table* table);
-static inline void tv_export_table_init(tv_export_table* t) {
+/* Only the owning process allocates slots. Until its first export there
+ * is no handle or lease to publish, and no lock or directory is needed. */
+static inline void tv_export_table_init_lazy(tv_export_table* t) {
+    t->control = NULL;
     t->active_col = 0;
     t->active_group = UINT16_MAX;
     t->next_slot = TV_EXPORT_GROUP_SIZE;
     t->lease_credits = 0;
+}
+
+static inline void tv_export_table_init(tv_export_table* t) {
+    tv_export_table_init_lazy(t);
     t->control = tv_export_control_create(t);
 }
 

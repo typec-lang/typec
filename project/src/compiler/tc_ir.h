@@ -229,6 +229,7 @@ typedef struct tc_ir_func {
     unsigned     is_closure : 1;
     unsigned     is_arena_body : 1;
     unsigned     is_coroutine : 1;
+    unsigned     is_entry : 1;             /* the entry file's top-level `main`: runs the global prologue */
     unsigned     is_ask_body : 1;          /* a `when` expression body: its last upvalue is the reply token (TV_FUNC_ASK_BODY) */
     unsigned     has_bnt : 1;              /* emits BNT null-register ops → VM must allocate reg null-bits */
     unsigned     ret_snull : 1;            /* return type is a nullable scalar → FS_RET_N carries the null bit */

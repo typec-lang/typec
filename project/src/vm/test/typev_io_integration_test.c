@@ -379,6 +379,44 @@ static int test_rapid_io_spawn_die(void) {
 }
 
 
+static int test_timer_deadlines(void) {
+    printf("\n=== IO Integration Test 5: sleep deadlines and bounded waits ===\n");
+    const uint64_t now = 5000000000ull;
+    const uint64_t max_ms = 18446744073709ull;
+    const uint64_t last = (UINT64_MAX - now) / 1000000u;
+    const uint64_t due = tv_io_sleep_deadline_ns(now, 2);
+    const long tick = 5000000L;
+
+#define CHECK_TIMER(expr) do { if (!(expr)) { printf("  FAILED: %s\n", #expr); return 1; } } while (0)
+    CHECK_TIMER(tv_io_sleep_deadline_ns(now, 0) == now);
+    CHECK_TIMER(due == now + 2000000u);
+    CHECK_TIMER(tv_io_timer_wait_ns(now, due, tick) == 2000000L);
+    CHECK_TIMER(tv_io_timer_wait_ns(due - 1, due, tick) == 1);
+    CHECK_TIMER(tv_io_timer_wait_ns(due, due, tick) == 0);
+    CHECK_TIMER(tv_io_timer_wait_ns(due + 1, due, tick) == 0);
+    CHECK_TIMER(tv_io_timer_wait_ms(now, due, 1) == 1);
+    CHECK_TIMER(tv_io_timer_wait_ms(now, due, 3) == 2);
+    CHECK_TIMER(tv_io_timer_wait_ms(due - 1000001u, due, 3) == 2);
+    CHECK_TIMER(tv_io_timer_wait_ms(due - 1, due, 3) == 1);
+    CHECK_TIMER(tv_io_timer_wait_ms(due, due, 3) == 0);
+    CHECK_TIMER(tv_io_timer_wait_ms(due + 1, due, 3) == 0);
+
+    CHECK_TIMER(tv_io_sleep_deadline_ns(now, last) == now + last * 1000000u);
+    CHECK_TIMER(tv_io_sleep_deadline_ns(now, last + 1) == UINT64_MAX);
+    CHECK_TIMER(tv_io_sleep_deadline_ns(now, max_ms) == UINT64_MAX);
+    CHECK_TIMER(tv_io_sleep_deadline_ns(0, max_ms) == 18446744073709000000ull);
+    CHECK_TIMER(tv_io_sleep_deadline_ns(0, max_ms + 1) == UINT64_MAX);
+    CHECK_TIMER(tv_io_sleep_deadline_ns(now, UINT64_MAX) == UINT64_MAX);
+    CHECK_TIMER(tv_io_timer_wait_ns(now, UINT64_MAX, tick) == tick);
+    CHECK_TIMER(tv_io_timer_wait_ms(0, UINT64_MAX, 1) == 1);
+    CHECK_TIMER(tv_io_timer_wait_ms(0, UINT64_MAX, UINT32_MAX) == UINT32_MAX - 1);
+    CHECK_TIMER(tv_io_timer_wait_ms(UINT64_MAX - 1, UINT64_MAX, 1) == 1);
+    CHECK_TIMER(tv_io_timer_wait_ms(UINT64_MAX, UINT64_MAX, 1) == 0);
+#undef CHECK_TIMER
+    printf("  PASSED\n");
+    return 0;
+}
+
 int main(void) {
     printf("============================================\n");
     printf("   Type-V IO Integration Tests (T30)\n");
@@ -390,6 +428,7 @@ int main(void) {
     failures += test_reactor_wait_delayed();
     failures += test_multi_process_io();
     failures += test_rapid_io_spawn_die();
+    failures += test_timer_deadlines();
 
     printf("\n============================================\n");
     if (failures == 0) {

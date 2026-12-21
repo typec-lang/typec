@@ -146,6 +146,7 @@ Diagnostic codes `TCE04003` and `TCE04009` are reserved.
 | `TCE05036` | `function.rest-spread` | A call attempts unsupported rest spreading or group forwarding |
 | `TCE05037` | `function.incomplete-result-type` | A const-only result annotation appears where no body is available for inference |
 | `TCE05038` | `function.constant-limit` | A function needs more constant slots than the implementation supports (Appendix C); reported at code emission, an editor need not reproduce it |
+| `TCE05039` | `main.missing` | A program is built or run from an entry file that declares no `main`; reported when the program is built, an editor need not reproduce it |
 | `TCW05800` | `style.flow-mark` | A flow mark follows a parameter name. Move it before the name or remove the redundant trailing mark |
 
 ## A.6 Generics

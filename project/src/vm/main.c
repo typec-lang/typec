@@ -138,7 +138,7 @@ int main(int argc, char** argv) {
     tv_debug_dump_init();
 #endif
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s [-L <libdir>]... <file.tvbc>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-L <libdir>]... <file.tvbc> [args...]\n", argv[0]);
         return 1;
     }
 
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
     }
 
     if (argi >= argc) {
-        fprintf(stderr, "Usage: %s [-L <libdir>]... <file.tvbc>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-L <libdir>]... <file.tvbc> [args...]\n", argv[0]);
         return 1;
     }
 
@@ -198,8 +198,7 @@ int main(int argc, char** argv) {
     tv_runtime* rt = tv_runtime_create(prog, (uint32_t)ncpu, 4, TV_PID_CAPACITY);
 
     int user_argi = argi + 1;
-    rt->user_argc = argc - user_argi;
-    rt->user_argv = (rt->user_argc > 0) ? &argv[user_argi] : NULL;
+    tv_runtime_set_args(rt, argc - user_argi, &argv[user_argi]);
 
 #ifdef TV_DEBUG_STATS
     tv_runtime_set_stats_path(rt, path);

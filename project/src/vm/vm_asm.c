@@ -1657,7 +1657,12 @@ void* tv_op_proc_start(tv_core* core, tv_process* child,
     if (TV_UNLIKELY(!child))
         return fire_and_forget ? NULL : tv_proc_table_full(core);
     tv_runtime* rt_start = (tv_runtime*)core->runtime;
-    if (rt_start) {
+    tv_worker* w = (tv_worker*)core->current_worker;
+    /* Transfer a counted slot before publishing the child. Even a child
+     * that blocks and finishes elsewhere already owns its count. */
+    if (w && w->live_credit) {
+        w->live_credit = 0;
+    } else if (rt_start) {
         atomic_fetch_add_explicit(&rt_start->live_count, 1,
                                    memory_order_relaxed);
     }
@@ -1680,7 +1685,6 @@ void* tv_op_proc_start(tv_core* core, tv_process* child,
     } else {
         child->wrapper = NULL;
     }
-    tv_worker* w = (tv_worker*)core->current_worker;
     tv_scheduler_submit_local_spawn(w, child);
     return wrapper;
 }
@@ -2969,6 +2973,48 @@ static int asm_fallback_exec(tv_core* core) {
     }
 
 
+    case PROC_SPAWN: {
+        tv_process* child = (tv_process*)tv_op_proc_spawn(core, core->const_base[-(int32_t)d]);
+        if (TV_UNLIKELY(!child)) {                /* a bad index or a full table: the C handler reports it */
+            core->resume_pc = pc - 1;
+            core->single_step = 1;
+            int rc = tv_core_run(core);
+            if (rc == TV_SINGLE_STEP) return 0;
+            if (rc == TV_RUN_OK) return 3;
+            return rc;
+        }
+        R[a].ptr = (uintptr_t)child;
+        /* The compiler emits contiguous argument words and a start. Keep
+         * ordinary arguments in this dispatch. Leave pointer sharing,
+         * nullable values and guarded awaits to their own handlers. */
+#ifdef TV_ASM_COUNTERS
+        if (!asm_diag_enabled)
+#endif
+        {
+            while (bc_a(*pc) == a) {
+                uint32_t arg = *pc;
+                if (bc_op(arg) == PROC_SET_ARG_CHAN)
+                    tv_op_proc_set_arg_chan(core, child, bc_c(arg), (tv_channel*)R[bc_b(arg)].ptr);
+                else if (bc_op(arg) == PROC_SET_ARG)
+                    tv_op_proc_set_arg(child, bc_c(arg), R[bc_b(arg)]);
+                else break;
+                ++pc;
+            }
+            if (bc_op(*pc) == PROC_START && bc_a(*pc) == a) {
+                core->resume_pc = pc;
+                d = bc_d(*pc);
+                ++pc;
+                op = PROC_START;
+                goto start_child;
+            }
+        }
+        break;
+    }
+
+    case PROC_SET_ARG_CHAN:
+        tv_op_proc_set_arg_chan(core, (tv_process*)R[a].ptr, c, (tv_channel*)R[b].ptr);
+        break;
+
     case PROC_SET_ARG_PTR: {
         tv_process* child = (tv_process*)R[a].ptr;
         TV_SAN_CHECK(tv_san_share(core, child, (void*)R[b].ptr, pc));
@@ -2986,11 +3032,22 @@ static int asm_fallback_exec(tv_core* core) {
         return rc;
     }
 
-    case PROC_START: case PROC_RUN_AWAIT: {
+    case PROC_START: case PROC_RUN_AWAIT:
+    start_child: {
         tv_process* child = (tv_process*)R[a].ptr;
         if (TV_UNLIKELY(!tv_guard_on) || (child && !child->guard_nroots)) {
             if (tv_guard_on && (op == PROC_START ? (d & 4) != 0 : ((pc[0] & 0xFF) == PROC_GET_RET_PTR && bc_c(pc[0])))) child->guard_plain = 1;
             if (op == PROC_RUN_AWAIT && tv_guard_on) child->guard_inplace_of = (tv_process*)core->owner_process;
+            if (op == PROC_START) {
+                core->gc_saved_pc = pc - 1;
+                void* wrapper = tv_op_proc_start(core, child, (uint8_t)((d & 1) != 0));
+                if (TV_UNLIKELY(!wrapper && (d & 1) == 0)) {
+                    fprintf(stderr, "typev: PROC_START out of memory for the handle\n");
+                    return TV_RUN_ERROR;
+                }
+                core->base[a].ptr = (uintptr_t)wrapper;
+                break;
+            }
             core->resume_pc = pc - 1;
             core->single_step = 1;
             int rc = tv_core_run(core);
@@ -3051,7 +3108,7 @@ static int asm_fallback_exec(tv_core* core) {
 
 #if TV_ENABLE_JIT
 #define DISPATCH_SIZE   256
-#define HELPER_SLOTS    12
+#define HELPER_SLOTS    14
 #define TABLE_SIZE      (DISPATCH_SIZE + HELPER_SLOTS)
 
 static void* asm_dispatch_table[TABLE_SIZE];
@@ -3339,6 +3396,8 @@ void** tv_asm_dispatch_init(void) {
     asm_dispatch_table[ARENA_END] = G(ARENA_BOUNDARY);
     asm_dispatch_table[DISPATCH_SIZE + 3] = (void*)tv_message_boundary;
     asm_dispatch_table[DISPATCH_SIZE + 11] = (void*)tv_op_struct_alloc;
+    asm_dispatch_table[DISPATCH_SIZE + 12] = (void*)tv_op_chan_send;
+    asm_dispatch_table[DISPATCH_SIZE + 13] = (void*)tv_op_chan_recv;
 #endif
 
 

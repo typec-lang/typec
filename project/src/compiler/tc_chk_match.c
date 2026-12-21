@@ -805,39 +805,90 @@ static int cov_check_arms(tc_check *cc, tc_sem *tgt, int narms, tc_expr **pats, 
     return in_error || !cov_useful(cc, rows, nrows, &q, types, 1);
 }
 
-/* The arms of a match or select had no common type. Under an expected type (spec 2.9.20) each arm
- * is checked against it instead, with TCE30001 at the arm that does not fit, and the expression is
- * the expected type; a `??` hint only adapts literals, so there and without a target the common type
- * stays the rule (TCE09010). `bts` / `fits` are per arm; a missing body has a NULL `bts`. */
-static tc_sem *arms_without_common_type(tc_check *cc, tc_expr *e, tc_sem *want, int hint, tc_sem **bts,
-                                        const char *fits, const char *msg) {
-    if (!want || hint) { diag(cc, e, TC_RULE_EXPR_NO_COMMON_TYPE, msg); return P(cc, TCS_ERROR); }
-    for (int i = 0; i < e->ncases; i++) {
-        if (!bts[i] || bts[i]->kind == TCS_ERROR || fits[i]) continue;
-        tc_expr *body = e->cases[i].body;
-        diag(cc, body, fit_code(cc, body, bts[i], want, TC_RULE_TYPE_MISMATCH), "arm not assignable to the expected type");
-    }
-    return want;
+tc_branch_join branch_context(tc_check *cc, tc_expr *e) {
+    tc_sem *target = cc->join_expected;
+    cc->join_expected = NULL;
+    if (target && (target->kind == TCS_ANY || target->kind == TCS_ERROR)) target = NULL;
+    return (tc_branch_join){.target = target, .hint = cc->join_hint_node == e};
 }
 
-/* `TC_E_MATCH`: match-expr: LUB of arm bodies */
+/* A declared target checks each value in its own scope (§2.9.20). A coalescing
+ * hint only adapts literals, so it still requires a common type. */
+void check_branch(tc_check *cc, tc_branch_join *join, tc_expr *body, int tail) {
+    tc_sem *want = join->target;
+    const void *saved_node = cc->expect_node, *saved_tail = cc->tail_node;
+    void *saved_type = cc->expect_type;
+    if (tail) cc->tail_node = body;
+    if (want && !join->hint) {
+        cc->expect_node = body;
+        cc->expect_type = want;
+        if (joins_branches(body)) cc->join_expected = want;
+    }
+    tc_sem *bt = type_of(cc, body);
+    cc->expect_node = saved_node;
+    cc->expect_type = saved_type;
+    cc->tail_node = saved_tail;
+    cc->join_expected = NULL;
+    if (!tail && bt->kind == TCS_TUPLE) tuple_kept(cc, body);
+    if (want && !join->hint) {
+        if (bt->kind != TCS_ERROR && bt->kind != TCS_NEVER &&
+            (!assignable_ctx(cc, body, bt, want) ||
+             (names_scope_param(cc, want, 0) && !strict_generic_ret(cc, body, bt, want)))) {
+            char actual[128], expected[128];
+            tc_sem_to_string(bt, actual, sizeof actual);
+            tc_sem_to_string(want, expected, sizeof expected);
+            diag(cc, body, fit_code(cc, body, bt, want, TC_RULE_TYPE_MISMATCH),
+                 "branch produces '%s' where '%s' is required", actual, expected);
+            diag_explain(cc, bt, want);
+        }
+        if (!join->result || bt->kind != TCS_NEVER) join->result = bt->kind == TCS_NEVER ? bt : want;
+        return;
+    }
+    tc_sem *acc = join->result;
+    int literal = is_int_literal(body) || is_float_literal(body);
+    if (!acc) {
+        join->result = bt;
+        join->literal = literal ? body : NULL;
+        join->empty = untyped_empty(body) ? body : NULL;
+        return;
+    }
+    tc_sem *lub = join_untyped_empty(cc, &join->empty, acc, body, bt);
+    if (!lub) lub = join_more_types(cc, acc, bt, &join->unused, NULL);
+    if (lub->kind == TCS_ERROR) {
+        tc_sem *adapted = num_literal_join(join->literal, acc, body, bt);
+        if (adapted) {
+            lub = adapted;
+            check_literal_range(cc, body, adapted->kind);
+            if (join->literal) check_literal_range(cc, join->literal, adapted->kind);
+        }
+    }
+    if (lub->kind == TCS_ERROR) {
+        tc_sem *common = join_nominals(cc, acc, bt);
+        if (common) lub = common;
+    }
+    if (lub->kind == TCS_ERROR && acc->kind != TCS_ERROR && bt->kind != TCS_ERROR) join->clash = 1;
+    join->result = lub;
+    if (!literal) join->literal = NULL;
+    else if (join->literal && !is_float_literal(join->literal)) join->literal = body;
+}
+
+tc_sem *branch_result(tc_check *cc, tc_branch_join *join, tc_expr *e, const char *message) {
+    if (join->clash) {
+        if (join->hint && join->target && assignable_ctx(cc, e, P(cc, TCS_ERROR), join->target))
+            return join->target;
+        diag(cc, e, TC_RULE_EXPR_NO_COMMON_TYPE, message);
+    } else e->empty_lit = untyped_empty(join->empty);
+    return join->result ? join->result : P(cc, TCS_VOID);
+}
+
+/* The subject is checked independently of the expected result type. */
 tc_sem *type_of_match(tc_check *cc, tc_expr *e) {
-    tc_sem *r = P(cc, TCS_ERROR);
-    tc_sem *want = (tc_sem *)cc->join_expected; cc->join_expected = NULL;   /* the target, when the arms have one */
-    int hint = cc->join_hint_node == (const void *)e;
+    tc_branch_join join = branch_context(cc, e);
     tc_sem *tgt = e->a ? type_of(cc, e->a) : P(cc, TCS_ANY);
     if (tuple_not_destructured(cc, e->a, tgt) || void_not_a_value(cc, e->a, tgt, "it cannot be matched")) tgt = P(cc, TCS_ERROR);
-    tc_sem *acc = NULL;
-    tc_expr *acc_lit = NULL;                                /* the last arm while every arm so far was a bare literal */
-    tc_expr *acc_empty = NULL;                              /* the arm joined so far, while every arm was an untyped empty array */
-    int acc_fits = 1;                                       /* every arm so far fits the target */
-    int clash = 0;                                          /* two arms had no common type */
-    tc_sem **bts = e->ncases ? tc_arena_alloc(cc->scratch, sizeof(tc_sem *) * (size_t)e->ncases) : NULL;
-    char *fits_arm = cov_alloc(cc, e->ncases);
     tc_scope *save = cc->scope;
     int tail = cc->tail_node == (const void *)e;
     for (int i = 0; i < e->ncases; i++) {
-        bts[i] = NULL;
         if (!e->cases[i].body) continue;
         tc_scope *as = tc_scope_new(cc->scratch, save);
         bind_arm_patterns(cc, as, e->cases[i].pat, e->cases[i].alts, e->cases[i].nalts, e->a, tgt);
@@ -847,31 +898,9 @@ tc_sem *type_of_match(tc_check *cc, tc_expr *e) {
                             "a match guard", TC_RULE_EXPR_NULLABLE_BASIC_CONDITION);   /* `_ if a is Dog => …`:
                                                                   * the binder put the body on
                                                                   * the guard's true edge */
-        if (tail) cc->tail_node = e->cases[i].body;
-        tc_sem *bt = type_of(cc, e->cases[i].body);
-        if (!tail && bt && bt->kind == TCS_TUPLE) tuple_kept(cc, e->cases[i].body);
+        check_branch(cc, &join, e->cases[i].body, tail);
         cc->scope = save;
-        tc_expr *body = e->cases[i].body;
-        int body_lit = is_int_literal(body) || is_float_literal(body);
-        int fits = want ? assignable_ctx(cc, body, bt, want) : 0;
-        bts[i] = bt; fits_arm[i] = (char)fits;
-        if (acc) {
-            tc_sem *lub = join_untyped_empty(cc, &acc_empty, acc, body, bt);   /* `[]` arms take the other arms' type */
-            if (!lub) lub = join_types(cc, acc, bt);
-            if (lub->kind == TCS_ERROR) {
-                tc_sem *ad = num_literal_join(acc_lit, acc, body, bt);
-                if (ad) { lub = ad; check_literal_range(cc, body, ad->kind); if (acc_lit) check_literal_range(cc, acc_lit, ad->kind); }
-            }
-            if (lub->kind == TCS_ERROR) { tc_sem *ci = join_nominals(cc, acc, bt); if (ci) lub = ci; }
-            if (lub->kind == TCS_ERROR && want && acc_fits && fits) lub = want;   /* a target checks each arm instead of a common type */
-            if (lub->kind == TCS_ERROR && acc->kind != TCS_ERROR && bt && bt->kind != TCS_ERROR) clash = 1;
-            acc = lub;
-            acc_lit = (acc_lit && body_lit) ? (is_float_literal(acc_lit) ? acc_lit : body) : NULL;   /* a float literal keeps the lead */
-        } else { acc = bt; acc_lit = body_lit ? body : NULL; acc_empty = untyped_empty(body) ? body : NULL; }
-        acc_fits = acc_fits && fits;
     }
-    if (clash) acc = arms_without_common_type(cc, e, want, hint, bts, fits_arm, "match-expression arms have no common type");
-    else e->empty_lit = untyped_empty(acc_empty);
     if (e->ncases == 0) diag(cc, e, TC_RULE_SYNTAX_INVALID_SOURCE, "a match needs at least one arm");
     else {
         tc_expr **pats = tc_arena_alloc(cc->scratch, sizeof(tc_expr *) * (size_t)e->ncases);
@@ -885,8 +914,7 @@ tc_sem *type_of_match(tc_check *cc, tc_expr *e) {
         e->exhaustive = cov_check_arms(cc, tgt, e->ncases, pats, alts, nalts, guarded, TC_RULE_MATCH_UNREACHABLE_ARM);
         if (!e->exhaustive) diag(cc, e, TC_RULE_MATCH_NOT_EXHAUSTIVE, "match is not exhaustive");
     }
-    r = acc ? acc : P(cc, TCS_VOID); return r;
-    return r;
+    return branch_result(cc, &join, e, "match-expression arms have no common type");
 }
 
 /* The arm rules both select forms share (spec 2.9.27): at least one arm (TCE09060), at most one
@@ -940,54 +968,23 @@ static void check_select_arms(tc_check *cc, tc_expr **pats, int n, int is_expr, 
     }
 }
 
-/* `TC_E_SELECT`: select-expr: LUB of arm bodies; recv arm binds `v` */
+/* A receive arm checks its result in the scope that binds its message. */
 tc_sem *type_of_select(tc_check *cc, tc_expr *e) {
-    tc_sem *r = P(cc, TCS_ERROR);
-    tc_sem *want = (tc_sem *)cc->join_expected; cc->join_expected = NULL;   /* the target, when the arms have one */
-    int hint = cc->join_hint_node == (const void *)e;
-    tc_sem *acc = NULL;
-    tc_expr *acc_lit = NULL;                      /* the leading literal while every arm so far was a bare literal */
-    tc_expr *acc_empty = NULL;                    /* the arm joined so far, while every arm was an untyped empty array */
-    int acc_fits = 1;                             /* every arm so far fits the target */
-    int clash = 0;                                /* two arms had no common type */
-    tc_sem **bts = e->ncases ? tc_arena_alloc(cc->scratch, sizeof(tc_sem *) * (size_t)e->ncases) : NULL;
-    char *fits_arm = cov_alloc(cc, e->ncases);
+    tc_branch_join join = branch_context(cc, e);
+    int tail = cc->tail_node == (const void *)e;
     tc_scope *save = cc->scope;
     tc_expr **pats = e->ncases ? (tc_expr **)tc_arena_alloc(cc->scratch, sizeof(tc_expr *) * (size_t)e->ncases) : NULL;
     tc_scope **scopes = e->ncases ? (tc_scope **)tc_arena_alloc(cc->scratch, sizeof(tc_scope *) * (size_t)e->ncases) : NULL;
     for (int i = 0; i < e->ncases; i++) { pats[i] = e->cases[i].pat; scopes[i] = tc_scope_new(cc->scratch, save); }
     check_select_arms(cc, pats, e->ncases, 1, tc_in_when_body(cc), e->line, e->col, scopes);
-    if (e->ncases == 0) return r;
+    if (e->ncases == 0) return P(cc, TCS_ERROR);
     for (int i = 0; i < e->ncases; i++) {
-        bts[i] = NULL;
         if (!e->cases[i].body) continue;
-        tc_scope *as = scopes[i];
-        cc->scope = as;
-        tc_expr *body = e->cases[i].body;
-        tc_sem *bt = type_of(cc, body);
+        cc->scope = scopes[i];
+        check_branch(cc, &join, e->cases[i].body, tail);
         cc->scope = save;
-        int body_lit = is_int_literal(body) || is_float_literal(body);
-        int fits = want ? assignable_ctx(cc, body, bt, want) : 0;
-        bts[i] = bt; fits_arm[i] = (char)fits;
-        if (acc) {
-            tc_sem *lub = join_untyped_empty(cc, &acc_empty, acc, body, bt);   /* `[]` arms take the other arms' type */
-            if (!lub) lub = join_types(cc, acc, bt);
-            if (lub->kind == TCS_ERROR) {
-                tc_sem *ad = num_literal_join(acc_lit, acc, body, bt);
-                if (ad) { lub = ad; check_literal_range(cc, body, ad->kind); if (acc_lit) check_literal_range(cc, acc_lit, ad->kind); }
-            }
-            if (lub->kind == TCS_ERROR) { tc_sem *ci = join_nominals(cc, acc, bt); if (ci) lub = ci; }
-            if (lub->kind == TCS_ERROR && want && acc_fits && fits) lub = want;   /* a target checks each arm instead of a common type */
-            if (lub->kind == TCS_ERROR && acc->kind != TCS_ERROR && bt->kind != TCS_ERROR) clash = 1;
-            acc = lub;
-            acc_lit = (acc_lit && body_lit) ? (is_float_literal(acc_lit) ? acc_lit : body) : NULL;
-        } else { acc = bt; acc_lit = body_lit ? body : NULL; acc_empty = untyped_empty(body) ? body : NULL; }
-        acc_fits = acc_fits && fits;
     }
-    if (clash) acc = arms_without_common_type(cc, e, want, hint, bts, fits_arm, "select arms have no common type");
-    else e->empty_lit = untyped_empty(acc_empty);
-    r = acc ? acc : P(cc, TCS_VOID); return r;
-    return r;
+    return branch_result(cc, &join, e, "select arms have no common type");
 }
 
 /* `TC_S_MATCH`: statement match: bind patterns, check arms */

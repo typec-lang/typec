@@ -3,56 +3,64 @@
 #include <stdio.h>
 #include <string.h>
 
+static uint32_t term_timeout_ms(uint64_t ms) {
+    return ms > INT32_MAX ? INT32_MAX : (uint32_t)ms;
+}
+
 #ifdef _WIN32
 
 #include <windows.h>
 #include <io.h>
 
-static DWORD saved_stdin_mode = 0;
-static DWORD saved_stdout_mode = 0;
-static int raw_mode_active = 0;
+static SRWLOCK raw_mode_lock = SRWLOCK_INIT;
+static DWORD saved_stdin_mode, saved_stdout_mode;
+static int raw_mode_active, restore_stdin, restore_stdout;
 
-static void ffi_term_enable_raw_mode(tv_core* core, tv_reg* args) {
-    if (raw_mode_active) {
-        args[0].i64 = 0;
-        return;
-    }
+static int restore_console_modes(HANDLE hin, HANDLE hout) {
+    raw_mode_active = 0;
+    if (restore_stdin && SetConsoleMode(hin, saved_stdin_mode)) restore_stdin = 0;
+    if (restore_stdout && SetConsoleMode(hout, saved_stdout_mode)) restore_stdout = 0;
+    return (restore_stdin || restore_stdout) ? -1 : 0;
+}
+
+static int enable_console_raw_mode(void) {
+    if (raw_mode_active) return 0;
+    if (restore_stdin || restore_stdout) return -1;
+
     HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (hin == INVALID_HANDLE_VALUE || hout == INVALID_HANDLE_VALUE) {
-        args[0].i64 = -1;
-        return;
-    }
-    if (!GetConsoleMode(hin, &saved_stdin_mode) ||
-        !GetConsoleMode(hout, &saved_stdout_mode)) {
-        args[0].i64 = -1;
-        return;
-    }
+    if (hin == INVALID_HANDLE_VALUE || hout == INVALID_HANDLE_VALUE ||
+        !GetConsoleMode(hin, &saved_stdin_mode) ||
+        !GetConsoleMode(hout, &saved_stdout_mode)) return -1;
+
     DWORD raw_in = saved_stdin_mode;
     raw_in &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
     raw_in |= ENABLE_VIRTUAL_TERMINAL_INPUT;
     DWORD raw_out = saved_stdout_mode;
     raw_out |= ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
-    if (!SetConsoleMode(hin, raw_in) || !SetConsoleMode(hout, raw_out)) {
-        args[0].i64 = -1;
-        return;
+    if (!SetConsoleMode(hin, raw_in)) return -1;
+    restore_stdin = 1;
+    if (!SetConsoleMode(hout, raw_out)) {
+        restore_console_modes(hin, hout);
+        return -1;
     }
+    restore_stdout = 1;
     raw_mode_active = 1;
-    args[0].i64 = 0;
+    return 0;
+}
+
+static void ffi_term_enable_raw_mode(tv_core* core, tv_reg* args) {
+    AcquireSRWLockExclusive(&raw_mode_lock);
+    args[0].i64 = enable_console_raw_mode();
+    ReleaseSRWLockExclusive(&raw_mode_lock);
 }
 
 static void ffi_term_disable_raw_mode(tv_core* core, tv_reg* args) {
-    if (!raw_mode_active) {
-        args[0].i64 = -1;
-        return;
-    }
-    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
-    int ok = 1;
-    if (!SetConsoleMode(hin, saved_stdin_mode)) ok = 0;
-    if (!SetConsoleMode(hout, saved_stdout_mode)) ok = 0;
-    raw_mode_active = 0;
-    args[0].i64 = ok ? 0 : -1;
+    AcquireSRWLockExclusive(&raw_mode_lock);
+    args[0].i64 = (restore_stdin || restore_stdout)
+        ? restore_console_modes(GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE))
+        : -1;
+    ReleaseSRWLockExclusive(&raw_mode_lock);
 }
 
 static void ffi_term_get_width(tv_core* core, tv_reg* args) {
@@ -75,95 +83,109 @@ static void ffi_term_get_height(tv_core* core, tv_reg* args) {
     }
 }
 
-static void ffi_term_read_byte(tv_core* core, tv_reg* args) {
-    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-    INPUT_RECORD rec;
-    DWORD read_count;
-    for (;;) {
-        if (!ReadConsoleInput(hin, &rec, 1, &read_count) || read_count == 0) {
-            args[0].i64 = -1;
-            return;
-        }
-        if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
-            char ch = rec.Event.KeyEvent.uChar.AsciiChar;
-            if (ch != 0) {
-                args[0].i64 = (int64_t)(uint8_t)ch;
-                return;
+static SRWLOCK console_input_lock = SRWLOCK_INIT;
+static struct {
+    HANDLE source;
+    WORD repeats;
+    uint8_t bytes[3], size, next;
+} pending_key;
+
+enum { CONSOLE_EMPTY = -2, CONSOLE_SKIP = -3 };
+
+static int take_console_byte(HANDLE hin, DWORD* poll_budget) {
+    if (!pending_key.repeats || pending_key.source != hin) {
+        DWORD available, count;
+        if (!GetNumberOfConsoleInputEvents(hin, &available)) return -1;
+        if (!available) return CONSOLE_EMPTY;
+        if (poll_budget && !*poll_budget) *poll_budget = available;
+        INPUT_RECORD rec;
+        if (!ReadConsoleInputA(hin, &rec, 1, &count) || !count) return -1;
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) return CONSOLE_SKIP;
+        KEY_EVENT_RECORD* key = &rec.Event.KeyEvent;
+        if (key->uChar.AsciiChar) {
+            pending_key.bytes[0] = (uint8_t)key->uChar.AsciiChar;
+            pending_key.size = 1;
+        } else {
+            uint8_t code;
+            switch (key->wVirtualKeyCode) {
+                case VK_UP:    code = 'A'; break;
+                case VK_DOWN:  code = 'B'; break;
+                case VK_RIGHT: code = 'C'; break;
+                case VK_LEFT:  code = 'D'; break;
+                default: return CONSOLE_SKIP;
             }
+            pending_key.bytes[0] = 27;
+            pending_key.bytes[1] = '[';
+            pending_key.bytes[2] = code;
+            pending_key.size = 3;
         }
+        pending_key.source = hin;
+        pending_key.repeats = key->wRepeatCount ? key->wRepeatCount : 1;
+        pending_key.next = 0;
     }
+    int byte = pending_key.bytes[pending_key.next++];
+    if (pending_key.next == pending_key.size) {
+        pending_key.next = 0;
+        pending_key.repeats--;
+    }
+    return byte;
+}
+
+static int console_byte(HANDLE hin, DWORD timeout) {
+    ULONGLONG start = timeout && timeout != INFINITE ? GetTickCount64() : 0;
+    DWORD poll_budget = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&console_input_lock);
+        int byte = take_console_byte(hin, timeout ? NULL : &poll_budget);
+        ReleaseSRWLockExclusive(&console_input_lock);
+        if (byte != CONSOLE_EMPTY && byte != CONSOLE_SKIP) return byte;
+        if (!timeout) {
+            if (byte == CONSOLE_EMPTY || --poll_budget == 0) return -2;
+            continue;
+        }
+        DWORD remaining = timeout;
+        if (timeout != INFINITE) {
+            ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= timeout) return -2;
+            remaining -= (DWORD)elapsed;
+        }
+        if (byte == CONSOLE_SKIP) continue;
+        DWORD result = WaitForSingleObject(hin, remaining);
+        if (result != WAIT_OBJECT_0) return result == WAIT_TIMEOUT ? -2 : -1;
+    }
+}
+
+static void ffi_term_read_byte(tv_core* core, tv_reg* args) {
+    args[0].i64 = console_byte(GetStdHandle(STD_INPUT_HANDLE), INFINITE);
 }
 
 static void ffi_term_read_bytes(tv_core* core, tv_reg* args) {
     tv_array* buf = (tv_array*)(uintptr_t)args[0].ptr;
-    uint32_t max = args[1].u32;
-
-    if (!buf || max == 0) {
+    if (!buf) {
         args[0].i64 = -1;
         return;
     }
-    if (max > buf->len) max = (uint32_t)buf->len;
+    uint64_t want = args[1].u64;
+    if (want > buf->len) want = buf->len;
+    if (want == 0) {
+        args[0].i64 = 0;
+        return;
+    }
+    uint32_t max = want > UINT32_MAX ? UINT32_MAX : (uint32_t)want;
 
     HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-    INPUT_RECORD rec;
-    DWORD read_count;
     uint32_t n = 0;
-
-    for (;;) {
-        if (!ReadConsoleInput(hin, &rec, 1, &read_count) || read_count == 0) {
-            args[0].i64 = -1;
-            return;
-        }
-        if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
-            char ch = rec.Event.KeyEvent.uChar.AsciiChar;
-            if (ch != 0) {
-                buf->data[n++] = (uint8_t)ch;
-                break;
-            }
-        }
-    }
-
     while (n < max) {
-        DWORD avail = 0;
-        GetNumberOfConsoleInputEvents(hin, &avail);
-        if (avail == 0) break;
-        if (!ReadConsoleInput(hin, &rec, 1, &read_count) || read_count == 0) break;
-        if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
-            char ch = rec.Event.KeyEvent.uChar.AsciiChar;
-            if (ch != 0) buf->data[n++] = (uint8_t)ch;
-        }
+        int byte = console_byte(hin, n ? 0 : INFINITE);
+        if (byte < 0) break;
+        buf->data[n++] = (uint8_t)byte;
     }
-    args[0].i64 = (int64_t)n;
+    args[0].i64 = n ? (int64_t)n : -1;
 }
 
 static void ffi_term_read_byte_timeout(tv_core* core, tv_reg* args) {
-    uint32_t timeout_ms = args[0].u32;
-    if (timeout_ms > 0x7FFFFFFFu) timeout_ms = 0x7FFFFFFFu;
-
-    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD result = WaitForSingleObject(hin, timeout_ms);
-    if (result == WAIT_TIMEOUT) {
-        args[0].i64 = -2;
-        return;
-    }
-    if (result != WAIT_OBJECT_0) {
-        args[0].i64 = -1;
-        return;
-    }
-    INPUT_RECORD rec;
-    DWORD read_count;
-    if (!ReadConsoleInput(hin, &rec, 1, &read_count) || read_count == 0) {
-        args[0].i64 = -1;
-        return;
-    }
-    if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
-        char ch = rec.Event.KeyEvent.uChar.AsciiChar;
-        if (ch != 0) {
-            args[0].i64 = (int64_t)(uint8_t)ch;
-            return;
-        }
-    }
-    args[0].i64 = -2;
+    uint32_t timeout_ms = term_timeout_ms(args[0].u64);
+    args[0].i64 = console_byte(GetStdHandle(STD_INPUT_HANDLE), timeout_ms);
 }
 
 static void ffi_term_is_tty_stdout(tv_core* core, tv_reg* args) {
@@ -286,13 +308,17 @@ static void ffi_term_read_byte(tv_core* core, tv_reg* args) {
 
 static void ffi_term_read_bytes(tv_core* core, tv_reg* args) {
     tv_array* buf = (tv_array*)(uintptr_t)args[0].ptr;
-    uint32_t max = args[1].u32;
-
-    if (!buf || max == 0) {
+    if (!buf) {
         args[0].i64 = -1;
         return;
     }
-    if (max > buf->len) max = (uint32_t)buf->len;
+    uint64_t want = args[1].u64;
+    if (want > buf->len) want = buf->len;
+    if (want == 0) {
+        args[0].i64 = 0;
+        return;
+    }
+    uint32_t max = want > UINT32_MAX ? UINT32_MAX : (uint32_t)want;
 
     uint8_t first;
     ssize_t n = read(STDIN_FILENO, &first, 1);
@@ -315,8 +341,7 @@ static void ffi_term_read_bytes(tv_core* core, tv_reg* args) {
 }
 
 static void ffi_term_read_byte_timeout(tv_core* core, tv_reg* args) {
-    uint32_t timeout_ms = args[0].u32;
-    if (timeout_ms > 0x7FFFFFFFu) timeout_ms = 0x7FFFFFFFu;
+    uint32_t timeout_ms = term_timeout_ms(args[0].u64);
 
     struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
     int ready = poll(&pfd, 1, (int)timeout_ms);
@@ -345,7 +370,25 @@ static void ffi_term_is_tty_stdin(tv_core* core, tv_reg* args) {
     args[0].i64 = isatty(STDIN_FILENO) ? 1 : 0;
 }
 
+static int parse_cursor_coordinate(const char** cursor, char delimiter, uint32_t* result) {
+    const char* p = *cursor;
+    uint32_t value = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint32_t digit = (uint32_t)(*p++ - '0');
+        if (value > (UINT32_MAX - digit) / 10u) return -1;
+        value = value * 10u + digit;
+    }
+    if (value == 0 || *p != delimiter) return -1;
+    *cursor = p + 1;
+    *result = value;
+    return 0;
+}
+
 static int parse_cursor_position(uint32_t* row, uint32_t* col) {
+    pthread_mutex_lock(&raw_mode_mu);
+    int raw = raw_mode_active;
+    pthread_mutex_unlock(&raw_mode_mu);
+    if (!raw || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return -1;
     if (write(STDOUT_FILENO, "\x1b[6n", 4) != 4) return -1;
 
     char resp[32];
@@ -361,13 +404,11 @@ static int parse_cursor_position(uint32_t* row, uint32_t* col) {
     }
     resp[i] = '\0';
 
-    unsigned int r = 0, c = 0;
     if (resp[0] != '\x1b' || resp[1] != '[') return -1;
-    char* p = resp + 2;
-    while (*p >= '0' && *p <= '9') r = r * 10 + (unsigned int)(*p++ - '0');
-    if (*p != ';') return -1;
-    p++;
-    while (*p >= '0' && *p <= '9') c = c * 10 + (unsigned int)(*p++ - '0');
+    const char* p = resp + 2;
+    uint32_t r, c;
+    if (parse_cursor_coordinate(&p, ';', &r) != 0 ||
+        parse_cursor_coordinate(&p, 'R', &c) != 0) return -1;
     *row = r;
     *col = c;
     return 0;

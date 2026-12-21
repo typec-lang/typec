@@ -1,6 +1,7 @@
 
 #include "tvapi.h"
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 
@@ -8,11 +9,21 @@
  static void ffi_math_absd(tv_core* core, tv_reg* args)  { args[0].f64 = fabs(args[0].f64); }
 
  static void ffi_math_absi32(tv_core* core, tv_reg* args) {
-    args[0].i64 = (int64_t)abs((int)args[0].i32);
+    int64_t v = args[0].i64;
+    if (v < -(int64_t)INT32_MAX || v > (int64_t)INT32_MAX) {
+        tvffi_host->fail(core, TV_ERR_FFI_ERROR, "absi32: argument outside the 32-bit magnitude range");
+        return;
+    }
+    args[0].i64 = v < 0 ? -v : v;
 }
 
  static void ffi_math_absi64(tv_core* core, tv_reg* args) {
-    args[0].i64 = llabs(args[0].i64);
+    int64_t v = args[0].i64;
+    if (v == INT64_MIN) {
+        tvffi_host->fail(core, TV_ERR_FFI_ERROR, "absi64: the minimum int has no positive magnitude");
+        return;
+    }
+    args[0].i64 = v < 0 ? -v : v;
 }
 
  static void ffi_math_powf(tv_core* core, tv_reg* args) {

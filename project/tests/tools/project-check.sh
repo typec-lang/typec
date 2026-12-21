@@ -5,7 +5,9 @@
 #   - an import the loader reported gets no second error (TCE01002);
 #   - a test folder written "tests/" still classifies test files;
 #   - imports look in the places of spec 2.1.2, and report its import.* and module.* errors;
-#   - typec-dev check, check-mt and codegen take a folder too (typec-dev sits beside typec).
+#   - typec-dev check, check-mt and codegen take a folder too (typec-dev sits beside typec);
+#   - main(args: string[]) receives the arguments through typec, typec --run and typev;
+#   - running or compiling an entry file without main is TCE05039, checking it is not.
 # Every case runs with the parallel loader and again with TYPEC_THREADS=1 (the serial loader).
 #   TYPEC=project/build/bin/typec bash project/tests/tools/project-check.sh   (TYPEC may be relative)
 set -u
@@ -15,16 +17,19 @@ typec=${TYPEC:-$here/../../build/bin/typec}
 typec=$(cd "$(dirname "$typec")" && pwd)/$(basename "$typec")     # the cases run in other folders
 dev=$(dirname "$typec")/typec-dev
 [ -x "$dev" ] || { echo "project-check: no typec-dev beside $typec"; exit 2; }
+typev=$(dirname "$typec")/typev
+[ -x "$typev" ] || { echo "project-check: no typev beside $typec"; exit 2; }
 fx=$here/project-check
 [ -f "$fx/bad/module.json" ] || { echo "project-check: no fixtures at $fx"; exit 2; }
 
 pass=0; fail=0
-# expect <name> <dir to run in> <want exit> <must match> <must not match> -- [dev] <typec args>
-# (`dev` runs typec-dev instead of typec)
+# expect <name> <dir to run in> <want exit> <must match> <must not match> -- [dev|vm] <typec args>
+# (`dev` runs typec-dev instead of typec, `vm` runs typev)
 expect() {
     local name=$1 dir=$2 want=$3 has=$4 hasnot=$5; shift 6
     local bin=$typec
     if [ "$1" = dev ]; then bin=$dev; shift; fi
+    if [ "$1" = vm ]; then bin=$typev; shift; fi
     for threads in "" 1; do
         local out rc
         out=$(cd "$dir" && TYPEC_THREADS=$threads timeout 60 "$bin" "$@" 2>&1); rc=$?
@@ -43,6 +48,19 @@ expect "count style warnings" "$fx" 0 "0 error(s), 3 warning(s)" "" -- --check f
 expect "suppress style only" "$fx" 0 "TCW04800" "TCW05800" -- --no-style-warnings --check flow-style.tc
 expect "count visible warnings" "$fx" 0 "0 error(s), 1 warning(s)" "" -- --no-style-warnings --check flow-style.tc
 expect "style permits execution" "$fx" 42 "TCW05800" "TCE" -- flow-style.tc
+expect "main receives no arguments" "$fx" 10 "" "VALIDATION" -- main-args.tc
+expect "main receives the arguments" "$fx" 13 "" "VALIDATION" -- main-args.tc one "two words" $'\xff'
+expect "run without main" "$fx" 65 "no-main.tc:1:1: TCE05039" "" -- no-main.tc
+expect "compile without main" "$fx" 65 "TCE05039" "" -- -c no-main.tc -o /dev/null
+expect "check a file without main" "$fx" 0 "check: 0 error(s)" "TCE05039" -- --check no-main.tc
+expect "type errors before a missing main" "$fx" 65 "TCE30001" "TCE05039" -- no-main-type-error.tc
+expect "an imported module may declare main" "$fx" 5 "" "TCE05014" -- mainmods
+argbc=$(mktemp -d)
+expect "compile main with arguments" "$fx" 0 "" "VALIDATION" -- -c main-args.tc -o "$argbc/main-args.tvbc"
+expect "main receives the arguments from bytecode" "$fx" 13 "" "" -- --run "$argbc/main-args.tvbc" one "two words" $'\xff'
+expect "main receives the arguments under typev" "$fx" 13 "exit code 13" "" -- vm "$argbc/main-args.tvbc" one "two words" $'\xff'
+expect "typev passes no arguments" "$fx" 10 "exit code 10" "" -- vm "$argbc/main-args.tvbc"
+rm -rf "$argbc"
 expect "permissions still checked" "$here/../checker" 65 "TCE30002" "TCW05800" -- --no-style-warnings --check permissions-flow-mark-style.tc
 expect "multiplication spacing" "$here/../checker" 65 "TCE12006" "TCW05800" -- --no-style-warnings --check permissions-operator-spacing.tc
 

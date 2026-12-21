@@ -120,6 +120,8 @@
 |.define DISP_GUARD_PUSH,     2104
 |.define DISP_CLASS_ALLOC,    2128
 |.define DISP_STRUCT_ALLOC,   2136
+|.define DISP_CHAN_SEND,      2144
+|.define DISP_CHAN_RECV,      2152
 |// bytes 2048 are a reserved slot nothing writes or reads;
 |// 2112 (fmodf) and 2120 (fmod) are filled by vm_asm.c for x86-64 only
 
@@ -2856,14 +2858,10 @@ static void build_vm(dasm_State** Dst) {
   |->BC_PROC_AWAIT:
 
   |->BC_PROC_KILL:
-  /* Channel data ops: chan_lock is opaque (os_unfair_lock / pthread_mutex);
-   * no inlineable fast path. Epoch-based wait-queue reclamation applies. */
+  /* Creation, close, try operations and prefixes use the fallback.
+   * Plain sends and receives have dedicated entry points below. */
 
   |->BC_CHAN_NEW:
-
-  |->BC_CHAN_SEND:
-
-  |->BC_CHAN_RECV:
 
   |->BC_CHAN_CLOSE:
 
@@ -2890,6 +2888,31 @@ static void build_vm(dasm_State** Dst) {
 
   |->BC_REACTOR_WAIT:
   |  b ->vm_fallback
+
+  /* Plain channel operations call the same helpers as the C interpreter.
+   * Publish the next PC and frame before either call can park. A woken
+   * process can already be running elsewhere, so exit without writeback. */
+  |->BC_CHAN_SEND:
+  |  decode_RC RCw, INSw
+  |  ldr CARG2, [REGS, RA, lsl #3]
+  |  ldr CARG3, [REGS, RC, lsl #3]
+  |  decode_RB CARG4w, INSw
+  |  ldr TMP4, [DISP, #DISP_CHAN_SEND]
+  |  b >1
+  |->BC_CHAN_RECV:
+  |  decode_RB RBw, INSw
+  |  ldr CARG2, [REGS, RB, lsl #3]
+  |  mov CARG3w, RAw
+  |  decode_RC CARG4w, INSw
+  |  ldr TMP4, [DISP, #DISP_CHAN_RECV]
+  |1:
+  |  sync_frame_to_core
+  |  str PC, TVCORE->resume_pc
+  |  mov CARG1, CORE
+  |  blr TMP4
+  |  cbnz CRET1w, ->vm_exit_nosync
+  |  load_frame_from_core
+  |  ins_NEXT
 
   /* ================================================================
   ** PROC_SELF — R[A] = current process PID (native)

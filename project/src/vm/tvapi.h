@@ -27,7 +27,7 @@ extern "C" {
 
 TVFFI_API static inline tv_string* tvffi_string_new(tv_core* core, const void* bytes, size_t len) {
     size_t total = sizeof(tv_string) + len + 1;
-    tv_string* str = (tv_string*)tvffi_host->gc_alloc_nogc(core->gc, total, TV_OBJ_STRING);
+    tv_string* str = (tv_string*)tvffi_host->gc_alloc(core, total, TV_OBJ_STRING);
     if (!str) return NULL;
     str->len = (uint64_t)len;
     str->char_count = (len && bytes)
@@ -43,7 +43,7 @@ TVFFI_API static inline tv_string* tvffi_string_new_lossy(tv_core* core, const v
     if (!len || !bytes || tv_utf8_is_valid((const uint8_t*)bytes, len)) return tvffi_string_new(core, bytes, len);
     uint64_t out_len = tv_utf8_repair_len((const uint8_t*)bytes, len);
     size_t total = sizeof(tv_string) + (size_t)out_len + 1;
-    tv_string* str = (tv_string*)tvffi_host->gc_alloc_nogc(core->gc, total, TV_OBJ_STRING);
+    tv_string* str = (tv_string*)tvffi_host->gc_alloc(core, total, TV_OBJ_STRING);
     if (!str) return NULL;
     str->data = (uint8_t*)(str + 1);
     str->len = tv_utf8_repair_into(str->data, (const uint8_t*)bytes, len);
@@ -54,7 +54,7 @@ TVFFI_API static inline tv_string* tvffi_string_new_lossy(tv_core* core, const v
 
 TVFFI_API static inline tv_array* tvffi_bytes_new(tv_core* core, const void* bytes, size_t len) {
     size_t total = sizeof(tv_array) + len;
-    tv_array* arr = (tv_array*)tvffi_host->gc_alloc_nogc(core->gc, total, TV_OBJ_ARRAY);
+    tv_array* arr = (tv_array*)tvffi_host->gc_alloc(core, total, TV_OBJ_ARRAY);
     if (!arr) return NULL;
     arr->len = (uint64_t)len;
     arr->cap = (uint64_t)len;
@@ -68,11 +68,11 @@ TVFFI_API static inline tv_array* tvffi_bytes_new(tv_core* core, const void* byt
 }
 
 TVFFI_API static inline tv_uobj* tvffi_uobj_new(tv_core* core, uintptr_t ptr, void (*dealloc)(void*)) {
-    tv_uobj* u = (tv_uobj*)tvffi_host->gc_alloc_nogc(core->gc, sizeof(tv_uobj), TV_OBJ_UOBJ);
+    tv_uobj* u = (tv_uobj*)tvffi_host->gc_alloc(core, sizeof(tv_uobj), TV_OBJ_UOBJ);
     if (!u) return NULL;
     u->ptr = ptr;
     u->dealloc = dealloc;
-    if (TV_UNLIKELY(!tvffi_host->gc_register_finalizer(core->gc, u)))
+    if (TV_UNLIKELY(!tvffi_host->gc_register_finalizer(core, u)))
         return NULL;
     return u;
 }
@@ -89,7 +89,7 @@ TVFFI_API static inline uint64_t tvffi_struct_field(const tv_struct* obj, uint32
 TVFFI_API static inline int tvffi_struct_set_field(tv_core* core, tv_struct* obj, uint32_t index, uint64_t bits) {
     if (TV_UNLIKELY(index >= obj->nfields)) return 0;
     if ((obj->ptrbm[index >> 3] >> (index & 7)) & 1)
-        tvffi_host->gc_write_barrier(core->gc, obj, (void*)(uintptr_t)bits);
+        tvffi_host->gc_write_barrier(core, obj, (void*)(uintptr_t)bits);
     obj->data[index] = bits;
     return 1;
 }

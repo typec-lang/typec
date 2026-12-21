@@ -87,6 +87,7 @@ enum { TC_ERROR = 0, TC_WARNING = 1, TC_NOTE = 2 };
     X(FUNCTION_REST_SPREAD, "TCE05036", "function.rest-spread", TC_ERROR) \
     X(FUNCTION_INCOMPLETE_RESULT_TYPE, "TCE05037", "function.incomplete-result-type", TC_ERROR) \
     X(FUNCTION_CONSTANT_LIMIT, "TCE05038", "function.constant-limit", TC_ERROR) \
+    X(MAIN_MISSING, "TCE05039", "main.missing", TC_ERROR) \
     X(STYLE_FLOW_MARK, "TCW05800", "style.flow-mark", TC_WARNING) \
     X(GENERIC_DUPLICATE_PARAMETER, "TCE06001", "generic.duplicate-parameter", TC_ERROR) \
     X(GENERIC_BOUND_NOT_SATISFIED, "TCE06002", "generic.bound-not-satisfied", TC_ERROR) \

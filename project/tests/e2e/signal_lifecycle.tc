@@ -1,0 +1,99 @@
+//@exit 0
+//@both
+// A subscription must never receive a stopped subscriber's pending signals.
+from std._ffi.stdsignal import signal
+from std.common import unwrap, unwrapOptOr
+from std.concurrent.primitives import ChannelStatus
+from std.signal import Signal, Subscription, notify
+from std.time import time, fromMillis, fromSecs
+from std.timer import timeout
+
+fn receive(events: receiver<Signal>, millis: uint) -> Signal? {
+    let until = time.monotonic().nanos + fromMillis(millis).nanos
+    while time.monotonic().nanos < until {
+        let (sig, st) = events.tryRecv()
+        if st == ChannelStatus.Ok { return sig }
+        if st == ChannelStatus.Closed { break }
+        time.sleep(fromMillis(1u))
+    }
+    return null
+}
+
+fn checkFresh(events: receiver<Signal>) -> int {
+    if receive(events, 50u) != null { return 1 }
+    if signal.signal_raise(10) != 0 { return 2 }
+    if receive(events, 2000u) != Signal.User1 { return 3 }
+    if receive(events, 50u) != null { return 4 }
+    return 0
+}
+
+fn fresh(mut old: Subscription) -> int {
+    let active = unwrap(notify([Signal.User1]))
+    old.stop()
+    let code = checkFresh(active.events)
+    active.stop()
+    if code != 0 { return code }
+    let (_, st) = active.events.tryRecv()
+    return if st == ChannelStatus.Closed => 0 else 5
+}
+
+fn cycle(count: uint) -> int {
+    let old = unwrap(notify([Signal.User1]))
+    foreach _ in 0u, count {
+        if signal.signal_raise(10) != 0 {
+            old.stop()
+            return 6
+        }
+    }
+    old.stop()
+    let code = fresh(old)
+    if code != 0 { return code }
+    foreach _ in 0u, 17u {
+        let (_, st) = old.events.tryRecv()
+        if st == ChannelStatus.Closed { return 0 }
+        if st != ChannelStatus.Ok { break }
+    }
+    return 7
+}
+
+fn lifecycle() -> int {
+    let first = unwrap(notify([Signal.User1]))
+    let received = signal.signal_raise(10) == 0 && receive(first.events, 2000u) == Signal.User1
+    first.stop()
+    if !received { return 9 }
+    let code = fresh(first)
+    if code != 0 { return 10 + code }
+    let (_, st) = first.events.tryRecv()
+    if st != ChannelStatus.Closed { return 18 }
+
+    let burst = cycle(70u)
+    if burst != 0 { return 20 + burst }
+    let empty = cycle(0u)
+    if empty != 0 { return 30 + empty }
+    let full = cycle(70000u)
+    if full != 0 { return 40 + full }
+
+    let other = unwrap(notify([Signal.User2]))
+    let delivered = signal.signal_raise(12) == 0 && receive(other.events, 2000u) == Signal.User2
+    other.stop()
+    if !delivered { return 50 }
+    let again = fresh(other)
+    if again != 0 { return 50 + again }
+
+    if signal.signal_notify(12) != 0 || signal.signal_raise(12) != 0 { return 60 }
+    if signal.signal_notify(10) != 0 || signal.signal_raise(10) != 0 { return 61 }
+    let sub = unwrap(notify([Signal.User1]))
+    let sent = signal.signal_raise(12) == 0 && signal.signal_raise(10) == 0
+    let current = sent && receive(sub.events, 2000u) == Signal.User1
+    sub.stop()
+    if !current { return 62 }
+    foreach id in [12, 10, 12] {
+        if signal.signal_try_poll() != id { return 63 }
+    }
+    if signal.signal_try_poll() != 0 { return 64 }
+    if signal.signal_raise(12) != 0 || signal.signal_try_poll() != 12 { return 65 }
+    if signal.signal_reset(12) != 0 { return 66 }
+    return 0
+}
+
+fn main() -> int = unwrapOptOr(timeout(fromSecs(10u), fn() -> int = lifecycle()), 90)

@@ -41,6 +41,46 @@ static const char *read_str(tv_core *core, tv_reg *args, int idx) {
     return tvffi_cstr(core, (tv_string *)(uintptr_t)args[idx].ptr);
 }
 
+static int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static int64_t days_in_month(int64_t y, int64_t m) {
+    static const int64_t dim[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return dim[m - 1];
+}
+
+static int civil_fields_valid(int64_t y, int64_t m, int64_t d, int64_t h, int64_t min, int64_t s) {
+    if (y < -1000000 || y > 1000000 || m < 1 || m > 12) return 0;
+    if (d < 1 || d > days_in_month(y, m)) return 0;
+    return h >= 0 && h <= 23 && min >= 0 && min <= 59 && s >= 0 && s <= 59;
+}
+
+static int64_t offset_at(timelib_tzinfo *tzi, int64_t ts) {
+    timelib_time *t = timelib_time_ctor();
+    timelib_set_timezone(t, tzi);
+    timelib_unixtime2local(t, (timelib_sll)ts);
+    int64_t z = (int64_t)t->z;
+    timelib_time_dtor(t);
+    return z;
+}
+
+static int read_digits(const char *s, int n, int64_t *out) {
+    int64_t v = 0;
+    for (int i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10 + (s[i] - '0');
+    }
+    *out = v;
+    return 1;
+}
+
 static void ffi_time_tz_lookup(tv_core *core, tv_reg *args) {
     const char *name = read_str(core, args, 0);
     if (!name) { args[0].ptr = 0; return; }
@@ -118,69 +158,74 @@ static void ffi_time_local_to_unix(tv_core *core, tv_reg *args) {
         return;
     }
 
-    timelib_time *t = timelib_time_ctor();
-    t->y = (timelib_sll)y;
-    t->m = (timelib_sll)m;
-    t->d = (timelib_sll)d;
-    t->h = (timelib_sll)h;
-    t->i = (timelib_sll)min;
-    t->s = (timelib_sll)s;
-    t->us = 0;
-    timelib_set_timezone(t, tzi);
-    timelib_update_ts(t, tzi);
+    if (!civil_fields_valid(y, m, d, h, min, s)) {
+        args[0].i64 = 0;
+        args[1].i64 = -4;
+        return;
+    }
 
-    int err = (t->dst == -1) ? -2 : 0;
+    int64_t local = days_from_civil(y, m, d) * 86400 + h * 3600 + min * 60 + s;
+    int64_t candidates[3] = {
+        offset_at(tzi, local - 86400), offset_at(tzi, local), offset_at(tzi, local + 86400)
+    };
+    int64_t found[3];
+    int nfound = 0;
+    for (int i = 0; i < 3; i++) {
+        int seen = 0;
+        for (int j = 0; j < i; j++) if (candidates[j] == candidates[i]) seen = 1;
+        if (seen) continue;
+        int64_t ts = local - candidates[i];
+        if (offset_at(tzi, ts) == candidates[i]) found[nfound++] = ts;
+    }
 
-    args[0].i64 = (int64_t)t->sse;
-    args[1].i64 = (int64_t)err;
-
-    timelib_time_dtor(t);
+    if (nfound == 0) {
+        args[0].i64 = local - candidates[0];
+        args[1].i64 = -3;
+        return;
+    }
+    int64_t earliest = found[0];
+    for (int i = 1; i < nfound; i++) if (found[i] < earliest) earliest = found[i];
+    args[0].i64 = earliest;
+    args[1].i64 = nfound > 1 ? -2 : 0;
 }
 
 static void ffi_time_parse_iso8601(tv_core *core, tv_reg *args) {
-    const char *str = read_str(core, args, 0);
-    if (!str) {
-        args[0].i64 = 0; args[1].i64 = 0; args[2].i64 = 0;
+    const tv_string *text = (const tv_string *)(uintptr_t)args[0].ptr;
+    args[0].i64 = 0; args[1].i64 = 0; args[2].i64 = 0;
+    (void)core;
+    if (!text || !text->data || (text->len != 20 && text->len != 25)) return;
+    const char *p = (const char *)text->data;
+    int64_t y, m, d, h, min, sec, oh = 0, om = 0;
+    if (!read_digits(p, 4, &y) || p[4] != '-' || !read_digits(p + 5, 2, &m) || p[7] != '-' ||
+        !read_digits(p + 8, 2, &d) || (p[10] != 'T' && p[10] != 't') ||
+        !read_digits(p + 11, 2, &h) || p[13] != ':' || !read_digits(p + 14, 2, &min) ||
+        p[16] != ':' || !read_digits(p + 17, 2, &sec))
         return;
+    int64_t sign = 0;
+    if (text->len == 20) {
+        if (p[19] != 'Z' && p[19] != 'z') return;
+    } else {
+        if (p[19] != '+' && p[19] != '-') return;
+        sign = p[19] == '+' ? 1 : -1;
+        if (!read_digits(p + 20, 2, &oh) || p[22] != ':' || !read_digits(p + 23, 2, &om)) return;
+        if (oh > 23 || om > 59) return;
     }
-
-    timelib_error_container *errors = NULL;
-    timelib_time *t = timelib_parse_from_format(
-        "Y-m-d\\TH:i:sP", str, strlen(str),
-        &errors, get_tzdb(), timelib_parse_tzfile);
-
-    if (!t || (errors && errors->error_count > 0)) {
-        if (t) timelib_time_dtor(t);
-        if (errors) timelib_error_container_dtor(errors);
-        args[0].i64 = 0; args[1].i64 = 0; args[2].i64 = 0;
-        return;
-    }
-    if (errors) timelib_error_container_dtor(errors);
-
-    timelib_update_ts(t, NULL);
-
-    args[0].i64 = (int64_t)t->sse;
-    args[1].i64 = (int64_t)t->z;
+    if (!civil_fields_valid(y, m, d, h, min, sec)) return;
+    int64_t offset = sign * (oh * 3600 + om * 60);
+    args[0].i64 = days_from_civil(y, m, d) * 86400 + h * 3600 + min * 60 + sec - offset;
+    args[1].i64 = offset;
     args[2].i64 = 1;
-
-    timelib_time_dtor(t);
 }
 
 static void ffi_time_diff_days(tv_core *core, tv_reg *args) {
     int64_t ts1 = args[0].i64;
     int64_t ts2 = args[1].i64;
-
-    timelib_time *t1 = timelib_time_ctor();
-    timelib_time *t2 = timelib_time_ctor();
-    timelib_unixtime2gmt(t1, (timelib_sll)ts1);
-    timelib_unixtime2gmt(t2, (timelib_sll)ts2);
-
-    int days = timelib_diff_days(t1, t2);
-
-    timelib_time_dtor(t1);
-    timelib_time_dtor(t2);
-
-    args[0].i64 = (int64_t)days;
+    (void)core;
+    int64_t days = ts2 / 86400 - ts1 / 86400;
+    int64_t rem = ts2 % 86400 - ts1 % 86400;
+    if (days > 0 && rem < 0) { days--; rem += 86400; }
+    else if (days < 0 && rem > 0) { days++; rem -= 86400; }
+    args[0].i64 = days + rem / 86400;
 }
 
 

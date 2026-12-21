@@ -165,6 +165,14 @@ ssize_t tv_subprocess_read_stdout(tv_subprocess *p, void *buf, size_t len);
 ssize_t tv_subprocess_read_stderr(tv_subprocess *p, void *buf, size_t len);
 ssize_t tv_subprocess_write_stdin(tv_subprocess *p, const void *buf, size_t len);
 
+/* Exclusively drain two separate pipes into distinct nonempty buffers. A
+ * successful call returns 0 and sets both byte counts. Both counts are zero
+ * only at EOF on both pipes. Each pipe closes at EOF. A read failure closes
+ * both and returns -1 with errno set. The caller still owns waiting. */
+int tv_subprocess_read_output(tv_subprocess *p, void *out, size_t out_len,
+                              void *err, size_t err_len, size_t *out_read,
+                              size_t *err_read);
+
 /* Close the parent's stdin write end, signalling EOF to the child. */
 int tv_subprocess_close_stdin(tv_subprocess *p);
 

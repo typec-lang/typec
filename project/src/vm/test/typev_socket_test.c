@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include "tv_thread.h"
 #include "tv_sock.h"
+#include "../ffi/tv_socket_span.h"
 #include <fcntl.h>
 #include <errno.h>
 
@@ -222,6 +223,75 @@ static int test_accept_eagain(void) {
 #include "tcffi/tvffi_host.h"
 extern const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host);
 
+static int test_host_contract(void) {
+    const tvffi_host_api* host = tv_ffi_host_table();
+    int failed = typev_ffi_open(host) == NULL;
+    tvffi_host_api rejected = *host;
+    rejected.abi_version--;
+    failed |= typev_ffi_open(&rejected) != NULL;
+#if TV_IO_HAS_EPOLL
+    rejected = *host;
+    rejected.io_fd_stream = NULL;
+    failed |= typev_ffi_open(&rejected) != NULL;
+    rejected = *host;
+    rejected.io_fd_is_stream = NULL;
+    failed |= typev_ffi_open(&rejected) != NULL;
+#elif TV_IO_HAS_URING
+    rejected = *host;
+    rejected.io_has_bufring = NULL;
+    failed |= typev_ffi_open(&rejected) != NULL;
+#endif
+#if TV_IO_HAS_EPOLL || TV_IO_HAS_URING
+    failed |= tvffi_host != host;
+#endif
+    if (failed) fprintf(stderr, "FAILED: socket plugin host compatibility\n");
+    return failed;
+}
+
+static int test_udp_send_errors(void) {
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
+    if (!plugin || plugin->num_methods <= 14 || !plugin->methods[14].fn) return 1;
+    tv_ffi_func ffi_sendto = plugin->methods[14].fn;
+    tv_fd_t fd = (tv_fd_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd == TV_FD_INVALID) return 1;
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    if (tv_sock_set_nonblocking(fd, 1) != 0 ||
+        bind(fd, (struct sockaddr*)&addr, len) != 0 ||
+        getsockname(fd, (struct sockaddr*)&addr, &len) != 0) {
+        printf("  FAILED: UDP loopback setup (%d)\n", tv_sock_errno());
+        tv_sock_close(fd);
+        return 1;
+    }
+
+    static uint8_t bytes[65536];
+    tv_array payload = {0};
+    payload.data = bytes;
+    payload.len = sizeof(bytes);
+    tv_reg args[5] = {0};
+    args[0].i64 = fd;
+    args[1].ptr = (uintptr_t)&payload;
+    args[2].u64 = payload.len;
+    args[3].u64 = INADDR_LOOPBACK;
+    args[4].u64 = ntohs(addr.sin_port);
+    ffi_sendto(NULL, args);
+    int64_t oversized = args[0].i64;
+    if (tv_sock_close(fd) != 0) return 1;
+    args[0].i64 = fd;
+    args[2].u64 = 3;
+    ffi_sendto(NULL, args);
+    int64_t closed = args[0].i64;
+    if (oversized != -EMSGSIZE || closed != -EBADF) {
+        printf("  FAILED: UDP sends gave %lld and %lld, expected %d and %d\n",
+               (long long)oversized, (long long)closed, -EMSGSIZE, -EBADF);
+        return 1;
+    }
+    printf("  UDP send errors PASSED (-EMSGSIZE and -EBADF)\n");
+    return 0;
+}
+
 static int test_io_aware_ffi_accept(void) {
     printf("\n=== Socket Test 3: IO-aware FFI accept ===\n");
 
@@ -295,6 +365,50 @@ static int test_io_aware_ffi_accept(void) {
 }
 
 
+static int test_tcp_spans(void) {
+    static const struct {
+        tv_io_op op;
+        uint64_t have, have2, want, want2;
+        uint32_t len, len2;
+    } cases[] = {
+        { TV_IO_OP_WRITEV, 3, 3, 0, 0, 0, 0 },
+        { TV_IO_OP_WRITEV, 3, 3, 1, 2, 1, 2 },
+        { TV_IO_OP_WRITEV, 3, 3, 4294967297ULL, 4294967298ULL, 3, 3 },
+        { TV_IO_OP_WRITEV, 0, 3, UINT64_MAX, 4294967296ULL, 0, 3 },
+        { TV_IO_OP_WRITEV, UINT64_MAX, 3, UINT64_MAX, 3, INT32_MAX, 0 },
+        { TV_IO_OP_WRITEV, INT32_MAX - 2, 3, UINT64_MAX, 3, INT32_MAX - 2, 2 },
+        { TV_IO_OP_RECV_SEND_LINKED, 7, 3, 0, 2, 0, 2 },
+        { TV_IO_OP_RECV_SEND_LINKED, 7, 3, 4, 0, 4, 0 },
+        { TV_IO_OP_RECV_SEND_LINKED, 7, 3, 4294967297ULL, 2, 7, 2 },
+        { TV_IO_OP_RECV_SEND_LINKED, 7, 3, 2, 4294967298ULL, 2, 3 },
+        { TV_IO_OP_RECV_SEND_LINKED, 7, 3, 4294967297ULL, 4294967297ULL, 7, 3 },
+        { TV_IO_OP_RECV_SEND_LINKED, 4294967296ULL, 4294967297ULL,
+          UINT64_MAX, UINT64_MAX, INT32_MAX, INT32_MAX },
+    };
+    tv_reg args[5] = {0};
+    tv_array a = {0}, b = {0};
+    uint8_t bytes[2];
+    a.data = &bytes[0];
+    b.data = &bytes[1];
+    args[1].ptr = (uintptr_t)&a;
+    args[3].ptr = (uintptr_t)&b;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        a.len = cases[i].have;
+        b.len = cases[i].have2;
+        args[2].u64 = cases[i].want;
+        args[4].u64 = cases[i].want2;
+        tv_socket_spans pair = tv_socket_pair_spans(args, cases[i].op);
+        if (pair.buf != a.data || pair.buf2 != b.data ||
+            pair.len != cases[i].len || pair.len2 != cases[i].len2) {
+            printf("  FAILED: TCP span case %zu selected %u + %u, expected %u + %u\n",
+                   i, pair.len, pair.len2, cases[i].len, cases[i].len2);
+            return 1;
+        }
+    }
+    printf("  TCP span selection PASSED\n");
+    return 0;
+}
+
 static int test_io_aware_ffi_read_send(void) {
     printf("\n=== Socket Test 4: IO-aware FFI fused read-send ===\n");
 
@@ -317,6 +431,7 @@ static int test_io_aware_ffi_read_send(void) {
     core->scheduler = (struct tv_scheduler*)&env.rt.scheduler;
 
     uintptr_t rb_addr = tv_array_alloc(core, 0);
+    core->base[1].ptr = rb_addr;
     tv_array* rb = (tv_array*)rb_addr;
     rb->len = 64; rb->cap = 64; rb->esize = 1; rb->isptr = 0;
     rb->data = (uint8_t*)tv_arr_data_alloc(core->gc, 64);
@@ -330,9 +445,9 @@ static int test_io_aware_ffi_read_send(void) {
 
     core->base[0].u32 = (uint32_t)(int32_t)sv[0];
     core->base[1].ptr = rb_addr;
-    core->base[2].u64 = 64;
+    core->base[2].u64 = 4294967297ULL;
     core->base[3].ptr = sb_addr;
-    core->base[4].u64 = 8;
+    core->base[4].u64 = 4294967298ULL;
 
     ffi_read_send(core, &core->base[0]);
 
@@ -342,6 +457,11 @@ static int test_io_aware_ffi_read_send(void) {
     }
     if (!failed && core->io_req.op != TV_IO_OP_RECV_SEND_LINKED) {
         printf("  FAILED: op %u\n", core->io_req.op);
+        failed = 1;
+    }
+    if (!failed && (core->io_req.len != 64 || core->io_req.len2 != 8)) {
+        printf("  FAILED: queued receive and response sizes are %u and %u\n",
+               core->io_req.len, core->io_req.len2);
         failed = 1;
     }
     if (!failed && core->io_req.fd != sv[0]) {
@@ -414,14 +534,17 @@ static int test_io_aware_ffi_read_send(void) {
 }
 
 
-int main(void) {
+int main(int argc, char** argv) {
     printf("=== Type-V Socket + IO Integration Tests ===\n");
 
-    int failures = 0;
+    int failures = test_host_contract();
+    failures += test_tcp_spans();
+    if (argc == 2 && strcmp(argv[1], "--spans") == 0) return failures;
     failures += test_socket_creation();
     failures += test_accept_eagain();
     failures += test_io_aware_ffi_accept();
     failures += test_io_aware_ffi_read_send();
+    failures += test_udp_send_errors();
 
     printf("\n=== Socket Tests: %s (%d failures) ===\n",
            failures ? "SOME FAILED" : "ALL PASSED", failures);

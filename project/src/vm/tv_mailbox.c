@@ -499,16 +499,20 @@ int tv_mb_consumer_ok(tv_channel* ch, struct tv_process* p) {
         if (!cur || cur == me) return 1;
     }
 
+    /* claimers of one mailbox take turns on its own lock; the consumer they may replace is
+     * pinned through the pid entry, so its struct stays while its number is read */
     tv_pid_table* table = &rt->pid_table;
-    tv_mutex_lock(&table->free_lock);
+    chan_lock(ch);
     cur = atomic_load_explicit(&mb->consumer, memory_order_acquire);
-    tv_process* live = tv_pid_lookup_exact_live(table, mb->consumer_slot);
+    uint32_t pinned_slot = mb->consumer_slot;
+    tv_process* live = tv_pid_table_get_ref(table, pinned_slot);
     int ok = !live || live->public_pid + 1 != cur || cur == me;
     if (ok) {
         mb->consumer_slot = p->pid;
         atomic_store_explicit(&mb->consumer, me, memory_order_release);
     }
-    tv_mutex_unlock(&table->free_lock);
+    chan_unlock(ch);
+    if (live) tv_pid_ref_dec(rt, pinned_slot);
     return ok;
 }
 

@@ -182,7 +182,7 @@ static int builtin(ops_lower *L, tc_expr *e, const tc_sem *holder, int *open) {
     int a0 = e->nlist > 0 ? L->tmp[mark] : TC_OPS_NONE, a1 = e->nlist > 1 ? L->tmp[mark + 1] : TC_OPS_NONE;
     L->ntmp = mark;
     if (holder->kind == TCS_ARRAY) return array_method(L, e, holder, recv, a0, a1);
-    if (holder->kind == TCS_STRING) {
+    if (is_string_sem(holder)) {
         const tc_sem *r = ops_bare(L, e->sem);
         return r && r->kind == TCS_ARRAY ? ops_make(L, e, TC_NEW_ARRAY, mark, TC_OPS_NONE) : TC_OPS_NONE;
     }

@@ -1,11 +1,5 @@
 /**
- * tc_color.c - Greedy slot coloring. See tc_color.h.
- *
- * Same algorithm as the reference compiler's field-coloring.ts / method-coloring.ts (which are
- * two copies of one routine there; here they are one). Differences are robustness, not
- * behaviour: we never throw, we report the ABI overflow to the caller instead of aborting, we
- * tolerate duplicate ids within a shape, and we distinguish "name exists but no shape carries
- * it" (slot -1) from slot 0 — the reference silently assigns such a name a real slot.
+ * tc_color.c - Greedy slot coloring for field and method names. See tc_color.h.
  */
 
 #include "tc_color.h"

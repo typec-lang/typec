@@ -1210,21 +1210,20 @@ static int compile_core(const char *path, tv_loaded_program **out_prog,
     if (!quiet && m && !perrors) notes = spawn_settings_for(&a, path);
     tc_static_mutex_unlock(&g_loader_lock);
     if (!m) { tc_arena_destroy(&a); return 1; }
-    if (mode == TC_COMPILE_SUITE && !perrors) {
-        int has_main = 0;
-        for (int i = 0; i < m->ndecls; i++) {
-            tc_decl *d = m->decls[i];
-            if (d && d->kind == TC_D_FN && d->namelen == 4 && !memcmp(d->name, "main", 4)
-                && d->src_path && !strcmp(d->src_path, path)) {
-                has_main = 1;
-                break;
-            }
+    int has_main = 0;
+    for (int i = 0; !perrors && i < m->ndecls; i++) {
+        tc_decl *d = m->decls[i];
+        if (d && d->kind == TC_D_FN && d->namelen == 4 && !memcmp(d->name, "main", 4)
+            && d->src_path && !strcmp(d->src_path, path)) {
+            has_main = 1;
+            break;
         }
-        if (!has_main) {
-            fprintf(stderr, "%s: test suite must define fn main()\n", path);
-            tc_arena_destroy(&a);
-            return 1;
-        }
+    }
+    if (mode == TC_COMPILE_SUITE && !perrors && !has_main) {
+        fprintf(stderr, "%s: test suite must define fn main()\n", path);
+        tc_arena_destroy(&a);
+        release_module_memory();
+        return 1;
     }
     if (report) report->nfiles = nfiles;
     if (!quiet && nfiles > 1) fprintf(stderr, "typec: %d modules\n", nfiles);
@@ -1240,7 +1239,12 @@ static int compile_core(const char *path, tv_loaded_program **out_prog,
     if (!quiet) tc_check_print_diags(&cc, 0, stderr);
     int rc = 1;
     struct { int errors; } p = { perrors };                     /* keep the existing error-report shape */
-    if (!p.errors && cc.errors == 0) {
+    if (!p.errors && cc.errors == 0 && !has_main) {
+        if (!quiet)
+            fprintf(stderr, "%s:1:1: %s: the entry file declares no 'main' function\n",
+                    path, tc_rule_code(TC_RULE_MAIN_MISSING));
+        if (report) { report->phase = TC_COMPILE_CHECK; report->errors = 1; }
+    } else if (!p.errors && cc.errors == 0) {
         tc_ir_program *prog = tc_codegen_module(&a, m, &cc, nthreads);
         int cgerrs = 0;                /* per-function counts (race-free under parallel lowering), summed here */
         for (int i = 0; i < prog->nfuncs; i++) cgerrs += prog->funcs[i]->errors;
@@ -1472,8 +1476,7 @@ static int run_loaded(tv_loaded_program *prog, int uargc, char **uargv) {
     }
 
     tv_runtime *rt = tv_runtime_create(prog, (uint32_t)ncpu, 4, TV_PID_CAPACITY);
-    rt->user_argc = uargc;
-    rt->user_argv = uargc > 0 ? uargv : NULL;
+    tv_runtime_set_args(rt, uargc, uargv);
 
     tv_runtime_wait(rt);                      /* root process and every descendant */
 

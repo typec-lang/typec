@@ -34,6 +34,22 @@ static const char* read_path(tv_core* core, tv_reg* args, int idx) {
     return tvffi_cstr(core, (tv_string*)args[idx].ptr);
 }
 
+#ifdef _WIN32
+static int64_t win_errno(void) {
+    switch (GetLastError()) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:    return -ENOENT;
+        case ERROR_ACCESS_DENIED:     return -EACCES;
+        case ERROR_FILE_EXISTS:
+        case ERROR_ALREADY_EXISTS:    return -EEXIST;
+        case ERROR_SHARING_VIOLATION: return -EBUSY;
+        case ERROR_DIRECTORY:         return -ENOTDIR;
+        case ERROR_DISK_FULL:         return -ENOSPC;
+        default:                      return -EIO;
+    }
+}
+#endif
+
 static void write_string(tv_core* core, tv_reg* args, int idx, const char* data, size_t len) {
     if (!data || len == 0) {
         tv_string* empty = tvffi_string_new(core, "", 0);
@@ -118,7 +134,7 @@ static void ffi_fs_stat_path(tv_core* core, tv_reg* args) {
         args[1].i64 = (int64_t)(int32_t)st.st_mode;
         args[2].i64 = (int64_t)st.st_mtime;
     } else {
-        args[0].i64 = -1;
+        args[0].i64 = (int64_t)-errno;
         args[1].i64 = 0;
         args[2].i64 = 0;
     }
@@ -127,7 +143,7 @@ static void ffi_fs_stat_path(tv_core* core, tv_reg* args) {
 static tv_array* alloc_ptr_array(tv_core* core, int count) {
     size_t data_sz = (size_t)count * sizeof(uintptr_t);
     size_t total = sizeof(tv_array) + data_sz;
-    tv_array* arr = (tv_array*)tvffi_host->gc_calloc_nogc(core->gc, total, TV_OBJ_ARRAY_PTR);
+    tv_array* arr = (tv_array*)tvffi_host->gc_calloc(core, total, TV_OBJ_ARRAY_PTR);
     if (!arr) return NULL;
     arr->len = (uint64_t)count;
     arr->cap = (uint64_t)count;
@@ -156,7 +172,7 @@ static void ffi_fs_listdir(tv_core* core, tv_reg* args) {
     WIN32_FIND_DATA fd;
     HANDLE h = FindFirstFileA(search, &fd);
     if (h == INVALID_HANDLE_VALUE) {
-        write_empty_array_error(core, args, -1);
+        write_empty_array_error(core, args, (int)win_errno());
         return;
     }
 
@@ -180,6 +196,11 @@ static void ffi_fs_listdir(tv_core* core, tv_reg* args) {
             if (idx >= count) break;
             if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
                 tv_string* s = tvffi_string_new_lossy(core, fd.cFileName, strlen(fd.cFileName));
+                if (!s) {
+                    FindClose(h);
+                    tvffi_host->fail(core, TV_ERR_FFI_ERROR, "fs_listdir: out of memory for a name");
+                    return;
+                }
                 ((uintptr_t*)arr->data)[idx++] = (uintptr_t)s;
             }
         } while (FindNextFileA(h, &fd));
@@ -215,6 +236,11 @@ static void ffi_fs_listdir(tv_core* core, tv_reg* args) {
     while (idx < count && (entry = readdir(dir)) != NULL) {
         if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
             tv_string* s = tvffi_string_new_lossy(core, entry->d_name, strlen(entry->d_name));
+            if (!s) {
+                closedir(dir);
+                tvffi_host->fail(core, TV_ERR_FFI_ERROR, "fs_listdir: out of memory for a name");
+                return;
+            }
             ((uintptr_t*)arr->data)[idx++] = (uintptr_t)s;
         }
     }
@@ -329,8 +355,13 @@ static void ffi_fs_copy(tv_core* core, tv_reg* args) {
     }
 
 #ifdef _WIN32
-    int rc = CopyFileA(src, dest, FALSE) ? 0 : -1;
-    args[0].i64 = (int64_t)rc;
+    char full_src[PATH_MAX], full_dest[PATH_MAX];
+    if (GetFullPathNameA(src, PATH_MAX, full_src, NULL) && GetFullPathNameA(dest, PATH_MAX, full_dest, NULL) &&
+        _stricmp(full_src, full_dest) == 0) {
+        args[0].i64 = (int64_t)-EINVAL;
+        return;
+    }
+    args[0].i64 = CopyFileA(src, dest, FALSE) ? 0 : win_errno();
 #else
     int src_fd = open(src, O_RDONLY);
     if (src_fd < 0) {
@@ -339,7 +370,23 @@ static void ffi_fs_copy(tv_core* core, tv_reg* args) {
     }
 
     struct stat st;
-    fstat(src_fd, &st);
+    if (fstat(src_fd, &st) < 0) {
+        int e = errno;
+        close(src_fd);
+        args[0].i64 = (int64_t)-e;
+        return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(src_fd);
+        args[0].i64 = (int64_t)-EISDIR;
+        return;
+    }
+    struct stat dst_st;
+    if (stat(dest, &dst_st) == 0 && dst_st.st_dev == st.st_dev && dst_st.st_ino == st.st_ino) {
+        close(src_fd);
+        args[0].i64 = (int64_t)-EINVAL;
+        return;
+    }
 
     int dst_fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode);
     if (dst_fd < 0) {

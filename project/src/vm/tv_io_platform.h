@@ -141,8 +141,11 @@ typedef struct tv_io_request {
     void*           buf;
     uint32_t        len;
     uint8_t         retry;
+    uint8_t         short_read;      /* wait_first_fd: 1 its last receive took less than it asked for, 2 and a send followed */
+    uint8_t         wait_first_left; /* receives after a short one that still park without trying */
     void*           buf2;
     uint32_t        len2;
+    int32_t         wait_first_fd;   /* descriptor + 1 the two bytes above describe, 0 = none */
     uint64_t        offset;
 /* Every backend that issues a connect needs somewhere to put the address, and
  * the completion port is one of them — its TV_IO_OP_CONNECT hands &req->addr to
@@ -236,6 +239,9 @@ static inline int tv_epoll_data_is_timer(uint64_t d) {
  * worker from 63 up): on epoll a worker's own bit is the hint for MOD over ADD,
  * where the kernel's answer wins; on both, the workers a close notice goes to. */
 void tv_io_fd_armed_reset(int fd);
+void tv_io_fd_stream(int fd);
+int  tv_io_fd_is_stream(int fd);
+#define TV_IO_WAIT_FIRST_RUNS 16
 #endif
 /* The socket plugin says a descriptor is about to close: a process parked on
    it, on any worker, wakes with -EBADF and the number is free at once. Empty
@@ -261,6 +267,24 @@ typedef struct tv_io_file_completion {
 
 
 typedef struct tv_io_timer { uint64_t deadline_ns; uint64_t token; } tv_io_timer;
+
+static inline uint64_t tv_io_sleep_deadline_ns(uint64_t now, uint64_t delay_ms) {
+    if (delay_ms > (UINT64_MAX - now) / 1000000u) return UINT64_MAX;
+    return now + delay_ms * 1000000u;
+}
+
+static inline long tv_io_timer_wait_ns(uint64_t now, uint64_t deadline, long limit_ns) {
+    if (deadline <= now) return 0;
+    uint64_t left = deadline - now;
+    return left < (uint64_t)limit_ns ? (long)left : limit_ns;
+}
+
+static inline uint32_t tv_io_timer_wait_ms(uint64_t now, uint64_t deadline, uint32_t limit_ms) {
+    if (deadline <= now) return 0;
+    uint64_t left = (deadline - now - 1u) / 1000000u + 1u;
+    if (limit_ms == UINT32_MAX) limit_ms--;
+    return left < limit_ms ? (uint32_t)left : limit_ms;
+}
 
 typedef struct tv_io_backend {
 #if TV_IO_HAS_IOCP

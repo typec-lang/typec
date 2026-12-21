@@ -2,6 +2,7 @@
  * in every case is this same binary re-run with a mode word as argv[1]. */
 #include "vendor/subprocess/subprocess.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
 #define tv_sleep_ms(ms) Sleep((DWORD)(ms))
 #define tv_getcwd(b, n) _getcwd((b), (int)(n))
 #define tv_mkdir(p)     _mkdir(p)
@@ -16,6 +19,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <limits.h>
 #define tv_sleep_ms(ms) usleep((useconds_t)(ms) * 1000)
 #define tv_getcwd(b, n) getcwd((b), (n))
@@ -40,7 +44,37 @@ static void ok(int cond, const char* what) {
 
 /* ---- child modes ------------------------------------------------------- */
 
+enum { BULK_BYTES = 200000 };
+
+static unsigned char pattern(size_t at, int stream) {
+    return (unsigned char)(at ^ (stream == 0 ? 0x55 : 0xaa));
+}
+
+static int emit_bulk(FILE* dest, int stream) {
+    unsigned char buf[4096];
+    for (size_t at = 0; at < BULK_BYTES;) {
+        size_t n = BULK_BYTES - at;
+        if (n > sizeof buf) n = sizeof buf;
+        for (size_t i = 0; i < n; i++) buf[i] = pattern(at + i, stream);
+        if (fwrite(buf, 1, n, dest) != n) return 1;
+        at += n;
+    }
+    return 0;
+}
+
 static int child_main(const char* mode) {
+    if (!strcmp(mode, "bulk-out") || !strcmp(mode, "bulk-err") || !strcmp(mode, "early-eof")) {
+#ifdef _WIN32
+        _setmode(_fileno(stdout), _O_BINARY);
+        _setmode(_fileno(stderr), _O_BINARY);
+#endif
+        int first = !strcmp(mode, "bulk-err");
+        FILE* streams[] = {stdout, stderr};
+        if (emit_bulk(streams[first], first)) return 96;
+        if (!strcmp(mode, "early-eof")) fclose(streams[first]);
+        if (emit_bulk(streams[!first], !first)) return 96;
+        return 7;
+    }
     if (strcmp(mode, "echo") == 0) {
         fputs("to-stdout", stdout);
         fflush(stdout);
@@ -100,6 +134,124 @@ static void child_argv(const char* mode, const char* argv[3]) {
 
 /* ---- cases ------------------------------------------------------------- */
 
+static void case_capture(const char* mode) {
+    printf("paired reads (%s)\n", mode);
+    const char* argv[3];
+    child_argv(mode, argv);
+    tv_subprocess* p = tv_subprocess_spawnv(argv, NULL);
+    ok(p != NULL, "spawn succeeded");
+    if (!p) return;
+#ifndef _WIN32
+    pid_t pid = (pid_t)tv_subprocess_pid(p);
+#endif
+    unsigned char out[16381], err[8191];
+    size_t n[2], total[2] = {0, 0};
+    unsigned char* buf[] = {out, err};
+    ok(tv_subprocess_read_output(p, out, 0, err, sizeof err, &n[0], &n[1]) < 0 && errno == EINVAL,
+       "empty stdout buffer rejected");
+    ok(tv_subprocess_read_output(p, out, sizeof out, err, 0, &n[0], &n[1]) < 0 && errno == EINVAL,
+       "empty stderr buffer rejected");
+    ok(tv_subprocess_read_output(p, out, sizeof out, out, sizeof out, &n[0], &n[1]) < 0 &&
+       errno == EINVAL, "aliased stream buffers rejected");
+    ok(tv_subprocess_read_output(p, out, sizeof out, err, sizeof err, &n[0], &n[0]) < 0 &&
+       errno == EINVAL, "aliased count outputs rejected");
+    int exact = 1;
+    for (;;) {
+        if (tv_subprocess_read_output(p, out, sizeof out, err, sizeof err, &n[0], &n[1]) < 0 ||
+            n[0] > sizeof out || n[1] > sizeof err) {
+            exact = 0;
+            break;
+        }
+        if (!n[0] && !n[1]) break;
+        for (int j = 0; j < 2; j++) {
+            for (size_t i = 0; i < n[j]; i++) {
+                if (buf[j][i] != pattern(total[j] + i, j)) exact = 0;
+            }
+            total[j] += n[j];
+        }
+    }
+    ok(exact && total[0] == BULK_BYTES && total[1] == BULK_BYTES, "both binary streams intact");
+    ok(tv_subprocess_stdout_fd(p) == -1 && tv_subprocess_stderr_fd(p) == -1, "both pipes closed");
+    tv_subprocess_status st;
+    if (tv_subprocess_wait_timeout(p, &st, 2000) != TV_SP_OK || st.running) {
+        ok(0, "child exited in time");
+        tv_subprocess_kill(p);
+        tv_subprocess_wait(p, &st);
+    } else {
+        ok(st.exited && st.exit_code == 7 && !st.signaled, "child exit status");
+        ok(tv_subprocess_poll(p, &st) == TV_SP_OK && !st.running && st.exit_code == 7,
+           "reaped status cached");
+#ifndef _WIN32
+        ok(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD, "child reaped");
+#endif
+    }
+    tv_subprocess_destroy(p);
+}
+
+#ifdef _WIN32
+static void case_inherited_input(int headless) {
+    printf("selective handle inheritance (%s)\n", headless ? "no stdin" : "private stdin");
+    HANDLE saved = GetStdHandle(STD_INPUT_HANDLE), input = NULL, writer = NULL;
+    if (!headless) {
+        if (!CreatePipe(&input, &writer, NULL, 0)) {
+            ok(0, "create private stdin");
+            return;
+        }
+        ok(SetHandleInformation(writer, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT),
+           "unrelated writer is inheritable");
+    }
+    const char* argv[3];
+    child_argv(headless ? "echo" : "cat", argv);
+    tv_subprocess_options opts = {0};
+    opts.argv = argv;
+    opts.inherit_env = 1;
+    opts.in.kind = TV_SP_STDIO_INHERIT;
+    ok(SetStdHandle(STD_INPUT_HANDLE, input), "set stdin");
+    tv_subprocess* p = tv_subprocess_spawn(&opts, NULL);
+    ok(SetStdHandle(STD_INPUT_HANDLE, saved), "restore stdin");
+    if (input) {
+        DWORD flags, n;
+        ok(GetHandleInformation(input, &flags) && !(flags & HANDLE_FLAG_INHERIT),
+           "parent stdin still private");
+        CloseHandle(input);
+        if (p) ok(WriteFile(writer, "x", 1, &n, NULL) && n == 1, "write to stdin");
+        CloseHandle(writer);
+    }
+    ok(p != NULL, "spawn succeeded");
+    if (!p) return;
+    tv_subprocess_status st;
+    if (tv_subprocess_wait_timeout(p, &st, 2000) != TV_SP_OK || st.running) {
+        ok(0, "no inherited writer keeps stdin open");
+        tv_subprocess_kill(p);
+        tv_subprocess_wait(p, &st);
+    } else {
+        char buf[32];
+        drain(p, 1, buf, sizeof buf);
+        ok(!strcmp(buf, headless ? "to-stdout" : "x"), "child saw the selected handles");
+    }
+    tv_subprocess_destroy(p);
+}
+#else
+static void case_capture_error(void) {
+    printf("paired read error\n");
+    const char* argv[3];
+    child_argv("sleep", argv);
+    tv_subprocess* p = tv_subprocess_spawnv(argv, NULL);
+    ok(p != NULL, "spawn succeeded");
+    if (!p) return;
+    close(tv_subprocess_stderr_fd(p));
+    char out, err;
+    size_t n, m;
+    ok(tv_subprocess_read_output(p, &out, 1, &err, 1, &n, &m) < 0 && errno == EBADF,
+       "bad descriptor reported");
+    ok(tv_subprocess_stdout_fd(p) == -1 && tv_subprocess_stderr_fd(p) == -1,
+       "read failure closes both streams");
+    tv_subprocess_kill(p);
+    tv_subprocess_wait(p, NULL);
+    tv_subprocess_destroy(p);
+}
+#endif
+
 static void case_streams_and_exit_code(void) {
     printf("streams and exit code\n");
     const char* argv[3];
@@ -143,6 +295,9 @@ static void case_streams_and_exit_code(void) {
     ok(tv_subprocess_wait(p, &st) == TV_SP_OK, "wait returned OK");
     ok(st.exited == 1, "child exited normally");
     ok(st.exit_code == 7, "exit code survived");
+    ok(tv_subprocess_pid(p) == 0, "a reaped child has no pid");
+    ok(tv_subprocess_wait(p, &st) == TV_SP_OK && st.exit_code == 7 &&
+       tv_subprocess_pid(p) == 0, "a repeated wait retains status but no pid");
     tv_subprocess_destroy(p);
 }
 
@@ -220,17 +375,20 @@ static void case_timeout_and_terminate(void) {
 
     tv_subprocess_status st;
     memset(&st, 0, sizeof(st));
+    long pid = tv_subprocess_pid(p);
     ok(tv_subprocess_wait_timeout(p, &st, 100) == TV_SP_OK, "wait_timeout returned OK");
     ok(st.running == 1, "child is still running after the timeout");
 
     memset(&st, 0, sizeof(st));
     ok(tv_subprocess_poll(p, &st) == TV_SP_OK && st.running == 1, "poll agrees it runs");
+    ok(pid > 0 && tv_subprocess_pid(p) == pid, "timeout and pending poll keep the pid");
 
     ok(tv_subprocess_terminate(p) == TV_SP_OK, "terminate returned OK");
 
     memset(&st, 0, sizeof(st));
     ok(tv_subprocess_wait(p, &st) == TV_SP_OK, "wait reaped it");
     ok(st.running == 0, "child is gone");
+    ok(tv_subprocess_pid(p) == 0, "a reaped terminated child has no pid");
 #ifdef _WIN32
     /* TerminateProcess is not a signal; the library reports a normal exit. */
     ok(st.exited == 1, "terminate is reported as an exit on Windows");
@@ -317,6 +475,42 @@ static void case_cwd(void) {
     tv_subprocess_destroy(p);
 }
 
+static void case_argv0(void) {
+    printf("custom argv[0]\n");
+    const char* argv[] = { self_path, "arguments", "two words", NULL };
+    tv_subprocess_options opts = {0};
+    opts.argv = argv;
+    opts.argv0 = "typec alias\\";
+    opts.inherit_env = 1;
+
+    tv_subprocess_error err = TV_SP_OK;
+    tv_subprocess* p = tv_subprocess_spawn(&opts, &err);
+    ok(p != NULL && err == TV_SP_OK, "spawned the specified program");
+    if (p) {
+        char out[128];
+        drain(p, 1, out, sizeof(out));
+        ok(strcmp(out, "typec alias\\|two words") == 0,
+           "the child saw the alias and the remaining argument");
+        tv_subprocess_status st;
+        ok(tv_subprocess_wait(p, &st) == TV_SP_OK && st.exited && st.exit_code == 0,
+           "child exited cleanly");
+        tv_subprocess_destroy(p);
+    }
+    ok(argv[0] == self_path, "the caller's vector is unchanged");
+
+    const char* missing[] = { "tv-subprocess-no-such-program", "arguments", "x", NULL };
+    opts.argv = missing;
+    opts.argv0 = self_path;
+    opts.search_path = 1;
+    p = tv_subprocess_spawn(&opts, &err);
+    ok(!p && err == TV_SP_ERR_NOTFOUND, "a valid argv[0] cannot replace a missing program");
+    if (p) {
+        tv_subprocess_status st;
+        tv_subprocess_wait(p, &st);
+        tv_subprocess_destroy(p);
+    }
+}
+
 static void case_missing_program(void) {
     printf("missing program\n");
     const char* argv[] = { "tv-subprocess-no-such-program", NULL };
@@ -386,17 +580,32 @@ int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
+    if (argc > 1 && strcmp(argv[1], "arguments") == 0) {
+        if (argc != 3) return 98;
+        printf("%s|%s", argv[0], argv[2]);
+        return 0;
+    }
     if (argc == 2) return child_main(argv[1]);
 
     resolve_self(argv[0]);
     printf("driving %s\n\n", self_path);
 
     case_streams_and_exit_code();
+    case_capture("bulk-out");
+    case_capture("bulk-err");
+    case_capture("early-eof");
+#ifdef _WIN32
+    case_inherited_input(0);
+    case_inherited_input(1);
+#else
+    case_capture_error();
+#endif
     case_stdin_round_trip();
     case_combine_stderr();
     case_timeout_and_terminate();
     case_explicit_env();
     case_cwd();
+    case_argv0();
     case_missing_program();
     case_platform_limits();
 

@@ -41,6 +41,7 @@ tv_gc* tv_gc_init(void);
 tv_gc* tv_gc_init_message(const tv_gc* parent);
 void   tv_gc_destroy(tv_gc* gc);
 void   tv_gc_reset(tv_gc* gc);
+int    tv_gc_untouched(const tv_gc* gc);
 void   tv_gc_destroy_all_arenas(tv_gc* gc);
 
 void*  tv_gc_alloc(tv_gc* gc, size_t size, int type);

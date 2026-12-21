@@ -17,6 +17,20 @@
 #include <string.h>
 #include <stdint.h>
 
+/* A spawn whose handle no instruction reads needs no handle object: PROC_START's bit 0. */
+static int spawn_handle_unused(const tc_ir_func *f, int at) {
+    tc_vreg d = f->code[at].dest;
+    if (d == TC_VREG_NONE) return 0;
+    for (int j = 0; j < f->ncode; j++) {
+        const tc_ir_instr *q = &f->code[j];
+        if (j != at && q->dest == d) return 0;
+        if (q->a == d || q->b == d || q->c == d) return 0;
+        for (int k = 0; k < q->nvals; k++) if (q->vals[k] == d) return 0;
+        for (int k = 0; k < q->ndests; k++) if (q->dests[k] == d) return 0;
+    }
+    return 1;
+}
+
 /* ---- constant pool ---------------------------------------------------- */
 
 static int cp_push(tc_constpool *cp, uint32_t v) {
@@ -2873,7 +2887,7 @@ int tc_emit_func(const tc_ir_func *f, const uint8_t *phys, uint32_t *out, int ou
                 if (rows && rows[i].fuse == 1) break;             /* fused: the next instruction's PROC_RUN_AWAIT starts the child,
                                                                    * and carries the wrapper allocation's safepoint with it */
                 SAFEPT2();                                        /* PROC_START sets typev's gc_saved_pc to ITS pc */
-                EMIT(tv_make_ad(TV_PROC_START, P(in->dest), (rows && rows[i].fuse == 2 ? 2 : 0) | (rows && rows[i].plain ? 4 : 0)));   /* start eagerly so it runs before we await/recv */
+                EMIT(tv_make_ad(TV_PROC_START, P(in->dest), (rows && rows[i].fuse == 2 ? 2 : 0) | (rows && rows[i].plain ? 4 : 0) | (spawn_handle_unused(f, i) ? 1 : 0)));   /* start eagerly so it runs before we await/recv */
                 break;
             }
             case TC_IROP_TAILREC: {   /* self tail call: marshal args to the overlap zone, reuse the frame */

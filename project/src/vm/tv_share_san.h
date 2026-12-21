@@ -47,11 +47,11 @@ int tv_guard_push_asm(struct tv_core* core, tv_array* arr, uint64_t value);
 TV_GUARD_CALL void tv_guard_pend(struct tv_process* child, void* root);
 TV_GUARD_CALL void tv_guard_start(struct tv_core* core, struct tv_process* child, const uint32_t* pc);
 void tv_guard_detach(_Atomic uint64_t* marks, uint32_t capacity);
-static inline void tv_guard_ended_set(uint64_t pid, _Atomic uint64_t* slot) {
-    atomic_store(slot, pid + 1);
+static inline void tv_guard_ended_set(uint64_t generation, _Atomic uint64_t* slot) {
+    atomic_store(slot, generation);
 }
-static inline int tv_guard_ended_get(uint64_t pid, _Atomic uint64_t* slot) {
-    return atomic_load(slot) >= pid + 1;
+static inline int tv_guard_ended_get(uint64_t generation, _Atomic uint64_t* slot) {
+    return atomic_load(slot) >= generation;
 }
 void tv_guard_kids_grow(struct tv_process* parent);
 void tv_guard_recent_flush(struct tv_process* proc);

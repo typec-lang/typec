@@ -34,7 +34,7 @@ fn main() -> int {
     let p = spawn child()
     let (own, status) = p.await()
     if status != ProcessStatus.Ok { return 2 }
-    if own != 4294967296u || p.pid() != own { return 3 }
+    if own < 4294967296u || p.pid() != own { return 3 }
     return 42
 }
 TC

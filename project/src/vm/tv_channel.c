@@ -540,8 +540,37 @@ void tv_channel_release(tv_channel* ch, struct tv_runtime* rt) {
 }
 
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline int send_regular_locked(tv_channel* ch, struct tv_process* sender,
+                                      tv_reg value, uint32_t export_handle,
+                                      uint8_t status_reg, uint32_t nb);
+
 int tv_channel_send(tv_channel* ch, struct tv_process* sender,
                     tv_reg value, uint32_t export_handle, uint8_t status_reg) {
+#ifndef TV_DEBUG_TRACE
+    /* Plain values carry no ownership or null tags. A waiting receiver
+     * has priority and send_limit already excludes reserved slots. Keep
+     * the lock across the fallback so close and select cannot interleave. */
+    if (ch && !ch->mb && !export_handle) {
+        tv_check_pending_adoption(&sender->core);
+        chan_lock(ch);
+        atomic_store_explicit(&ch->send_worker, sender->current_worker_id, memory_order_relaxed);
+        size_t h = atomic_load_explicit(&ch->head, memory_order_relaxed);
+        size_t t = atomic_load_explicit(&ch->tail, memory_order_relaxed);
+        if (!ch->closed && !ch->receivers.head && (t - h) < ch->send_limit) {
+            ch->buffer[t & ch->mask] = (tv_channel_slot){ .value = value };
+            atomic_store_explicit(&ch->tail, t + 1, memory_order_relaxed);
+            chan_unlock(ch);
+#ifdef TV_DEBUG_COUNTERS
+            atomic_fetch_add_explicit(&dbg_send_ok, 1, memory_order_relaxed);
+#endif
+            return TV_CHAN_OK;
+        }
+        return send_regular_locked(ch, sender, value, 0, status_reg, 0);
+    }
+#endif
     return tv_channel_send_nb(ch, sender, value, export_handle, status_reg, 0);
 }
 
@@ -670,6 +699,12 @@ int tv_channel_send_nb(tv_channel* ch, struct tv_process* sender,
 
     chan_lock(ch);
     atomic_store_explicit(&ch->send_worker, sender->current_worker_id, memory_order_relaxed);
+    return send_regular_locked(ch, sender, value, export_handle, status_reg, nb);
+}
+
+static inline int send_regular_locked(tv_channel* ch, struct tv_process* sender,
+                                      tv_reg value, uint32_t export_handle,
+                                      uint8_t status_reg, uint32_t nb) {
     {
     size_t h = atomic_load_explicit(&ch->head, memory_order_relaxed);
     size_t t = atomic_load_explicit(&ch->tail, memory_order_relaxed);
@@ -1013,34 +1048,14 @@ void tv_chan_deliver_slot(struct tv_process* receiver, uint8_t dest_reg, const t
     else if (slot->sender_pid) tv_chan_deliver_owned(&receiver->core, dest_reg, slot->sender_pid);
 }
 
-int tv_channel_recv(tv_channel* ch, struct tv_process* receiver,
-                    uint8_t dest_reg, uint8_t status_reg) {
-    if (!ch) {
-        fprintf(stderr, "FATAL: %s: NULL channel handle (typec invariant violated)\n", __func__);
-        abort();
-    }
-    TV_DBG_HOT("[DBG][chan] recv ENTER pid=%u ch=%p dest_reg=%u\n",
-            receiver->pid, (void*)ch, dest_reg);
-    tv_check_pending_adoption(&receiver->core);
-
-    if (ch->mb) return tv_mb_take(ch, receiver, dest_reg, status_reg);
-
-    chan_lock(ch);
-    atomic_store_explicit(&ch->recv_worker, receiver->current_worker_id, memory_order_relaxed);
-    {
-    size_t h = atomic_load_explicit(&ch->head, memory_order_relaxed);
-    size_t t = atomic_load_explicit(&ch->tail, memory_order_relaxed);
-    TV_DBG_HOT("[DBG][chan] recv LOCKED pid=%u ch=%p closed=%d count=%zu cap=%zu senders.head=%p receivers.head=%p\n",
-            receiver->pid, (void*)ch, (int)ch->closed, (t - h), ch->capacity,
-            (void*)ch->senders.head, (void*)ch->receivers.head);
-
-    if (t > h) {
-        TV_DBG_HOT("[DBG][chan] recv FROM_BUFFER pid=%u ch=%p count=%zu\n",
-                receiver->pid, (void*)ch, (t - h));
-        tv_chan_deliver_slot(receiver, dest_reg, &ch->buffer[h & ch->mask]);
-
-        atomic_store_explicit(&ch->head, h + 1, memory_order_relaxed);
-
+/* A buffered receive may need to refill the vacated slot. Without a
+ * buffered value, stale senders alone leave the lock held (EMPTY). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int recv_from_waiters(tv_channel* ch, struct tv_process* receiver,
+                             uint8_t dest_reg, bool buffered) {
+    if (buffered) {
         while (ch->senders.head) {
             tv_wait_node* node = wq_pop(&ch->senders);
             if (!node) break;
@@ -1113,7 +1128,6 @@ int tv_channel_recv(tv_channel* ch, struct tv_process* receiver,
 
         chan_unlock(ch);
         return TV_CHAN_OK;
-    }
     }
 
     while (ch->senders.head) {
@@ -1197,6 +1211,47 @@ int tv_channel_recv(tv_channel* ch, struct tv_process* receiver,
         }
         return TV_CHAN_OK;
     }
+
+    return TV_CHAN_EMPTY;
+}
+
+int tv_channel_recv(tv_channel* ch, struct tv_process* receiver,
+                    uint8_t dest_reg, uint8_t status_reg) {
+    if (!ch) {
+        fprintf(stderr, "FATAL: %s: NULL channel handle (typec invariant violated)\n", __func__);
+        abort();
+    }
+    TV_DBG_HOT("[DBG][chan] recv ENTER pid=%u ch=%p dest_reg=%u\n",
+            receiver->pid, (void*)ch, dest_reg);
+    tv_check_pending_adoption(&receiver->core);
+
+    if (ch->mb) return tv_mb_take(ch, receiver, dest_reg, status_reg);
+
+    chan_lock(ch);
+    atomic_store_explicit(&ch->recv_worker, receiver->current_worker_id, memory_order_relaxed);
+    {
+    size_t h = atomic_load_explicit(&ch->head, memory_order_relaxed);
+    size_t t = atomic_load_explicit(&ch->tail, memory_order_relaxed);
+    TV_DBG_HOT("[DBG][chan] recv LOCKED pid=%u ch=%p closed=%d count=%zu cap=%zu senders.head=%p receivers.head=%p\n",
+            receiver->pid, (void*)ch, (int)ch->closed, (t - h), ch->capacity,
+            (void*)ch->senders.head, (void*)ch->receivers.head);
+
+    if (t > h) {
+        TV_DBG_HOT("[DBG][chan] recv FROM_BUFFER pid=%u ch=%p count=%zu\n",
+                receiver->pid, (void*)ch, (t - h));
+        tv_chan_deliver_slot(receiver, dest_reg, &ch->buffer[h & ch->mask]);
+
+        atomic_store_explicit(&ch->head, h + 1, memory_order_relaxed);
+
+        if (ch->senders.head)
+            return recv_from_waiters(ch, receiver, dest_reg, true);
+        chan_unlock(ch);
+        return TV_CHAN_OK;
+    }
+    }
+
+    if (ch->senders.head && recv_from_waiters(ch, receiver, dest_reg, false) == TV_CHAN_OK)
+        return TV_CHAN_OK;
 
     if (ch->closed) {
         chan_unlock(ch);

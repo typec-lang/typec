@@ -266,7 +266,7 @@ static int is_self(tv_core* core, uint64_t pid) {
     return !core->owner_process && pid == 0;
 }
 
-static const tv_guard_reader g_all = { SAN_ALL, NULL };
+static const tv_guard_reader g_all = { SAN_ALL, NULL, 0 };
 
 static tv_guard_reader g_self(tv_core* core) {
     return core->owner_process ? tv_guard_identity(core->owner_process) : g_all;
@@ -582,7 +582,7 @@ static int g_gift_purge(g_gift* g) {
     uint32_t k = 0;
     for (uint32_t j = 0; j < g->npids; j++) {
         tv_guard_reader r = g->pids[j];
-        if (!r.slot || !tv_guard_ended_get(r.pid, r.slot)) g->pids[k++] = r;
+        if (!r.slot || !tv_guard_ended_get(r.generation, r.slot)) g->pids[k++] = r;
     }
     g->npids = k;
     atomic_store(&g->dead, (uint8_t)(k == 0));
@@ -866,7 +866,7 @@ static inline int g_leaf(void* obj) {
 static int g_quiet_starter_owns(tv_core* core, void* obj) {
     tv_process* me = (tv_process*)core->owner_process;
     if (!me || !me->guard_bare || !me->parent || !tvgc_in_cage(obj)) return 0;
-    if (tv_guard_ended_get(me->parent->public_pid, tv_guard_identity(me->parent).slot)) return 0;
+    if (tv_guard_ended_get(me->parent->guard_generation, tv_guard_identity(me->parent).slot)) return 0;
     return heap_of(obj) == (void*)me->parent->core.gc;
 }
 
@@ -1116,7 +1116,7 @@ static void g_carry(tv_core* core, g_gift* hg, int shallow) {
     if (shallow) atomic_store(&g->here, 0);
     uint64_t walk_id; uint32_t base = g_walk_open(gi, &walk_id, 1);
     tv_fastlock_unlock(&san_lock);
-    g_walk(core, NULL, gi, (tv_guard_reader){ SAN_ALL - 1, NULL }, own, NULL, n, shallow ? 10 : 2, base, walk_id);
+    g_walk(core, NULL, gi, (tv_guard_reader){ SAN_ALL - 1, NULL, 0 }, own, NULL, n, shallow ? 10 : 2, base, walk_id);
     g_take();
     g->root = own[0];                            /* the record is kept for as long as this object carries it */
     int whole = !g->has_co && !atomic_load(&g->nthawed) && !atomic_load(&g->broken);
@@ -1986,9 +1986,9 @@ void tv_san_share(tv_core* core, const tv_process* reader, void* root, const uin
 
 void tv_san_share_owner(tv_core* core, const tv_proc_wrapper* owner, void* thunk, const uint32_t* pc) {
     if (!thunk || owner->pid == TV_PID_NONE) return;
-    tv_guard_reader r = { owner->public_pid, &((tv_runtime*)core->runtime)->pid_table.guard_ended[owner->pid] };
+    tv_guard_reader r = { owner->public_pid, &((tv_runtime*)core->runtime)->pid_table.guard_ended[owner->pid], owner->guard_generation };
     g_take();
-    if (!tv_guard_ended_get(r.pid, r.slot)) {
+    if (!tv_guard_ended_get(r.generation, r.slot)) {
 #ifdef TV_TESTING
         if (tv_san_on) share(core, r.pid, self_pid(core), SAN_READ, thunk, pc);
         else
@@ -2156,7 +2156,7 @@ void tv_san_end(tv_process* proc, int status) {
          * that one may be reading this record, and this one waits for it. */
         if (proc->guard_bare) {
             proc->guard_bare = 0;
-            tv_guard_ended_set(proc->public_pid, tv_guard_identity(proc).slot);
+            tv_guard_ended_set(proc->guard_generation, tv_guard_identity(proc).slot);
             if (proc->parent && atomic_load(&proc->parent->guard_dying)) tv_guard_bare_wait();
         }
         /* It ends while children it started without marks still run (it failed or was killed before
@@ -2168,7 +2168,7 @@ void tv_san_end(tv_process* proc, int status) {
             g_take();
             for (uint32_t k = 0; k < proc->guard_nkids; k++) {
                 tv_guard_reader r = proc->guard_kids[k].reader;
-                if (tv_guard_ended_get(r.pid, r.slot)) continue;
+                if (tv_guard_ended_get(r.generation, r.slot)) continue;
                 tv_process* c = proc->guard_kids[k].proc;
                 for (uint32_t i = 0; i < c->guard_nroots; i++)
                     g_give(&proc->core, r, proc->public_pid, c->guard_roots[i], NULL, G_READ, 1);   /* the lock is kept: an ending child waits on it for this loop */
@@ -2177,7 +2177,7 @@ void tv_san_end(tv_process* proc, int status) {
             tv_fastlock_unlock(&san_lock);
         }
         if (proc->guard_nrecent) tv_guard_recent_flush(proc);
-        tv_guard_ended_set(proc->public_pid, tv_guard_identity(proc).slot);
+        tv_guard_ended_set(proc->guard_generation, tv_guard_identity(proc).slot);
 #ifdef TV_GUARD_STATS
         if (tv_guard_stats_on) atomic_fetch_add(&stat_ends, 1);
 #endif
@@ -2195,7 +2195,7 @@ void tv_san_end(tv_process* proc, int status) {
         walk(&proc->core, value, SAN_ALL, proc->public_pid, SAN_FROZEN, SAN_NO_SITE, 0);
     }
     drop_reader(proc->public_pid);
-    if (owner) tv_guard_ended_set(proc->public_pid, tv_guard_identity(proc).slot);
+    if (owner) tv_guard_ended_set(proc->guard_generation, tv_guard_identity(proc).slot);
     tv_fastlock_unlock(&san_lock);
 #endif
 }

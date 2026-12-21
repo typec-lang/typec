@@ -1386,27 +1386,37 @@ static int explain_rec(tc_sem_ctx *c, tc_sem *from, tc_sem *to, tc_expl *x, int 
         else if (!from->ctor && to->ctor)
             ex_line(x, depth, "'%s' is not known to hold the constructor '%.*s' here — narrow "
                               "with 'is', 'as!' or 'as?' first", fb, to->ctorlen, to->ctor);
-        else if (from->ctor && to->ctor)
+        else if (from->ctor && to->ctor && !field_eq(from->ctor, from->ctorlen, to->ctor, to->ctorlen))
             ex_line(x, depth, "different constructors: '%.*s' vs '%.*s'",
                     from->ctorlen, from->ctor, to->ctorlen, to->ctor);
-        else {
+        else if (from->ctor) {
+            /* The first different argument may be unused by this constructor. */
+            const tc_vctor *ctor = find_vctor(from->decl, from->ctor, from->ctorlen);
+            for (int i = 0; ctor && i < ctor->nparams; i++) {
+                const tc_field *field = &ctor->params[i];
+                tc_sem *a = tc_lower_variant_payload(c, from, field);
+                tc_sem *b = tc_lower_variant_payload(c, to, field);
+                if (!a || !b || tc_sem_prove(c, a, b, TC_REL_IDENTITY, NULL)) continue;
+                EX_T(a, fb); EX_T(b, tb);
+                ex_line(x, depth, "constructor '%.*s' stores '%.*s' as '%s', expected '%s'",
+                        from->ctorlen, from->ctor, field->namelen, field->name, fb, tb);
+                return 1;
+            }
+            ex_line(x, depth, "'%s' is not assignable to '%s'", fb, tb);
+        } else {
             /* Point at the argument that actually differs instead of leaving the reader to
              * diff two long names by eye — `Box<Box<int>>` vs `Box<Box<string>>` is one
              * character of signal in twenty. Recurse so a nested mismatch keeps narrowing. */
             int d = -1;
             for (int i = 0; i < from->nmembers && i < to->nmembers; i++)
                 if (from->members[i] != to->members[i]) { d = i; break; }
+            ex_line(x, depth, "'%s' vs '%s' — generic arguments are invariant", fb, tb);
             if (d >= 0 && from->nmembers == to->nmembers) {
-                ex_line(x, depth, "'%s' vs '%s' — generic arguments are invariant; only an "
-                                  "uninferred 'never' matches anything else", fb, tb);
                 ex_line(x, depth + 1, "type argument %d:", d + 1);
                 if (!explain_rec(c, from->members[d], to->members[d], x, depth + 2)) {
                     EX_T(from->members[d], fb); EX_T(to->members[d], tb);
                     ex_line(x, depth + 2, "'%s' vs '%s'", fb, tb);
                 }
-            } else {
-                ex_line(x, depth, "'%s' vs '%s' — generic arguments are invariant; only an "
-                                  "uninferred 'never' matches anything else", fb, tb);
             }
         }
         return 1;
@@ -1455,8 +1465,11 @@ tc_sem *tc_sem_common(tc_sem_ctx *c, tc_sem *a, tc_sem *b) {
     if (is_num(a->kind) && is_num(b->kind)) return err;         /* two numeric types: only identity, caught above */
 
     if (a->kind == TCS_STRUCT && b->kind == TCS_STRUCT) return tc_sem_struct_common_prefix(c, a, b);
-    if (tc_sem_assignable(c, a, b)) return b;
-    if (tc_sem_assignable(c, b, a)) return a;
+    /* A common type is retained after inference. An unresolved argument must prove
+     * its fit here even though an ordinary call can postpone checking it. */
+    if (a->kind == TCS_ANY || b->kind == TCS_ANY) return tc_sem_prim(c, TCS_ANY);
+    if (tc_sem_prove(c, a, b, TC_REL_CONVERSION_FREE, NULL)) return b;
+    if (tc_sem_prove(c, b, a, TC_REL_CONVERSION_FREE, NULL)) return a;
 
     if (a->kind == TCS_FUNCTION && b->kind == TCS_FUNCTION &&    /* LUB returns covariantly; params must match */
         a->nmembers == b->nmembers && (a->flag == b->flag)) {
@@ -1483,48 +1496,20 @@ tc_sem *tc_sem_common(tc_sem_ctx *c, tc_sem *a, tc_sem *b) {
         tc_sem *result = tc_sem_function_effects(c, a->members, a->nmembers, rt, a->flag,
                                                   permissions, guard_param, claim, tc_sem_returns_new(a) && tc_sem_returns_new(b));
         free(permissions);
-        return tc_sem_assignable(c, a, result) && tc_sem_assignable(c, b, result) ? result : err;
+        return tc_sem_prove(c, a, result, TC_REL_CONVERSION_FREE, NULL) &&
+               tc_sem_prove(c, b, result, TC_REL_CONVERSION_FREE, NULL) ? result : err;
     }
     if (struct_like(a) && struct_like(b)) {
         tc_sem *left = struct_fields(c, a), *right = struct_fields(c, b);
         if (left && right) return tc_sem_struct_common_prefix(c, left, right);
     }
-    /* Two constructors of ONE variant. Different constructors widen to the variant itself —
-     * `[Instr.Move(…), Instr.Add(…), Instr.Halt()]` is an `Instr[]`, not an `Instr.Move[]`.
-     * Without this the array literal took its FIRST element's constructor type and the call
-     * `validateProgram(prog, …)` then failed to match `fn(Instr[], uint)`. Regression from
-     * introducing constructor types; caught by var_035_register_machine_lite, which
-     * this LUB had been silently mistyping. Same constructor keeps its tag and LUBs its
-     * arguments (`Result.Ok<int,never>` + `Result.Ok<never,string>` → `Result.Ok<int,string>`). */
+    /* Different tags widen to their variant. Resolving differing arguments needs
+     * the checker's declaration scope to prove which fields the tags store. */
     if (a->kind == TCS_NOMINAL && b->kind == TCS_NOMINAL && a->decl == b->decl &&
         (a->ctor || b->ctor) && a->nmembers == b->nmembers) {
-        int samec = a->ctor && b->ctor && a->ctorlen == b->ctorlen &&
-                    memcmp(a->ctor, b->ctor, (size_t)a->ctorlen) == 0;
-        tc_sem *args[16]; int n = a->nmembers > 16 ? 16 : a->nmembers;
-        for (int i = 0; i < n; i++) {
-            if (a->members[i]->kind != TCS_NEVER && b->members[i]->kind != TCS_NEVER &&
-                !invariant_qualifications(c, a->members[i], b->members[i], NULL)) return err;
-            args[i] = tc_sem_common(c, a->members[i], b->members[i]);
-            if (args[i]->kind == TCS_ERROR) return err;
-        }
-        return samec ? tc_sem_vctor(c, a->decl, a->name, a->namelen, args, n, a->ctor, a->ctorlen)
-                     : tc_sem_nominal_g(c, a->decl, a->name, a->namelen, args, n);
-    }
-    if (a->kind == TCS_NOMINAL && b->kind == TCS_NOMINAL && a->decl == b->decl &&
-        a->nmembers == b->nmembers && a->nmembers > 0) {        /* same generic nominal: LUB args pairwise
-                                                                 * (`Result<int,never>` + `Result<never,string>` → `Result<int,string>`) */
-        /* Existing channel storage cannot acquire a widened message type. Equal
-         * payloads and valid directional views already joined by assignability. */
-        if (a->decl == &tc_b_channel || a->decl == &tc_b_sender ||
-            a->decl == &tc_b_receiver || a->decl == &tc_b_inbox) return err;
-        tc_sem *args[16]; int n = a->nmembers > 16 ? 16 : a->nmembers;
-        for (int i = 0; i < n; i++) {
-            if (a->members[i]->kind != TCS_NEVER && b->members[i]->kind != TCS_NEVER &&
-                !invariant_qualifications(c, a->members[i], b->members[i], NULL)) return err;
-            args[i] = tc_sem_common(c, a->members[i], b->members[i]);
-            if (args[i]->kind == TCS_ERROR) return err;
-        }
-        return tc_sem_nominal_g(c, a->decl, a->name, a->namelen, args, n);
+        for (int i = 0; i < a->nmembers; i++)
+            if (!tc_sem_prove(c, a->members[i], b->members[i], TC_REL_IDENTITY, NULL)) return err;
+        return tc_sem_nominal_g(c, a->decl, a->name, a->namelen, a->members, a->nmembers);
     }
     return err;                                                 /* no common type — never a value union */
 }

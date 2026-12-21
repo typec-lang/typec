@@ -44,6 +44,7 @@ TESTS=(
     typev_deque_growth_test
     typev_race_test
     typev_adoption_queue_test
+    typev_pid_gen_wrap_test
     typev_channel_test
     typev_chan_thru_chan_test
     typev_select_test

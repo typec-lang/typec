@@ -95,7 +95,7 @@ typedef struct tv_proc_chan_ref {
 #define TV_PROC_STATUS_RUNNING    2
 
 struct tv_process;
-typedef struct { uint64_t pid; _Atomic uint64_t* slot; } tv_guard_reader;
+typedef struct { uint64_t pid; _Atomic uint64_t* slot; uint64_t generation; } tv_guard_reader;
 typedef struct tv_guard_kid { tv_guard_reader reader; struct tv_process* proc; } tv_guard_kid;
 
 typedef struct tv_proc_wrapper {
@@ -116,6 +116,7 @@ typedef struct tv_proc_wrapper {
     uint32_t            pid;
     uint32_t            pid_gen;
     uint64_t            public_pid;
+    uint64_t            guard_generation;
     _Atomic uint8_t     pid_ref_held;
 
     /* the unclamped death record for Exit: written at completion before the
@@ -156,7 +157,9 @@ typedef enum tv_process_state {
 
 #define TV_CORE_RESIDUE      1536u
 #define TV_REGFILE_RESIDUE   2048u
-#define TV_PROC_SLAB_BYTES   8192u
+#define TV_PROC_SLAB_BYTES   4096u
+/* register slots inside the slab; a process whose frames need more grows its file (tv_regfile_grow) */
+#define TV_PROC_REGFILE_SLOTS 64u
 #define TV_PROC_SLAB_OFF     (TV_CORE_RESIDUE - offsetof(tv_process, core))
 /* Cache-set colouring. Slabs are 4 KB-aligned, so without an offset every
  * process's hot line sits at the same address bits 6..11 and thousands of
@@ -167,7 +170,7 @@ typedef enum tv_process_state {
 #ifndef TV_PROC_SLAB_COLOURS
 #define TV_PROC_SLAB_COLOURS 22u
 #endif
-#define TV_PROC_SLAB_COLOUR(slab) ((size_t)(((uintptr_t)(slab) >> 13) % TV_PROC_SLAB_COLOURS) * 64u)
+#define TV_PROC_SLAB_COLOUR(slab) ((size_t)(((uintptr_t)(slab) >> 12) % TV_PROC_SLAB_COLOURS) * 64u)
 #define TV_PROC_SLAB_BASE(p) ((void*)((uintptr_t)(p) & ~(uintptr_t)4095u))
 
 typedef struct tv_process {
@@ -188,9 +191,9 @@ typedef struct tv_process {
     uint8_t            has_chan_arg;
     uint8_t            from_main_steal;
     uint8_t            main_thread_affinity;
-    uint8_t  placed_by_load;      /* counted in placed_pending of placed_worker_id until its first run */
+    uint8_t  placed_by_load;      /* counted in placed_pending of placed_worker_id until its next dispatch */
     uint16_t placed_worker_id;
-    uint8_t            _pad0;
+    uint8_t            accepting; /* most recent socket submission was an accept */
     struct tv_process* sched_next;
     _Atomic uint32_t   io_queued;
     struct tv_process* io_defer_next;
@@ -255,6 +258,7 @@ typedef struct tv_process {
 #endif
 #define TV_PID_NONE UINT32_MAX  /* no internal slot, including a failed spawn */
 
+    uint64_t           guard_generation;
     _Alignas(64) tv_core core;
     tv_regfile         regfile;
     /* The reply of a `when` expression (ASK_WAIT): one ask is outstanding at a time. `ask_dst`
@@ -320,9 +324,12 @@ typedef struct tv_pid_entry {
     _Atomic uint32_t   chain_refcount;
     _Atomic uint32_t   refcount;
     _Atomic uint64_t   io_gen;
-    _Atomic uint8_t    last_exit_status;
     _Atomic(tv_process*) pending_destroy_proc;
+    _Atomic uint64_t   guard_generation;
     _Atomic uint32_t   alloc_gen;
+    _Atomic uint8_t    last_exit_status;
+    /* Slot owner only. Little-endian donor index + 1 in the tail padding. */
+    uint8_t            donor_hint[3];
 } tv_pid_entry;
 
 typedef struct tv_pid_table {
@@ -334,7 +341,10 @@ typedef struct tv_pid_table {
     _Atomic uint32_t   free_count;
     uint32_t           free_capacity;
     tv_mutex_t    free_lock;
-    _Atomic uint64_t   next_public_pid;
+    uint64_t           public_base;      /* zero except in boundary tests */
+    uint64_t           public_rows;      /* complete generations across all slots */
+    uint32_t           public_tail;      /* slots with one extra public number */
+    _Atomic uint32_t   free_head;       /* free pids no worker holds: a stack linked through the entries, pid + 1, 0 = none */
 } tv_pid_table;
 
 
@@ -349,41 +359,20 @@ static inline tv_process* tv_worker_cache_pop(tv_worker* w) {
         proc->sched_next = NULL;
         return proc;
     }
-    if (w->scheduler) {
+    if (w->cache_spare) {
+        tv_process* proc = w->cache_spare;
+        w->cache_spare = proc->sched_next;
+        proc->sched_next = NULL;
+        return proc;
+    }
+    if (w->scheduler && atomic_load_explicit(&w->scheduler->recycle_head, memory_order_relaxed)) {
         tv_process* chain = atomic_exchange_explicit(
             &w->scheduler->recycle_head, NULL, memory_order_acquire);
-        if (!chain) {
-            return NULL;
-        }
-
-        tv_process* ret = chain;
-        chain = chain->sched_next;
-        ret->sched_next = NULL;
-        uint32_t taken = 1;
-
-        while (chain && taken < TV_RECYCLE_BATCH_SIZE) {
-            tv_process* next = chain->sched_next;
-            chain->sched_next = w->process_cache;
-            w->process_cache = chain;
-            w->cache_count++;
-            taken++;
-            chain = next;
-        }
-
-        if (chain) {
-            tv_process* tail = chain;
-            while (tail->sched_next) tail = tail->sched_next;
-            tv_process* cur_head = atomic_load_explicit(
-                &w->scheduler->recycle_head, memory_order_relaxed);
-            do {
-                tail->sched_next = cur_head;
-            } while (!atomic_compare_exchange_weak_explicit(
-                &w->scheduler->recycle_head, &cur_head, chain,
-                memory_order_release, memory_order_relaxed));
-        }
-        atomic_fetch_sub_explicit(&w->scheduler->recycle_count, taken,
-                                   memory_order_relaxed);
-        return ret;
+        if (!chain) return NULL;
+        atomic_store_explicit(&w->scheduler->recycle_count, 0, memory_order_relaxed);
+        w->cache_spare = chain->sched_next;
+        chain->sched_next = NULL;
+        return chain;
     }
     return NULL;
 }
@@ -517,6 +506,7 @@ tv_proc_wrapper* tv_proc_table_full(tv_core* core);
 
 /* Returns TV_PID_NONE on exhaustion. Process creation then returns NULL. */
 uint32_t    tv_pid_table_alloc(tv_pid_table* table, tv_process* proc);
+uint32_t    tv_pid_table_alloc_w(tv_pid_table* table, tv_process* proc, struct tv_worker* worker);
 
 tv_process* tv_pid_table_get_ref(tv_pid_table* table, uint32_t pid);
 
@@ -530,6 +520,7 @@ void        tv_pid_table_on_death(tv_pid_table* table, uint32_t dead_pid,
                                   uint32_t parent_pid, uint32_t parent_gen,
                                   uint8_t exit_status);
 void        tv_pid_entry_maybe_recycle(tv_pid_table* table, uint32_t pid);
+enum { TV_PROBE_RECYCLE_READ_DEAD = 1, TV_PROBE_RECYCLE_CLAIMED = 2 };
 void        tv_pid_table_forget(tv_pid_table* table, struct tv_process* proc);
 
 static inline tv_process* tv_pid_lookup_exact_live(tv_pid_table* table,

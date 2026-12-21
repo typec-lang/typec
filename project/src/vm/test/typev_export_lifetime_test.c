@@ -263,7 +263,31 @@ static void sparse_group_roots(void) {
     tv_export_table_destroy(&table);
 }
 
+static void deferred_first_export(void) {
+    tv_export_table src, dst;
+    tv_export_table_init_lazy(&src);
+    assert(!src.control && tv_export_table_is_empty(&src));
+    tv_export_mark_roots(&src, NULL, NULL);
+    assert(!tv_export_capture_lease(&src, 1, NULL));
+    tv_export_table_move_from(&dst, &src);
+    assert(!dst.control && !src.control);
+    tv_export_table_destroy(&src);
+    uint32_t h = tv_export_alloc(&dst, (void*)0x1000);
+    uint32_t gen;
+    tv_export_control* lease = tv_export_capture_owner_lease(&dst, h, &gen);
+    assert(lease && lease == dst.control && gen);
+    assert(tv_export_live_count(&dst) == 1);
+    tv_export_table_move_from(&src, &dst);
+    assert(atomic_load(&lease->current_table) == &src);
+    tv_export_release_control(lease, h, gen);
+    assert(tv_export_table_is_empty(&src));
+    tv_export_table_destroy(&src);
+    tv_export_table_destroy(&dst);
+    tv_export_control_release(lease);
+}
+
 int main(void) {
+    deferred_first_export();
     move_and_generation();
     concurrent_batches();
     generation_exhaustion();

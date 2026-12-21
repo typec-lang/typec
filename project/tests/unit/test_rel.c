@@ -68,6 +68,19 @@ static void terminal_contract_relations(void) {
     tc_sem *integer = tc_sem_prim(c, TCS_INT), *boolean = tc_sem_prim(c, TCS_BOOL);
     tc_sem *string = tc_sem_prim(c, TCS_STRING), *array = tc_sem_array(c, integer);
     tc_sem *u = tc_sem_named(c, "TerminalU", 9), *v = tc_sem_named(c, "TerminalV", 9);
+    /* A deferred call check cannot choose a common result on behalf of every instantiation. */
+    tc_sem *unknown_pairs[][2] = {
+        {u, v}, {u, integer}, {tc_sem_array(c, u), tc_sem_array(c, v)},
+        {tc_sem_nullable(c, u), tc_sem_nullable(c, v)},
+        {terminal_function(c, integer, u, 0), terminal_function(c, integer, v, 0)}
+    };
+    for (size_t i = 0; i < sizeof unknown_pairs / sizeof unknown_pairs[0]; i++) {
+        tc_sem *left = unknown_pairs[i][0], *right = unknown_pairs[i][1];
+        T_ASSERT(tc_sem_common(c, left, right)->kind == TCS_ERROR);
+        T_ASSERT(tc_sem_common(c, right, left)->kind == TCS_ERROR);
+        T_ASSERT(tc_sem_common(c, left, left) == left);
+        T_ASSERT(tc_sem_common(c, right, right) == right);
+    }
     symbolic_test_proof expected = {0};
     tc_relation_proof proof = { .symbolic = test_symbolic_fit, .user = &expected };
     for (int coroutine = 0; coroutine < 2; coroutine++) {

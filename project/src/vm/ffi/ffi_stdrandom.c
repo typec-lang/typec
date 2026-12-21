@@ -3,6 +3,7 @@
 #include "../tv_ffi_raw.h"
 #include "vendor/nanoid/nanoid.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,19 +22,38 @@ static void ffi_nanoid_simple(tv_core *core, tv_reg *args) {
     set_nanoid_result(core, args, safe_simple());
 }
 
+static int read_size(uint64_t requested, int *size) {
+    if (requested == 0 || requested > (uint64_t)INT_MAX) return 0;
+    *size = (int)requested;
+    return 1;
+}
+
+static int read_alphabet(const tv_string *alpha, char out[129]) {
+    if (!alpha || !alpha->data || alpha->len == 0 || alpha->len > 128) return 0;
+    unsigned char seen[128] = {0};
+    for (uint64_t i = 0; i < alpha->len; i++) {
+        unsigned char c = alpha->data[i];
+        if (c == 0 || c >= 0x80 || seen[c]) return 0;
+        seen[c] = 1;
+        out[i] = (char)c;
+    }
+    out[alpha->len] = '\0';
+    return 1;
+}
+
 static void ffi_nanoid_generate(tv_core *core, tv_reg *args) {
-    int size = (int)args[0].u64;
-    if (size <= 0) { args[0].ptr = 0; return; }
+    int size;
+    if (!read_size(args[0].u64, &size)) { args[0].ptr = 0; return; }
     set_nanoid_result(core, args, safe_generate(size));
 }
 
 static void ffi_nanoid_custom(tv_core *core, tv_reg *args) {
-    tv_string *alpha = (tv_string *)(uintptr_t)args[0].ptr;
-    int        size  = (int)args[1].u64;
-
-    const char *alphabet = tvffi_cstr(core, alpha);
-    if (!alphabet || alpha->len == 0 || size <= 0) {
-        args[0].ptr = 0; return;
+    const tv_string *alpha = (const tv_string *)(uintptr_t)args[0].ptr;
+    char alphabet[129];
+    int size;
+    if (!read_size(args[1].u64, &size) || !read_alphabet(alpha, alphabet)) {
+        args[0].ptr = 0;
+        return;
     }
     set_nanoid_result(core, args, safe_custom(alphabet, size));
 }

@@ -20,7 +20,7 @@ typedef struct tv_runtime {
     tv_io_pool*        io_pool;
 
     _Atomic uint8_t    shutdown;
-    _Atomic uint32_t   live_count;
+    _Atomic uint32_t   live_count;       /* live processes plus at most one reserved count per running worker */
     _Atomic uint8_t    root_done;      /* the root process completed: the program ends, whatever is still live */
 
     /* CLOSE_ON_DROP: channels that close when an object is collected, kept by the runtime and
@@ -72,6 +72,8 @@ tv_runtime* tv_runtime_create(tv_loaded_program* prog,
                                uint32_t max_io_threads,
                                uint32_t pid_capacity);
 
+void tv_runtime_set_args(tv_runtime* rt, int argc, char** argv);
+
 void tv_runtime_wait(tv_runtime* rt);
 
 void tv_runtime_destroy(tv_runtime* rt, int quick_shutdown);
@@ -96,12 +98,12 @@ void tv_runtime_init(tv_runtime* rt, tv_loaded_program* prog,
 void tv_runtime_shutdown(tv_runtime* rt);
 
 static inline tv_guard_reader tv_guard_identity(const tv_process* proc) {
-    return (tv_guard_reader){ proc->public_pid, &((tv_runtime*)proc->core.runtime)->pid_table.guard_ended[proc->pid] };
+    return (tv_guard_reader){ proc->public_pid, &((tv_runtime*)proc->core.runtime)->pid_table.guard_ended[proc->pid], proc->guard_generation };
 }
 static inline void tv_guard_trim_kids(tv_process* parent) {
     while (parent->guard_nkids) {
         tv_guard_reader r = parent->guard_kids[parent->guard_nkids - 1].reader;
-        if (!tv_guard_ended_get(r.pid, r.slot)) break;
+        if (!tv_guard_ended_get(r.generation, r.slot)) break;
         parent->guard_nkids--;
     }
 }
@@ -119,7 +121,7 @@ static inline void tv_guard_bare_add(tv_process* parent, tv_process* child) {
 /* Its end, when that is all the guard has to do for it. */
 static inline void tv_guard_bare_end(tv_process* child) {
     child->guard_bare = 0;
-    tv_guard_ended_set(child->public_pid, tv_guard_identity(child).slot);
+    tv_guard_ended_set(child->guard_generation, tv_guard_identity(child).slot);
     if (child->parent && TV_UNLIKELY(atomic_load(&child->parent->guard_dying))) tv_guard_bare_wait();
 }
 

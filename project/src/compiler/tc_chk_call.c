@@ -370,6 +370,11 @@ static void ctor_infer_candidates(tc_check *cc, tc_expr *e, tc_sem **params,
         return;
     }
     tc_gbind *witness = tc_arena_alloc(cc->scratch, ((size_t)nb + 1) * sizeof(*witness));
+    unsigned char **unused = NULL;
+    if (count > 2) {
+        unused = tc_arena_alloc(cc->scratch, (size_t)nb * sizeof(*unused));
+        memset(unused, 0, (size_t)nb * sizeof(*unused));
+    }
     unsigned char *pinned = tc_arena_alloc(cc->scratch, (size_t)nb + 1);
     memset(pinned, 0, (size_t)nb + 1);
     for (int g = 0; g < nb; g++) pinned[g] = binds[g].type != NULL;
@@ -386,7 +391,7 @@ static void ctor_infer_candidates(tc_check *cc, tc_expr *e, tc_sem **params,
             int flexible = direct || variant_constructor_contextual(cc, e->list[pi], actual[pi], NULL);
             if (!binds[g].type || (!flexible && !pinned[g])) binds[g].type = candidate;
             else if (flexible && !pinned[g]) {
-                tc_sem *common = join_types(cc, binds[g].type, candidate);
+                tc_sem *common = join_more_types(cc, binds[g].type, candidate, unused ? &unused[g] : NULL, NULL);
                 if (common->kind != TCS_ERROR) binds[g].type = common;
             }
             if (!flexible) pinned[g] = 1;
@@ -958,8 +963,8 @@ static void call_apply(tc_check *cc, tc_expr *e, tc_sem *fn, tc_sem **at, int na
             if (bb && bb->kind == TCS_NULLABLE) bb = bb->elem;
             const char *pn = NULL; tc_sem *pel = NULL;
             if (bb && bb->kind == TCS_ARRAY)  { pn = "array"; pel = bb->elem; }
-            if (bb && bb->kind == TCS_STRING)   pn = "string";
-            if (bb && bb->kind == TCS_NOMINAL) {
+            else if (is_string_sem(bb)) pn = "string";
+            else if (bb && bb->kind == TCS_NOMINAL) {
                 if (bb->decl == &tc_b_coroutine) pn = "coro";
                 if (bb->decl == &tc_b_channel)   pn = "channel";
                 if (bb->decl == &tc_b_sender)    pn = "sender";
@@ -1490,6 +1495,7 @@ static tc_sem *type_of_call_shapes(tc_check *cc, tc_expr *e) {
     if (e->a && e->a->kind == TC_E_MEMBER && e->nlist == 0 &&
         name_eq(e->a->name, e->a->namelen, "copy", 4)) {
         tc_sem *t = type_of(cc, e->a->a);
+        if (is_strenum_sem(t)) t = P(cc, TCS_STRING);
         if (t && (t->kind == TCS_STRING || (t->kind == TCS_ARRAY && t->elem->kind == TCS_BYTE))) {
             e->mode = 11;
             if (e->a->a->kind == TC_E_IDENT) e->a->a->mode = 11;
@@ -1557,9 +1563,9 @@ static tc_sem *type_of_call_shapes(tc_check *cc, tc_expr *e) {
         if (!(deferred && waits[i] == 2) && lambda_waits_inference(callee_fn, ngens, e->list[i], i)) { waiting = 1; continue; }
         if (callee_fn && i < callee_fn->nmembers && e->list[i] && e->list[i]->kind == TC_E_LAMBDA && !(deferred && waits[i] == 2))
             cc->lam_expected = callee_fn->members[i];
-        if (callee_fn && i < callee_fn->nmembers && joins_branches(e->list[i]) && !tc_sem_contains_named(callee_fn->members[i]))
-            cc->join_expected = callee_fn->members[i];   /* `take(if c => a else b)`: the parameter checks each branch */
-        if (callee_fn && i < callee_fn->nmembers && !tc_sem_contains_named(callee_fn->members[i])) {
+        int fixed = !ngens || (ngens <= 16 && e->ntlist == ngens);
+        if (callee_fn && i < callee_fn->nmembers && (fixed || !tc_sem_contains_named(callee_fn->members[i]))) {
+            if (joins_branches(e->list[i])) cc->join_expected = callee_fn->members[i];
             cc->expect_node = e->list[i]; cc->expect_type = callee_fn->members[i];
             if (callee_fn->members[i]->kind == TCS_FUNCTION) { cc->fnval_node = e->list[i]; cc->fnval_expected = callee_fn->members[i]; }
         }

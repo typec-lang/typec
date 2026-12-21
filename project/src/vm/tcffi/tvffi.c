@@ -7,6 +7,9 @@
 #include "typev.h"
 #include "tvgc.h"
 #include "tv_io_platform.h"
+#if TV_IO_HAS_URING
+#include "tv_scheduler.h"
+#endif
 #include "dynlib/dynlib.h"
 #include <stdlib.h>
 #include <string.h>
@@ -86,23 +89,86 @@ int tv_ffi_register(tv_ffi_state* state, const char* name) {
     return id;
 }
 
+static inline void tvffi_gc_charge(tv_core* core, uint64_t before) {
+    tv_gc* gc = core->gc;
+    gc->alloc_trip -= (int64_t)(gc->cells_allocated - before);
+    if (gc->state != TVGC_PHASE_PAUSE || gc->alloc_trip <= 0)
+        core->safepoint_counter = 1;
+}
+
+static void* tvffi_gc_alloc(tv_core* core, size_t size, int type) {
+    uint64_t before = core->gc->cells_allocated;
+    void* obj = tv_gc_alloc_nogc(core->gc, size, type);
+    tvffi_gc_charge(core, before);
+    return obj;
+}
+
+static void* tvffi_gc_calloc(tv_core* core, size_t size, int type) {
+    uint64_t before = core->gc->cells_allocated;
+    void* obj = tv_gc_calloc_nogc(core->gc, size, type);
+    tvffi_gc_charge(core, before);
+    return obj;
+}
+
+static tv_struct* tvffi_host_struct_new(tv_core* core, uint32_t nfields, const uint8_t* kinds) {
+    uint64_t before = core->gc->cells_allocated;
+    tv_struct* obj = tv_ffi_struct_new(core, nfields, kinds);
+    tvffi_gc_charge(core, before);
+    return obj;
+}
+
+static int tvffi_gc_register_finalizer(tv_core* core, void* obj) {
+    return tvgc_register_finalizer(core->gc, obj);
+}
+
+static void tvffi_gc_write_barrier(tv_core* core, void* container, void* target) {
+    tv_gc_write_barrier_ptr_fn(core->gc, container, target);
+}
+
+static int tvffi_object_has_type(const void* obj, int type) {
+    return obj && (int)(tvgc_hdr_load(obj) & TVGC_TYPE_MASK) == type;
+}
+
+static void tvffi_io_fd_closed(tv_core* core, int fd) {
+    tv_io_fd_closed(core->current_worker, fd);
+}
+
+#if TV_IO_HAS_URING
+static int tvffi_io_has_bufring(tv_core* core) {
+    return core->current_worker && core->current_worker->io.buf_ring_ok;
+}
+#endif
+
+static void tvffi_io_release_bufring_array(tv_core* core, tv_array* arr) {
+    tv_io_release_bufring_array(core->current_worker, arr);
+}
+
 const tvffi_host_api* tv_ffi_host_table(void) {
     static const tvffi_host_api host = {
         .abi_version = TVFFI_HOST_ABI_VERSION,
-        .gc_alloc_nogc = tv_gc_alloc_nogc,
-        .gc_calloc_nogc = tv_gc_calloc_nogc,
-        .gc_register_finalizer = tvgc_register_finalizer,
-        .io_release_bufring_array = tv_io_release_bufring_array,
-        .io_attach = tv_io_attach,
+        .gc_alloc = tvffi_gc_alloc,
+        .gc_calloc = tvffi_gc_calloc,
+        .gc_register_finalizer = tvffi_gc_register_finalizer,
+        .gc_write_barrier = tvffi_gc_write_barrier,
+        .struct_new = tvffi_host_struct_new,
         .fail = tv_ffi_fail,
-        .struct_new = tv_ffi_struct_new,
-        .gc_write_barrier = tv_gc_write_barrier_ptr_fn,
+        .io_attach = tv_io_attach,
+#if TV_IO_HAS_EPOLL
+        .io_fd_stream = tv_io_fd_stream,
+        .io_fd_is_stream = tv_io_fd_is_stream,
+#endif
+        .io_fd_closed = tvffi_io_fd_closed,
+#if TV_IO_HAS_URING
+        .io_has_bufring = tvffi_io_has_bufring,
+#endif
+        .io_release_bufring_array = tvffi_io_release_bufring_array,
         .env_get = tv_env_get,
         .env_has = tv_env_has,
         .env_set = tv_env_set,
         .env_unset = tv_env_unset,
         .env_snapshot = tv_env_snapshot,
         .env_free = tv_env_free,
+        .object_has_type = tvffi_object_has_type,
     };
     return &host;
 }

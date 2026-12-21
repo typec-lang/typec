@@ -8,6 +8,7 @@
 #include "tv_io_platform.h"
 #include "tvgc.h"
 #include "tvgc_core.h"
+#include "tv_utf8.h"
 #ifdef TV_PG_TRACE
 #include "tv_time.h"
 #endif
@@ -15,6 +16,7 @@
 #include "tv_debug.h"
 void tvgc_vm_finalize(tv_gc* gc, void* obj);
 #include "tv_await_trace.h"
+#include "tv_chaos.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,9 +106,6 @@ static void tv_pg_reclaim_chain(tv_runtime* rt, tv_pending_adopt_data* chain) {
 
 tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
                                uint32_t func_idx) {
-    if (parent && !atomic_load_explicit(&rt->scheduler.workers_started,
-                                        memory_order_acquire))
-        tv_scheduler_start_workers(&rt->scheduler);
     struct tv_worker* w = parent ? parent->core.current_worker : NULL;
     tv_process* proc = tv_worker_cache_pop(w);
     int from_cache = (proc != NULL);
@@ -126,7 +125,7 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
         _Static_assert(TV_CORE_RESIDUE - offsetof(tv_process, core) + sizeof(tv_process)
                        <= TV_REGFILE_RESIDUE,
                        "tv_process must end before the regfile window");
-        _Static_assert((TV_REGFILE_INITIAL_CAPACITY + TV_STACK_EXTRA) * sizeof(tv_reg)
+        _Static_assert((TV_PROC_REGFILE_SLOTS + TV_STACK_EXTRA) * sizeof(tv_reg)
                        <= TV_PROC_SLAB_BYTES - TV_REGFILE_RESIDUE - (TV_PROC_SLAB_COLOURS - 1) * 64u,
                        "initial regfile must fit the slab window at every colour");
         _Static_assert(TV_PROC_SLAB_OFF + (TV_PROC_SLAB_COLOURS - 1) * 64u + sizeof(tv_process) <= 4096u,
@@ -160,7 +159,7 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
     proc->inline_select_ctx.token = NULL;
     proc->inline_select_ctx.cases = NULL;
     proc->inline_select_ctx.num_cases = 0;
-    proc->pid = tv_pid_table_alloc(&rt->pid_table, proc);
+    proc->pid = tv_pid_table_alloc_w(&rt->pid_table, proc, w);
     if (TV_UNLIKELY(proc->pid == TV_PID_NONE)) {
         /* No parent reference or heap initialization yet. A cache pop
          * always leaves room on this worker to return the same slab. */
@@ -186,6 +185,14 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
         proc->core.code = (tv_instruction*)fn->base;
         proc->core.const_base = TV_FN_KBASE(proc->core.program, fn);
 
+        {
+            uint32_t need = fn->framesize > (uint32_t)fn->max_reg + 1u ? fn->framesize : (uint32_t)fn->max_reg + 1u;
+            if (TV_UNLIKELY(need > proc->regfile.capacity)
+                    && tv_regfile_grow(&proc->regfile, need) != 0) {
+                fprintf(stderr, "FATAL: tv_process_create: register file for the entry frame\n");
+                abort();
+            }
+        }
         proc->core.active_regfile   = &proc->regfile;
         proc->core.base_regfile     = &proc->regfile;
         proc->core.bnt_null_bits_cache = proc->regfile.null_bits;
@@ -245,11 +252,19 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
         proc->core.code = (tv_instruction*)fn->base;
         proc->core.const_base = TV_FN_KBASE(proc->core.program, fn);
 
-        tv_regfile_init_prealloc(&proc->regfile, TV_REGFILE_INITIAL_CAPACITY,
+        tv_regfile_init_prealloc(&proc->regfile, TV_PROC_REGFILE_SLOTS,
                                  rt->program->has_bnt,
                                  (tv_reg*)((char*)TV_PROC_SLAB_BASE(proc) + TV_REGFILE_RESIDUE
                                            + TV_PROC_SLAB_COLOUR(TV_PROC_SLAB_BASE(proc))));
 
+        {
+            uint32_t need = fn->framesize > (uint32_t)fn->max_reg + 1u ? fn->framesize : (uint32_t)fn->max_reg + 1u;
+            if (TV_UNLIKELY(need > proc->regfile.capacity)
+                    && tv_regfile_grow(&proc->regfile, need) != 0) {
+                fprintf(stderr, "FATAL: tv_process_create: register file for the entry frame\n");
+                abort();
+            }
+        }
         proc->core.active_regfile   = &proc->regfile;
         proc->core.base_regfile     = &proc->regfile;
         proc->core.bnt_null_bits_cache = proc->regfile.null_bits;
@@ -291,6 +306,8 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
     proc->result_is_null = 0;
     atomic_store_explicit(&proc->exit_status, 0, memory_order_relaxed);
     proc->from_main_steal = 0;
+    proc->placed_by_load = 0;
+    proc->accepting = 0;
     proc->has_chan_arg = 0;
 #ifdef TV_FOREIGN_REF_LAZY_INDEX
     proc->foreign_ref_scan_work = 0;
@@ -310,8 +327,8 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
     proc->si_steal_outcome_logged = 0;
 #endif
 
+    tv_export_table_init_lazy(&proc->export_table);
     if (from_cache) {
-        tv_export_table_init(&proc->export_table);
         proc->num_foreign_refs = 0;
         proc->cap_foreign_refs = 0;
         proc->foreign_ref_index = NULL;
@@ -326,7 +343,6 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
         atomic_store_explicit(&proc->blocked_queue, (tv_wait_queue*)NULL,
                               memory_order_relaxed);
     } else {
-        tv_export_table_init(&proc->export_table);
         proc->adopted_exports = NULL;
         proc->num_adopted_exports = 0;
         proc->cap_adopted_exports = 0;
@@ -395,9 +411,6 @@ tv_process* tv_process_create(tv_runtime* rt, tv_process* parent,
 
 tv_process* tv_process_create_from_base(tv_runtime* rt, tv_process* parent,
                                          uint16_t func_index) {
-    if (parent && !atomic_load_explicit(&rt->scheduler.workers_started,
-                                        memory_order_acquire))
-        tv_scheduler_start_workers(&rt->scheduler);
     return tv_process_create(rt, parent, func_index);
 }
 
@@ -553,9 +566,8 @@ void tv_process_free_owned(tv_process* proc) {
     free_export_table(proc);
 }
 
-static void tv_pid_entry_maybe_recycle_generation(tv_pid_table* table,
-                                                   uint32_t pid,
-                                                   uint32_t expected_gen);
+static void tv_pid_entry_recycle_w(tv_pid_table* table, uint32_t pid,
+                                   uint32_t expected_gen, struct tv_worker* worker);
 
 enum { TV_PIN_OPEN = 1, TV_PIN_READER = 2 };
 
@@ -579,7 +591,7 @@ void tv_process_destroy(tv_runtime* rt, struct tv_worker* worker,
     }
 #endif
     TV_STAT_INC(rt, processes_destroyed);
-    if (tv_guard_on) { tv_guard_ended_set(proc->public_pid, tv_guard_identity(proc).slot); if (TV_UNLIKELY(proc->guard_nrecent)) tv_guard_recent_flush(proc); }
+    if (tv_guard_on) { tv_guard_ended_set(proc->guard_generation, tv_guard_identity(proc).slot); if (TV_UNLIKELY(proc->guard_nrecent)) tv_guard_recent_flush(proc); }
 
 
     if (atomic_load_explicit(&proc->blocked_channel, memory_order_relaxed))
@@ -600,8 +612,7 @@ void tv_process_destroy(tv_runtime* rt, struct tv_worker* worker,
         tv_pid_table* table = &rt->pid_table;
         tv_pid_entry* e = &table->entries[pid];
         int defer = 0;
-        tv_mutex_lock(&table->free_lock);
-        if (atomic_load_explicit(&e->alloc_gen, memory_order_relaxed)
+        if (atomic_load_explicit(&e->alloc_gen, memory_order_acquire)
                 == pid_gen) {
             matched_entry = 1;
             tv_process* cur = atomic_load_explicit(&e->proc,
@@ -612,25 +623,30 @@ void tv_process_destroy(tv_runtime* rt, struct tv_worker* worker,
                 abort();
             }
             tv_pid_close_pins(e);
-            if (cur == proc)
+            atomic_store_explicit(&e->pending_destroy_proc, proc,
+                                  memory_order_seq_cst);
+            uint32_t pins;
+            if (cur == proc) {
                 atomic_store_explicit(&e->proc, (tv_process*)NULL,
-                                      memory_order_relaxed);
-            if (atomic_load_explicit(&e->refcount, memory_order_relaxed)
-                    > 0) {
-                atomic_store_explicit(&e->pending_destroy_proc, proc,
-                                      memory_order_release);
-                defer = 1;
+                                      memory_order_seq_cst);
+                /* the struct's own pin goes; whoever drops the last one after it finalizes */
+                pins = atomic_fetch_sub_explicit(&e->refcount, 1, memory_order_seq_cst) - 1;
+            } else {
+                pins = atomic_load_explicit(&e->refcount, memory_order_seq_cst);
             }
+            if (pins != 0
+                    || atomic_exchange_explicit(&e->pending_destroy_proc,
+                           (tv_process*)NULL, memory_order_seq_cst) != proc)
+                defer = 1;
         }
-        tv_mutex_unlock(&table->free_lock);
         if (defer) return;
     }
 
     tv_process_finalize_struct(rt, worker, proc, NULL);
     /* Finalization can free proc or trigger another recycle opportunity. Use
-       only the saved identity, revalidated under free_lock before reuse. */
+       only the saved identity, checked against the entry's generation before reuse. */
     if (matched_entry)
-        tv_pid_entry_maybe_recycle_generation(&rt->pid_table, pid, pid_gen);
+        tv_pid_entry_recycle_w(&rt->pid_table, pid, pid_gen, worker);
 }
 
 void tv_process_finalize_struct(tv_runtime* rt, struct tv_worker* worker,
@@ -667,7 +683,7 @@ void tv_process_finalize_struct(tv_runtime* rt, struct tv_worker* worker,
     if (proc->features & TV_FEAT_HAS_CHAN_REFS)
         tv_proc_chan_release_all(proc, rt);
     if (worker && proc->core.gc) {
-        tv_gc_reset(proc->core.gc);
+        if (!tv_gc_untouched(proc->core.gc)) tv_gc_reset(proc->core.gc);
         if (tv_worker_cache_push(worker, proc)) {
             return;
         }
@@ -704,15 +720,15 @@ void tv_pid_table_init(tv_pid_table* table, uint32_t capacity) {
     table->capacity = capacity;
     atomic_store(&table->next_pid, 0);
 #ifdef TV_TEST_PUBLIC_PID_START
-    atomic_init(&table->next_public_pid, TV_TEST_PUBLIC_PID_START);
+    table->public_base = TV_TEST_PUBLIC_PID_START;
 #else
-    atomic_init(&table->next_public_pid, 0);
+    table->public_base = 0;
 #endif
-    table->free_list = TV_MALLOC(capacity * sizeof(uint32_t));
-    if (!table->free_list) {
-        fprintf(stderr, "FATAL: tv_pid_table_init: free_list malloc failed\n");
-        abort();
-    }
+    uint64_t count = TV_PUBLIC_PID_LIMIT - table->public_base;
+    table->public_rows = capacity ? count / capacity : 0;
+    table->public_tail = capacity ? count % capacity : 0;
+    table->free_list = NULL;
+    atomic_store(&table->free_head, 0);
     atomic_store(&table->free_count, 0);
     table->free_capacity = capacity;
     tv_mutex_init(&table->free_lock);
@@ -722,15 +738,25 @@ void tv_pid_table_init(tv_pid_table* table, uint32_t capacity) {
 void tv_pid_table_forget(tv_pid_table* table, tv_process* proc) {
     if (!table || !table->entries || !proc) return;
     if (proc->pid >= table->capacity) return;
-    tv_mutex_lock(&table->free_lock);
     tv_process* cur = atomic_load_explicit(&table->entries[proc->pid].proc,
                                             memory_order_relaxed);
     if (cur == proc) {
         tv_pid_close_pins(&table->entries[proc->pid]);
         atomic_store_explicit(&table->entries[proc->pid].proc,
                               (tv_process*)NULL, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&table->entries[proc->pid].refcount, 1,   /* the struct's own pin */
+                                  memory_order_seq_cst);
     }
-    tv_mutex_unlock(&table->free_lock);
+}
+
+/* Both PID entries and their smaller guard end stamps are written on
+ * exit. Spread successive allocations by 16 slots (128 bytes of stamps)
+ * to reduce false sharing when workers reuse their first few slots.
+ * Transpose each full 16x16 block. Leave a partial tail in order.
+ * Teardown maps the same fresh indices. Recycled slots skip this step. */
+static inline uint32_t pid_fresh_slot(const tv_pid_table* table, uint32_t i) {
+    if ((i | 255u) >= table->capacity) return i;
+    return (i & ~255u) | ((i & 15u) << 4) | ((i >> 4) & 15u);
 }
 
 void tv_pid_table_destroy(tv_pid_table* table) {
@@ -745,6 +771,7 @@ void tv_pid_table_destroy(tv_pid_table* table) {
         for (uint32_t i = 0; i < table->capacity; i++) {
             uint32_t rc = atomic_load_explicit(&table->entries[i].refcount,
                                                memory_order_relaxed);
+            if (rc && atomic_load_explicit(&table->entries[i].proc, memory_order_relaxed)) rc--;   /* its own pin */
             if (rc != 0) {
                 fprintf(stderr,
                     "TVV: pid %u refcount=%u at pid-table destroy "
@@ -755,14 +782,17 @@ void tv_pid_table_destroy(tv_pid_table* table) {
     }
 #endif
     if (table->entries) {
-        for (uint32_t i = 0; i < table->capacity; i++) {
+        uint32_t used = atomic_load_explicit(&table->next_pid, memory_order_relaxed);
+        if (used > table->capacity) used = table->capacity;
+        for (uint32_t i = 0; i < used; i++) {
+            uint32_t pid = pid_fresh_slot(table, i);
             tv_process* pending = atomic_exchange_explicit(
-                &table->entries[i].pending_destroy_proc, (tv_process*)NULL,
+                &table->entries[pid].pending_destroy_proc, (tv_process*)NULL,
                 memory_order_acquire);
             if (pending)
                 tv_process_finalize_struct(NULL, NULL, pending, NULL);
             tv_process* live = atomic_exchange_explicit(
-                &table->entries[i].proc, (tv_process*)NULL,
+                &table->entries[pid].proc, (tv_process*)NULL,
                 memory_order_acquire);
             if (live)
                 tv_process_finalize_struct(NULL, NULL, live, NULL);
@@ -778,56 +808,187 @@ void tv_pid_table_destroy(tv_pid_table* table) {
     table->free_list = NULL;
 }
 
+/* Only after 2^34 lives in the same slot at the default capacity.
+ * Claim a number from another slot without touching its process, pins
+ * or completion word. A concurrent allocator there skips the claimed
+ * generation. Spread hot slots over different donors. Since cursors
+ * only advance, one unsuccessful pass proves exhaustion. */
+__attribute__((cold, noinline))
+static uint64_t borrow_pid(tv_pid_table* table, uint32_t pid) {
+    /* Only the allocator holding pid reads or writes its hint. Borrowers
+     * touch only the donor's atomic counter. The hint survives recycling,
+     * and still has to win the same claim as a freshly found candidate. */
+    uint8_t* hint = table->entries[pid].donor_hint;
+    uint32_t saved = hint[0] | ((uint32_t)hint[1] << 8) | ((uint32_t)hint[2] << 16);
+    uint32_t slot = saved ? saved - 1 : (pid * 2654435761u + 1u) % table->capacity;
+    for (uint32_t left = table->capacity; left; --left) {
+        _Atomic uint64_t* word = &table->entries[slot].guard_generation;
+        uint64_t g = atomic_load_explicit(word, memory_order_relaxed);
+        uint64_t limit = table->public_rows + (slot < table->public_tail);
+        while (g < limit) {
+            if (atomic_compare_exchange_weak_explicit(word, &g, g + 1,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                /* Larger custom tables can always fall back to scanning. */
+                if (saved != slot + 1 && slot < 0xffffffu) {
+                    hint[0] = (uint8_t)(slot + 1);
+                    hint[1] = (uint8_t)((slot + 1) >> 8);
+                    hint[2] = (uint8_t)((slot + 1) >> 16);
+                }
+                return table->public_base + g * table->capacity + slot;
+            }
+        }
+        if (++slot == table->capacity) slot = 0;
+    }
+    fprintf(stderr, "FATAL: more spawns than one run allows\n");
+    exit(1);
+}
+
 static void tv_pid_entry_reset(tv_pid_table* table, uint32_t pid,
                                tv_process* proc) {
-    proc->public_pid = atomic_fetch_add_explicit(&table->next_public_pid, 1, memory_order_relaxed);
-    if (proc->public_pid >= TV_PUBLIC_PID_LIMIT) {
-        fprintf(stderr, "FATAL: more spawns than one run allows\n");
-        exit(1);
-    }
+    /* At capacity 2^21 this is (g << 21) | pid. Check before multiplying:
+     * a hot slot can keep spawning after its own public numbers run out.
+     * Each spawn advances at most two cursors, so neither can wrap. */
+    uint64_t g = atomic_fetch_add_explicit(&table->entries[pid].guard_generation,
+                                            1, memory_order_relaxed);
+    proc->guard_generation = g + 1;
+    uint64_t limit = table->public_rows + (pid < table->public_tail);
+    proc->public_pid = g < limit
+                     ? table->public_base + g * table->capacity + pid
+                     : borrow_pid(table, pid);
     atomic_store_explicit(&table->entries[pid].proc, proc,
                           memory_order_relaxed);
-    atomic_store_explicit(&table->entries[pid].refcount, 0,
-                          memory_order_relaxed);
+    atomic_fetch_add_explicit(&table->entries[pid].refcount, 1,
+                              memory_order_relaxed);
     atomic_store_explicit(&table->entries[pid].chain_refcount, 0,
                           memory_order_relaxed);
     atomic_store_explicit(&table->entries[pid].pending_destroy_proc,
                           (tv_process*)NULL, memory_order_relaxed);
-    atomic_fetch_add_explicit(&table->entries[pid].alloc_gen, 1,
-                              memory_order_relaxed);
     proc->pid_gen = atomic_load_explicit(&table->entries[pid].alloc_gen,
-                                         memory_order_relaxed);
+                                         memory_order_relaxed) + 1u;
+    atomic_store_explicit(&table->entries[pid].alloc_gen, proc->pid_gen,
+                          memory_order_relaxed);
     atomic_store_explicit(&table->entries[pid].redirect_to, pid,
                           memory_order_release);
     atomic_store_explicit(&table->entries[pid].pin_gate, TV_PIN_OPEN,
                           memory_order_release);
 }
 
-uint32_t tv_pid_table_alloc(tv_pid_table* table, tv_process* proc) {
-    uint32_t pid;
+#define TV_PID_MAG_CAP   64u
+#define TV_PID_MAG_BATCH 32u
+#define TV_PID_SPARE_BUSY UINT32_MAX
 
-    if (atomic_load_explicit(&table->free_count, memory_order_relaxed) > 0) {
-        tv_mutex_lock(&table->free_lock);
-        uint32_t fc = atomic_load_explicit(&table->free_count,
-                                            memory_order_relaxed);
-        if (fc > 0) {
-            pid = table->free_list[fc - 1];
-            atomic_store_explicit(&table->free_count, fc - 1,
-                                  memory_order_relaxed);
-            tv_pid_entry_reset(table, pid, proc);
-            tv_mutex_unlock(&table->free_lock);
-            return pid;
+/* Free pids that no worker holds sit on one stack, linked through their own entries
+ * (chain_refcount holds the next pid + 1 while an entry is free). A push is one compare-and-swap
+ * of a ready chain. A take is one exchange of the whole stack, so no taker ever reads a link
+ * another thread could change, and the stack has no A-B-A case. */
+static inline uint32_t pid_free_next(tv_pid_table* table, uint32_t pid) {
+    return atomic_load_explicit(&table->entries[pid].chain_refcount, memory_order_relaxed);
+}
+
+static void pid_free_push_chain(tv_pid_table* table, uint32_t first, uint32_t last, uint32_t n) {
+    uint32_t head = atomic_load_explicit(&table->free_head, memory_order_relaxed);
+    do {
+        atomic_store_explicit(&table->entries[last].chain_refcount, head, memory_order_relaxed);
+    } while (!atomic_compare_exchange_weak_explicit(&table->free_head, &head, first + 1,
+                                                    memory_order_release, memory_order_relaxed));
+    atomic_fetch_add_explicit(&table->free_count, n, memory_order_relaxed);
+}
+
+static uint32_t pid_free_take_all(tv_pid_table* table) {
+    if (atomic_load_explicit(&table->free_head, memory_order_relaxed) == 0) return 0;
+    uint32_t head = atomic_exchange_explicit(&table->free_head, 0, memory_order_acquire);
+    if (head) atomic_store_explicit(&table->free_count, 0, memory_order_relaxed);
+    return head;
+}
+
+static uint32_t pid_chain_adopt(tv_pid_table* table, struct tv_worker* worker, uint32_t head) {
+    uint32_t pid = head - 1;
+    uint32_t next = pid_free_next(table, pid);
+    uint32_t n = worker->pid_mag_n;
+    while (next && n < TV_PID_MAG_BATCH) {
+        uint32_t q = next - 1;
+        next = pid_free_next(table, q);
+        worker->pid_mag[n++] = q;
+    }
+    worker->pid_mag_n = n;
+    atomic_store_explicit(&worker->pid_spare, next, memory_order_release);
+    return pid;
+}
+
+static uint32_t pid_spare_take(struct tv_worker* victim) {
+    uint32_t head = atomic_load_explicit(&victim->pid_spare, memory_order_acquire);
+    for (;;) {
+        if (head == 0) return 0;
+        if (head == TV_PID_SPARE_BUSY) {
+            tv_thread_yield();
+            head = atomic_load_explicit(&victim->pid_spare, memory_order_acquire);
+        } else if (atomic_compare_exchange_weak_explicit(&victim->pid_spare, &head, 0,
+                                                         memory_order_acquire, memory_order_acquire)) {
+            return head;
         }
-        tv_mutex_unlock(&table->free_lock);
+    }
+}
+
+__attribute__((cold, noinline))
+static uint32_t pid_reclaim_spare(tv_pid_table* table, struct tv_worker* worker) {
+    uint32_t head = pid_free_take_all(table);
+    tv_scheduler* sched = worker->scheduler;
+    if (!head && sched) {
+        for (uint32_t i = 0; !head && i < sched->num_workers; i++)
+            if (&sched->workers[i] != worker) head = pid_spare_take(&sched->workers[i]);
+        tv_worker* mw = sched->main_worker;
+        if (!head && mw && mw != worker) head = pid_spare_take(mw);
+    }
+    if (!head) return TV_PID_NONE;
+    atomic_store_explicit(&worker->pid_spare, TV_PID_SPARE_BUSY, memory_order_release);
+    return pid_chain_adopt(table, worker, head);
+}
+
+uint32_t tv_pid_table_alloc_w(tv_pid_table* table, tv_process* proc, struct tv_worker* worker) {
+    uint32_t pid = TV_PID_NONE;
+
+    if (worker) {
+        if (worker->pid_mag_n) {
+            pid = worker->pid_mag[--worker->pid_mag_n];
+        } else {
+            uint32_t head = atomic_exchange_explicit(&worker->pid_spare, TV_PID_SPARE_BUSY,
+                                                     memory_order_acquire);
+            if (!head) head = pid_free_take_all(table);
+            if (head) pid = pid_chain_adopt(table, worker, head);
+            else atomic_store_explicit(&worker->pid_spare, 0, memory_order_release);
+        }
+    } else {
+        /* no worker to keep the rest (the root, tests): one pid, the others go back */
+        uint32_t head = pid_free_take_all(table);
+        if (head) {
+            pid = head - 1;
+            uint32_t rest = pid_free_next(table, pid);
+            if (rest) {
+                uint32_t last = rest - 1, n = 1;
+                for (uint32_t nx; (nx = pid_free_next(table, last)) != 0; last = nx - 1) n++;
+                pid_free_push_chain(table, rest - 1, last, n);
+            }
+        }
+    }
+    if (pid != TV_PID_NONE) {
+        tv_pid_entry_reset(table, pid, proc);
+        return pid;
     }
 
     pid = atomic_fetch_add_explicit(&table->next_pid, 1, memory_order_relaxed);
     if (TV_UNLIKELY(pid >= table->capacity)) {
         atomic_fetch_sub_explicit(&table->next_pid, 1, memory_order_relaxed);
-        return TV_PID_NONE;
+        pid = worker ? pid_reclaim_spare(table, worker) : TV_PID_NONE;
+        if (pid == TV_PID_NONE) return TV_PID_NONE;
+    } else {
+        pid = pid_fresh_slot(table, pid);
     }
     tv_pid_entry_reset(table, pid, proc);
     return pid;
+}
+
+uint32_t tv_pid_table_alloc(tv_pid_table* table, tv_process* proc) {
+    return tv_pid_table_alloc_w(table, proc, NULL);
 }
 
 tv_process* tv_pid_table_get_ref(tv_pid_table* table, uint32_t pid) {
@@ -852,105 +1013,78 @@ tv_process* tv_pid_table_get_ref(tv_pid_table* table, uint32_t pid) {
 void tv_pid_table_on_death(tv_pid_table* table, uint32_t dead_pid,
                            uint32_t parent_pid, uint32_t parent_gen,
                            uint8_t exit_status) {
-    uint32_t target = (parent_pid == dead_pid) ? UINT32_MAX : parent_pid;
-
+    (void)parent_pid; (void)parent_gen;
     atomic_store_explicit(&table->entries[dead_pid].last_exit_status,
                           exit_status, memory_order_relaxed);
     /* a reply token, and a descriptor wait's, minted by the dead process can no longer match the
      * entry's generation, and so cannot reach the next process given this pid */
     atomic_fetch_add_explicit(&table->entries[dead_pid].io_gen, 1, memory_order_release);
-
-    tv_mutex_lock(&table->free_lock);
-    if (target != UINT32_MAX &&
-        (target >= table->capacity ||
-         atomic_load_explicit(&table->entries[target].alloc_gen,
-                              memory_order_relaxed) != parent_gen)) {
-        target = UINT32_MAX;
-    }
-    if (target != UINT32_MAX) {
-        atomic_fetch_add_explicit(&table->entries[target].chain_refcount,
-                                   1, memory_order_relaxed);
-    }
     atomic_store_explicit(&table->entries[dead_pid].redirect_to,
-                          target, memory_order_release);
-    /* Redirect hides the dead process; retain proc for destruction or teardown
-       while surviving children still hold its allocation. */
-    tv_mutex_unlock(&table->free_lock);
+                          UINT32_MAX, memory_order_release);
 }
 
-static void tv_pid_entry_maybe_recycle_generation(tv_pid_table* table,
-                                                   uint32_t pid,
-                                                   uint32_t expected_gen) {
-next_entry:;
-    uint32_t rd = atomic_load(&table->entries[pid].redirect_to);
-    if (atomic_load(&table->entries[pid].alloc_gen) == expected_gen &&
-        rd != pid &&
-        atomic_load(&table->entries[pid].proc) == NULL &&
-        atomic_load(&table->entries[pid].refcount) == 0 &&
-        atomic_load(&table->entries[pid].chain_refcount) == 0) {
-        uint32_t drained = UINT32_MAX;
-        uint32_t drained_gen = 0;
-        tv_process* stranded = NULL;
-        tv_mutex_lock(&table->free_lock);
-        rd = atomic_load(&table->entries[pid].redirect_to);
-        if (atomic_load(&table->entries[pid].alloc_gen) == expected_gen &&
-            rd != pid &&
-            atomic_load(&table->entries[pid].proc) == NULL &&
-            atomic_load(&table->entries[pid].refcount) == 0 &&
-            atomic_load(&table->entries[pid].chain_refcount) == 0) {
-            if (rd != UINT32_MAX && rd < table->capacity) {
-                uint32_t cc = atomic_load_explicit(
-                    &table->entries[rd].chain_refcount,
-                    memory_order_relaxed);
-                if (cc == 0) {
-                    tv_pid_sat_record(2, rd, pid,
-                                      atomic_load(&table->entries[rd].alloc_gen),
-                                      0);
-                } else {
-                    atomic_fetch_sub_explicit(
-                        &table->entries[rd].chain_refcount, 1,
-                        memory_order_relaxed);
-                    if (cc == 1 &&
-                        atomic_load_explicit(&table->entries[rd].redirect_to,
-                                             memory_order_relaxed) != rd) {
-                        drained = rd;
-                        drained_gen = atomic_load_explicit(
-                            &table->entries[rd].alloc_gen, memory_order_relaxed);
-                    }
-                }
-            }
-            if (atomic_load_explicit(&table->entries[pid].pending_destroy_proc,
-                                     memory_order_relaxed))
-                stranded = atomic_exchange_explicit(
-                    &table->entries[pid].pending_destroy_proc,
-                    (tv_process*)NULL, memory_order_acquire);
-            atomic_store_explicit(&table->entries[pid].proc,
-                                  (tv_process*)NULL, memory_order_relaxed);
-            atomic_store_explicit(&table->entries[pid].chain_refcount, 0,
-                                  memory_order_relaxed);
-            atomic_fetch_add_explicit(&table->entries[pid].alloc_gen, 1,
-                                      memory_order_relaxed);
-            atomic_store_explicit(&table->entries[pid].redirect_to, pid,
-                                  memory_order_release);
-            uint32_t fc = atomic_load_explicit(&table->free_count,
-                                                memory_order_relaxed);
-            if (fc < table->free_capacity) {
-                table->free_list[fc] = pid;
-                atomic_store_explicit(&table->free_count, fc + 1,
-                                      memory_order_relaxed);
-            }
-        }
-        tv_mutex_unlock(&table->free_lock);
-        if (stranded)
-            tv_process_finalize_struct(
-                (struct tv_runtime*)stranded->core.runtime, NULL,
-                stranded, NULL);
-        if (drained != UINT32_MAX) {
-            pid = drained;
-            expected_gen = drained_gen;
-            goto next_entry;
-        }
+static void tv_pid_free_push(tv_pid_table* table, uint32_t pid, struct tv_worker* worker) {
+    if (!worker) {
+        pid_free_push_chain(table, pid, pid, 1);
+        return;
     }
+    if (worker->pid_mag_n == TV_PID_MAG_CAP) {
+        /* a full magazine gives half of itself to the table as one chain */
+        uint32_t first = worker->pid_mag[--worker->pid_mag_n], last = first;
+        for (uint32_t i = 1; i < TV_PID_MAG_BATCH; i++) {
+            uint32_t next = worker->pid_mag[--worker->pid_mag_n];
+            atomic_store_explicit(&table->entries[last].chain_refcount, next + 1, memory_order_relaxed);
+            last = next;
+        }
+        pid_free_push_chain(table, first, last, TV_PID_MAG_BATCH);
+    }
+    worker->pid_mag[worker->pid_mag_n++] = pid;
+}
+
+/* A dead entry (redirect_to == UINT32_MAX) with no struct and no pin is claimed by moving its
+ * redirect to TV_PID_RECYCLING: one caller wins, and to every other the entry is neither dead
+ * nor alive until the winner frees it or gives it back. Under the claim the conditions are read
+ * again. A destroyer or a last unpin that looked while the claim was held backed off, so a
+ * winner that gives the entry back looks once more itself: its store of the redirect and their
+ * stores of `proc` and `refcount` are sequentially consistent, and one side sees the other. */
+#define TV_PID_RECYCLING (UINT32_MAX - 1u)
+static void tv_pid_entry_recycle_w(tv_pid_table* table, uint32_t pid,
+                                   uint32_t expected_gen, struct tv_worker* worker) {
+    tv_pid_entry* e = &table->entries[pid];
+    for (;;) {
+        if (atomic_load_explicit(&e->alloc_gen, memory_order_acquire) != expected_gen) return;
+        if (atomic_load_explicit(&e->redirect_to, memory_order_seq_cst) != UINT32_MAX) return;
+        if (atomic_load_explicit(&e->proc, memory_order_seq_cst) != NULL) return;
+        if (atomic_load_explicit(&e->refcount, memory_order_seq_cst) != 0) return;
+        uint32_t dead = UINT32_MAX;
+        TV_CHAOS_YIELD();
+        TV_CHAOS_PROBE(TV_PROBE_RECYCLE_READ_DEAD);
+        if (!atomic_compare_exchange_strong_explicit(&e->redirect_to, &dead, TV_PID_RECYCLING,
+                                                     memory_order_seq_cst, memory_order_seq_cst))
+            return;
+        TV_CHAOS_PROBE(TV_PROBE_RECYCLE_CLAIMED);
+        if (atomic_load_explicit(&e->alloc_gen, memory_order_seq_cst) == expected_gen
+                && atomic_load_explicit(&e->proc, memory_order_seq_cst) == NULL
+                && atomic_load_explicit(&e->refcount, memory_order_seq_cst) == 0)
+            break;
+        atomic_store_explicit(&e->redirect_to, UINT32_MAX, memory_order_seq_cst);
+        expected_gen = atomic_load_explicit(&e->alloc_gen, memory_order_seq_cst);
+    }
+    tv_process* stranded = atomic_exchange_explicit(&e->pending_destroy_proc,
+                                                    (tv_process*)NULL, memory_order_seq_cst);
+    atomic_store_explicit(&e->chain_refcount, 0, memory_order_relaxed);
+    atomic_store_explicit(&e->alloc_gen, expected_gen + 1, memory_order_release);
+    atomic_store_explicit(&e->redirect_to, pid, memory_order_release);
+    tv_pid_free_push(table, pid, worker);
+    if (stranded)
+        tv_process_finalize_struct(
+            (struct tv_runtime*)stranded->core.runtime, NULL,
+            stranded, NULL);
+}
+
+void tv_pid_entry_maybe_recycle_generation(tv_pid_table* table, uint32_t pid,
+                                           uint32_t expected_gen) {
+    tv_pid_entry_recycle_w(table, pid, expected_gen, NULL);
 }
 
 void tv_pid_entry_maybe_recycle(tv_pid_table* table, uint32_t pid) {
@@ -975,7 +1109,7 @@ void tv_pid_ref_dec_w(struct tv_runtime* rt, uint32_t pid,
     atomic_fetch_add_explicit(&tv_dbg_pid_dec_calls, 1, memory_order_relaxed);
 #endif
     uint32_t old = atomic_fetch_sub_explicit(
-        &table->entries[pid].refcount, 1, memory_order_acq_rel);
+        &table->entries[pid].refcount, 1, memory_order_seq_cst);
     if (old == 0 || old >= 0x80000000u) {
         uint32_t v = atomic_load_explicit(&table->entries[pid].refcount,
                                           memory_order_relaxed);
@@ -995,11 +1129,12 @@ void tv_pid_ref_dec_w(struct tv_runtime* rt, uint32_t pid,
 
     tv_process* pending = atomic_exchange_explicit(
         &table->entries[pid].pending_destroy_proc, (tv_process*)NULL,
-        memory_order_acquire);
+        memory_order_seq_cst);
     if (pending) {
         tv_process_finalize_struct(rt, worker, pending, NULL);
     }
-    tv_pid_entry_maybe_recycle(table, pid);
+    tv_pid_entry_recycle_w(table, pid,
+        atomic_load_explicit(&table->entries[pid].alloc_gen, memory_order_acquire), worker);
 }
 
 void tv_pid_ref_dec(struct tv_runtime* rt, uint32_t pid) {
@@ -2022,7 +2157,6 @@ void tv_proc_settle_exit(tv_process* proc, int crashed) {
 
 static void tv_proc_forward_left(tv_process* proc);
 
-__attribute__((cold))
 void handle_completion(tv_process* proc, int run_status) {
     TV_DBG_HOT("[DBG][proc] completion ENTER pid=%u status=%d parent_pid=%u\n",
             proc->pid, run_status, proc->parent ? proc->parent->pid : 0);
@@ -2032,7 +2166,7 @@ void handle_completion(tv_process* proc, int run_status) {
     /* a wait on a process's handle that a kill cut short: this process leaves its queue */
     tv_await_leave(proc);
     /* a select this process never finished: its packets, nodes and token go (tv_channel.c) */
-    tv_select_abandon(&proc->inline_select_ctx, proc);
+    if (proc->inline_select_ctx.armed) tv_select_abandon(&proc->inline_select_ctx, proc);
     /* a `when` owner's end closes its mailbox and fails the askers it leaves (tv_mailbox.c) */
     if (atomic_load_explicit(&proc->owned_mb, memory_order_acquire)) tv_mb_owner_end(proc);
     /* an answer this process never took: the owner's export, or the channel reference, goes */
@@ -2047,7 +2181,7 @@ void handle_completion(tv_process* proc, int run_status) {
 
     tv_proc_settle_exit(proc, run_status != 0);
     tv_proc_detach_error_message(proc);
-    tv_message_abort(&proc->core);
+    if (proc->core.arena_parent_gc || proc->core.arena_pending_msg) tv_message_abort(&proc->core);
 
     if (!proc->parent && rt) {
         rt->root_result        = proc->result;
@@ -2088,7 +2222,11 @@ void handle_completion(tv_process* proc, int run_status) {
         completion_pinned = 1;
     }
 
-    tv_deliver_result_info dr = tv_deliver_result(proc, parent);
+    /* A handle-less child has no result destination or waiters. It still
+     * marks itself dead under the completion pin before retiring its PID. */
+    tv_deliver_result_info dr = {0};
+    if (proc->wrapper) dr = tv_deliver_result(proc, parent);
+    else tv_ps_mark_dead(&proc->packed_state);
     int had_awaiter    = dr.flags & 1;
 
     TV_DBG_HOT("[DBG][proc] completion pid=%u had_awaiter=%d\n",
@@ -2240,7 +2378,61 @@ tv_runtime* tv_runtime_create(tv_loaded_program* prog,
 
     tvloader_join_ffi(prog);
 
+    tv_runtime_set_args(rt, 0, NULL);
+
     return rt;
+}
+
+static tv_string* tv_arg_string_new(tv_gc* gc, const char* text) {
+    const uint8_t* bytes = (const uint8_t*)text;
+    uint64_t len = (uint64_t)strlen(text);
+    int valid = tv_utf8_is_valid(bytes, len);
+    uint64_t out_len = valid ? len : tv_utf8_repair_len(bytes, len);
+    tv_string* str = (tv_string*)tv_gc_alloc_nogc(gc, sizeof(tv_string) + (size_t)out_len + 1,
+                                                  TV_OBJ_STRING);
+    if (!str) return NULL;
+    str->data = (uint8_t*)(str + 1);
+    if (valid) memcpy(str->data, bytes, (size_t)len);
+    else tv_utf8_repair_into(str->data, bytes, len);
+    str->len = out_len;
+    str->char_count = out_len ? tv_utf8_codepoint_count(str->data, out_len) : 0;
+    str->hash = 0;
+    str->_ipad = 0;
+    str->data[out_len] = '\0';
+    return str;
+}
+
+void tv_runtime_set_args(tv_runtime* rt, int argc, char** argv) {
+    if (argc <= 0 || !argv) { argc = 0; argv = NULL; }
+    rt->user_argc = argc;
+    rt->user_argv = argv;
+
+    tv_process* root = rt->root_process;
+    tv_loaded_function* entry = &rt->program->functions[rt->program->entry_func_index];
+    if (!root || entry->num_params == 0) return;
+
+    tv_gc* gc = root->core.gc;
+    size_t data_size = (size_t)argc * sizeof(uintptr_t);
+    tv_array* arr = (tv_array*)tv_gc_calloc_nogc(gc, sizeof(tv_array) + data_size, TV_OBJ_ARRAY_PTR);
+    if (!arr) {
+        fprintf(stderr, "FATAL: tv_runtime_set_args: no memory for the argument array\n");
+        abort();
+    }
+    arr->len = (uint64_t)argc;
+    arr->cap = (uint64_t)argc;
+    arr->isptr = 1;
+    arr->esize = sizeof(uintptr_t);
+    arr->data = (uint8_t*)(arr + 1);
+    uintptr_t* elems = (uintptr_t*)arr->data;
+    for (int i = 0; i < argc; i++) {
+        tv_string* s = tv_arg_string_new(gc, argv[i]);
+        if (!s) {
+            fprintf(stderr, "FATAL: tv_runtime_set_args: no memory for argument %d\n", i);
+            abort();
+        }
+        elems[i] = (uintptr_t)s;
+    }
+    root->core.base[0].ptr = (uintptr_t)arr;
 }
 
 void tv_runtime_wait(tv_runtime* rt) {

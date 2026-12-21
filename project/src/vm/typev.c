@@ -730,6 +730,7 @@ tv_proc_wrapper* tv_proc_table_full(tv_core* core) {
     w->error_msg_len = sizeof(message) - 1;
     w->pid = TV_PID_NONE;
     w->public_pid = 0;
+    w->guard_generation = 0;
     w->exit_status = w->exit_crashed = 1;
     w->error_code = w->exit_code_raw = TV_ERR_SYSTEM_LIMIT;
     atomic_store_explicit(&w->state, TV_PROC_WRAPPER_COMPLETED, memory_order_release);
@@ -759,6 +760,7 @@ tv_proc_wrapper* proc_wrapper_alloc_init(tv_core* core, tv_process* child) {
                           memory_order_relaxed);
     wrapper->pid = child->pid;
     wrapper->public_pid = child->public_pid;
+    wrapper->guard_generation = child->guard_generation;
     {
         tv_runtime* rt = (tv_runtime*)core->runtime;
         tv_pid_ref_inc(&rt->pid_table, child->pid);

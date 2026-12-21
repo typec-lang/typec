@@ -131,7 +131,7 @@ static void calls(tc_writes *x, const void *key) {
 
 static int plain_receiver(tc_writes *x, const tc_expr *recv) {
     tc_sem *r = recv ? strip(x->cc, (tc_sem *)recv->sem) : NULL;
-    return r && (r->kind == TCS_STRING || r->kind == TCS_ARRAY);
+    return r && (is_string_sem(r) || r->kind == TCS_ARRAY);
 }
 
 static int has_body(const tc_method *m) { return m->body_expr || m->body_block; }

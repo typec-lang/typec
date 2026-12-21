@@ -146,7 +146,7 @@ tc_sem *generic_fn_value(tc_check *cc, tc_expr *e, tc_decl *fd, tc_sem *r);
 void fn_args_context(tc_check *cc, tc_expr *site, tc_sem *recv, const char *nm, int nl, tc_expr **args, int na);   /* spec 3.4.2: the expected type reaches the function names `e` may evaluate to */
 tc_sem *fn_value_want(tc_check *cc, const tc_expr *e);           /* the function type expected of the function name `e`, or NULL */
 int same_type_ctx(tc_check *cc, tc_sem *a, tc_sem *b);            /* one type under two descriptions (spec 2.3.2) */
-int joins_branches(const tc_expr *e);         /* an if / match / select expression or an array literal: its value joins several */
+int joins_branches(const tc_expr *e);         /* a result target can check several values individually */
 int join_unknown(tc_check *cc, tc_sem *t);   /* a join operand that decides nothing: any, a callee's free type parameter, an error */
 int is_empty_array_literal(const tc_expr *e);
 tc_expr *untyped_empty(const tc_expr *e);     /* the empty array literal a value with no type of its own comes from, or NULL */
@@ -157,9 +157,9 @@ tc_sem *eval_opcon(tc_check *cc, tc_expr *e, tc_gbind *b, int nb);
 int is_enum_sem(tc_sem *s);
 int sem_opaque_kind(tc_sem *s);               /* 0: not opaque, 1: integer-backed `opaque`, 2: `opaque<ptr>` */
 tc_sem *enum_backing(tc_check *cc, tc_sem *s);
-int is_strenum_sem(tc_sem *s);
+int is_strenum_sem(const tc_sem *s);
+int is_string_sem(const tc_sem *s);           /* string or a string union (spec 3.1.14) */
 int has_text_form(tc_check *cc, tc_sem *s);   /* string, number, bool, enum, string union: what `+` and `#` turn into text */
-int joins_text(tc_sem *s);                    /* a `+` operand that makes the operator a concatenation: string or string union */
 tc_sem *check_arith(tc_check *cc, tc_expr *e, tc_sem *a, tc_sem *b);
 tc_sem *check_bitwise(tc_check *cc, tc_expr *e, tc_sem *a, tc_sem *b);
 tc_sem *check_compare(tc_check *cc, tc_expr *e, tc_sem *a, tc_sem *b);
@@ -197,6 +197,18 @@ int prove_variant_rows_readonly(tc_check *cc, tc_sem *from, tc_sem *to, tc_varia
 /* -1: unrelated cast; 0: invalid callable contract; 1: validated or generic checked deferral. */
 int callable_cast_fit(tc_check *cc, tc_expr *cast, tc_sem *from, tc_sem *to);
 tc_sem *join_types(tc_check *cc, tc_sem *a, tc_sem *b);
+/* NULL means the accumulated type is complete. A mask records arguments
+ * absent from all constructors encountered during just this inference. */
+tc_sem *join_more_types(tc_check *cc, tc_sem *a, tc_sem *b, unsigned char **unused, const unsigned char *other);
+typedef struct {
+    tc_sem *target, *result;
+    unsigned char *unused;
+    tc_expr *literal, *empty;
+    int hint, clash;
+} tc_branch_join;
+tc_branch_join branch_context(tc_check *cc, tc_expr *e);
+void check_branch(tc_check *cc, tc_branch_join *join, tc_expr *body, int tail);
+tc_sem *branch_result(tc_check *cc, tc_branch_join *join, tc_expr *e, const char *message);
 int sem_mentions_named_structurally(tc_sem *t, const char *name, int len, int depth);
 int sem_mentions_named(tc_sem *t, const char *name, int len, int depth);
 int sem_has_named(tc_sem *t, int depth);

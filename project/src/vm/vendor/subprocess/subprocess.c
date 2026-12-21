@@ -34,6 +34,8 @@
 
 #include "subprocess.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,8 +46,8 @@
 #include <io.h>     /* _open_osfhandle, _read, _write, _close */
 #include <stdint.h> /* intptr_t */
 #else
-#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -67,6 +69,7 @@ struct tv_subprocess {
   int in_fd;       /* parent write end of child stdin, or -1 */
   int out_fd;      /* parent read end of child stdout, or -1 */
   int err_fd;      /* parent read end of child stderr, or -1 */
+  int reading_output;
   int detached;    /* started in its own session / process group */
   int reaped;      /* the child has been waited on */
   int exited;      /* cached: normal exit */
@@ -128,7 +131,7 @@ int tv_subprocess_errno(const tv_subprocess *p) {
 }
 
 long tv_subprocess_pid(const tv_subprocess *p) {
-  if (!p) {
+  if (!p || p->reaped) {
     return 0;
   }
 #if defined(_WIN32)
@@ -192,6 +195,44 @@ static wchar_t *subprocess_utf8_to_utf16(const char *s) {
   return w;
 }
 
+static tv_subprocess_error subprocess_win_spawn_error(DWORD e) {
+  if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+    return TV_SP_ERR_NOTFOUND;
+  }
+  return e == ERROR_ACCESS_DENIED ? TV_SP_ERR_PERM : TV_SP_ERR_SPAWN;
+}
+
+/* CreateProcessW does not search PATH for an explicit application name. */
+static tv_subprocess_error subprocess_win_application(
+    const tv_subprocess_options *opts, wchar_t **application) {
+  const char *name = opts->argv[0];
+  *application = subprocess_utf8_to_utf16(name);
+  if (!*application) {
+    return TV_SP_ERR_NOMEM;
+  }
+  if (!opts->search_path || strpbrk(name, "\\/:")) {
+    return TV_SP_OK;
+  }
+
+  DWORD cap = SearchPathW(NULL, *application, L".exe", 0, NULL, NULL);
+  if (!cap) {
+    return subprocess_win_spawn_error(GetLastError());
+  }
+  wchar_t *path = (wchar_t *)malloc((size_t)cap * sizeof(wchar_t));
+  if (!path) {
+    return TV_SP_ERR_NOMEM;
+  }
+  DWORD n = SearchPathW(NULL, *application, L".exe", cap, path, NULL);
+  if (!n || n >= cap) {
+    DWORD e = GetLastError();
+    free(path);
+    return n ? TV_SP_ERR_SPAWN : subprocess_win_spawn_error(e);
+  }
+  free(*application);
+  *application = path;
+  return TV_SP_OK;
+}
+
 /* Append one argument to a growing UTF-8 command line using the standard
  * CommandLineToArgvW quoting rules (Colascione's algorithm). */
 static int subprocess_append_arg(char **buf, size_t *len, size_t *cap,
@@ -217,6 +258,13 @@ static int subprocess_append_arg(char **buf, size_t *len, size_t *cap,
     size_t l = strlen(arg);
     memcpy(*buf + *len, arg, l);
     *len += l;
+  } else if (!*len) {
+    /* The CRT reads backslashes literally inside a quoted argv[0]. */
+    size_t l = strlen(arg);
+    (*buf)[(*len)++] = '"';
+    memcpy(*buf + *len, arg, l);
+    *len += l;
+    (*buf)[(*len)++] = '"';
   } else {
     (*buf)[(*len)++] = '"';
     for (const char *p = arg;; ++p) {
@@ -300,31 +348,12 @@ static wchar_t *subprocess_build_env(const char *const *envp) {
   return block;
 }
 
-/* Create an inheritable pipe; the parent end is made non-inheritable.
- * `parent_is_read` selects which end the parent keeps. */
 static int subprocess_win_pipe(HANDLE *child_end, HANDLE *parent_end,
                                int parent_is_read) {
-  SECURITY_ATTRIBUTES sa;
-  HANDLE rd = NULL, wr = NULL;
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-  sa.lpSecurityDescriptor = NULL;
-  if (!CreatePipe(&rd, &wr, &sa, 0)) {
-    return -1;
-  }
-  if (parent_is_read) {
-    *parent_end = rd;
-    *child_end = wr;
-  } else {
-    *parent_end = wr;
-    *child_end = rd;
-  }
-  /* The parent end must not be inherited by the child. */
-  if (!SetHandleInformation(*parent_end, HANDLE_FLAG_INHERIT, 0)) {
-    CloseHandle(rd);
-    CloseHandle(wr);
-    return -1;
-  }
+  HANDLE rd, wr;
+  if (!CreatePipe(&rd, &wr, NULL, 0)) return -1;
+  *parent_end = parent_is_read ? rd : wr;
+  *child_end = parent_is_read ? wr : rd;
   return 0;
 }
 
@@ -340,14 +369,9 @@ subprocess_win_stream(const tv_subprocess_stdio *cfg, DWORD std_id,
     *child_h = GetStdHandle(std_id);
     return TV_SP_OK;
   case TV_SP_STDIO_IGNORE: {
-    SECURITY_ATTRIBUTES sa;
-    HANDLE h;
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    sa.lpSecurityDescriptor = NULL;
-    h = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0,
-                    NULL);
+    HANDLE h = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
       return TV_SP_ERR_PIPE;
     }
@@ -363,7 +387,6 @@ subprocess_win_stream(const tv_subprocess_stdio *cfg, DWORD std_id,
     if (h == INVALID_HANDLE_VALUE) {
       return TV_SP_ERR_INVALID;
     }
-    SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     *child_h = h;
     return TV_SP_OK;
   }
@@ -376,16 +399,75 @@ subprocess_win_stream(const tv_subprocess_stdio *cfg, DWORD std_id,
   }
 }
 
+static DWORD subprocess_win_create(const wchar_t *application, wchar_t *cmdline,
+                                   DWORD flags, wchar_t *env, wchar_t *cwd,
+                                   const STARTUPINFOW *si, PROCESS_INFORMATION *pi) {
+  STARTUPINFOEXW startup = {0};
+  startup.StartupInfo = *si;
+  HANDLE *streams[] = {&startup.StartupInfo.hStdInput,
+                       &startup.StartupInfo.hStdOutput,
+                       &startup.StartupInfo.hStdError};
+  HANDLE process = GetCurrentProcess(), handles[3];
+  DWORD count = 0, error = ERROR_SUCCESS;
+  for (int i = 0; i < 3; i++) {
+    HANDLE source = *streams[i];
+    if (!source || source == INVALID_HANDLE_VALUE) {
+      *streams[i] = NULL;
+      continue;
+    }
+    if (!DuplicateHandle(process, source, process, &handles[count], 0, TRUE,
+                         DUPLICATE_SAME_ACCESS)) {
+      error = GetLastError();
+      goto done;
+    }
+    *streams[i] = handles[count++];
+  }
+  if (count) {
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    startup.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size);
+    if (!startup.lpAttributeList) {
+      error = ERROR_NOT_ENOUGH_MEMORY;
+      goto done;
+    }
+    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size)) {
+      error = GetLastError();
+      free(startup.lpAttributeList);
+      startup.lpAttributeList = NULL;
+      goto done;
+    }
+    if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0,
+                                   PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
+                                   count * sizeof(HANDLE), NULL, NULL)) {
+      error = GetLastError();
+      goto done;
+    }
+    startup.StartupInfo.cb = sizeof(startup);
+    flags |= EXTENDED_STARTUPINFO_PRESENT;
+  }
+  if (!CreateProcessW(application, cmdline, NULL, NULL, count != 0, flags, env,
+                      cwd, &startup.StartupInfo, pi)) {
+    error = GetLastError();
+  }
+done:
+  if (startup.lpAttributeList) {
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    free(startup.lpAttributeList);
+  }
+  while (count) CloseHandle(handles[--count]);
+  return error;
+}
+
 tv_subprocess *tv_subprocess_spawn(const tv_subprocess_options *opts,
                                    tv_subprocess_error *err_out) {
   tv_subprocess *p = NULL;
   tv_subprocess_error err = TV_SP_OK;
   HANDLE in_child = NULL, out_child = NULL, err_child = NULL;
   HANDLE in_parent = NULL, out_parent = NULL, err_parent = NULL;
-  wchar_t *cmdline = NULL, *env_block = NULL, *cwd_w = NULL;
+  wchar_t *application = NULL, *cmdline = NULL, *env_block = NULL, *cwd_w = NULL;
   STARTUPINFOW si;
   PROCESS_INFORMATION pi;
-  DWORD flags = CREATE_UNICODE_ENVIRONMENT;
+  DWORD e, flags = CREATE_UNICODE_ENVIRONMENT;
 
   if (!opts || !opts->argv || !opts->argv[0]) {
     if (err_out) {
@@ -433,6 +515,20 @@ tv_subprocess *tv_subprocess_spawn(const tv_subprocess_options *opts,
     }
   }
 
+  if (!*opts->argv[0]) {
+    err = TV_SP_ERR_NOTFOUND;
+    goto cleanup;
+  }
+  if (strchr(opts->argv[0], '"') || (opts->argv0 && strchr(opts->argv0, '"'))) {
+    err = TV_SP_ERR_INVALID;
+    goto cleanup;
+  }
+  if (opts->argv0) {
+    err = subprocess_win_application(opts, &application);
+    if (err != TV_SP_OK) {
+      goto cleanup;
+    }
+  }
   cmdline = subprocess_build_cmdline(opts->argv, opts->argv0);
   if (!cmdline) {
     err = TV_SP_ERR_NOMEM;
@@ -470,17 +566,10 @@ tv_subprocess *tv_subprocess_spawn(const tv_subprocess_options *opts,
   si.hStdError = err_child ? err_child : GetStdHandle(STD_ERROR_HANDLE);
   memset(&pi, 0, sizeof(pi));
 
-  if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, flags, env_block, cwd_w,
-                      &si, &pi)) {
-    DWORD e = GetLastError();
+  e = subprocess_win_create(application, cmdline, flags, env_block, cwd_w, &si, &pi);
+  if (e != ERROR_SUCCESS) {
     p->last_errno = (int)e;
-    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
-      err = TV_SP_ERR_NOTFOUND;
-    } else if (e == ERROR_ACCESS_DENIED) {
-      err = TV_SP_ERR_PERM;
-    } else {
-      err = TV_SP_ERR_SPAWN;
-    }
+    err = subprocess_win_spawn_error(e);
     goto cleanup;
   }
 
@@ -526,6 +615,7 @@ tv_subprocess *tv_subprocess_spawn(const tv_subprocess_options *opts,
     err_parent = NULL;
   }
 
+  free(application);
   free(cmdline);
   free(env_block);
   free(cwd_w);
@@ -562,6 +652,7 @@ cleanup:
        opts->err.kind == TV_SP_STDIO_IGNORE)) {
     CloseHandle(err_child);
   }
+  free(application);
   free(cmdline);
   free(env_block);
   free(cwd_w);
@@ -1397,6 +1488,103 @@ ssize_t tv_subprocess_read_stdout(tv_subprocess *p, void *buf, size_t len) {
 }
 ssize_t tv_subprocess_read_stderr(tv_subprocess *p, void *buf, size_t len) {
   return p ? subprocess_read_fd(p->err_fd, buf, len) : -1;
+}
+
+#if defined(_WIN32)
+static int subprocess_read_ready(int *fd, void *buf, size_t cap, size_t *n) {
+  HANDLE h = (HANDLE)_get_osfhandle(*fd);
+  DWORD available, received;
+  if (PeekNamedPipe(h, NULL, 0, NULL, &available, NULL)) {
+    if (!available) return 0;
+    if (available > cap) available = (DWORD)cap;
+    if (ReadFile(h, buf, available, &received, NULL)) {
+      *n = received;
+      if (!received) subprocess_close_fd(fd);
+      return 0;
+    }
+  }
+  DWORD error = GetLastError();
+  if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) {
+    subprocess_close_fd(fd);
+    return 0;
+  }
+  return (int)error;
+}
+#endif
+
+int tv_subprocess_read_output(tv_subprocess *p, void *out, size_t out_len,
+                              void *err, size_t err_len, size_t *out_read,
+                              size_t *err_read) {
+  if (!p || !out || !err || out == err || !out_len || !err_len ||
+      !out_read || !err_read || out_read == err_read) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (!p->reading_output && (p->out_fd < 0 || p->err_fd < 0)) {
+    errno = EBADF;
+    return -1;
+  }
+  p->reading_output = 1;
+  *out_read = *err_read = 0;
+  int *fd[] = {&p->out_fd, &p->err_fd};
+  void *buf[] = {out, err};
+  size_t cap[] = {out_len > INT_MAX ? INT_MAX : out_len,
+                  err_len > INT_MAX ? INT_MAX : err_len};
+  size_t *count[] = {out_read, err_read};
+#if defined(_WIN32)
+  DWORD delay = 1;
+#endif
+  while (p->out_fd >= 0 || p->err_fd >= 0) {
+#if defined(_WIN32)
+    for (int i = 0; i < 2; i++) {
+      if (*fd[i] < 0) continue;
+      int e = subprocess_read_ready(fd[i], buf[i], cap[i], count[i]);
+      if (e) {
+        p->last_errno = e;
+        goto failed;
+      }
+    }
+    if (*out_read || *err_read) break;
+    if (p->out_fd >= 0 || p->err_fd >= 0) {
+      Sleep(delay);
+      if (delay < 8) delay *= 2;
+    }
+#else
+    struct pollfd pipes[] = {{p->out_fd, POLLIN, 0}, {p->err_fd, POLLIN, 0}};
+    if (poll(pipes, 2, -1) < 0) {
+      if (errno == EINTR) continue;
+      p->last_errno = errno;
+      goto failed;
+    }
+    for (int i = 0; i < 2; i++) {
+      if (!pipes[i].revents) continue;
+      if (!(pipes[i].revents & (POLLIN | POLLHUP))) {
+        p->last_errno = (pipes[i].revents & POLLNVAL) ? EBADF : EIO;
+        goto failed;
+      }
+      ssize_t n = read(*fd[i], buf[i], cap[i]);
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        p->last_errno = errno;
+        goto failed;
+      }
+      if (!n) subprocess_close_fd(fd[i]);
+      *count[i] = (size_t)n;
+    }
+    if (*out_read || *err_read) break;
+#endif
+  }
+  return 0;
+
+failed:
+  subprocess_close_fd(&p->out_fd);
+  subprocess_close_fd(&p->err_fd);
+#if defined(_WIN32)
+  errno = EIO;
+#else
+  errno = p->last_errno;
+#endif
+  return -1;
 }
 
 int tv_subprocess_close_stdin(tv_subprocess *p) {

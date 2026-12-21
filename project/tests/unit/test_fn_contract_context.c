@@ -1143,7 +1143,11 @@ static void contract_variant_rows(void) {
         {"A<fn()->int>","B<cfn()->int>",0,1},
         {"Inner.Left","DW",1,1}, {"Inner.Left","DR",0,1}, {"Inner.Local","DR",1,1},
         {"ManyA<Read>","ManyB<Read>",96,96}, {"ManyA<Read>","ManyB<Write>",0,96},
-        {"B.None<Read>","B<Write>",0,1}, {"B.None<never>","B<Read>",1,1}
+        {"B.None<Read>","B<Write>",1,1}, {"B.None<never>","B<Read>",1,1},
+        {"B.None<Read>","B.None<Write>",1,1}, {"B.None<Read>","B.Some<Write>",0,1},
+        {"B.Some<Read>","B<Write>",0,1}, {"B.Some<Write>","B<Read>",0,1},
+        {"B<Read>","B<Write>",0,2}, {"B<Write>","B<Read>",0,2},
+        {"B.Some<Read>","B<Read>",1,1}, {"B<Read>","B<Read>",2,2}
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         tc_sem *from = contract_variant_type(&cc, cases[i].from);

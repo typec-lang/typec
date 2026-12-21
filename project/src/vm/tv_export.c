@@ -43,6 +43,7 @@ static tv_export_collection* collection_create(void) {
 }
 
 static void grow_page(tv_export_table* t) {
+    if (!t->control) t->control = tv_export_control_create(t);
     tv_export_control* control = t->control;
     tv_export_dir* d = tv_export_dir_get(t);
     uint32_t n = tv_export_dir_count(d);
@@ -296,6 +297,10 @@ void tv_export_table_destroy(tv_export_table* t) {
 }
 void tv_export_table_move_from(tv_export_table* dst, tv_export_table* src) {
     tv_export_control* c = src->control;
+    if (!c) {
+        tv_export_table_init_lazy(dst);
+        return;
+    }
     tv_fastlock_lock(&c->lock);
     *dst = *src;
     atomic_store_explicit(&c->current_table, dst, memory_order_release);

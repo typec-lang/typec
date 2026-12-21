@@ -271,7 +271,10 @@ int tc_tvbc_build(const tc_ir_program *prog, unsigned char **out_data, size_t *o
     int nf = prog->nfuncs;
     int entry = 0;
     for (int i = 0; i < nf; i++)
-        if (prog->funcs[i]->namelen == 4 && memcmp(prog->funcs[i]->name, "main", 4) == 0) { entry = i; break; }
+        if (prog->funcs[i]->is_entry) { entry = i; break; }
+    if (entry == 0 && nf > 0 && !prog->funcs[0]->is_entry)
+        for (int i = 0; i < nf; i++)
+            if (prog->funcs[i]->namelen == 4 && memcmp(prog->funcs[i]->name, "main", 4) == 0) { entry = i; break; }
 
     /* pre-pass: one struct/class shape per STRUCT_ALLOC/CLASS_ALLOC, in function order (no dedup yet) */
     int *func_struct_base = (int *)malloc(sizeof(int) * (size_t)(nf > 0 ? nf : 1));
@@ -650,7 +653,10 @@ int tc_tvbc_build_program(const tc_ir_program *prog, tv_loaded_program **out_pro
     int nf = prog->nfuncs;
     int entry = 0;
     for (int i = 0; i < nf; i++)
-        if (prog->funcs[i]->namelen == 4 && memcmp(prog->funcs[i]->name, "main", 4) == 0) { entry = i; break; }
+        if (prog->funcs[i]->is_entry) { entry = i; break; }
+    if (entry == 0 && nf > 0 && !prog->funcs[0]->is_entry)
+        for (int i = 0; i < nf; i++)
+            if (prog->funcs[i]->namelen == 4 && memcmp(prog->funcs[i]->name, "main", 4) == 0) { entry = i; break; }
 
     int *func_struct_base = (int *)malloc(sizeof(int) * (size_t)(nf > 0 ? nf : 1));
     int *func_class_base  = (int *)malloc(sizeof(int) * (size_t)(nf > 0 ? nf : 1));

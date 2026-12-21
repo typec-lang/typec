@@ -116,6 +116,22 @@ void tv_gc_destroy_all_arenas(tv_gc* gc) {
     tvgc_huge_release_all(&gc->huge, gc);
 }
 
+/* Nothing was ever placed in this heap and no cycle ran on it: it is as a reset leaves it. */
+int tv_gc_untouched(const tv_gc* gc) {
+    return gc->arena_cap == 0 && gc->arena_count == 0 && gc->arenas == NULL
+        && gc->huge.slots == NULL && gc->huge.count == 0 && gc->huge_gray == NULL
+        && gc->cells_allocated == 0 && gc->blocks_allocated == 0 && gc->arena_cells_allocated == 0
+        && gc->ext_cells == 0 && gc->ext_live_cells == 0
+        && gc->ssb_top == 0 && gc->state == TVGC_PHASE_PAUSE && gc->cycle_seq == 0
+        && gc->gray_q.size == 0 && gc->immortals == NULL && gc->finals == NULL
+        && gc->strtab_count == 0 && gc->cur_trav == NULL && gc->cur_notrav == NULL
+        && gc->message_arena_cells == 0
+#ifdef TVGC_VERIFY
+        && gc->in_stress == 0
+#endif
+        ;
+}
+
 void tv_gc_reset(tv_gc* gc) {
     if (!gc) return;
 

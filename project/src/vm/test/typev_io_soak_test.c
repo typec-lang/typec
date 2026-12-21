@@ -193,17 +193,20 @@ static int test_recycle_storm(void) {
 
 typedef struct {
     tv_runtime* rt;
-    uint32_t    child_pid;
     int         delay_ms;
     tv_fd_t     peer_fd;
 } kill_helper_args;
 
 enum { KILL_PARK_DEADLINE_MS = 60000 };
 
-static tv_process* wait_for_fd_park(tv_runtime* rt, uint32_t pid) {
+static tv_process* wait_for_fd_park(tv_runtime* rt) {
     for (int waited = 0; waited < KILL_PARK_DEADLINE_MS; waited++) {
-        tv_process* p = tv_pid_lookup_exact_live(&rt->pid_table, pid);
-        if (p && ps_state(tv_ps_load(&p->packed_state)) == TV_PROC_WAITING_FD) return p;
+        /* Only the child parks on the socket. Its internal slot depends
+         * on the allocator. The peer stays open and silent until we act. */
+        for (uint32_t pid = 0; pid < rt->pid_table.capacity; ++pid) {
+            tv_process* p = tv_pid_lookup_exact_live(&rt->pid_table, pid);
+            if (p && ps_state(tv_ps_load(&p->packed_state)) == TV_PROC_WAITING_FD) return p;
+        }
         tv_sleep_us(1000);
     }
     return NULL;
@@ -211,7 +214,7 @@ static tv_process* wait_for_fd_park(tv_runtime* rt, uint32_t pid) {
 
 static void* kill_helper_thread(void* arg) {
     kill_helper_args* ka = (kill_helper_args*)arg;
-    tv_process* child = wait_for_fd_park(ka->rt, ka->child_pid);
+    tv_process* child = wait_for_fd_park(ka->rt);
     if (child) {
         tv_sleep_us(ka->delay_ms * 1000);
         tv_proc_kill(child, 1, ka->rt);
@@ -270,7 +273,6 @@ static int test_kill_under_io(void) {
 
         kill_helper_args* ka = malloc(sizeof(kill_helper_args));
         ka->rt = rt;
-        ka->child_pid = 1;
         ka->delay_ms = 10;
         ka->peer_fd = pipefd[1];
         tv_thread_t killer;

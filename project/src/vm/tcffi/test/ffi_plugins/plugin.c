@@ -1,4 +1,5 @@
 #include "tvapi.h"
+#include "tv_thread.h"
 
 static void plugin_noop(tv_core* core, tv_reg* args) {
     (void)core;
@@ -26,6 +27,42 @@ static void plugin_other_ptr(tv_core* core, tv_reg* args) {
 static void plugin_null_ptr(tv_core* core, tv_reg* args) {
     (void)core;
     args[0].ptr = 0;
+}
+
+static tv_once_t gate_once = TV_ONCE_INIT;
+static tv_mutex_t gate_lock = TV_MUTEX_INIT;
+static tv_cond_t gate_cond;
+static uint64_t gate_epoch, gate_waiting;
+
+static void gate_init(void) {
+    tv_cond_init(&gate_cond);
+}
+
+static void plugin_gate_wait(tv_core* core, tv_reg* args) {
+    (void)core;
+    tv_once(&gate_once, gate_init);
+    tv_mutex_lock(&gate_lock);
+    uint64_t epoch = args[0].u64;
+    gate_waiting++;
+    while (epoch == gate_epoch) {
+        if (tv_cond_timedwait_ms(&gate_cond, &gate_lock, 30000) != 0) break;
+    }
+    gate_waiting--;
+    args[0].u64 = epoch != gate_epoch;
+    tv_mutex_unlock(&gate_lock);
+}
+
+static void plugin_gate_status(tv_core* core, tv_reg* args) {
+    (void)core;
+    tv_once(&gate_once, gate_init);
+    tv_mutex_lock(&gate_lock);
+    if (args[0].u64) {
+        gate_epoch++;
+        tv_cond_broadcast(&gate_cond);
+    }
+    args[0].u64 = gate_waiting;
+    args[1].u64 = gate_epoch;
+    tv_mutex_unlock(&gate_lock);
 }
 
 static const tvffi_plugin_method_desc k_methods[] = {
@@ -68,13 +105,15 @@ static const tvffi_plugin_method_desc k_methods[] = {
         .reserved = 0,
         .signature = { .name = "null_ptr", .flags = 0, .num_args = 0, .num_rets = 1 },
         .fn = plugin_null_ptr
-    }
+    },
+    { 5, 0, { "gate_wait", TVFFI_SIG_FLAG_BLOCKING, 1, 1 }, plugin_gate_wait },
+    { 6, 0, { "gate_status", 0, 1, 2 }, plugin_gate_status }
 };
 
 static const tvffi_plugin_library_desc k_lib = {
     .abi_version = TVFFI_PLUGIN_ABI_VERSION,
     .library_name = "tvffi_test_plugin",
-    .num_methods = 5,
+    .num_methods = 7,
     .reserved = 0,
     .methods = k_methods
 };

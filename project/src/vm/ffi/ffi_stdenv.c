@@ -11,7 +11,12 @@ static const char* read_str(tv_core* core, tv_reg* args, int idx) {
 static void ffi_env_get(tv_core* core, tv_reg* args) {
     char* value = tvffi_host->env_get(read_str(core, args, 0));
     tv_string* result = value ? tvffi_string_new_lossy(core, value, strlen(value)) : NULL;
+    int lost = value && !result;
     tvffi_host->env_free(value);
+    if (lost) {
+        tvffi_host->fail(core, TV_ERR_FFI_ERROR, "env_get: out of memory for the value");
+        return;
+    }
     TV_FFI_SET_PTR(core, args, 0, result);
 }
 
@@ -29,12 +34,13 @@ static void ffi_env_has(tv_core* core, tv_reg* args) {
     args[0].i64 = tvffi_host->env_has(read_str(core, args, 0));
 }
 
-static void copy_strings(tv_core* core, tv_reg* args, char** argv, size_t argc) {
+static void copy_strings(tv_core* core, tv_reg* args, char** argv, size_t argc,
+                         const char* oom) {
     size_t data_size = (size_t)argc * sizeof(uintptr_t);
     size_t total = sizeof(tv_array) + data_size;
-    tv_array* arr = (tv_array*)tvffi_host->gc_calloc_nogc(core->gc, total, TV_OBJ_ARRAY_PTR);
+    tv_array* arr = (tv_array*)tvffi_host->gc_calloc(core, total, TV_OBJ_ARRAY_PTR);
     if (!arr) {
-        args[0].ptr = 0;
+        tvffi_host->fail(core, TV_ERR_FFI_ERROR, oom);
         return;
     }
     arr->len = (uint64_t)argc;
@@ -47,6 +53,10 @@ static void copy_strings(tv_core* core, tv_reg* args, char** argv, size_t argc) 
     for (size_t i = 0; i < argc; i++) {
         size_t len = strlen(argv[i]);
         tv_string* str = tvffi_string_new_lossy(core, argv[i], len);
+        if (!str) {
+            tvffi_host->fail(core, TV_ERR_FFI_ERROR, oom);
+            return;
+        }
         elems[i] = (uintptr_t)str;
     }
 
@@ -59,13 +69,13 @@ static void ffi_env_get_args(tv_core* core, tv_reg* args) {
     char** argv = rt ? rt->user_argv : NULL;
     if (argc <= 0 || !argv) argc = 0;
 
-    copy_strings(core, args, argv, (size_t)argc);
+    copy_strings(core, args, argv, (size_t)argc, "get_args: out of memory for the arguments");
 }
 
 static void ffi_env_all(tv_core* core, tv_reg* args) {
     size_t count;
     char** entries = tvffi_host->env_snapshot(&count);
-    copy_strings(core, args, entries, count);
+    copy_strings(core, args, entries, count, "env_all: out of memory for the snapshot");
     tvffi_host->env_free(entries);
 }
 

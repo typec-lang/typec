@@ -128,13 +128,13 @@ static tvffi_host_api probe_host;
 static _Thread_local const tv_struct* watched;
 static _Thread_local uint64_t old_note;
 
-static void probe_barrier(struct tv_gc* gc, void* container, void* target) {
+static void probe_barrier(tv_core* core, void* container, void* target) {
     if (watched && container == watched && (uintptr_t)target != old_note) {
         fputs(slot(watched, 2) == old_note ? "SHARE-GUARD-PROBE: the slot is unchanged\n"
                                           : "SHARE-GUARD-PROBE: the slot was written before the check\n", stderr);
         fflush(stderr);
     }
-    real_host->gc_write_barrier(gc, container, target);
+    real_host->gc_write_barrier(core, container, target);
 }
 #endif
 

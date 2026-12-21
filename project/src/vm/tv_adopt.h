@@ -10,9 +10,7 @@
 #include <string.h>
 #include <stdatomic.h>
 
-static inline void tv_check_pending_adoption(tv_core* core) {
-    if (!atomic_load_explicit(&core->adoption_queue, memory_order_relaxed))
-        return;
+__attribute__((noinline, cold)) static void tv_check_pending_adoption_slow(tv_core* core) {
     /* A child return belongs to the process heap, never to an active outgoing
      * message. Leave the queue intact until the builder restores that heap. */
     if (core->arena_parent_gc) return;
@@ -78,6 +76,12 @@ static inline void tv_check_pending_adoption(tv_core* core) {
 
         chain = next;
     }
+}
+
+/* Every channel operation and every fallback step asks this; almost always the queue is empty. */
+static inline void tv_check_pending_adoption(tv_core* core) {
+    if (__builtin_expect(atomic_load_explicit(&core->adoption_queue, memory_order_relaxed) != NULL, 0))
+        tv_check_pending_adoption_slow(core);
 }
 
 #endif

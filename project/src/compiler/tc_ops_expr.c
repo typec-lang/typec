@@ -128,7 +128,7 @@ const char *ops_field_at(ops_lower *L, const tc_sem *t, int i, int *len, const t
 
 int ops_builtin_holder(const tc_sem *t) {
     if (!t) return 0;
-    if (t->kind == TCS_ARRAY || t->kind == TCS_STRING) return 1;
+    if (t->kind == TCS_ARRAY || is_string_sem(t)) return 1;
     return t->kind == TCS_NOMINAL && (sem_is_builtin_decl(t->decl) || t->decl == &tc_b_inbox);
 }
 
@@ -218,7 +218,7 @@ static int index_value(ops_lower *L, tc_expr *e, int *open) {
     int mark = ops_mark(L);
     index_values(L, e);
     if (e->rmethod && !ops_union_bound(L, holder)) return ops_method_call(L, e, e->rmethod, e->a->sem, b, mark, e->sem);
-    if (holder && (holder->kind == TCS_ARRAY || holder->kind == TCS_STRING)) {
+    if (holder && (holder->kind == TCS_ARRAY || is_string_sem(holder))) {
         L->ntmp = mark;
         return holder->kind == TCS_ARRAY ? ops_read(L, b, TC_PART_ELEMENT, 0, e->sem, e) : TC_OPS_NONE;
     }

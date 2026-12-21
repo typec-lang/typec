@@ -342,7 +342,10 @@ tc_ir_func *lower_fn_inst(cg_ctx *parent, tc_decl *d, const char *name, int name
     f->file = tc_scope_cur_src(); f->line = d->line;
     cg.fn = f;
     if (d->is_cfn) f->is_coroutine = 1;                        /* cfn → coroutine function flag (TV_FUNC_COROUTINE) */
-    if (!name && d->namelen == 4 && memcmp(d->name, "main", 4) == 0 && cg.prog) {
+    for (int i = 0; i < d->nparams; i++) tc_ir_new_reg(f);
+    f->is_entry = !name && !d->parent_ns && d->namelen == 4 && memcmp(d->name, "main", 4) == 0 &&
+                  (!cg.cc || !cg.cc->path || !d->src_path || strcmp(d->src_path, cg.cc->path) == 0);
+    if (f->is_entry && cg.prog) {
         int ngl = cg.prog->nglobals;
         int nblocks = 0;
         for (int di = 0; cg.mod && di < cg.mod->ndecls; di++) {
@@ -409,7 +412,7 @@ tc_ir_func *lower_fn_inst(cg_ctx *parent, tc_decl *d, const char *name, int name
     if (d->nparams > 0) {
         tc_ir_param *ps = (tc_ir_param *)tc_arena_alloc(cg.arena, sizeof(tc_ir_param) * (size_t)d->nparams);
         for (int i = 0; i < d->nparams; i++) {
-            tc_vreg r = tc_ir_new_reg(f);
+            tc_vreg r = (tc_vreg)i;
             ps[i].name = d->params[i].name; ps[i].namelen = d->params[i].namelen;
             ps[i].type = d->params[i].type ? lower_irtype(&cg, d->params[i].type) : tc_ir_void_t();
             if (d->params[i].name) cg_bind(&cg, d->params[i].name, d->params[i].namelen, r);

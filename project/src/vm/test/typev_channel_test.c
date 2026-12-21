@@ -1079,10 +1079,11 @@ static int test_tryrecv_backfill_slot(void) {
         return 1;
     }
 
-    /* first message occupies the ring */
+    /* With no export, sender_pid is a payload tag. Both values are
+     * scalars. The parking pin below still uses the real sender PID. */
     ch->buffer[0].value.u64 = 11;
     ch->buffer[0].export_handle = 0;
-    ch->buffer[0].sender_pid = sender->pid;
+    ch->buffer[0].sender_pid = 0;
     atomic_store_explicit(&ch->tail, 1, memory_order_relaxed);
 
     /* a sender blocked on the full ring, second message in hand */
@@ -1091,7 +1092,7 @@ static int test_tryrecv_backfill_slot(void) {
     n->process = sender;
     n->value.u64 = 22;
     n->is_inline = 1;
-    n->sender_pid = sender->pid;
+    n->sender_pid = 0;
     tv_pid_ref_inc(&rt->pid_table, sender->pid);
     wq_push(&ch->senders, n);
     {
@@ -2006,8 +2007,8 @@ static int test_cached_process_export(void) {
 
     int failed = worker.process_cache != child;
     tv_process* reused = tv_process_create(rt, root, 0);
-    if (reused != child || !reused->export_table.control) {
-        printf("  FAILED: cached export table was not initialized\n");
+    if (reused != child || reused->export_table.control || !tv_export_table_is_empty(&reused->export_table)) {
+        printf("  FAILED: cached process should start with an empty deferred export table\n");
         failed = 1;
     } else {
         uint64_t value = 42;
@@ -2015,7 +2016,7 @@ static int test_cached_process_export(void) {
         uint32_t generation = 0;
         tv_export_control* lease = tv_export_capture_lease(
             &reused->export_table, handle, &generation);
-        if (!lease || !generation) failed = 1;
+        if (!lease || !generation || lease != reused->export_table.control) failed = 1;
         tv_export_release_control(lease, handle, generation);
         tv_export_control_release(lease);
         if (!tv_export_table_is_empty(&reused->export_table)) failed = 1;

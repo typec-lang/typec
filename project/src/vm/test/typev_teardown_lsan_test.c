@@ -131,6 +131,9 @@ static int test_deferred_destroy_slot(void) {
     tv_runtime rt;
     tv_runtime_init(&rt, prog, 256);
 
+    /* Leave slot zero live so the deferred process occupies a scattered
+     * slot beyond the count of fresh allocations at shutdown. */
+    if (!tv_process_create(&rt, NULL, 0)) abort();
     tv_process* p = tv_process_create(&rt, NULL, 0);
     assert(p);
     uint32_t pid = p->pid;
@@ -140,6 +143,12 @@ static int test_deferred_destroy_slot(void) {
         free_program(prog);
         return 1;
     }
+
+    /* Keep an independent reference so we can observe the finalizer
+     * detaching this table even on platforms without LeakSanitizer. */
+    tv_export_table_init(&p->export_table);
+    tv_export_control* witness = tv_export_control_acquire(&p->export_table);
+    if (!witness) abort();
 
     set_state(p, TV_PROC_RUNNING);
     tv_proc_kill(p, 1, &rt);
@@ -155,9 +164,15 @@ static int test_deferred_destroy_slot(void) {
         failed = 1;
     }
 
+    if (!atomic_load_explicit(&witness->current_table, memory_order_acquire)) failed = 1;
     tv_runtime_shutdown(&rt);
+    if (atomic_load_explicit(&witness->current_table, memory_order_acquire)) {
+        printf("  FAILED: deferred process survived PID table teardown\n");
+        failed = 1;
+    }
+    tv_export_control_release(witness);
     free_program(prog);
-    if (!failed) printf("  PASSED (LeakSanitizer decides)\n");
+    if (!failed) printf("  PASSED\n");
     return failed;
 }
 
@@ -371,6 +386,39 @@ static int test_stale_generation_retry(void) {
     return failed;
 }
 
+static void* start_workers_elsewhere(void* arg) {
+    tv_scheduler_start_workers((tv_scheduler*)arg);
+    return NULL;
+}
+
+static int test_start_races_destroy(void) {
+    printf("Test 9: workers started by another thread while the scheduler is destroyed\n");
+    tv_worker* main_like = calloc(1, sizeof *main_like);
+    if (!main_like || tv_io_backend_init(&main_like->io, 0) != 0) abort();
+    for (unsigned round = 0; round < 300; round++) {
+        tv_loaded_program* prog = make_program();
+        tv_runtime rt;
+        tv_runtime_init(&rt, prog, 256);
+        tv_scheduler_init(&rt.scheduler, &rt, 4);
+        tv_thread_t starter;
+        if (tv_thread_create(&starter, start_workers_elsewhere, &rt.scheduler, 0) != 0) abort();
+        for (unsigned y = 0; y < round % 4; y++) tv_thread_yield();
+        tv_scheduler_destroy(&rt.scheduler);
+        tv_thread_join(starter, NULL);
+        uint32_t state = atomic_load(&rt.scheduler.workers_started);
+        if (state != TV_WORKERS_STARTED && state != TV_WORKERS_CLOSED) {
+            printf("  FAILED: start state %u after destroy\n", state);
+            return 1;
+        }
+        tv_runtime_shutdown(&rt);
+        free_program(prog);
+    }
+    tv_io_backend_destroy(&main_like->io);
+    free(main_like);
+    printf("  PASSED\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     printf("=== Teardown under LeakSanitizer ===\n");
     int failed = 0;
@@ -384,6 +432,7 @@ int main(int argc, char** argv) {
         failed |= test_nested_dead_ancestors();
         failed |= test_repeated_abbreviated_completion();
         failed |= test_stale_generation_retry();
+        failed |= test_start_races_destroy();
     }
     printf(failed ? "FAILED\n" : "ALL PASSED\n");
     return failed;

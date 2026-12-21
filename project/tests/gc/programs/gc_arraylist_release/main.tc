@@ -1,0 +1,74 @@
+//@exit 42
+// A shared owner exits when its last handle is collected. Keep the list live throughout:
+// removal, replacement and clear must each drop the list's reference.
+from std.collections.list.arraylist import ArrayList
+from std.concurrent.shared import Shared
+from std.concurrent.primitives import ProcessStatus
+
+type Item = class {
+    let value: int
+    mut fn init(n: int) { this.value = n }
+}
+
+fn makeItem() -> Item = new Item(42)
+fn makeOther() -> Item = new Item(7)
+
+fn release(mut list: ArrayList<Shared<Item>>, *other: Shared<Item>, mode: int) -> process<Item> {
+    let handle = shared spawn makeItem()
+    let value = when handle as item => item.value
+    if value != 42 { throw "unexpected initial value" }
+    if mode == 0 {
+        list.add(handle)
+        list.removeAt(0u)
+    } else if mode == 1 {
+        list.add(other)
+        list.add(handle)
+        list.removeLast()
+    } else if mode == 2 {
+        list.add(handle)
+        list.set(0u, other)
+    } else if mode == 3 {
+        list.add(handle)
+        list.add(handle)
+        list.clear()
+    } else {
+        list.add(other)
+        list.insertAt(0u, handle)
+        list.removeAt(0u)
+    }
+    return handle.p
+}
+
+fn churn(depth: int) -> int {
+    let a = depth + 1
+    let b = a + 1
+    let c = b + 1
+    if depth == 0 { return a + b + c }
+    return churn(depth - 1) + a
+}
+
+fn collected(owner: process<Item>) -> bool {
+    foreach round: int in 0, 40 {
+        foreach i: int in 0, 10000 {
+            let item = new Item(i)
+            if item.value != i { throw "lost live item" }
+        }
+        process.yield()
+        let (result, status) = owner.tryAwait()
+        if status == ProcessStatus.Ok { return result.value == 42 }
+    }
+    owner.kill(1u)
+    return false
+}
+
+fn main() -> int {
+    let other = shared spawn makeOther()
+    foreach mode: int in 0, 5 {
+        let list = new ArrayList<Shared<Item>>(2u)
+        let owner = release(list, other, mode)
+        if churn(60) == 0 || !collected(owner) { return mode + 1 }
+        let expect: uint = if mode == 0 || mode == 3 => 0u else 1u
+        if list.size() != expect { return mode + 10 }
+    }
+    return 42
+}

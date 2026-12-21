@@ -461,7 +461,7 @@ static tc_sem *effect_base(tc_sem *t) {
 static int effect_scalar(tc_sem *t) {
     t = effect_base(t);
     return t && (is_num(t->kind) || t->kind == TCS_BOOL ||
-                 t->kind == TCS_STRING || t->kind == TCS_NULL || sem_is_int_enum(t));
+                 is_string_sem(t) || t->kind == TCS_NULL || sem_is_int_enum(t));
 }
 
 static int effect_builtin_not(tc_sem *t) {
@@ -492,7 +492,7 @@ static int effect_operation_builtin(nctx *n, const tc_expr *e) {
         }
         case TC_E_INDEX: {
             tc_sem *base = effect_base(effect_expr_type(n, e->a));
-            return base && (base->kind == TCS_ARRAY || base->kind == TCS_STRING);
+            return base && (base->kind == TCS_ARRAY || is_string_sem(base));
         }
         case TC_E_ASSIGN: {
             if (e->op == TC_TOK_ASSIGN) {
@@ -567,7 +567,7 @@ static tc_sem *effect_expr_type(nctx *n, const tc_expr *e) {
         case TC_E_INDEX: {
             tc_sem *base = effect_base(effect_expr_type(n, e->a));
             return base && base->kind == TCS_ARRAY ? base->elem :
-                   base && base->kind == TCS_STRING ? base : NULL;
+                   is_string_sem(base) ? P(n->cc, TCS_STRING) : NULL;
         }
         case TC_E_UNARY:
         case TC_E_POSTOP: {
@@ -600,7 +600,7 @@ static tc_sem *effect_expr_type(nctx *n, const tc_expr *e) {
             if (!effect_scalar(a) || !effect_scalar(b)) return NULL;
             if (e->op == TC_TOK_LT || e->op == TC_TOK_LE || e->op == TC_TOK_GT || e->op == TC_TOK_GE)
                 return P(n->cc, TCS_BOOL);
-            if (e->op == TC_TOK_PLUS && (a->kind == TCS_STRING || b->kind == TCS_STRING)) return P(n->cc, TCS_STRING);
+            if (e->op == TC_TOK_PLUS && (is_string_sem(a) || is_string_sem(b))) return P(n->cc, TCS_STRING);
             return a;
         }
         default:
@@ -659,7 +659,7 @@ static int builtin_call_is_quiet(tc_check *cc, const tc_expr *e) {
     const tc_expr *c = e->a;
     tc_sem *r = c && c->kind == TC_E_MEMBER && c->a ? effect_base((tc_sem *)c->a->sem) : NULL;
     if (r) r = tc_sem_unqual(cc->sem, r);
-    if (!r || (r->kind != TCS_STRING && r->kind != TCS_ARRAY)) return 0;
+    if (!r || (!is_string_sem(r) && r->kind != TCS_ARRAY)) return 0;
     for (int i = 0; i < e->nlist; i++) {
         tc_sem *a = (tc_sem *)e->list[i]->sem;
         if (!a || a->kind == TCS_FUNCTION) return 0;
@@ -722,7 +722,7 @@ static int path_effect_resets(void *ctx, const tc_flow *f) {
     if (f->flags & TC_FLOW_ITERATE) {
         tc_sem *over = e ? effect_base((tc_sem *)e->sem) : NULL;
         if (over) over = tc_sem_unqual(n->cc->sem, over);
-        return !over || (over->kind != TCS_ARRAY && over->kind != TCS_STRING);
+        return !over || (over->kind != TCS_ARRAY && !is_string_sem(over));
     }
     const tc_expr *t = e ? write_target(e) : NULL;
     if (t && write_reaches_path(n, t)) return 1;

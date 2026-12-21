@@ -49,9 +49,8 @@ static inline uint32_t sched_load(tv_worker* w) {
     return queued * (uint32_t)weight + atomic_load_explicit(&w->io.pending_io_count, memory_order_relaxed);
 }
 
-/* A placed child's first run binds it to the running thread's ring: the
- * placement it was counted as is released, on the thread it was placed on. */
-static inline void placed_first_run(tv_scheduler* sched, struct tv_process* proc) {
+/* Release the placement on the chosen worker even if a thief runs the process. */
+static inline void release_placement(tv_scheduler* sched, struct tv_process* proc) {
     if (!proc->placed_by_load) return;
     proc->placed_by_load = 0;
     tv_worker* t = (sched->main_worker && proc->placed_worker_id == sched->main_worker->id)
@@ -107,6 +106,7 @@ static inline int tv_guard_core_run(tv_core* core) {
 
 #ifdef TV_CHAOS_HOOKS
 _Atomic uint64_t tv_chaos_yields;
+void (*tv_chaos_probe)(int point);
 static unsigned long chaos_delay_ms;
 static _Atomic unsigned chaos_delays;
 
@@ -370,6 +370,25 @@ static inline struct tv_process* local_take(tv_worker* worker) {
     return p;
 }
 
+bool tv_scheduler_main_drain_due(tv_worker* mw) {
+    if (atomic_load_explicit(&mw->io.pending_io_count, memory_order_relaxed) == 0) return false;
+    bool empty = deque_empty(mw);
+    if (TV_IO_HAS_IOCP && empty) return false;
+    if (TV_IO_HAS_URING) return true;
+    if (++mw->io_check_tick < TV_IO_CHECK_INTERVAL && !empty) return false;
+    mw->io_check_tick = 0;
+    return true;
+}
+
+struct tv_process* tv_scheduler_main_take(tv_worker* mw) {
+    if (!TV_IO_HAS_URING && atomic_load_explicit(&mw->io.pending_io_count, memory_order_relaxed)
+            && (!TV_IO_HAS_EPOLL
+                || atomic_load_explicit(&mw->scheduler->workers_started, memory_order_relaxed)
+                       != TV_WORKERS_STARTED))
+        return local_take(mw);
+    return tv_deque_pop(&mw->local_deque);
+}
+
 void tv_scheduler_push_local(tv_worker* worker, struct tv_process* proc) {
     int64_t b = atomic_load_explicit(&worker->local_deque.bottom, memory_order_relaxed);
     int64_t t = atomic_load_explicit(&worker->local_deque.top, memory_order_relaxed);
@@ -407,6 +426,34 @@ static void steal_profile_note(tv_scheduler* sched, uint16_t site, int status) {
         : (v <  TV_STEAL_PROFILE_MAX ? (signed char)(v + 1) : v);
     if (nv != v)
         atomic_store_explicit(&sched->steal_profile[f], nv, memory_order_relaxed);
+}
+
+/* A run that ended without reaching a slow safepoint did less than one step of work: its site
+ * moves toward tiny. A preempted run, or a completion after more work, moves it away. Never
+ * called after BLOCKED: that process may already be another thread's, and a site that blocks
+ * is never tiny. */
+__attribute__((noinline)) static void tiny_profile_note(tv_scheduler* sched, uint16_t site,
+                                                       const struct tv_process* proc, int status) {
+    if (!sched->tiny_profile) return;
+    unsigned f = site & (TV_STEAL_PROFILE_SIZE - 1);
+    int tiny = status != TV_PREEMPT && proc->core.timeslice == TV_DEFAULT_QUANTUM;
+    signed char t = atomic_load_explicit(&sched->tiny_profile[f], memory_order_relaxed);
+    signed char nt = tiny ? (t <  TV_STEAL_PROFILE_MAX ? (signed char)(t + 1) : t)
+                          : (t > -TV_STEAL_PROFILE_MAX ? (signed char)(t - 1) : t);
+    if (nt != t)
+        atomic_store_explicit(&sched->tiny_profile[f], nt, memory_order_relaxed);
+}
+
+static int spawn_site_unseen(tv_scheduler* sched, struct tv_process* proc) {
+    unsigned f = proc->spawn_func_idx & (TV_STEAL_PROFILE_SIZE - 1);
+    return sched->tiny_profile
+        && atomic_load_explicit(&sched->tiny_profile[f], memory_order_relaxed) == 0
+        && atomic_load_explicit(&sched->steal_profile[f], memory_order_relaxed) == 0;
+}
+
+static int spawn_site_tiny(tv_scheduler* sched, struct tv_process* proc) {
+    unsigned f = proc->spawn_func_idx & (TV_STEAL_PROFILE_SIZE - 1);
+    return sched->tiny_profile && atomic_load_explicit(&sched->tiny_profile[f], memory_order_relaxed) > 0;
 }
 
 static int steal_profile_good(tv_scheduler* sched, struct tv_process* proc) {
@@ -581,9 +628,20 @@ struct tv_process* tv_scheduler_find_work(tv_worker* worker) {
     if (sched->main_worker && worker != sched->main_worker) {
         int32_t credits = atomic_load_explicit(&sched->export_credits,
                                                 memory_order_relaxed);
-        if (credits > 0) {
+        int open = credits >= 0
+                && atomic_load_explicit(&sched->main_backlog_open, memory_order_relaxed);
+        if (credits > 0 || open) {
             struct tv_process* raw_main =
                 tv_deque_steal(&sched->main_worker->local_deque);
+            if (!raw_main && open) {
+                /* a lost race is not an empty queue: try again while it holds anything, and
+                 * only an empty one sends the workers back to credits */
+                tv_worker* mw_open = sched->main_worker;
+                while (!raw_main && !local_empty(mw_open))
+                    raw_main = tv_deque_steal(&mw_open->local_deque);
+                if (!raw_main)
+                    atomic_store_explicit(&sched->main_backlog_open, 0, memory_order_relaxed);
+            }
             proc = steal_route_pin(sched, worker, raw_main);
 #ifdef TV_SCHED_INSTRUMENT
             if (sched->si_inst) {
@@ -619,7 +677,7 @@ struct tv_process* tv_scheduler_find_work(tv_worker* worker) {
             }
 #endif
             if (proc) {
-                int32_t left = tv_export_credits_charge(sched, 1);
+                int32_t left = open ? credits : tv_export_credits_charge(sched, 1);
                 (void)left;
                 TV_DBG_HOT("[DBG][sched] find_work worker=%u STEAL from=main pid=%u credits=%d\n",
                         worker->id, proc->pid, left);
@@ -687,11 +745,7 @@ static void park(tv_worker* worker) {
              * than the nearest sleep deadline on this ring. */
             long wait_ns = TV_IO_PARK_TIMEOUT_MS * 1000000L;
             uint64_t dl = tv_io_next_deadline_ns(worker);
-            if (dl) {
-                uint64_t now = tv_now_ns();
-                long left = dl > now ? (long)(dl - now) : 0;
-                if (left < wait_ns) wait_ns = left;
-            }
+            if (dl) wait_ns = tv_io_timer_wait_ns(tv_now_ns(), dl, wait_ns);
             int ret = 0;
             if (wait_ns > 0) {
                 struct __kernel_timespec ts = {0, wait_ns};
@@ -830,6 +884,29 @@ static struct tv_process* spin_for_work(tv_worker* worker) {
     return proc;
 }
 
+/* more is waiting where a stolen process came from, and thieves are still welcome: wake the next */
+__attribute__((cold, noinline)) static void main_steal_chain(tv_scheduler* sched) {
+    tv_worker* mw = sched->main_worker;
+    if (!mw) return;
+    int32_t cr = atomic_load_explicit(&sched->export_credits, memory_order_relaxed);
+    if (cr <= 0 && !(cr == 0 && atomic_load_explicit(&sched->main_backlog_open, memory_order_relaxed))) return;
+    int64_t sb = atomic_load_explicit(&mw->local_deque.bottom, memory_order_relaxed);
+    int64_t st = atomic_load_explicit(&mw->local_deque.top, memory_order_relaxed);
+    if (sb - st > 0) unpark_one(sched);
+}
+
+/* Called on every return from the outer interpreter, including a park.
+ * The parent may already have resumed and exited on a different worker. */
+static inline void flush_live_credit(tv_worker* worker) {
+    if (!worker->live_credit) return;
+    worker->live_credit = 0;
+    tv_scheduler* sched = worker->scheduler;
+    tv_runtime* rt = (tv_runtime*)sched->runtime;
+    if (atomic_fetch_sub_explicit(&rt->live_count, 1, memory_order_release) == 1
+            && sched->main_worker && sched->main_worker != worker)
+        tv_worker_wake(sched->main_worker);
+}
+
 static void* worker_thread(void* arg) {
     tv_worker* worker = (tv_worker*)arg;
     tv_scheduler* sched = worker->scheduler;
@@ -912,6 +989,7 @@ dispatch:
         assert(!(proc->main_thread_affinity && sched->main_worker));
         uint8_t was_main_steal = proc->from_main_steal;
         if (was_main_steal) proc->from_main_steal = 0;
+        if (TV_UNLIKELY(was_main_steal)) main_steal_chain(sched);
         tv_ps_dispatch(&proc->packed_state);
         proc->core.timeslice = TV_DEFAULT_QUANTUM;
         proc->core.safepoint_counter = TV_GC_STEP_INTERVAL;
@@ -943,11 +1021,12 @@ dispatch:
         }
 #endif
 
-        placed_first_run(sched, proc);
+        release_placement(sched, proc);
     worker->running = proc;
     uint16_t site = proc->spawn_func_idx;          /* read before the run (steal_profile_note) */
     tv_gc_pace_if_due(&proc->core);                /* a collection a receive made due */
     int status = TV_CORE_RUN(&proc->core);
+    flush_live_credit(worker);
     worker->running = NULL;
         TV_DBG_HOT("[DBG][sched] worker=%u DONE pid=%u status=%d\n",
                 worker->id, proc->pid, status);
@@ -1024,6 +1103,7 @@ dispatch:
 #endif
 
         steal_profile_note(sched, site, status);
+        if (TV_UNLIKELY(status != TV_BLOCKED)) tiny_profile_note(sched, site, proc, status);
 
         if (was_main_steal && status == TV_BLOCKED) {
             tv_export_credits_charge(sched, 2);
@@ -1124,17 +1204,19 @@ void tv_scheduler_run_inline(tv_worker* worker, struct tv_process* proc) {
     proc->current_worker_id = (uint16_t)worker->id;
 
     worker->in_inline_run = 1;
-    placed_first_run(sched, proc);
+    release_placement(sched, proc);
     worker->running = proc;
     uint16_t site = proc->spawn_func_idx;          /* read before the run (steal_profile_note) */
     tv_gc_pace_if_due(&proc->core);                /* a collection a receive made due */
     int status = TV_CORE_RUN(&proc->core);
+    flush_live_credit(worker);
     worker->running = NULL;
     worker->in_inline_run = 0;
 #ifdef TV_IO_DRAIN_STATS
     if (collect_stats) tv_ds_note_run(worker, ds_t0, tv_now_ns(), ds_pid, ds_fn);
 #endif
     steal_profile_note(sched, site, status);
+        if (TV_UNLIKELY(status != TV_BLOCKED)) tiny_profile_note(sched, site, proc, status);
 
     switch (status) {
     case TV_PREEMPT: {
@@ -1163,6 +1245,10 @@ void tv_scheduler_init(tv_scheduler* sched, struct tv_runtime* rt,
     sched->num_workers = num_workers;
     sched->main_worker = NULL;
     sched->workers_joined = 0;
+    sched->io_sites = TV_CALLOC((UINT16_MAX + 1u) / TV_SITES_PER_WORD, sizeof *sched->io_sites);
+    if (!sched->io_sites) abort();
+    sched->tiny_profile = TV_CALLOC(TV_STEAL_PROFILE_SIZE, 1);
+    if (!sched->tiny_profile) { fprintf(stderr, "FATAL: tv_scheduler_init: calloc failed\n"); abort(); }
     atomic_store_explicit(&sched->export_credits, 0, memory_order_relaxed);
     atomic_store_explicit(&sched->shutdown, 0, memory_order_relaxed);
     atomic_store_explicit(&sched->parked_count, 0, memory_order_relaxed);
@@ -1202,6 +1288,7 @@ void tv_scheduler_init(tv_scheduler* sched, struct tv_runtime* rt,
         atomic_store_explicit(&w->inject_head, NULL, memory_order_relaxed);
         atomic_store_explicit(&w->park_word, TV_PARK_AWAKE, memory_order_relaxed);
         w->process_cache = NULL;
+        w->cache_spare = NULL;
         w->cache_count = 0;
         w->seed = (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
 
@@ -1226,8 +1313,9 @@ void tv_scheduler_init(tv_scheduler* sched, struct tv_runtime* rt,
 
 void tv_scheduler_start_workers(tv_scheduler* sched) {
     uint32_t num_workers = sched->num_workers;
-    if (atomic_exchange_explicit(&sched->workers_started, 1,
-                                 memory_order_acq_rel))
+    uint32_t unstarted = TV_WORKERS_NONE;
+    if (!atomic_compare_exchange_strong_explicit(&sched->workers_started, &unstarted, TV_WORKERS_STARTING,
+                                                 memory_order_acq_rel, memory_order_acquire))
         return;
     uint32_t spawned = 0;
     for (uint32_t i = 0; i < num_workers; i++) {
@@ -1282,11 +1370,20 @@ void tv_scheduler_start_workers(tv_scheduler* sched) {
 
     tv_cond_destroy(&sched->init_cond);
     tv_mutex_destroy(&sched->init_mutex);
+    atomic_store_explicit(&sched->workers_started, TV_WORKERS_STARTED, memory_order_release);
 }
 
 static void tv_scheduler_quiesce_workers(tv_scheduler* sched) {
     if (sched->workers_joined) return;
-    if (atomic_load_explicit(&sched->workers_started, memory_order_acquire)) {
+    uint32_t state = TV_WORKERS_NONE;
+    if (!atomic_compare_exchange_strong_explicit(&sched->workers_started, &state, TV_WORKERS_CLOSED,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        while (state == TV_WORKERS_STARTING) {
+            tv_thread_yield();
+            state = atomic_load_explicit(&sched->workers_started, memory_order_acquire);
+        }
+    }
+    if (state == TV_WORKERS_STARTED) {
         atomic_store_explicit(&sched->shutdown, 1, memory_order_release);
         for (uint32_t i = 0; i < sched->num_workers; i++)
             tv_worker_wake(&sched->workers[i]);
@@ -1329,7 +1426,7 @@ void tv_scheduler_destroy(tv_scheduler* sched) {
     }
 #endif
 
-    if (!atomic_load_explicit(&sched->workers_started, memory_order_acquire)) {
+    if (atomic_load_explicit(&sched->workers_started, memory_order_acquire) != TV_WORKERS_STARTED) {
         tv_cond_destroy(&sched->init_cond);
         tv_mutex_destroy(&sched->init_mutex);
     }
@@ -1384,14 +1481,23 @@ void tv_scheduler_destroy(tv_scheduler* sched) {
             w->process_cache = p->sched_next;
             finalize_forget(pt, p);
         }
+        while (w->cache_spare) {
+            struct tv_process* p = w->cache_spare;
+            w->cache_spare = p->sched_next;
+            finalize_forget(pt, p);
+        }
         finalize_drain_inbox(pt, w);
         finalize_drain_deque(pt, &w->local_deque);
         tv_deque_destroy(&w->local_deque);
-        if (atomic_load_explicit(&sched->workers_started, memory_order_acquire))
+        if (atomic_load_explicit(&sched->workers_started, memory_order_acquire) == TV_WORKERS_STARTED)
             tv_io_backend_destroy(&w->io);
     }
     TV_FREE(sched->workers);
     tv_mutex_destroy(&sched->global_mutex);
+    TV_FREE(sched->io_sites);
+    sched->io_sites = NULL;
+    TV_FREE(sched->tiny_profile);
+    sched->tiny_profile = NULL;
 }
 
 static inline bool handoff_others_waiting(tv_worker* worker, tv_scheduler* sched) {
@@ -1406,6 +1512,45 @@ static inline bool handoff_others_waiting(tv_worker* worker, tv_scheduler* sched
 static inline tv_worker* worker_by_id(tv_scheduler* sched, uint16_t id) {
     if (sched->main_worker && id == sched->main_worker->id) return sched->main_worker;
     return id < sched->num_workers ? &sched->workers[id] : NULL;
+}
+
+static inline int workers_needed(tv_scheduler* sched);
+
+static int placement_enabled(void) {
+    static _Atomic int cached_place_by_load = -1;
+    int place_by_load = atomic_load_explicit(&cached_place_by_load, memory_order_relaxed);
+    if (place_by_load < 0) {
+        place_by_load = tv_env_int("TV_PLACE_BY_LOAD", 1) != 0;
+        atomic_store_explicit(&cached_place_by_load, place_by_load, memory_order_relaxed);
+    }
+    return place_by_load;
+}
+
+/* Account for a placement until dispatch, including a parked receiver that
+ * is about to start serving its next connection. */
+static tv_worker* place_by_load(tv_worker* worker, struct tv_process* proc, bool timer_only) {
+    tv_scheduler* sched = worker->scheduler;
+    if (worker == sched->main_worker) workers_needed(sched);   /* a worker in a drain proves they run */
+    /* Socket handlers prefer their caller when loads tie. For timers, a
+     * busy spawner would lose nearly every comparison, effectively leaving
+     * just one random choice. Sample two distinct queues in that case. */
+    uint64_t x = worker->place_rng ? worker->place_rng : ((uint64_t)worker->id + 1) * 0x9E3779B97F4A7C15ull;
+    xorshift64(&x);
+    worker->place_rng = x;
+    uint32_t nthreads = sched->num_workers + (sched->main_worker ? 1u : 0u);
+    uint32_t pick = (uint32_t)(x % nthreads);
+    tv_worker* other = (pick < sched->num_workers) ? &sched->workers[pick] : sched->main_worker;
+    tv_worker* best = worker;
+    if (timer_only && nthreads > 1) {
+        uint32_t second = (uint32_t)(x >> 32) % (nthreads - 1);
+        if (second >= pick) ++second;
+        best = worker_by_id(sched, (uint16_t)second);
+    }
+    if (other && other != best && sched_load(other) < sched_load(best)) best = other;
+    proc->placed_by_load = 1;
+    proc->placed_worker_id = (uint16_t)best->id;
+    atomic_fetch_add_explicit(&best->placed_pending, 1, memory_order_relaxed);
+    return best;
 }
 
 bool tv_scheduler_handoff_local(tv_worker* worker, struct tv_process* proc) {
@@ -1426,6 +1571,29 @@ bool tv_scheduler_handoff_local(tv_worker* worker, struct tv_process* proc) {
             tv_scheduler_submit_to_worker(home, proc);
             return false;
         }
+    } else if (worker->running && worker->running->accepting &&
+               !proc->main_thread_affinity && sched->num_workers &&
+               (proc->has_chan_arg || (tv_scheduler_io_site(sched, proc->spawn_func_idx) & TV_SITE_SOCKET)) &&
+               placement_enabled()) {
+        /* A pre-spawned pool can be asleep on its channel before any member
+         * submits socket I/O. Spread the accept loop's handoffs now, before
+         * each receiver registers its socket wait on the current thread. */
+        tv_worker* best = place_by_load(worker, proc, false);
+        if (best != worker) {
+            tv_scheduler_submit_to_worker(best, proc);
+            return false;
+        }
+    }
+    /* Until workers start, a local ping-pong can skip a deque push and pop.
+     * Only the outer main dispatch consumes this slot. Never fill it from
+     * an inline completion, nested spawn, or an active I/O workload. */
+    if (worker == sched->main_worker && worker->running && !worker->in_inline_run
+            && !worker->spawn_nested && local_empty(worker)
+            && atomic_load_explicit(&sched->workers_started, memory_order_relaxed) == TV_WORKERS_NONE
+            && !atomic_load_explicit(&worker->io.pending_io_count, memory_order_relaxed)
+            && !atomic_load_explicit(&worker->runnext, memory_order_relaxed)) {
+        atomic_store_explicit(&worker->runnext, proc, memory_order_relaxed);
+        return false;
     }
     return tv_scheduler_run_next(worker, proc);
 }
@@ -1495,6 +1663,15 @@ static void tv_scheduler_signal_epoch(tv_scheduler* sched) {
         unpark_one(sched);
 }
 
+/* The worker threads start the first time work is offered to one. A program whose children all
+ * run on their spawner never starts them. Returns 1 when this call started them. */
+static inline int workers_needed(tv_scheduler* sched) {
+    if (!TV_UNLIKELY(!atomic_load_explicit(&sched->workers_started, memory_order_relaxed))) return 0;
+    if (sched->num_workers == 0) return 0;
+    tv_scheduler_start_workers(sched);
+    return 1;
+}
+
 void tv_scheduler_submit(tv_scheduler* sched, struct tv_process* proc) {
     if (!sched) return;
     TV_DBG_HOT("[DBG][sched] submit pid=%u state=%u\n",
@@ -1513,6 +1690,9 @@ void tv_scheduler_submit(tv_scheduler* sched, struct tv_process* proc) {
         tv_worker_wake(mw);
         return;
     }
+
+    /* the global queue is the workers' to take from: a process sent there needs them running */
+    workers_needed(sched);
 
     proc->sched_next = NULL;
     tv_mutex_lock(&sched->global_mutex);
@@ -1536,39 +1716,113 @@ void tv_scheduler_submit(tv_scheduler* sched, struct tv_process* proc) {
 }
 
 
+static int spawn_tunable(const char* name, int dflt, _Atomic int* cache) {
+    int v = atomic_load_explicit(cache, memory_order_relaxed);
+    if (v < 0) {
+        v = tv_env_int(name, dflt);
+        if (v < 1) v = dflt;
+        atomic_store_explicit(cache, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static void spawn_run_nested(tv_worker* worker, struct tv_process* proc) {
+    tv_scheduler* sched = worker->scheduler;
+    struct tv_process* outer = worker->running;
+    proc->from_main_steal = 0;
+    tv_ps_dispatch(&proc->packed_state);
+    proc->core.timeslice = TV_DEFAULT_QUANTUM;
+    proc->core.safepoint_counter = TV_GC_STEP_INTERVAL;
+    proc->core.current_worker = (struct tv_worker*)worker;
+    proc->core.scheduler = (struct tv_scheduler*)sched;
+    proc->current_worker_id = (uint16_t)worker->id;
+
+    worker->spawn_nested = 1;
+    release_placement(sched, proc);
+    worker->running = proc;
+    uint16_t site = proc->spawn_func_idx;
+    tv_gc_pace_if_due(&proc->core);
+    int status = TV_CORE_RUN(&proc->core);
+    worker->running = outer;
+    worker->spawn_nested = 0;
+    steal_profile_note(sched, site, status);
+        if (TV_UNLIKELY(status != TV_BLOCKED)) tiny_profile_note(sched, site, proc, status);
+
+    switch (status) {
+    case TV_PREEMPT:
+        tv_ps_preempt(&proc->packed_state);
+        tv_scheduler_push_local(worker, proc);
+        break;
+    case TV_BLOCKED:
+        break;
+    default: {
+        handle_completion(proc, status);
+        tv_runtime* rt_w = (tv_runtime*)sched->runtime;
+        /* Only a completed nested run can donate its count. Programs
+         * with pointer globals need exact counts for the sharing guard. */
+        if (outer && !worker->live_credit && !rt_w->program->n_ptr_globals && !TV_SAN_ON)
+            worker->live_credit = 1;
+        else
+            atomic_fetch_sub_explicit(&rt_w->live_count, 1, memory_order_release);
+        break;
+    }
+    }
+}
+
+/* The spawner's own queue takes the child. A worker that is awake steals it from there; one is
+ * woken each time the queue grows by another TV_SPAWN_WAKE_DEPTH; at TV_SPAWN_INLINE_BOUND the
+ * spawner runs the child itself, so a spawn storm holds at most that many queued children. */
+static inline int spawn_can_nest(tv_worker* worker, struct tv_process* proc) {
+    tv_scheduler* sched = worker->scheduler;
+    return !worker->spawn_nested && !worker->in_inline_run && !TV_UNLIKELY(TV_SAN_ON)
+        && !(proc->main_thread_affinity && sched->main_worker && worker != sched->main_worker);
+}
+
+/* main's queue this deep in children worth moving is open to every worker without a credit */
+#define TV_MAIN_OPEN_DEPTH 32
+static int spawn_queue_or_run(tv_worker* worker, struct tv_process* proc, int mint, int wake, int movable) {
+    static _Atomic int c_bound = -1;
+    int bound = spawn_tunable("TV_SPAWN_INLINE_BOUND", 256, &c_bound);
+    tv_scheduler* sched = worker->scheduler;
+    int64_t b = atomic_load_explicit(&worker->local_deque.bottom, memory_order_relaxed);
+    int64_t t = atomic_load_explicit(&worker->local_deque.top, memory_order_relaxed);
+    int64_t depth = b - t;
+    if (depth >= bound && spawn_can_nest(worker, proc)) {
+        /* a full queue is surplus by proof: every thief may take from it, and one more is woken */
+        if (movable) {
+            if (worker == sched->main_worker)
+                while (tv_export_credits_mint(sched)) { }
+            tv_scheduler_signal_epoch(sched);
+        }
+        spawn_run_nested(worker, proc);
+        return 1;
+    }
+    if (depth >= bound) return 0;
+    TV_SI(proc->si_enqueue_ts = tv_now_ns());
+    tv_deque_push(&worker->local_deque, proc);
+    for (int k = 0; k < mint; k++) if (!tv_export_credits_mint(sched)) break;
+    if (movable) {
+        worker->moved_queued = 1;
+        if (worker == sched->main_worker && depth + 1 >= TV_MAIN_OPEN_DEPTH
+                && !atomic_load_explicit(&sched->main_backlog_open, memory_order_relaxed))
+            atomic_store_explicit(&sched->main_backlog_open, 1, memory_order_relaxed);
+    }
+    if (wake && depth + 1 >= wake) tv_scheduler_signal_epoch(sched);
+    return 1;
+}
+
 void tv_scheduler_submit_local_spawn(tv_worker* worker,
                                       struct tv_process* proc) {
     tv_scheduler* sched = worker->scheduler;
+    if (TV_UNLIKELY(TV_SAN_ON)) workers_needed(sched);
 
-    /* A child spawned from an inline run — a process the drain woke for an
-     * I/O completion, typically an accept loop spawning a connection's
-     * handler — starts on the thread whose ring holds the fewest armed
-     * requests plus placements not yet run, and its first submission binds
-     * it to that ring. Kept to the spawner's policy it would follow the
-     * accept loops, and main's burst rule would scatter it to whoever steals. */
-    static _Atomic int cached_place_by_load = -1;
-    int place_by_load = atomic_load_explicit(&cached_place_by_load, memory_order_relaxed);
-    if (place_by_load < 0) {
-        place_by_load = tv_env_int("TV_PLACE_BY_LOAD", 1) != 0;
-        atomic_store_explicit(&cached_place_by_load, place_by_load, memory_order_relaxed);
-    }
-    if (place_by_load && worker->in_inline_run && !proc->has_chan_arg && sched->num_workers > 0) {
-        /* Two choices, the spawner and one thread drawn at random, the less
-         * loaded wins. Taking the least loaded of all instead sends every
-         * spawner's children to the same thread until its count catches up:
-         * a thousand connections in one burst, queued behind each other,
-         * and the burst again when they close together. */
-        uint64_t x = worker->place_rng ? worker->place_rng : ((uint64_t)worker->id + 1) * 0x9E3779B97F4A7C15ull;
-        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-        worker->place_rng = x;
-        uint32_t nthreads = sched->num_workers + (sched->main_worker ? 1u : 0u);
-        uint32_t pick = (uint32_t)(x % nthreads);
-        tv_worker* other = (pick < sched->num_workers) ? &sched->workers[pick] : sched->main_worker;
-        tv_worker* best = worker;
-        if (other && other != worker && sched_load(other) < sched_load(worker)) best = other;
-        proc->placed_by_load = 1;
-        proc->placed_worker_id = (uint16_t)best->id;
-        atomic_fetch_add_explicit(&best->placed_pending, 1, memory_order_relaxed);
+    /* The first socket or timer wait chooses the worker that handles its
+     * completion. Place known sites before the tiny and queue-depth rules,
+     * even if a short probe finished without waiting or a channel is passed. */
+    unsigned io = tv_scheduler_io_site(sched, proc->spawn_func_idx);
+    if (placement_enabled() && sched->num_workers > 0 &&
+            (io || (worker->in_inline_run && !proc->has_chan_arg))) {
+        tv_worker* best = place_by_load(worker, proc, io == TV_SITE_TIMER);
         if (best != worker) {
             tv_scheduler_submit_to_worker(best, proc);
         } else {
@@ -1582,44 +1836,47 @@ void tv_scheduler_submit_local_spawn(tv_worker* worker,
         return;
     }
 
+    /* A site whose children end within one safepoint step costs less to run than to move: the
+     * spawner runs the child now, on the struct it just built. So does the first child of a site
+     * never seen: its one run, to its end, its first block or its quantum, tells which kind the
+     * site is before anything is queued or any thread is asked for. */
+    if ((spawn_site_tiny(sched, proc) || spawn_site_unseen(sched, proc)) && spawn_can_nest(worker, proc)) {
+        spawn_run_nested(worker, proc);
+        return;
+    }
+
     if (worker == sched->main_worker) {
-        if (!proc->has_chan_arg) {
-            /* A worker is parked or spinning and nothing waits in the global queue: the
-             * child runs on that worker at once instead of queueing behind
-             * main. At startup this spreads a program's long-lived loops
-             * (accept loops) over the threads; under a spawn storm the
-             * workers are awake and the burst rule below keeps children
-             * local. */
-            if ((atomic_load_explicit(&sched->parked_count, memory_order_relaxed) > 0
-                     || atomic_load_explicit(&sched->spinning_count, memory_order_relaxed) > 0)
-                    && atomic_load_explicit(&sched->global_count, memory_order_relaxed) == 0) {
-                tv_scheduler_submit(sched, proc);
-                return;
+        int good = steal_profile_good(sched, proc);
+        int fresh = (good || !proc->has_chan_arg) ? workers_needed(sched) : 0;
+        int idle = fresh
+                || atomic_load_explicit(&sched->parked_count, memory_order_relaxed) > 0
+                || atomic_load_explicit(&sched->spinning_count, memory_order_relaxed) > 0;
+        if (!proc->has_chan_arg && !good) {
+            /* A site not yet known to compute, or known to block at once: a parked worker takes
+             * the child directly. At startup this spreads a program's long-lived loops (accept
+             * loops) over the threads. */
+            if (atomic_load_explicit(&sched->parked_count, memory_order_relaxed) > 0
+                    && (worker->spawn_burst_count < sched->num_workers
+                        || atomic_load_explicit(&sched->global_count, memory_order_relaxed) == 0)) {
+                uint32_t start = atomic_fetch_add_explicit(&sched->wake_idx, 1, memory_order_relaxed);
+                for (uint32_t k = 0; k < sched->num_workers; k++) {
+                    tv_worker* cand = &sched->workers[(start + k) % sched->num_workers];
+                    if (atomic_load_explicit(&cand->park_word, memory_order_seq_cst) == TV_PARK_PARKED) {
+                        worker->spawn_burst_count++;
+                        tv_scheduler_submit_to_worker(cand, proc);
+                        return;
+                    }
+                }
             }
             worker->spawn_burst_count++;
-
-            if (worker->spawn_burst_count <= sched->num_workers) {
-                tv_scheduler_submit(sched, proc);
-                return;
-            }
-
-            TV_SI(proc->si_enqueue_ts = tv_now_ns());
-            tv_deque_push(&worker->local_deque, proc);
-            if (steal_profile_good(sched, proc)) {
-                tv_export_credits_mint(sched);
-            }
-            int64_t b = atomic_load_explicit(&worker->local_deque.bottom,
-                                              memory_order_relaxed);
-            int64_t t = atomic_load_explicit(&worker->local_deque.top,
-                                              memory_order_relaxed);
-            int64_t depth = b - t;
-
-            if (depth >= TV_SPAWN_BATCH_SIZE)
-                move_batch_to_global(worker, depth / 2, false);
-            return;
         }
-
-        TV_SI(proc->si_enqueue_ts = tv_now_ns());
+        /* A child of a site not known to compute, spawned while a worker has nothing to do, is
+         * offered to that worker with its whole price paid: the credit the take costs and the
+         * two a first run that blocks costs. The gate stays where it was, and the next such
+         * child is offered the same way. */
+        int offer = !good && idle && !proc->has_chan_arg;
+        if (spawn_queue_or_run(worker, proc, good ? 1 : offer ? 3 : 0, (good || offer) ? 1 : 0, good))
+            return;
         tv_deque_push(&worker->local_deque, proc);
         int64_t b = atomic_load_explicit(&worker->local_deque.bottom,
                                           memory_order_relaxed);
@@ -1631,6 +1888,7 @@ void tv_scheduler_submit_local_spawn(tv_worker* worker,
         return;
     }
 
+    if (spawn_queue_or_run(worker, proc, 0, 2, 0)) return;
     tv_scheduler_push_local(worker, proc);
 
     int64_t b = atomic_load_explicit(&worker->local_deque.bottom,
@@ -1646,6 +1904,11 @@ void tv_scheduler_submit_local_spawn(tv_worker* worker,
 
 void tv_scheduler_submit_to_worker(tv_worker* target, struct tv_process* proc) {
     TV_DBG_HOT("[DBG][sched] submit_to_worker target=%u pid=%u\n", target->id, proc->pid);
+    {
+        /* a worker's inbox is read by that worker alone: it has to be running */
+        tv_scheduler* ts = target->scheduler;
+        if (ts && ts->main_worker && target != ts->main_worker) workers_needed(ts);
+    }
 
     struct tv_process* old = atomic_load_explicit(
         &target->inject_head, memory_order_relaxed);
@@ -1710,6 +1973,43 @@ static struct tv_process* main_recover(tv_worker* mw) {
     return taken;
 }
 
+/* main just spent a run on real work (preempted, or ended after more than one safepoint step)
+ * and more waits on its queue: the workers are needed, and that queue is theirs to take from. */
+__attribute__((cold, noinline)) static void main_after_work(tv_scheduler* sched, tv_worker* mw,
+                                                           const struct tv_process* proc, int status) {
+    if (sched->num_workers == 0) return;
+    if (status != TV_PREEMPT && proc->core.timeslice == TV_DEFAULT_QUANTUM) return;
+    int64_t qb = atomic_load_explicit(&mw->local_deque.bottom, memory_order_relaxed);
+    int64_t qt = atomic_load_explicit(&mw->local_deque.top, memory_order_relaxed);
+    int64_t backlog = qb - qt;
+    if (backlog <= 0) return;
+    if (!workers_needed(sched) && mw->moved_queued) return;
+    mw->moved_queued = 1;
+    for (int64_t k = 0; k < backlog && k < (int64_t)sched->num_workers; k++)
+        if (!tv_export_credits_mint(sched)) break;
+    tv_scheduler_signal_epoch(sched);
+}
+
+/* main is about to spend a run on a process that computes while children worth moving wait
+ * behind it: that backlog is open to the workers */
+__attribute__((cold, noinline)) static void main_open_backlog(tv_scheduler* sched, tv_worker* mw, struct tv_process* proc) {
+    int64_t qb = atomic_load_explicit(&mw->local_deque.bottom, memory_order_relaxed);
+    int64_t qt = atomic_load_explicit(&mw->local_deque.top, memory_order_relaxed);
+    int64_t backlog = qb - qt;
+    if (backlog <= 0) {
+        mw->moved_queued = 0;
+        atomic_store_explicit(&sched->main_backlog_open, 0, memory_order_relaxed);
+        return;
+    }
+    if (sched->num_workers == 0 || !steal_profile_good(sched, proc)) return;
+    if (backlog >= TV_MAIN_OPEN_DEPTH
+            && !atomic_load_explicit(&sched->main_backlog_open, memory_order_relaxed))
+        atomic_store_explicit(&sched->main_backlog_open, 1, memory_order_relaxed);
+    for (int64_t k = 0; k < backlog && k < (int64_t)sched->num_workers; k++)
+        if (!tv_export_credits_mint(sched)) break;
+    tv_scheduler_signal_epoch(sched);
+}
+
 #ifdef TV_TESTING
 static void san_grace(tv_scheduler* sched, tv_worker* mw, tv_runtime* rt) {
     unsigned long us = tv_san_delay_us();
@@ -1734,6 +2034,7 @@ void tv_scheduler_wait(tv_scheduler* sched) {
     atomic_store_explicit(&main_w.inject_head, NULL, memory_order_relaxed);
     atomic_store_explicit(&main_w.park_word, TV_PARK_AWAKE, memory_order_relaxed);
     main_w.process_cache = NULL;
+    main_w.cache_spare = NULL;
     main_w.cache_count = 0;
     main_w.spawn_burst_count = 0;
     tv_deque_init(&main_w.local_deque, 64);
@@ -1763,7 +2064,7 @@ void tv_scheduler_wait(tv_scheduler* sched) {
                 if (proc) break;
             }
 
-            proc = tv_deque_pop(&main_w.local_deque);
+            proc = tv_scheduler_main_take(&main_w);
             if (proc) break;
 
             proc = tv_global_pop(sched);
@@ -1788,6 +2089,7 @@ void tv_scheduler_wait(tv_scheduler* sched) {
         TV_DBG_HOT("[DBG][sched] main_w RUN pid=%u state=%u\n",
                 proc->pid,
                 ps_state(tv_ps_load(&proc->packed_state)));
+        if (TV_UNLIKELY(main_w.moved_queued)) main_open_backlog(sched, &main_w, proc);
         tv_ps_dispatch(&proc->packed_state);
         proc->core.timeslice = TV_DEFAULT_QUANTUM;
         proc->core.safepoint_counter = TV_GC_STEP_INTERVAL;
@@ -1819,20 +2121,36 @@ void tv_scheduler_wait(tv_scheduler* sched) {
         }
 #endif
 
-        placed_first_run(sched, proc);
+        release_placement(sched, proc);
     main_w.running = proc;
     uint16_t site = proc->spawn_func_idx;          /* read before the run (steal_profile_note) */
     tv_gc_pace_if_due(&proc->core);                /* a collection a receive made due */
     int status = TV_CORE_RUN(&proc->core);
+    flush_live_credit(&main_w);
     main_w.running = NULL;
         TV_DBG_HOT("[DBG][sched] main_w DONE pid=%u status=%d\n", proc->pid, status);
 
+        /* Resolve the slot before preemption can rotate past it or main
+         * can exit. A direct transfer counts as a normal fairness tick.
+         * The slot is private to this thread, even when workers start. */
+        tv_process* next = atomic_load_explicit(&main_w.runnext, memory_order_relaxed);
+        if (next) {
+            atomic_store_explicit(&main_w.runnext, NULL, memory_order_relaxed);
+            if (status != TV_BLOCKED || !local_empty(&main_w)
+                    || atomic_load_explicit(&sched->workers_started, memory_order_relaxed)
+                    || atomic_load_explicit(&main_w.inject_head, memory_order_relaxed)
+                    || atomic_load_explicit(&main_w.io.pending_io_count, memory_order_relaxed)
+                    || main_w.fair_tick + 1 >= TV_FAIR_INTERVAL) {
+                tv_deque_push(&main_w.local_deque, next);
+                next = NULL;
+            } else {
+                main_w.spawn_burst_count = 0;
+                main_w.fair_tick++;
+            }
+        }
         tv_io_flush(&main_w);
 
-        if (main_w.io.pending_io_count > 0
-                && !(TV_IO_HAS_IOCP && deque_empty(&main_w))) {
-            sched_drain(&main_w);
-        }
+        if (tv_scheduler_main_drain_due(&main_w)) sched_drain(&main_w);
 #if TV_IO_HAS_IOCP
         if (main_w.io.timer_n) tv_io_fire_timers(&main_w);
 #endif
@@ -1877,6 +2195,10 @@ void tv_scheduler_wait(tv_scheduler* sched) {
 #endif
 
         steal_profile_note(sched, site, status);
+        if (TV_UNLIKELY(status != TV_BLOCKED)) {
+            tiny_profile_note(sched, site, proc, status);
+            main_after_work(sched, &main_w, proc, status);
+        }
 
         switch (status) {
         case TV_PREEMPT: {
@@ -1926,7 +2248,7 @@ void tv_scheduler_wait(tv_scheduler* sched) {
         }
 
         case TV_BLOCKED:
-            proc = NULL;
+            proc = next;
             continue;
 
         default:
@@ -1959,6 +2281,11 @@ done:
     while (main_w.process_cache) {
         struct tv_process* p = main_w.process_cache;
         main_w.process_cache = p->sched_next;
+        finalize_forget(&rt->pid_table, p);
+    }
+    while (main_w.cache_spare) {
+        struct tv_process* p = main_w.cache_spare;
+        main_w.cache_spare = p->sched_next;
         finalize_forget(&rt->pid_table, p);
     }
     finalize_drain_inbox(&rt->pid_table, &main_w);

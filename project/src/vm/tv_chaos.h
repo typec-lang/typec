@@ -15,8 +15,11 @@ static inline void tv_chaos_yield(void) {
     tv_thread_yield();
 }
 #define TV_CHAOS_YIELD() tv_chaos_yield()
+extern void (*tv_chaos_probe)(int point);
+#define TV_CHAOS_PROBE(point) do { if (tv_chaos_probe) tv_chaos_probe(point); } while (0)
 #else
 #define TV_CHAOS_YIELD() ((void)0)
+#define TV_CHAOS_PROBE(point) ((void)0)
 #endif
 
 #endif

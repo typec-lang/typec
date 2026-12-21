@@ -153,6 +153,7 @@ static int test_read_socketpair(void) {
     tv_process* proc = ctx_create_proc(&ctx);
 
     tv_io_request req = {0};
+    proc->accepting = 1;   /* a new read must clear a previous accept hint */
     req.op = TV_IO_OP_POLL_READ;
     req.fd = sv[0];
     req.fd_kind = TV_FD_SOCKET;
@@ -161,6 +162,7 @@ static int test_read_socketpair(void) {
     rc = tv_io_submit(&ctx.worker, proc, &req);
     assert(rc == 0);
     assert(ps_state(tv_ps_load(&proc->packed_state)) == TV_PROC_WAITING_FD);
+    int wrong_hint = proc->accepting;
     printf("  Submitted POLL_READ, process in WAITING_FD\n");
 
     const char* msg = "hello";
@@ -183,6 +185,10 @@ static int test_read_socketpair(void) {
     tv_process_destroy(&ctx.rt, NULL, proc);
     ctx_destroy(&ctx);
 
+    if (wrong_hint) {
+        printf("  FAIL: wrong accept hint after socket submission\n");
+        return 1;
+    }
     printf("  PASSED\n");
     return 0;
 }
@@ -259,6 +265,7 @@ static int test_accept_readiness(void) {
 
     rc = tv_io_submit(&ctx.worker, proc, &req);
     assert(rc == 0);
+    int wrong_hint = !proc->accepting;
     printf("  Submitted ACCEPT on port %u\n", port);
 
     int cli = socket(AF_INET, SOCK_STREAM, 0);
@@ -285,6 +292,10 @@ static int test_accept_readiness(void) {
     tv_process_destroy(&ctx.rt, NULL, proc);
     ctx_destroy(&ctx);
 
+    if (wrong_hint) {
+        printf("  FAIL: wrong accept hint after socket submission\n");
+        return 1;
+    }
     printf("  PASSED\n");
     return 0;
 }
@@ -964,6 +975,8 @@ static int test_ev_error_timer(void) {
     tv_process* proc = ctx_create_proc(&ctx);
     int failed = 0;
 
+    _Atomic uint64_t sites[1] = {0};
+    ctx.sched.io_sites = sites;
     tv_io_request req = {0};
     req.op = TV_IO_OP_SLEEP;
     req.fd = -1;
@@ -972,6 +985,10 @@ static int test_ev_error_timer(void) {
     req.result_type = TV_IO_RES_NONE;
     int rc = tv_io_submit(&ctx.worker, proc, &req);
     assert(rc == 0);
+    if (tv_scheduler_io_site(&ctx.sched, 0) != TV_SITE_TIMER) {
+        printf("  FAILED: sleep must record only the timer flag\n");
+        failed = 1;
+    }
     struct kevent* changes = (struct kevent*)ctx.worker.io.pending_changes;
     changes[ctx.worker.io.pending_nchanges - 1].fflags = NOTE_SECONDS | NOTE_USECONDS;
 

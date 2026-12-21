@@ -1,0 +1,78 @@
+//@exit 42
+// A shared owner exits when its last handle is collected. Keep the map live throughout:
+// overwriting, removing, growing past the entry and clearing must each drop the map's reference.
+from std.collections.map.hashmap import HashMap
+from std.concurrent.shared import Shared
+from std.concurrent.primitives import ProcessStatus
+from std.core import Hashable, Equatable
+
+type Item = class {
+    let value: int
+    mut fn init(n: int) { this.value = n }
+}
+
+type Key = class Hashable, Equatable<Key> {
+    let n: uint
+    mut fn init(n: uint) { this.n = n }
+    fn hash() -> uint = this.n
+    fn eq(other: Key) -> bool = this.n == other.n
+}
+
+fn makeItem() -> Item = new Item(42)
+fn makeOther() -> Item = new Item(7)
+
+fn release(mut map: HashMap<Key, Shared<Item>>, *other: Shared<Item>, mode: int) -> process<Item> {
+    let handle = shared spawn makeItem()
+    let value = when handle as item => item.value
+    if value != 42 { throw "unexpected initial value" }
+    if mode == 0 {
+        map.set(new Key(1u), handle)
+        map.set(new Key(1u), other)
+    } else if mode == 1 {
+        map.set(new Key(1u), handle)
+        map.remove(new Key(1u))
+    } else if mode == 2 {
+        foreach i in 0u, 2u { map.set(new Key(i), other) }
+        map.set(new Key(2u), handle)
+        map.remove(new Key(2u))
+    } else {
+        map.set(new Key(1u), handle)
+        map.set(new Key(2u), handle)
+        map.clear()
+    }
+    return handle.p
+}
+
+fn churn(depth: int) -> int {
+    let a = depth + 1
+    let b = a + 1
+    let c = b + 1
+    if depth == 0 { return a + b + c }
+    return churn(depth - 1) + a
+}
+
+fn collected(owner: process<Item>) -> bool {
+    foreach round: int in 0, 40 {
+        foreach i: int in 0, 10000 {
+            let item = new Item(i)
+            if item.value != i { throw "lost live item" }
+        }
+        process.yield()
+        let (result, status) = owner.tryAwait()
+        if status == ProcessStatus.Ok { return result.value == 42 }
+    }
+    owner.kill(1u)
+    return false
+}
+
+fn main() -> int {
+    let other = shared spawn makeOther()
+    foreach mode: int in 0, 4 {
+        let map = new HashMap<Key, Shared<Item>>(4u)
+        let owner = release(map, other, mode)
+        if churn(60) == 0 || !collected(owner) { return mode + 1 }
+        let expect: uint = if mode == 0 => 1u else if mode == 2 => 2u else 0u
+        if map.size() != expect { return mode + 10 }
+    }
+    return 42
+}

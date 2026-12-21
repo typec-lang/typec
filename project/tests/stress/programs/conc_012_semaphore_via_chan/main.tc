@@ -5,12 +5,11 @@
 // deterministic mutual-exclusion + capacity invariants that must hold under
 // ANY scheduling interleaving.
 from std.concurrent.primitives import ChannelStatus, ProcessStatus
-from semlib import Event, genValue, oracleSum, applyEvent, worker
+from semlib import Event, oracleSum, applyEvent, worker
 
 fn main() -> int {
     let const permits: uint = 3u
     let const workerCount: uint = 6u
-    let const groupEvents: uint = (workerCount / 2u) * 2u
 
     // Sequential ground truth, computed before any process is spawned.
     let const expectedSum: uint = oracleSum(workerCount)
@@ -25,21 +24,31 @@ fn main() -> int {
         if sem.send(i) != ChannelStatus.Ok { return 1 }
     }
 
-    // Event channels smaller than each group's total events, so real
-    // send-side backpressure stacks on top of the semaphore contention.
+    // Events are routed by SLOT, not by worker: even slots to eventsA, odd
+    // slots to eventsB. A channel keeps the order of its own messages, but
+    // two channels keep no order between them: the monitor may read a later
+    // event from one channel before an earlier event from the other, under
+    // a legal schedule. So every pair of events the monitor compares must
+    // travel on ONE channel. A slot is given back only after its exit is
+    // sent, so on the slot's channel that exit always comes before the next
+    // enter, whichever worker takes the slot next. Nothing is checked
+    // across the two channels. Both bounded channels still exercise select.
     let eventsA: channel<Event> = channel<Event>(permits)
     let eventsB: channel<Event> = channel<Event>(permits)
 
     let workers: process<uint>[] = []
     foreach id: uint in 0u, workerCount {
-        let dest: sender<Event> = if id % 2u == 0u => eventsA.getSender() else eventsB.getSender()
-        workers.push(spawn worker(id, sem, dest))
+        workers.push(spawn worker(id, sem, eventsA.getSender(), eventsB.getSender()))
     }
 
     // Monitor: fan-in via select over both event channels, folding every
     // event through applyEvent -- the shared invariant check (mutual
     // exclusion per slot, concurrency never above `permits`) must hold
     // under ANY interleaving the scheduler produces.
+    // A worker must enter once and leave the same slot. A value of
+    // permits means unseen and permits + 1 means finished.
+    let held: uint[] = []
+    held.resize(workerCount, permits)
     let occupied: bool[] = [false, false, false]
     let activeCount: uint = 0u
     let safetyOk: bool = true
@@ -52,15 +61,17 @@ fn main() -> int {
         select {
             e << eventsA {
                 received = received + 1u
+                if e.slot >= permits || e.slot % 2u != 0u { return 4 }
                 receivedA = receivedA + 1u
-                let (nextActive, ok) = applyEvent(e, occupied, activeCount, permits)
+                let (nextActive, ok) = applyEvent(e, occupied, held, activeCount, permits)
                 activeCount = nextActive
                 if !ok { safetyOk = false }
             }
             e << eventsB {
                 received = received + 1u
+                if e.slot >= permits || e.slot % 2u != 1u { return 5 }
                 receivedB = receivedB + 1u
-                let (nextActive, ok) = applyEvent(e, occupied, activeCount, permits)
+                let (nextActive, ok) = applyEvent(e, occupied, held, activeCount, permits)
                 activeCount = nextActive
                 if !ok { safetyOk = false }
             }
@@ -69,8 +80,14 @@ fn main() -> int {
 
     if !safetyOk { return 2 }
     if activeCount != 0u { return 3 }
-    if receivedA != groupEvents { return 4 }
-    if receivedB != groupEvents { return 5 }
+    // The token pool is one channel and hands out slot 0 first and slot 1
+    // second, so each event channel carries at least one enter/exit pair.
+    if receivedA == 0u || receivedA % 2u != 0u { return 4 }
+    if receivedB == 0u || receivedB % 2u != 0u { return 5 }
+
+    foreach token in held {
+        if token != permits + 1u { return 2 }
+    }
 
     // Cross-check via spawn/await: each worker's return value (from its id
     // alone, never from which slot it drew) must total the oracle sum.

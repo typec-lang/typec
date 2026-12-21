@@ -807,8 +807,8 @@ static int test_dead_process_waits_for_its_completion(void) {
     if (rc != 0) { printf("  FAILED: submit returned %d\n", rc); failed = 1; }
     tv_io_flush(&ctx.worker);                       /* the kernel now owns the receive */
     uint32_t held = atomic_load(&ctx.rt.pid_table.entries[pid].refcount);
-    if (!failed && held != 1) {
-        printf("  FAILED: refcount %u with the receive in flight, want 1\n", held); failed = 1;
+    if (!failed && held != 2) {
+        printf("  FAILED: refcount %u with the receive in flight, want 2: the struct's own pin and the receive's\n", held); failed = 1;
     }
 
     /* killed and destroyed while the receive is in flight: the struct must wait */
@@ -879,8 +879,8 @@ static int test_unknown_operation_takes_no_entry(void) {
     if (!failed && ps_state(tv_ps_load(&a->packed_state)) != TV_PROC_RUNNING) {
         printf("  FAILED: the refusal moved the process out of the running state\n"); failed = 1;
     }
-    if (!failed && atomic_load(&ctx.rt.pid_table.entries[a->pid].refcount) != 0) {
-        printf("  FAILED: the refusal left a pid reference behind\n"); failed = 1;
+    if (!failed && atomic_load(&ctx.rt.pid_table.entries[a->pid].refcount) != 1) {
+        printf("  FAILED: the refusal left a pid reference beside the struct's own pin\n"); failed = 1;
     }
     if (!failed) printf("  Three unknown operations refused; the queue, the counts and the process are untouched\n");
 

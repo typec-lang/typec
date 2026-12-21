@@ -27,15 +27,23 @@ fn oracleSum(workerCount: uint) -> uint {
 // Folds one monitoring event into the shared occupancy table, returning
 // the updated active-section count and whether the two semaphore safety
 // invariants held (no double-occupied slot; count never above `permits`).
+// `held` records, per worker, the slot it holds: a worker enters once and
+// leaves the slot it entered. Each check compares events of one slot or of
+// one worker, and both travel on one channel, so the order is reliable.
 // Shared by both select arms in the caller so the check is defined once.
-fn applyEvent(e: Event, mut occupied: bool[], activeCount: uint, permits: uint) -> (uint, bool) {
+fn applyEvent(e: Event, mut occupied: bool[], mut held: uint[], activeCount: uint, permits: uint) -> (uint, bool) {
+    if e.worker >= held.length || e.slot >= permits { return (activeCount, false) }
     if e.kind == 0u {
-        if occupied[e.slot] { return (activeCount, false) }
+        if occupied[e.slot] || held[e.worker] != permits { return (activeCount, false) }
+        held[e.worker] = e.slot
         occupied[e.slot] = true
         let next: uint = activeCount + 1u
         return (next, next <= permits)
     }
-    if !occupied[e.slot] { return (activeCount, false) }
+    if e.kind != 1u || !occupied[e.slot] || held[e.worker] != e.slot {
+        return (activeCount, false)
+    }
+    held[e.worker] = permits + 1u
     occupied[e.slot] = false
     return (activeCount - 1u, true)
 }
@@ -43,13 +51,18 @@ fn applyEvent(e: Event, mut occupied: bool[], activeCount: uint, permits: uint) 
 // A worker guarded by a channel-based counting semaphore: `sem` holds a
 // fixed pool of distinct uint tokens. Acquire = blocking recv (blocks once
 // every token is checked out); release = send the SAME token back. Reports
-// entry/exit to `events`, and returns its own payload -- never sent over
-// any channel -- so the caller can cross-check independently.
-fn worker(id: uint, sem: channel<uint>, events: sender<Event>) -> uint {
+// entry/exit on the channel of its slot (`a` for even slots, `b` for odd),
+// and returns its own payload -- never sent over any channel -- so the
+// caller can cross-check independently.
+fn worker(id: uint, sem: channel<uint>, a: sender<Event>, b: sender<Event>) -> uint {
     let (slot, acquireStatus) = sem.recv()
     let workVal: uint = genValue(id)
     if acquireStatus != ChannelStatus.Ok { workVal = workVal + 1000000000u }
     if acquireStatus != ChannelStatus.Ok { throw "status not Ok" }
+    // The channel is picked by slot, never by worker id: the order between
+    // two channels is not defined, so a slot's exit and its next enter must
+    // share one channel to be read in the order they were sent.
+    let events: sender<Event> = if slot % 2u == 0u => a else b
     let enterEvt: Event = {worker: id, slot: slot, kind: 0u}
     if events.send(enterEvt) != ChannelStatus.Ok { workVal = workVal + 1000000000u }
     let exitEvt: Event = {worker: id, slot: slot, kind: 1u}

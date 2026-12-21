@@ -30,6 +30,8 @@ static int tv_dasm_extern(void *ctx, unsigned char *addr, unsigned int idx, int 
 #define DISP_GUARD_PUSH     2104
 #define DISP_CLASS_ALLOC    2128
 #define DISP_STRUCT_ALLOC   2136
+#define DISP_CHAN_SEND      2144
+#define DISP_CHAN_RECV      2152
 
 /* AUTO-GENERATED — do not edit vm_arm64_host.h directly.
  * Source: dynasm/vm_arm64.dasc  →  cmake --build . --target dynasm_gen

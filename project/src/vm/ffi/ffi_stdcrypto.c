@@ -127,7 +127,14 @@ static void sha512_final(sha512_ctx *ctx, uint8_t *hash) {
 #  include <windows.h>
 #  include <bcrypt.h>
 static int csprng_fill(uint8_t *buf, size_t n) {
-    return BCRYPT_SUCCESS(BCryptGenRandom(NULL, buf, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) ? 0 : -1;
+    while (n) {
+        ULONG chunk = n > 0x40000000u ? 0x40000000u : (ULONG)n;
+        if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, buf, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+            return -1;
+        buf += chunk;
+        n -= chunk;
+    }
+    return 0;
 }
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #  include <stdlib.h>
@@ -137,15 +144,24 @@ static int csprng_fill(uint8_t *buf, size_t n) {
 }
 #else
 #  include <sys/random.h>
+#  include <errno.h>
 static int csprng_fill(uint8_t *buf, size_t n) {
-    ssize_t r = getrandom(buf, n, 0);
-    return (r == (ssize_t)n) ? 0 : -1;
+    while (n) {
+        ssize_t r = getrandom(buf, n, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        buf += r;
+        n -= (size_t)r;
+    }
+    return 0;
 }
 #endif
 
 static tv_array *alloc_byte_array(tv_core *core, size_t len) {
     size_t total = sizeof(tv_array) + len;
-    tv_array *arr = (tv_array *)tvffi_host->gc_calloc_nogc(core->gc, total, TV_OBJ_ARRAY);
+    tv_array *arr = (tv_array *)tvffi_host->gc_calloc(core, total, TV_OBJ_ARRAY);
     if (!arr) return NULL;
     arr->len     = len;
     arr->cap     = len;
@@ -194,7 +210,7 @@ static void hmac_generic(
     if (klen > block_size) {
         h_init(ctx); h_update(ctx, key, klen); h_final(ctx, k);
     } else {
-        memcpy(k, key, klen);
+        if (klen) memcpy(k, key, klen);
     }
 
     for (size_t i = 0; i < block_size; i++) {
@@ -215,13 +231,13 @@ static void hmac_generic(
 
 static void ffi_crypto_random_bytes(tv_core *core, tv_reg *args) {
     size_t n = (size_t)args[0].u64;
-    if (n == 0 || n > SIZE_MAX - sizeof(tv_array) - TVGC_CELL_SIZE) {
+    if (n > SIZE_MAX - sizeof(tv_array) - TVGC_CELL_SIZE) {
         TV_FFI_SET_PTR(core, args, 0, NULL);
         return;
     }
 
     tv_array *arr = alloc_byte_array(core, n);
-    if (!arr || csprng_fill(arr->data, n) != 0) {
+    if (!arr || (n && csprng_fill(arr->data, n) != 0)) {
         TV_FFI_SET_PTR(core, args, 0, NULL); return;
     }
     TV_FFI_SET_PTR(core, args, 0, arr);
@@ -230,7 +246,7 @@ static void ffi_crypto_random_bytes(tv_core *core, tv_reg *args) {
 static void ffi_crypto_sha256(tv_core *core, tv_reg *args) {
     size_t dlen; const uint8_t *data = read_byte_array(args, 0, &dlen);
     tv_array *out = alloc_byte_array(core, 32);
-    if (!out) { TV_FFI_SET_PTR(core, args, 0, NULL); return; }
+    if (!out) { tvffi_host->fail(core, TV_ERR_FFI_ERROR, "crypto_sha256: out of memory"); return; }
     SHA256_CTX ctx;
     sha256_init(&ctx);
     if (data) sha256_update(&ctx, data, dlen);
@@ -241,7 +257,7 @@ static void ffi_crypto_sha256(tv_core *core, tv_reg *args) {
 static void ffi_crypto_sha512(tv_core *core, tv_reg *args) {
     size_t dlen; const uint8_t *data = read_byte_array(args, 0, &dlen);
     tv_array *out = alloc_byte_array(core, 64);
-    if (!out) { TV_FFI_SET_PTR(core, args, 0, NULL); return; }
+    if (!out) { tvffi_host->fail(core, TV_ERR_FFI_ERROR, "crypto_sha512: out of memory"); return; }
     sha512_ctx ctx;
     sha512_init(&ctx);
     if (data) sha512_update(&ctx, data, dlen);
@@ -252,7 +268,7 @@ static void ffi_crypto_sha512(tv_core *core, tv_reg *args) {
 static void ffi_crypto_sha1(tv_core *core, tv_reg *args) {
     size_t dlen; const uint8_t *data = read_byte_array(args, 0, &dlen);
     tv_array *out = alloc_byte_array(core, 20);
-    if (!out) { TV_FFI_SET_PTR(core, args, 0, NULL); return; }
+    if (!out) { tvffi_host->fail(core, TV_ERR_FFI_ERROR, "crypto_sha1: out of memory"); return; }
     SHA1_CTX ctx;
     sha1_init(&ctx);
     if (data) sha1_update(&ctx, data, dlen);
@@ -263,7 +279,7 @@ static void ffi_crypto_sha1(tv_core *core, tv_reg *args) {
 static void ffi_crypto_md5(tv_core *core, tv_reg *args) {
     size_t dlen; const uint8_t *data = read_byte_array(args, 0, &dlen);
     tv_array *out = alloc_byte_array(core, 16);
-    if (!out) { TV_FFI_SET_PTR(core, args, 0, NULL); return; }
+    if (!out) { tvffi_host->fail(core, TV_ERR_FFI_ERROR, "crypto_md5: out of memory"); return; }
     MD5_CTX ctx;
     md5_init(&ctx);
     if (data) md5_update(&ctx, data, dlen);
@@ -280,7 +296,7 @@ static void ffi_crypto_hmac_sha256(tv_core *core, tv_reg *args) {
     const uint8_t *key  = read_byte_array(args, 0, &klen);
     const uint8_t *data = read_byte_array(args, 1, &dlen);
     tv_array *out = alloc_byte_array(core, 32);
-    if (!out) { TV_FFI_SET_PTR(core, args, 0, NULL); return; }
+    if (!out) { tvffi_host->fail(core, TV_ERR_FFI_ERROR, "crypto_hmac_sha256: out of memory"); return; }
     SHA256_CTX ctx;
     hmac_generic(key, klen, data, dlen, out->data,
                  &ctx, sha256_init_wrap, sha256_update_wrap, sha256_final_wrap,
@@ -297,7 +313,7 @@ static void ffi_crypto_hmac_sha512(tv_core *core, tv_reg *args) {
     const uint8_t *key  = read_byte_array(args, 0, &klen);
     const uint8_t *data = read_byte_array(args, 1, &dlen);
     tv_array *out = alloc_byte_array(core, 64);
-    if (!out) { TV_FFI_SET_PTR(core, args, 0, NULL); return; }
+    if (!out) { tvffi_host->fail(core, TV_ERR_FFI_ERROR, "crypto_hmac_sha512: out of memory"); return; }
     sha512_ctx ctx;
     hmac_generic(key, klen, data, dlen, out->data,
                  &ctx, sha512_init_wrap, sha512_update_wrap, sha512_final_wrap,
@@ -320,7 +336,9 @@ static void ffi_crypto_constant_eq(tv_core *core, tv_reg *args) {
     const uint8_t *a = read_byte_array(args, 0, &alen);
     const uint8_t *b = read_byte_array(args, 1, &blen);
 
-    if (alen != blen || !a || !b) { args[0].u64 = 0; return; }
+    if (alen != blen) { args[0].u64 = 0; return; }
+    if (alen == 0) { args[0].u64 = 1; return; }
+    if (!a || !b) { args[0].u64 = 0; return; }
 
     int result;
     switch (alen) {

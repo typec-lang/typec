@@ -7,8 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#if !defined(_WIN32)
 #include <limits.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <paths.h>
 #include <sys/stat.h>
 #endif
@@ -22,6 +24,10 @@ static const char *read_str(tv_core *core, tv_reg *args, int idx) {
     return (s && s->data) ? tvffi_cstr(core, s) : "";
 }
 
+static int is_pointer_array(const tv_array *arr) {
+    return tvffi_host->object_has_type(arr, TV_OBJ_ARRAY_PTR) && arr->esize == sizeof(uintptr_t);
+}
+
 static const char **build_argv(tv_core *core, tv_array *arr, int *refused) {
     size_t n = (size_t)arr->len;
     if (n >= SIZE_MAX / sizeof(char *)) return NULL;
@@ -29,7 +35,7 @@ static const char **build_argv(tv_core *core, tv_array *arr, int *refused) {
     if (!v) return NULL;
     for (size_t i = 0; i < n; i++) {
         tv_string *s = (tv_string *)(uintptr_t)((uintptr_t *)arr->data)[i];
-        v[i] = (s && s->header.type == TV_OBJ_STRING && s->data)
+        v[i] = (tvffi_host->object_has_type(s, TV_OBJ_STRING) && s->data)
              ? tvffi_cstr(core, s) : "";
         if (!v[i]) *refused = 1;
     }
@@ -61,7 +67,7 @@ static tv_subprocess *spawn_on_path(tv_subprocess_options *opts, const char **ar
     if (!path) path = _PATH_DEFPATH;
 #endif
 
-    opts->argv0 = name;
+    if (!opts->argv0) opts->argv0 = name;
     tv_subprocess_error failure = TV_SP_ERR_NOTFOUND;
     const char *next;
     for (const char *dir = path; dir; dir = next) {
@@ -137,8 +143,8 @@ static void ffi_proc_spawn(tv_core *core, tv_reg *args) {
     const char *cwd      = read_str(core, args, 3);
     int         flags    = (int)args[4].i64;
 
-    if ((argv_arr && !tv_array_is_ptr_array(argv_arr)) ||
-        (envp_arr && !tv_array_is_ptr_array(envp_arr))) {
+    if ((argv_arr && !is_pointer_array(argv_arr)) ||
+        (envp_arr && !is_pointer_array(envp_arr))) {
         args[0].ptr = 0;
         args[1].i64 = (int64_t)TV_SP_ERR_INVALID;
         return;
@@ -163,6 +169,10 @@ static void ffi_proc_spawn(tv_core *core, tv_reg *args) {
     memset(&opts, 0, sizeof(opts));
 
     const char *fallback[2] = { program, NULL };
+    if (argv && strcmp(program, argv[0]) != 0) {
+        opts.argv0 = argv[0];
+        argv[0] = program;
+    }
     opts.envp = envp;
     opts.cwd         = (cwd && cwd[0]) ? cwd : NULL;
 
@@ -171,8 +181,9 @@ static void ffi_proc_spawn(tv_core *core, tv_reg *args) {
     opts.err.kind = (flags & 0x04) ? TV_SP_STDIO_PIPE    : TV_SP_STDIO_INHERIT;
     opts.combine_stderr = (flags & 0x08) ? 1 : 0;
 
-    tv_subprocess_error err = TV_SP_OK;
-    tv_subprocess *child = spawn_child(&opts, argv ? argv : fallback, &err);
+    tv_uobj *hdl = tvffi_uobj_new(core, 0, child_finalizer);
+    tv_subprocess_error err = TV_SP_ERR_NOMEM;
+    tv_subprocess *child = hdl ? spawn_child(&opts, argv ? argv : fallback, &err) : NULL;
 
     free(argv);
     free(envp);
@@ -183,9 +194,61 @@ static void ffi_proc_spawn(tv_core *core, tv_reg *args) {
         return;
     }
 
-    tv_uobj *hdl = tvffi_uobj_new(core, (uintptr_t)child, child_finalizer);
+    hdl->ptr = (uintptr_t)child;
     TV_FFI_SET_PTR(core, args, 0, hdl);
     args[1].i64 = 0;
+}
+
+static void ffi_proc_env_index(tv_core *core, tv_reg *args) {
+    const tv_array *envp = (const tv_array *)(uintptr_t)args[0].ptr;
+    const tv_string *key = (const tv_string *)(uintptr_t)args[1].ptr;
+    args[0].i64 = -EINVAL;
+    if (!is_pointer_array(envp) || (envp->len && !envp->data) ||
+        !tvffi_host->object_has_type(key, TV_OBJ_STRING) ||
+        !key->data || !key->len || memchr(key->data, '=', key->len) ||
+        memchr(key->data, 0, key->len)) return;
+    if (!envp->len) { args[0].i64 = -1; return; }
+
+#if defined(_WIN32)
+    if (key->len > INT_MAX || key->len > SIZE_MAX / (2 * sizeof(WCHAR))) return;
+    WCHAR scratch[256];
+    size_t bytes = 2 * key->len * sizeof(WCHAR);
+    WCHAR *names = bytes <= sizeof(scratch) ? scratch : malloc(bytes);
+    if (!names) { args[0].i64 = -ENOMEM; return; }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)key->data,
+                                (int)key->len, names, (int)key->len);
+    if (!n) goto done;
+#else
+    const uint8_t *name = key->data;
+    const uint64_t name_len = key->len;
+#endif
+
+    const uintptr_t *entries = (const uintptr_t *)envp->data;
+    const uint64_t count = envp->len;
+    args[0].i64 = -1;
+    for (size_t i = 0; i < count; i++) {
+        const tv_string *entry = (const tv_string *)entries[i];
+        if (!tvffi_host->object_has_type(entry, TV_OBJ_STRING) || !entry->data) {
+            args[0].i64 = -EINVAL;
+            break;
+        }
+#if defined(_WIN32)
+        const uint8_t *eq = memchr(entry->data, '=', entry->len);
+        if (!eq || eq == entry->data || eq - entry->data > INT_MAX) continue;
+        int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)entry->data,
+                                      (int)(eq - entry->data), names + n, n);
+        if (len != n || CompareStringOrdinal(names, n, names + n, n, TRUE) != CSTR_EQUAL) continue;
+#else
+        if (entry->len <= name_len || entry->data[name_len] != '=' ||
+            memcmp(entry->data, name, name_len) != 0) continue;
+#endif
+        args[0].i64 = (int64_t)i;
+        break;
+    }
+#if defined(_WIN32)
+done:
+    if (names != scratch) free(names);
+#endif
 }
 
 static void ffi_proc_pid(tv_core *core, tv_reg *args) {
@@ -193,43 +256,49 @@ static void ffi_proc_pid(tv_core *core, tv_reg *args) {
     args[0].i64 = p ? (int64_t)tv_subprocess_pid(p) : 0;
 }
 
+static size_t pipe_len(uint64_t requested, uint64_t available) {
+    if (requested > available) requested = available;
+    if (requested > INT_MAX) requested = INT_MAX;
+    return (size_t)requested;
+}
+
 static void ffi_proc_write_stdin(tv_core *core, tv_reg *args) {
     tv_subprocess *p   = get_child(args, 0);
     tv_array      *arr = (tv_array *)(uintptr_t)args[1].ptr;
-    uint32_t       len = (uint32_t)args[2].u64;
 
-    if (!p || !arr || !arr->data) { args[0].i64 = -EINVAL; return; }
-    size_t n = (size_t)(len < arr->len ? len : arr->len);
-    ssize_t r = tv_subprocess_write_stdin(p, arr->data, n);
-    args[0].i64 = (int64_t)r;
+    if (!p || !arr || (!arr->data && arr->len)) { args[0].i64 = -EINVAL; return; }
+    if (tv_subprocess_stdin_fd(p) < 0) { args[0].i64 = -EBADF; return; }
+    size_t n = pipe_len(args[2].u64, arr->len);
+    ssize_t r = n ? tv_subprocess_write_stdin(p, arr->data, n) : 0;
+    args[0].i64 = r < 0 ? (int64_t)-errno : (int64_t)r;
 }
 
 static void ffi_proc_read_stdout(tv_core *core, tv_reg *args) {
     tv_subprocess *p   = get_child(args, 0);
     tv_array      *arr = (tv_array *)(uintptr_t)args[1].ptr;
-    uint32_t       len = (uint32_t)args[2].u64;
 
-    if (!p || !arr || !arr->data) { args[0].i64 = -EINVAL; return; }
-    size_t n = (size_t)(len < arr->len ? len : arr->len);
-    ssize_t r = tv_subprocess_read_stdout(p, arr->data, n);
-    args[0].i64 = (int64_t)r;
+    if (!p || !arr || (!arr->data && arr->len)) { args[0].i64 = -EINVAL; return; }
+    if (tv_subprocess_stdout_fd(p) < 0) { args[0].i64 = -EBADF; return; }
+    size_t n = pipe_len(args[2].u64, arr->len);
+    ssize_t r = n ? tv_subprocess_read_stdout(p, arr->data, n) : 0;
+    args[0].i64 = r < 0 ? (int64_t)-errno : (int64_t)r;
 }
 
 static void ffi_proc_read_stderr(tv_core *core, tv_reg *args) {
     tv_subprocess *p   = get_child(args, 0);
     tv_array      *arr = (tv_array *)(uintptr_t)args[1].ptr;
-    uint32_t       len = (uint32_t)args[2].u64;
 
-    if (!p || !arr || !arr->data) { args[0].i64 = -EINVAL; return; }
-    size_t n = (size_t)(len < arr->len ? len : arr->len);
-    ssize_t r = tv_subprocess_read_stderr(p, arr->data, n);
-    args[0].i64 = (int64_t)r;
+    if (!p || !arr || (!arr->data && arr->len)) { args[0].i64 = -EINVAL; return; }
+    if (tv_subprocess_stderr_fd(p) < 0) { args[0].i64 = -EBADF; return; }
+    size_t n = pipe_len(args[2].u64, arr->len);
+    ssize_t r = n ? tv_subprocess_read_stderr(p, arr->data, n) : 0;
+    args[0].i64 = r < 0 ? (int64_t)-errno : (int64_t)r;
 }
 
 static void ffi_proc_close_stdin(tv_core *core, tv_reg *args) {
     tv_subprocess *p = get_child(args, 0);
     if (!p) { args[0].i64 = -EINVAL; return; }
-    args[0].i64 = (int64_t)tv_subprocess_close_stdin(p);
+    args[0].i64 = tv_subprocess_close_stdin(p) < 0 ? (int64_t)-errno : 0;
 }
 
 static void ffi_proc_wait(tv_core *core, tv_reg *args) {
@@ -262,7 +331,7 @@ static void ffi_proc_try_wait(tv_core *core, tv_reg *args) {
         args[0].i64 = 0; args[1].i64 = 0; args[2].i64 = 0;
         return;
     }
-    int exited    = st.exited ? 1 : 0;
+    int exited    = st.running ? 0 : 1;
     int exit_code = st.signaled ? st.term_signal : st.exit_code;
     args[0].i64 = (int64_t)exited;
     args[1].i64 = exited ? (int64_t)exit_code : 0;
@@ -288,8 +357,27 @@ static void ffi_proc_kill(tv_core *core, tv_reg *args) {
     args[0].i64 = (int64_t)tv_subprocess_kill(p);
 }
 
+static int output_buffer(const tv_array *arr) {
+    return tvffi_host->object_has_type(arr, TV_OBJ_ARRAY) &&
+           arr->esize == 1 && arr->len && arr->data;
+}
 
-
+static void ffi_proc_read_output(tv_core *core, tv_reg *args) {
+    (void)core;
+    tv_subprocess *p = get_child(args, 0);
+    tv_array *out = (tv_array *)(uintptr_t)args[1].ptr;
+    tv_array *err = (tv_array *)(uintptr_t)args[2].ptr;
+    if (!p || !output_buffer(out) || !output_buffer(err)) {
+        args[0].i64 = -EINVAL;
+        args[1].i64 = 0;
+        return;
+    }
+    size_t n, m;
+    int rc = tv_subprocess_read_output(p, out->data, (size_t)out->len,
+                                       err->data, (size_t)err->len, &n, &m);
+    args[0].i64 = rc < 0 ? (int64_t)-errno : (int64_t)n;
+    args[1].i64 = rc < 0 ? 0 : (int64_t)m;
+}
 
 #define BLK TVFFI_SIG_FLAG_BLOCKING
 
@@ -305,12 +393,14 @@ static const tvffi_plugin_method_desc k_methods[] = {
     {  8, 0, { "proc_signal",      0,   2, 1 }, ffi_proc_signal      },
     {  9, 0, { "proc_terminate",   0,   1, 1 }, ffi_proc_terminate   },
     { 10, 0, { "proc_kill",        0,   1, 1 }, ffi_proc_kill        },
+    { 11, 0, { "proc_read_output", TVFFI_SIG_FLAG_BLOCKING, 3, 2 }, ffi_proc_read_output },
+    { 12, 0, { "proc_env_index",   0,   2, 1 }, ffi_proc_env_index   },
 };
 
 static const tvffi_plugin_library_desc k_lib = {
     .abi_version  = TVFFI_PLUGIN_ABI_VERSION,
     .library_name = "stdproc",
-    .num_methods  = 11,
+    .num_methods  = 13,
     .reserved     = 0,
     .methods      = k_methods,
 };
@@ -318,7 +408,7 @@ static const tvffi_plugin_library_desc k_lib = {
 TVFFI_PLUGIN_HOST_STORAGE
 
 DYNLIB_EXPORT const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host) {
-    TVFFI_PLUGIN_BIND_HOST(host);
+    TVFFI_PLUGIN_BIND_HOST_IF(host, host->object_has_type);
 
     return &k_lib;
 }

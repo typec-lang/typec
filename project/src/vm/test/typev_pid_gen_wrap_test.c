@@ -68,7 +68,7 @@ static void inbox_reuse(void) {
     if (!rt) abort();
     tv_pid_table* t = &rt->pid_table;
     tv_pid_table_init(t, 2);
-    atomic_store(&t->next_public_pid, TV_PUBLIC_PID_LIMIT - (1u << (bits - 1)) - 4);
+    atomic_store(&t->entries[1].guard_generation, t->public_rows - 2);
     tv_channel ch = {0};
     tv_mailbox mb = {0};
     ch.mb = &mb;
@@ -81,11 +81,11 @@ static void inbox_reuse(void) {
     /* Even repeated failures must leave both counters alone. The
      * following reuse loop then exercises the same exhausted table. */
     tv_process* refused = fake_process();
-    uint64_t next_public = atomic_load(&t->next_public_pid);
+    uint64_t before = atomic_load(&t->entries[0].guard_generation);
     for (int i = 0; i < 32; ++i)
         CHECK(tv_pid_table_alloc(t, refused) == TV_PID_NONE);
     CHECK(atomic_load(&t->next_pid) == t->capacity);
-    CHECK(atomic_load(&t->next_public_pid) == next_public);
+    CHECK(atomic_load(&t->entries[0].guard_generation) == before);
     free(refused);
 
     uint32_t slot = a->pid;
@@ -125,7 +125,7 @@ static void inbox_reuse(void) {
     CHECK(tv_mb_consumer_ok(&ch, a));
     CHECK(atomic_load(&mb.consumer) != first);
     b->pid = tv_pid_table_alloc(t, b);
-    CHECK(b->public_pid == TV_PUBLIC_PID_LIMIT - 1);
+    CHECK(b->public_pid == t->public_base + 2 * (t->public_rows - 1) + 1);
     CHECK(!tv_mb_consumer_ok(&ch, b));
     competing_claims(a, b);
     tv_fastlock_destroy(&other.lock);
@@ -216,7 +216,346 @@ static void concurrent_pins(void) {
     free(rt);
 }
 
+static void stale_pin_on_free_entry(void) {
+    tv_runtime* rt = calloc(1, sizeof *rt);
+    if (!rt) abort();
+    tv_pid_table* t = &rt->pid_table;
+    tv_pid_table_init(t, 1);
+    tv_process* p = fake_process();
+    p->pid = tv_pid_table_alloc(t, p);
+    end_life(t, p);
+    CHECK(atomic_load(&t->free_count) == 1);
+    tv_pid_ref_inc(t, 0);
+    p->pid = tv_pid_table_alloc(t, p);
+    CHECK(p->pid == 0);
+    tv_pid_ref_dec(rt, 0);
+    CHECK(atomic_load(&t->entries[0].refcount) == 1);
+    CHECK(tv_pid_table_get_ref(t, 0) == p);
+    tv_pid_ref_dec(rt, 0);
+    CHECK(atomic_load(&t->entries[0].refcount) == 1);
+    end_life(t, p);
+    CHECK(atomic_load(&t->entries[0].refcount) == 0);
+    CHECK(atomic_load(&t->free_count) == 1);
+    tv_pid_table_destroy(t);
+    free(p);
+    free(rt);
+}
+
+static void spare_chain_reclaimed(void) {
+    enum { cap = 80 };
+    tv_runtime* rt = calloc(1, sizeof *rt);
+    tv_scheduler* sched = calloc(1, sizeof *sched);
+    tv_worker* w = calloc(2, sizeof *w);
+    if (!rt || !sched || !w) abort();
+    sched->workers = w;
+    sched->num_workers = 2;
+    w[0].scheduler = sched;
+    w[1].scheduler = sched;
+    tv_pid_table* t = &rt->pid_table;
+    tv_pid_table_init(t, cap);
+    tv_process* p[cap];
+    unsigned char seen[cap] = {0};
+    uint64_t first = t->public_base;
+    for (unsigned i = 0; i < cap; i++) {
+        p[i] = fake_process();
+        p[i]->pid = tv_pid_table_alloc(t, p[i]);
+        if (p[i]->pid >= cap || seen[p[i]->pid]) abort();
+        seen[p[i]->pid] = 1;
+        CHECK(p[i]->public_pid == first + i);
+    }
+    for (unsigned i = 0; i < cap; i++) end_life(t, p[i]);
+    CHECK(atomic_load(&t->free_count) == cap);
+
+    p[0]->pid = tv_pid_table_alloc_w(t, p[0], &w[0]);
+    CHECK(p[0]->pid != TV_PID_NONE);
+    CHECK(atomic_load(&w[0].pid_spare) != 0);
+    CHECK(atomic_load(&t->free_count) == 0);
+    unsigned kept = w[0].pid_mag_n;
+    CHECK(kept > 0 && kept < cap - 1);
+
+    unsigned got = 0;
+    for (unsigned i = 1; i < cap; i++) {
+        uint32_t pid = tv_pid_table_alloc_w(t, p[i], &w[1]);
+        if (pid == TV_PID_NONE) break;
+        p[i]->pid = pid;
+        got++;
+    }
+    CHECK(atomic_load(&w[0].pid_spare) == 0);
+    CHECK(got == cap - 1 - kept);
+
+    for (unsigned i = 0; i <= got; i++) end_life(t, p[i]);
+    tv_pid_table_destroy(t);
+    for (unsigned i = 0; i < cap; i++) free(p[i]);
+    free(w);
+    free(sched);
+    free(rt);
+}
+
+typedef struct {
+    tv_pid_table* t;
+    tv_worker* w;
+    tv_process* p;
+    _Atomic uint32_t started;
+    uint32_t pid;
+} spare_taker;
+
+static void* take_from_full_table(void* arg) {
+    spare_taker* a = arg;
+    atomic_store(&a->started, 1);
+    a->pid = tv_pid_table_alloc_w(a->t, a->p, a->w);
+    return NULL;
+}
+
+static void spare_chain_being_moved(void) {
+    enum { cap = 80 };
+    tv_runtime* rt = calloc(1, sizeof *rt);
+    tv_scheduler* sched = calloc(1, sizeof *sched);
+    tv_worker* w = calloc(2, sizeof *w);
+    if (!rt || !sched || !w) abort();
+    sched->workers = w;
+    sched->num_workers = 2;
+    w[0].scheduler = sched;
+    w[1].scheduler = sched;
+    tv_pid_table* t = &rt->pid_table;
+    tv_pid_table_init(t, cap);
+    tv_process* p[cap];
+    for (unsigned i = 0; i < cap; i++) {
+        p[i] = fake_process();
+        p[i]->pid = tv_pid_table_alloc(t, p[i]);
+    }
+    for (unsigned i = 0; i < cap; i++) end_life(t, p[i]);
+
+    p[0]->pid = tv_pid_table_alloc_w(t, p[0], &w[0]);
+    uint32_t chain = atomic_exchange(&w[0].pid_spare, UINT32_MAX);
+    CHECK(chain != 0 && chain != UINT32_MAX);
+
+    spare_taker a = { .t = t, .w = &w[1], .p = p[1], .pid = TV_PID_NONE };
+    tv_thread_t thread;
+    if (tv_thread_create(&thread, take_from_full_table, &a, 0) != 0) abort();
+    wait_for_change(&a.started, 0);
+    uint64_t start = tv_now_ns();
+    while (tv_now_ns() - start < 20000000ull) tv_thread_yield();
+    atomic_store(&w[0].pid_spare, chain);
+    tv_thread_join(thread, NULL);
+    CHECK(a.pid != TV_PID_NONE);
+    CHECK(a.pid != p[0]->pid);
+
+    end_life(t, p[0]);
+    if (a.pid != TV_PID_NONE) {
+        p[1]->pid = a.pid;
+        end_life(t, p[1]);
+    }
+    tv_pid_table_destroy(t);
+    for (unsigned i = 0; i < cap; i++) free(p[i]);
+    free(w);
+    free(sched);
+    free(rt);
+}
+
+#ifdef TV_CHAOS_HOOKS
+#include "../tv_chaos.h"
+
+static tv_pid_table* probe_table;
+static tv_process* probe_proc;
+static int probe_stage;
+
+static void claim_with_old_generation(int point) {
+    if (point == TV_PROBE_RECYCLE_READ_DEAD && probe_stage == 0) {
+        probe_stage = 1;
+        tv_pid_entry_maybe_recycle(probe_table, 0);
+        probe_proc->pid = tv_pid_table_alloc(probe_table, probe_proc);
+        tv_pid_table_on_death(probe_table, 0, 0, probe_proc->pid_gen, 0);
+        tv_pid_table_forget(probe_table, probe_proc);
+        probe_stage = 2;
+    } else if (point == TV_PROBE_RECYCLE_CLAIMED && probe_stage == 2) {
+        probe_stage = 3;
+        tv_pid_entry_maybe_recycle(probe_table, 0);
+        probe_stage = 4;
+    }
+}
+
+static void recycle_claim_given_back(void) {
+    tv_pid_table t;
+    tv_pid_table_init(&t, 1);
+    tv_process* p = fake_process();
+    p->pid = tv_pid_table_alloc(&t, p);
+    tv_pid_table_on_death(&t, 0, 0, p->pid_gen, 0);
+    tv_pid_table_forget(&t, p);
+    probe_table = &t;
+    probe_proc = p;
+    probe_stage = 0;
+    tv_chaos_probe = claim_with_old_generation;
+    tv_pid_entry_maybe_recycle(&t, 0);
+    tv_chaos_probe = NULL;
+    CHECK(probe_stage == 4);
+    CHECK(atomic_load(&t.free_count) == 1);
+    CHECK(tv_pid_table_alloc(&t, p) == 0);
+    end_life(&t, p);
+    tv_pid_table_destroy(&t);
+    free(p);
+}
+#endif
+
+/* Cross two complete blocks and a partial tail. Recycled slots must
+ * bypass the fresh allocator even when the table has unused capacity. */
+static void fresh_and_recycled_slots(void) {
+    enum { capacity = 519 };
+    tv_pid_table t;
+    tv_pid_table_init(&t, capacity);
+    tv_process* procs[capacity];
+    unsigned char seen[capacity] = {0};
+    uint64_t first = t.public_base;
+    for (uint32_t i = 0; i < capacity; ++i) {
+        tv_process* p = procs[i] = fake_process();
+        uint32_t pid = p->pid = tv_pid_table_alloc(&t, p);
+        if (pid >= capacity || seen[pid]) abort();
+        seen[pid] = 1;
+        CHECK(p->public_pid == first + pid);
+        CHECK(atomic_load(&t.entries[pid].proc) == p);
+        if (i == 1) {
+            CHECK(pid == 16);
+            end_life(&t, p);
+            p->pid = tv_pid_table_alloc(&t, p);
+            CHECK(p->pid == pid);
+            CHECK(p->public_pid == first + capacity + pid);
+        }
+    }
+    tv_process* extra = fake_process();
+    CHECK(tv_pid_table_alloc(&t, extra) == TV_PID_NONE);
+    free(extra);
+    for (uint32_t i = 0; i < capacity; ++i) {
+        end_life(&t, procs[i]);
+        free(procs[i]);
+    }
+    tv_pid_table_destroy(&t);
+}
+
+/* Keep slot 1 occupied while slot 0 runs out of numbers. The donor
+ * must remain live and later skip the borrowed number on reuse. */
+static void reversed_public_ids(void) {
+    tv_pid_table table;
+    tv_pid_table_init(&table, 2);
+    tv_process* p = fake_process();
+    tv_process* live = fake_process();
+    /* Slot zero also owns the partial row in an odd-sized namespace. */
+    uint64_t last = table.public_rows + table.public_tail - 1;
+    atomic_store(&table.entries[0].guard_generation, last);
+    atomic_store(&table.entries[0].alloc_gen, UINT32_MAX - 2);
+    p->pid = tv_pid_table_alloc(&table, p);
+    live->pid = tv_pid_table_alloc(&table, live);
+    CHECK(p->public_pid == table.public_base + 2 * last);
+    CHECK(live->public_pid == table.public_base + 1);
+    uint64_t old = p->guard_generation;
+    tv_guard_ended_set(old, table.guard_ended);
+    end_life(&table, p);
+    p->pid = tv_pid_table_alloc(&table, p);
+    CHECK(p->pid == 0 && p->public_pid == table.public_base + 3);
+    CHECK(p->guard_generation == old + 1);
+    CHECK(!tv_guard_ended_get(p->guard_generation, table.guard_ended));
+    CHECK(tv_guard_ended_get(old, table.guard_ended));
+    CHECK(!tv_guard_ended_get(live->guard_generation, table.guard_ended + 1));
+    CHECK(atomic_load(&table.entries[1].proc) == live);
+    tv_guard_ended_set(live->guard_generation, table.guard_ended + 1);
+    end_life(&table, live);
+    live->pid = tv_pid_table_alloc(&table, live);
+    CHECK(live->pid == 1 && live->public_pid == table.public_base + 5);
+    CHECK(live->guard_generation == 3);
+    end_life(&table, live);
+    end_life(&table, p);
+    free(live);
+    free(p);
+    tv_pid_table_destroy(&table);
+}
+
+/* Slot 0 starts its search at 1. Cross both byte boundaries, exhaust the
+ * cached donor externally, and move on to the last available donor. */
+static void donor_hint_rollover(void) {
+    tv_pid_table table;
+    tv_pid_table_init(&table, 65537);
+    tv_process* p = fake_process();
+    for (unsigned i = 0; i < table.capacity; ++i)
+        atomic_store(&table.entries[i].guard_generation, table.public_rows + 1);
+    atomic_store(&table.entries[255].guard_generation, 0);
+    atomic_store(&table.entries[65535].guard_generation, 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i == 2) atomic_store(&table.entries[255].guard_generation, table.public_rows + 1);
+        p->pid = tv_pid_table_alloc(&table, p);
+        CHECK(p->pid == 0);
+        uint32_t donor = i < 2 ? 255 : 65535;
+        CHECK(p->public_pid == table.public_base + donor + (i % 2) * table.capacity);
+        CHECK(table.entries[0].donor_hint[0] == (uint8_t)(donor + 1));
+        CHECK(table.entries[0].donor_hint[1] == (i < 2));
+        CHECK(table.entries[0].donor_hint[2] == (i >= 2));
+        end_life(&table, p);
+    }
+    free(p);
+    tv_pid_table_destroy(&table);
+}
+
+/* Three threads race through every remaining number, including a partial row. */
+enum { tail_count = 170 };
+typedef struct {
+    tv_pid_table* table;
+    tv_worker* worker;
+    _Atomic unsigned* ready;
+    uint64_t ids[tail_count];
+} tail_race;
+
+static void* consume_tail(void* arg) {
+    tail_race* r = arg;
+    tv_process* p = fake_process();
+    atomic_fetch_add(r->ready, 1);
+    while (atomic_load(r->ready) < 3) tv_thread_yield();
+    for (unsigned i = 0; i < tail_count; ++i) {
+        p->pid = tv_pid_table_alloc_w(r->table, p, r->worker);
+        if (p->pid == TV_PID_NONE) abort();
+        r->ids[i] = p->public_pid;
+        end_life(r->table, p);
+    }
+    free(p);
+    return NULL;
+}
+
+static void concurrent_tail(void) {
+    tv_pid_table table;
+    tv_pid_table_init(&table, 127);
+    uint64_t start = TV_PUBLIC_PID_LIMIT - 3 * tail_count;
+    table.public_base = start;
+    table.public_rows = (TV_PUBLIC_PID_LIMIT - start) / table.capacity;
+    table.public_tail = (TV_PUBLIC_PID_LIMIT - start) % table.capacity;
+    tv_worker* w = calloc(3, sizeof *w);
+    if (!w) abort();
+    unsigned char seen[3 * tail_count] = {0};
+    _Atomic unsigned ready = 0;
+    tail_race races[3];
+    tv_thread_t threads[3];
+    for (unsigned i = 0; i < 3; i++) {
+        races[i] = (tail_race){ &table, &w[i], &ready, {0} };
+        if (tv_thread_create(&threads[i], consume_tail, &races[i], 0)) abort();
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        tv_thread_join(threads[i], NULL);
+        for (unsigned j = 0; j < tail_count; ++j) {
+            uint64_t id = races[i].ids[j];
+            if (id < start || id >= TV_PUBLIC_PID_LIMIT) abort();
+            CHECK(!seen[id - start]++);
+        }
+    }
+    free(w);
+    tv_pid_table_destroy(&table);
+}
+
 int main(void) {
+    donor_hint_rollover();
+    reversed_public_ids();
+    concurrent_tail();
+    fresh_and_recycled_slots();
+    stale_pin_on_free_entry();
+    spare_chain_reclaimed();
+    spare_chain_being_moved();
+#ifdef TV_CHAOS_HOOKS
+    recycle_claim_given_back();
+#endif
     concurrent_pins();
     inbox_reuse();
     tv_pid_table t;
@@ -264,8 +603,8 @@ int main(void) {
     tv_process* d = fake_process();
     d->pid = tv_pid_table_alloc(&t, d);
     tv_pid_table_on_death(&t, d->pid, pid, b->pid_gen, 0);
-    CHECK(atomic_load(&t.entries[d->pid].redirect_to) == pid);
-    CHECK(atomic_load(&t.entries[pid].chain_refcount) == 1);
+    CHECK(atomic_load(&t.entries[d->pid].redirect_to) == UINT32_MAX);
+    CHECK(atomic_load(&t.entries[pid].chain_refcount) == 0);
     tv_pid_table_forget(&t, d);
 
     /* Lives after the wrap count on from zero, once the last child's entry released its credit. */

@@ -1577,12 +1577,17 @@ static void pre_check_type_decl(tc_check *cc, tc_decl *d) {
 static int type_is_name(const tc_type *t, const char *nm) {
     return t && t->kind == TC_T_NAME && t->namelen == (int)strlen(nm) && memcmp(t->name, nm, (size_t)t->namelen) == 0;
 }
+static int is_top_main(const tc_decl *d) {
+    return d && d->kind == TC_D_FN && d->namelen == 4 && memcmp(d->name, "main", 4) == 0;
+}
 static void pre_check_single_main(tc_check *cc, tc_module *m) {
-    int nmain = 0;
-    for (int i = 0; i < m->ndecls; i++) {                     /* TCE05014: at most one top-level `fn main` */
+    for (int i = 0; i < m->ndecls; i++) {                     /* TCE05014: at most one top-level `fn main` per file */
         tc_decl *d = m->decls[i];
-        if (!d || d->kind != TC_D_FN || d->namelen != 4 || memcmp(d->name, "main", 4) != 0) continue;
-        if (++nmain > 1) diag_at(cc, d->line, d->col, TC_RULE_MAIN_DUPLICATE, "duplicate 'main' function");
+        if (!is_top_main(d)) continue;
+        int earlier = 0;
+        for (int j = 0; j < i && !earlier; j++)
+            earlier = is_top_main(m->decls[j]) && same_file(m->decls[j]->src_path, d->src_path);
+        if (earlier) diag_at(cc, d->line, d->col, TC_RULE_MAIN_DUPLICATE, "duplicate 'main' function");
         if (d->ret && !type_is_name(d->ret, "int") && !type_is_name(d->ret, "uint") && !type_is_name(d->ret, "void"))
             diag_at(cc, d->line, d->col, TC_RULE_MAIN_INVALID_RESULT_TYPE, "'main' returns 'int', 'uint' or 'void'");
         int ok_params = d->nparams == 0 ||

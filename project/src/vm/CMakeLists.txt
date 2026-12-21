@@ -442,9 +442,6 @@ if(TV_TEST_SMALL_PID_TABLE)
     target_compile_definitions(typev PRIVATE TV_TEST_SMALL_PID_TABLE)
 endif()
 target_link_libraries(typev PRIVATE typev_lib)
-# Export typev's symbols dynamically so dlopen'd FFI plugins (e.g. stdsocket)
-# can resolve VM internals like tv_gc_alloc_nogc. Equivalent to -rdynamic.
-set_target_properties(typev PROPERTIES ENABLE_EXPORTS TRUE)
 if(TV_DEBUG_COUNTERS)
     target_compile_definitions(typev PRIVATE TV_DEBUG_COUNTERS)
 endif()
@@ -651,9 +648,6 @@ macro(add_ffi_plugin target_name source_file)
     endforeach()
     add_library(${target_name} SHARED ${_ffi_sources})
     target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TCFFI_DIR})
-    if(APPLE)
-        target_link_options(${target_name} PRIVATE -undefined dynamic_lookup)
-    endif()
     if(WIN32)
         # A plugin links no VM library, so it inherits none of typev_lib's
         # libraries and has to name its own. Every plugin gets the set rather
@@ -792,7 +786,10 @@ target_link_libraries(typev_socket_test PRIVATE typev_lib stdsocket)
 add_executable(typev_file_ffi_test test/typev_file_ffi_test.c)
 target_link_libraries(typev_file_ffi_test PRIVATE typev_lib stdfile)
 
-# These two are the only tests that link a plugin's import library instead of
+add_executable(typev_proc_ffi_test test/typev_proc_ffi_test.c)
+target_link_libraries(typev_proc_ffi_test PRIVATE typev_lib stdproc)
+
+# These tests link a plugin's import library instead of
 # loading it. Windows has no rpath, and the loader looks beside the executable
 # and on PATH - not in bin/<plugin>/ where the plugin is built. Without the
 # copy the test exits 0xC0000135 before main, printing nothing.
@@ -803,6 +800,9 @@ if(WIN32)
     add_custom_command(TARGET typev_file_ffi_test POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_FILE:stdfile> $<TARGET_FILE_DIR:typev_file_ffi_test>)
+    add_custom_command(TARGET typev_proc_ffi_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:stdproc> $<TARGET_FILE_DIR:typev_proc_ffi_test>)
 endif()
 
 # Finalize families: uobj, coroutine and teardown reclamation
@@ -935,6 +935,15 @@ target_link_libraries(typev_bnt_regression_test PRIVATE typev_lib)
 add_executable(typev_race_test test/typev_race_test.c)
 target_link_libraries(typev_race_test PRIVATE typev_lib)
 
+if(WIN32)
+    add_executable(typev_term_mode_test test/typev_term_mode_test.c)
+    target_include_directories(typev_term_mode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TCFFI_DIR})
+    add_executable(typev_term_input_test test/typev_term_input_test.c)
+    target_include_directories(typev_term_input_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TCFFI_DIR})
+    add_executable(typev_signal_console_test test/typev_signal_console_test.c)
+    target_include_directories(typev_signal_console_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TCFFI_DIR})
+endif()
+
 # FFI_CALL_D register-direct integration tests
 add_executable(typev_ffi_direct_test test/tv_ffi_direct_test.c)
 target_link_libraries(typev_ffi_direct_test PRIVATE typev_lib)
@@ -942,6 +951,12 @@ target_link_libraries(typev_ffi_direct_test PRIVATE typev_lib)
 # TVFFI_SIG_FLAG_BLOCKING return-value delivery tests
 add_executable(typev_ffi_blocking_test test/tv_ffi_blocking_test.c)
 target_link_libraries(typev_ffi_blocking_test PRIVATE typev_lib)
+
+add_executable(typev_signal_queue_test test/typev_signal_queue_test.c)
+target_include_directories(typev_signal_queue_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TCFFI_DIR})
+if(UNIX)
+    target_link_libraries(typev_signal_queue_test PRIVATE pthread)
+endif()
 
 # FFI runtime integration tests (descriptor plugin loading + rejection cases)
 add_library(tvffi_test_missing SHARED ${TCFFI_TEST_DIR}/ffi_plugins/missing_open_plugin.c)
@@ -952,9 +967,6 @@ add_dependencies(typev tvffi_test_struct)
 
 foreach(tvffi_plugin_target IN ITEMS tvffi_test_missing tvffi_test_plugin tvffi_test_invalid tvffi_test_struct)
     target_include_directories(${tvffi_plugin_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TCFFI_DIR})
-    if(APPLE)
-        target_link_options(${tvffi_plugin_target} PRIVATE -undefined dynamic_lookup)
-    endif()
     # Same lib prefix the loader expects; MSVC gives a DLL none by default.
     if(WIN32)
         set_target_properties(${tvffi_plugin_target} PROPERTIES PREFIX "lib")
@@ -971,6 +983,7 @@ endforeach()
 
 add_executable(tvffi_runtime_test ${TCFFI_TEST_DIR}/tvffi_runtime_test.c)
 target_link_libraries(tvffi_runtime_test PRIVATE typev_lib)
+add_dependencies(tvffi_runtime_test tvffi_test_plugin tvffi_test_missing tvffi_test_invalid stdjson)
 
 # Installation
 install(TARGETS typev_lib

@@ -259,7 +259,7 @@ static void foreach(ops_lower *L, tc_stmt *s) {
     } else {
         int v = ops_expr(L, it);
         tc_expr probe = { .kind = TC_E_CALL, .line = line, .col = col };
-        if (t && (t->kind == TCS_ARRAY || t->kind == TCS_STRING)) {
+        if (t && (t->kind == TCS_ARRAY || is_string_sem(t))) {
             at = c->loop = ops_open(L, TC_OP_LOOP, line, col);
             ops_emit(L, TC_OP_BREAKIF, line, col)->a = at;
             ops_declare(L, s->var1, s->var1len, 0, t->kind == TCS_ARRAY ? ops_read(L, v, TC_PART_ELEMENT, 0, t->elem, it) : TC_OPS_NONE, line, col);

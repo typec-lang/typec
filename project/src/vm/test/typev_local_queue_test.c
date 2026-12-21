@@ -423,25 +423,14 @@ static int main_flush_case(uint8_t has_chan_arg) {
                   - atomic_load_explicit(&w.local_deque.top, memory_order_relaxed);
 
     int failures = 0;
-    if (before != 0 || after != 32 || depth != 32) {
-        printf("  FAIL: chan_arg=%u: the 64th spawn did not move half of the queue (before=%u after=%u depth=%lld)\n",
+    tv_process* oldest = (tv_process*)tv_deque_steal(&w.local_deque);
+    if (before != 0 || after != 0 || depth != N || oldest != p[0]) {
+        printf("  FAIL: chan_arg=%u: 64 spawns did not stay on the spawner's queue (before=%u after=%u depth=%lld)\n",
                has_chan_arg, before, after, (long long)depth);
         failures++;
     } else {
-        int newest_first = 1;
-        tv_process* q = sched->global_head;
-        for (int i = 0; i < 32; i++) {
-            if (q != p[N - 1 - i]) { newest_first = 0; break; }
-            q = q->sched_next;
-        }
-        tv_process* oldest_left = (tv_process*)tv_deque_steal(&w.local_deque);
-        if (!newest_first || q != NULL || sched->global_tail != p[32] || oldest_left != p[0]) {
-            printf("  FAIL: chan_arg=%u: the global chain is not the newest 32, newest first\n", has_chan_arg);
-            failures++;
-        } else {
-            printf("  ok   chan_arg=%u: the 64th spawn moved the newest 32 to the global queue, newest first\n",
-                   has_chan_arg);
-        }
+        printf("  ok   chan_arg=%u: 64 spawns stay on the spawner's queue, oldest on top, none in the global queue\n",
+               has_chan_arg);
     }
 
     while (tv_deque_pop(&w.local_deque)) { }
@@ -456,7 +445,7 @@ static int main_flush_case(uint8_t has_chan_arg) {
 }
 
 static int test_main_worker_spawn_flush(void) {
-    printf("\n=== Test: the main worker's spawn flush moves its newest half ===\n");
+    printf("\n=== Test: the main worker's spawns stay on its own queue below the bound ===\n");
     return main_flush_case(0) + main_flush_case(1);
 }
 
@@ -626,6 +615,162 @@ static int test_bounded_push_against_thieves(void) {
     return failures;
 }
 
+/* A short probe taught the scheduler "tiny", then a real handler waited on
+ * a socket. A new handler with a channel must be offered to the idle worker. */
+static int test_socket_after_probe(void) {
+    test_env env;
+    test_env_init(&env);
+    tv_scheduler* s = &env.rt.scheduler;
+    tv_worker workers[2] = {0};
+    _Atomic uint64_t bits[TV_STEAL_PROFILE_SIZE / TV_SITES_PER_WORD + 1] = {0};
+    _Atomic signed char tiny[TV_STEAL_PROFILE_SIZE] = {0};
+    s->io_sites = bits;
+    s->tiny_profile = tiny;
+    s->workers = workers;
+    s->num_workers = 2;
+    for (int i = 0; i < 2; i++) {
+        workers[i].id = i;
+        workers[i].scheduler = s;
+        tv_deque_init(&workers[i].local_deque, 256);
+    }
+    workers[0].place_rng = 1; /* the next draw selects worker 1 */
+    atomic_store(&workers[0].io.pending_io_count, 1);
+    atomic_store(&tiny[0], 1);
+    tv_process* sender = tv_process_create(&env.rt, NULL, 0);
+    tv_process* receiver = tv_process_create(&env.rt, NULL, 0);
+    receiver->has_chan_arg = 1;
+    workers[0].running = sender;
+
+    /* With the same channel and queue depths, an ordinary sender keeps its
+     * receiver local. An accept loop spreads the cold pool before socket use. */
+    tv_scheduler_handoff_local(&workers[0], receiver);
+    int failed = atomic_exchange(&workers[0].runnext, NULL) != receiver ||
+                 receiver->placed_by_load || sender->accepting;
+    sender->accepting = 1;
+    tv_scheduler_handoff_local(&workers[0], receiver);
+    if (atomic_exchange(&workers[1].inject_head, NULL) != receiver ||
+        atomic_load(&workers[1].placed_pending) != 1 ||
+        !receiver->placed_by_load || receiver->placed_worker_id != 1)
+        failed = 1;
+    printf("  %s  only the accept loop spreads the cold channel pool\n", failed ? "FAIL" : "ok");
+    workers[0].running = NULL;
+    atomic_store(&workers[1].placed_pending, 0);
+    tv_process_destroy(&env.rt, NULL, receiver);
+    tv_process_destroy(&env.rt, NULL, sender);
+
+    workers[0].place_rng = 1;
+    /* The timer flag must override a previous tiny result for spawn, without
+     * making this entry function eligible for socket-only handoffs. */
+    tv_scheduler_note_io(s, 0, TV_SITE_TIMER);
+    tv_process* timer = tv_process_create(&env.rt, NULL, 0);
+    tv_process* acceptor = tv_process_create(&env.rt, NULL, 0);
+    acceptor->accepting = 1;
+    workers[0].running = acceptor;
+    tv_scheduler_handoff_local(&workers[0], timer);
+    if (atomic_exchange(&workers[0].runnext, NULL) != timer || timer->placed_by_load)
+        failed = 1;
+    workers[0].running = NULL;
+    tv_process_destroy(&env.rt, NULL, acceptor);
+    timer->has_chan_arg = 1;
+    tv_scheduler_submit_local_spawn(&workers[0], timer);
+    if (atomic_exchange(&workers[1].inject_head, NULL) != timer ||
+        atomic_exchange(&workers[1].placed_pending, 0) != 1)
+        failed = 1;
+    tv_process_destroy(&env.rt, NULL, timer);
+    printf("  %s  timer overrides tiny spawn without a socket handoff\n", failed ? "FAIL" : "ok");
+
+    workers[0].place_rng = 1;
+    tv_scheduler_note_io(s, 0, TV_SITE_SOCKET);
+    tv_scheduler_note_io(s, 31, TV_SITE_TIMER);
+    if (tv_scheduler_io_site(s, 0) != (TV_SITE_SOCKET | TV_SITE_TIMER) ||
+        tv_scheduler_io_site(s, 31) != TV_SITE_TIMER || tv_scheduler_io_site(s, 32))
+        failed = 1;
+    tv_process* child = tv_process_create(&env.rt, NULL, 0);
+    child->has_chan_arg = 1;
+    tv_scheduler_submit_local_spawn(&workers[0], child);
+    failed |= atomic_exchange(&workers[1].inject_head, NULL) != child ||
+                 atomic_load(&workers[1].placed_pending) != 1 ||
+                 tv_scheduler_io_site(s, TV_STEAL_PROFILE_SIZE);
+    printf("  %s  socket handler with a channel after a tiny probe\n", failed ? "FAIL" : "ok");
+    for (int i = 0; i < 2; i++) tv_deque_destroy(&workers[i].local_deque);
+    s->workers = NULL;
+    s->num_workers = 0;
+    s->io_sites = NULL;
+    s->tiny_profile = NULL;
+    tv_process_destroy(&env.rt, NULL, child);
+    test_env_destroy(&env);
+    return failed;
+}
+
+static int test_main_take_order(void) {
+    printf("\n=== Test: the main worker's take from its own queue ===\n");
+    test_env env;
+    test_env_init(&env);
+    tv_worker mw;
+    memset(&mw, 0, sizeof(mw));
+    mw.scheduler = (struct tv_scheduler*)&env.rt.scheduler;
+    tv_deque_init(&mw.local_deque, 64);
+    tv_process* p[4];
+    for (int i = 0; i < 4; i++) {
+        p[i] = tv_process_create(&env.rt, NULL, 0);
+        tv_deque_push(&mw.local_deque, p[i]);
+    }
+    int failed = tv_scheduler_main_take(&mw) != p[3];
+    printf("  %s  newest first while the backend holds no I/O request\n", failed ? "FAIL" : "ok");
+    atomic_store(&mw.io.pending_io_count, 1);
+    tv_process* alone = TV_IO_HAS_URING ? p[2] : p[0];
+    int single = tv_scheduler_main_take(&mw) == alone;
+    printf("  %s  %s first while it holds one and no worker thread runs\n", single ? "ok" : "FAIL",
+           TV_IO_HAS_URING ? "newest" : "oldest");
+    int newest = TV_IO_HAS_URING || TV_IO_HAS_EPOLL;
+    tv_process* left[2] = { TV_IO_HAS_URING ? p[0] : p[1], TV_IO_HAS_URING ? p[1] : p[2] };
+    atomic_store(&env.rt.scheduler.workers_started, TV_WORKERS_STARTED);
+    int held = tv_scheduler_main_take(&mw) == left[newest ? 1 : 0]
+            && tv_scheduler_main_take(&mw) == left[newest ? 0 : 1]
+            && tv_scheduler_main_take(&mw) == NULL;
+    atomic_store(&env.rt.scheduler.workers_started, TV_WORKERS_NONE);
+    printf("  %s  %s first while it holds one and the worker threads run\n", held ? "ok" : "FAIL",
+           newest ? "newest" : "oldest");
+    held = held && single;
+    atomic_store(&mw.io.pending_io_count, 0);
+    tv_deque_destroy(&mw.local_deque);
+    for (int i = 0; i < 4; i++) tv_process_destroy(&env.rt, NULL, p[i]);
+    test_env_destroy(&env);
+    return failed + !held;
+}
+
+static int test_main_drain_tick(void) {
+    printf("\n=== Test: the main worker's drain tick ===\n");
+    test_env env;
+    test_env_init(&env);
+    tv_worker mw;
+    memset(&mw, 0, sizeof(mw));
+    mw.scheduler = (struct tv_scheduler*)&env.rt.scheduler;
+    tv_deque_init(&mw.local_deque, 64);
+    tv_process* p = tv_process_create(&env.rt, NULL, 0);
+
+    int idle = tv_scheduler_main_drain_due(&mw);
+    atomic_store(&mw.io.pending_io_count, 1);
+    int empty = tv_scheduler_main_drain_due(&mw);
+    tv_deque_push(&mw.local_deque, p);
+    int first = tv_scheduler_main_drain_due(&mw);
+    int runs = 1;
+    while (runs < 4096 && !tv_scheduler_main_drain_due(&mw)) runs++;
+    int again = tv_scheduler_main_drain_due(&mw);
+    int period = TV_IO_HAS_URING ? first && runs == 1 && again
+                                 : !first && runs >= 2 && runs < 4096 && !again;
+    int failed = idle || empty != !TV_IO_HAS_IOCP || !period;
+    printf("  %s  no drain without a request, one with an empty queue, one per %d runs with a full one\n",
+           failed ? "FAIL" : "ok", TV_IO_HAS_URING ? 1 : runs + 1);
+
+    atomic_store(&mw.io.pending_io_count, 0);
+    tv_deque_pop(&mw.local_deque);
+    tv_deque_destroy(&mw.local_deque);
+    tv_process_destroy(&env.rt, NULL, p);
+    test_env_destroy(&env);
+    return failed;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== Type-V local queue Tests ===\n");
@@ -635,6 +780,9 @@ int main(void) {
     failures += test_real_worker_queue_does_not_grow();
     failures += test_main_worker_spawn_flush();
     failures += test_placed_on_own_thread();
+    failures += test_socket_after_probe();
+    failures += test_main_take_order();
+    failures += test_main_drain_tick();
     failures += test_bounded_push_against_thieves();
     printf("\n=== local queue Tests: %s ===\n", failures ? "SOME FAILED" : "ALL PASSED");
     return failures;

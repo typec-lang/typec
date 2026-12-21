@@ -2,6 +2,7 @@
 #define TV_DIAGNOSTICS_H
 
 #include "tvgc.h"
+#include "tv_io_platform.h"
 #include <stdio.h>
 
 /* Both drivers report the VM they actually link, before worker startup. */
@@ -32,6 +33,17 @@ static inline int tv_print_diagnostics(void) {
     puts("asm-diag=available");
 #else
     puts("asm-diag=unsupported");
+#endif
+#if TV_IO_HAS_URING
+    puts("io-backend=io_uring");
+#elif TV_IO_HAS_IOCP
+    puts("io-backend=iocp");
+#elif TV_IO_HAS_EPOLL
+    puts("io-backend=epoll");
+#elif TV_IO_HAS_KQUEUE
+    puts("io-backend=kqueue");
+#else
+    puts("io-backend=none");
 #endif
     return 0;
 }

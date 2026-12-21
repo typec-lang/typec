@@ -18,7 +18,7 @@
 static tv_array* alloc_ptr_array(tv_core* core, uint64_t count) {
     size_t data_size = count * sizeof(uintptr_t);
     size_t total = sizeof(tv_array) + data_size;
-    tv_array* arr = (tv_array*)tvffi_host->gc_calloc_nogc(core->gc, total, TV_OBJ_ARRAY_PTR);
+    tv_array* arr = (tv_array*)tvffi_host->gc_calloc(core, total, TV_OBJ_ARRAY_PTR);
     if (!arr) return NULL;
     arr->len = count;
     arr->cap = count;
@@ -31,7 +31,7 @@ static tv_array* alloc_ptr_array(tv_core* core, uint64_t count) {
 static tv_array* alloc_scalar_array(tv_core* core, uint64_t count, uint8_t esize) {
     size_t data_size = count * esize;
     size_t total = sizeof(tv_array) + data_size;
-    tv_array* arr = (tv_array*)tvffi_host->gc_calloc_nogc(core->gc, total, TV_OBJ_ARRAY);
+    tv_array* arr = (tv_array*)tvffi_host->gc_calloc(core, total, TV_OBJ_ARRAY);
     if (!arr) return NULL;
     arr->len = count;
     arr->cap = count;
@@ -74,9 +74,24 @@ static const char* rfind_substr(const char* haystack, size_t haystack_len,
     return NULL;
 }
 
-static int char_in_set(char c, const char* set, size_t set_len) {
-    for (size_t i = 0; i < set_len; i++) {
-        if (c == set[i]) return 1;
+static size_t utf8_scalar_len(const uint8_t* p, size_t avail) {
+    uint8_t b = p[0];
+    size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
+    return n <= avail ? n : avail;
+}
+
+static size_t utf8_prev_start(const uint8_t* data, size_t lo, size_t end) {
+    size_t b = end - 1;
+    while (b > lo && (data[b] & 0xC0) == 0x80) b--;
+    return b;
+}
+
+static int scalar_in_set(const uint8_t* p, size_t n, const uint8_t* set, size_t set_len) {
+    if (n == 1 && p[0] < 0x80) return memchr(set, p[0], set_len) != NULL;
+    for (size_t i = 0; i < set_len; ) {
+        size_t k = utf8_scalar_len(set + i, set_len - i);
+        if (k == n && memcmp(set + i, p, n) == 0) return 1;
+        i += k;
     }
     return 0;
 }
@@ -690,37 +705,45 @@ static void ffi_str_replace_all(tv_core* core, tv_reg* args) {
     free(result);
 }
 
+static size_t trim_start_off(const tv_string* s, const tv_string* chars) {
+    size_t start = 0;
+    while (start < s->len) {
+        size_t k = utf8_scalar_len(s->data + start, s->len - start);
+        if (!scalar_in_set(s->data + start, k, chars->data, chars->len)) break;
+        start += k;
+    }
+    return start;
+}
+
+static size_t trim_end_off(const tv_string* s, const tv_string* chars, size_t start) {
+    size_t end = s->len;
+    while (end > start) {
+        size_t b = utf8_prev_start(s->data, start, end);
+        if (!scalar_in_set(s->data + b, end - b, chars->data, chars->len)) break;
+        end = b;
+    }
+    return end;
+}
+
 static void ffi_str_trim_chars(tv_core* core, tv_reg* args) {
     tv_string* s = (tv_string*)args[0].ptr;
     tv_string* chars = (tv_string*)args[1].ptr;
-
-    size_t start = 0;
-    while (start < s->len && char_in_set((char)s->data[start], (const char*)chars->data, chars->len))
-        start++;
-    size_t end = s->len;
-    while (end > start && char_in_set((char)s->data[end - 1], (const char*)chars->data, chars->len))
-        end--;
+    size_t start = trim_start_off(s, chars);
+    size_t end = trim_end_off(s, chars, start);
     ffi_return_string(core, args, (const char*)s->data + start, end - start);
 }
 
 static void ffi_str_trim_start_chars(tv_core* core, tv_reg* args) {
     tv_string* s = (tv_string*)args[0].ptr;
     tv_string* chars = (tv_string*)args[1].ptr;
-
-    size_t start = 0;
-    while (start < s->len && char_in_set((char)s->data[start], (const char*)chars->data, chars->len))
-        start++;
+    size_t start = trim_start_off(s, chars);
     ffi_return_string(core, args, (const char*)s->data + start, s->len - start);
 }
 
 static void ffi_str_trim_end_chars(tv_core* core, tv_reg* args) {
     tv_string* s = (tv_string*)args[0].ptr;
     tv_string* chars = (tv_string*)args[1].ptr;
-
-    size_t end = s->len;
-    while (end > 0 && char_in_set((char)s->data[end - 1], (const char*)chars->data, chars->len))
-        end--;
-    ffi_return_string(core, args, (const char*)s->data, end);
+    ffi_return_string(core, args, (const char*)s->data, trim_end_off(s, chars, 0));
 }
 
 static void ffi_str_split2(tv_core* core, tv_reg* args) {
@@ -778,10 +801,6 @@ static void ffi_str_split_by_lines(tv_core* core, tv_reg* args) {
     size_t count = 1;
     for (size_t i = 0; i < s->len; i++) {
         if (s->data[i] == '\n') count++;
-        else if (s->data[i] == '\r') {
-            count++;
-            if (i + 1 < s->len && s->data[i + 1] == '\n') i++;
-        }
     }
 
     tv_array* arr = alloc_ptr_array(core, count);
@@ -794,13 +813,10 @@ static void ffi_str_split_by_lines(tv_core* core, tv_reg* args) {
     size_t start = 0;
     for (size_t i = 0; i < s->len; i++) {
         if (s->data[i] == '\n') {
-            tv_string* elem = tvffi_string_new(core, s->data + start, i - start);
+            size_t end = i;
+            if (end > start && s->data[end - 1] == '\r') end--;
+            tv_string* elem = tvffi_string_new(core, s->data + start, end - start);
             ((uintptr_t*)arr->data)[idx++] = (uintptr_t)elem;
-            start = i + 1;
-        } else if (s->data[i] == '\r') {
-            tv_string* elem = tvffi_string_new(core, s->data + start, i - start);
-            ((uintptr_t*)arr->data)[idx++] = (uintptr_t)elem;
-            if (i + 1 < s->len && s->data[i + 1] == '\n') i++;
             start = i + 1;
         }
     }
@@ -1162,10 +1178,13 @@ static void ffi_str_filter(tv_core* core, tv_reg* args) {
         return;
     }
     size_t oi = 0;
-    for (size_t i = 0; i < s->len; i++) {
-        if (char_in_set((char)s->data[i], (const char*)allowed->data, allowed->len)) {
-            out[oi++] = (char)s->data[i];
+    for (size_t i = 0; i < s->len; ) {
+        size_t k = utf8_scalar_len(s->data + i, s->len - i);
+        if (scalar_in_set(s->data + i, k, allowed->data, allowed->len)) {
+            memcpy(out + oi, s->data + i, k);
+            oi += k;
         }
+        i += k;
     }
 
     ffi_return_string(core, args, out, oi);
@@ -1177,17 +1196,18 @@ static void ffi_str_truncate2(tv_core* core, tv_reg* args) {
     uint64_t max_length = args[1].u64;
     tv_string* suffix = (tv_string*)args[2].ptr;
 
-    if (s->len <= max_length) {
+    if (s->char_count <= max_length) {
         ffi_return_string(core, args, (const char*)s->data, s->len);
         return;
     }
 
-    if (max_length <= suffix->len) {
-        ffi_return_string(core, args, (const char*)suffix->data, suffix->len);
+    if (max_length <= suffix->char_count) {
+        size_t cut = str_cp_to_byte_off(suffix, max_length);
+        ffi_return_string(core, args, (const char*)suffix->data, cut);
         return;
     }
 
-    size_t text_len = (size_t)(max_length - suffix->len);
+    size_t text_len = str_cp_to_byte_off(s, max_length - suffix->char_count);
     size_t result_len = text_len + suffix->len;
     char* result = malloc(result_len + 1);
     if (TV_UNLIKELY(!result)) {

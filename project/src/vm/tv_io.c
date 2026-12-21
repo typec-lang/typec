@@ -76,6 +76,7 @@ static inline uint32_t io_uring_next_gen(tv_pid_entry* pe) {
 static _Atomic uint64_t* g_io_armed = NULL;
 static uint32_t         g_io_armed_cap = 0;
 static _Atomic uint32_t* g_io_fd_epoch = NULL;
+static _Atomic uint8_t*  g_io_fd_stream = NULL;
 
 static void tv_io_armed_table_init(void) {
     if (g_io_armed) return;
@@ -86,7 +87,8 @@ static void tv_io_armed_table_init(void) {
         cap = (rl.rlim_cur > (1u << 20)) ? (1u << 20) : (uint32_t)rl.rlim_cur;
     g_io_armed = TV_CALLOC(cap, sizeof(_Atomic uint64_t));
     g_io_fd_epoch = TV_CALLOC(cap, sizeof(_Atomic uint32_t));
-    if (g_io_armed && g_io_fd_epoch) g_io_armed_cap = cap;
+    g_io_fd_stream = TV_CALLOC(cap, sizeof(_Atomic uint8_t));
+    if (g_io_armed && g_io_fd_epoch && g_io_fd_stream) g_io_armed_cap = cap;
 }
 
 /* A descriptor handed back by the kernel has no registration, whatever the
@@ -94,7 +96,18 @@ static void tv_io_armed_table_init(void) {
 void tv_io_fd_armed_reset(int fd) {
     if (g_io_armed && (uint32_t)fd < g_io_armed_cap) {
         atomic_store_explicit(&g_io_armed[fd], 0, memory_order_relaxed);
+        atomic_store_explicit(&g_io_fd_stream[fd], 0, memory_order_relaxed);
     }
+}
+
+void tv_io_fd_stream(int fd) {
+    if (g_io_armed_cap && (uint32_t)fd < g_io_armed_cap)
+        atomic_store_explicit(&g_io_fd_stream[fd], 1, memory_order_relaxed);
+}
+
+int tv_io_fd_is_stream(int fd) {
+    return g_io_armed_cap && (uint32_t)fd < g_io_armed_cap
+        && atomic_load_explicit(&g_io_fd_stream[fd], memory_order_relaxed);
 }
 
 static inline uint64_t io_armed_bit(uint32_t worker_id) {
@@ -181,7 +194,8 @@ static void io_regs_free(tv_io_backend* io) {
 
 
 #if TV_IO_HAS_URING || TV_IO_HAS_IOCP
-static int timer_push(tv_io_backend* io, uint64_t deadline_ns, uint64_t token) {
+static int timer_push(tv_io_backend* io, uint64_t delay_ms, uint64_t token) {
+    uint64_t deadline_ns = tv_io_sleep_deadline_ns(tv_now_ns(), delay_ms);
     if (io->timer_n == io->timer_cap) {
         uint32_t cap = io->timer_cap ? io->timer_cap * 2 : 256;
         tv_io_timer* nt = (tv_io_timer*)TV_REALLOC(io->timers, cap * sizeof *nt);
@@ -1008,8 +1022,8 @@ static void iocp_drop_overlapped(struct tv_worker* worker, tv_overlapped* tov) {
     iocp_free_overlapped(worker, tov);
 }
 
-int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
-                 tv_io_request* req) {
+static int io_submit_backend(struct tv_worker* worker, struct tv_process* proc,
+                             tv_io_request* req) {
     if (ps_kill_flags(tv_ps_load(&proc->packed_state)) & TV_KILL_FATAL)
         return -1;
 
@@ -1122,6 +1136,7 @@ int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
            the pointer must outlive the call; no poll uses it otherwise. */
         case TV_IO_OP_POLL_READ: {
             WSABUF wsabuf = { .len = 0, .buf = tov->accept_buf };
+            if (req->offset == 1) flags = MSG_PEEK;
             int rc = WSARecv((SOCKET)req->fd, &wsabuf, 1, NULL, &flags,
                              &tov->ov, NULL);
             ok = (rc == 0 || WSAGetLastError() == WSA_IO_PENDING);
@@ -1197,7 +1212,7 @@ int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
             if (!tv_ps_park_on(&proc->packed_state, TV_PROC_WAITING_FD,
                                (uintptr_t)(uint32_t)new_gen_s, true))
                 return -1;
-            if (timer_push(io, tv_now_ns() + req->offset * 1000000ull, token_s) < 0) {
+            if (timer_push(io, req->offset, token_s) < 0) {
                 tv_ps_unpark_self(&proc->packed_state, TV_PROC_RUNNING);
                 tv_ps_set_token(&proc->packed_state, 0);
                 return -1;
@@ -1258,8 +1273,8 @@ static inline int io_uring_op_known(uint8_t op) {
     }
 }
 
-int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
-                 tv_io_request* req) {
+static int io_submit_backend(struct tv_worker* worker, struct tv_process* proc,
+                             tv_io_request* req) {
     if (ps_kill_flags(tv_ps_load(&proc->packed_state)) & TV_KILL_FATAL)
         return -1;
     if (!io_uring_op_known(req->op)) return -1;
@@ -1381,8 +1396,7 @@ int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
     }
 
     if (is_sleep) {
-        uint64_t deadline = tv_now_ns() + req->offset * 1000000ull;
-        if (timer_push(io, deadline, token) < 0) {
+        if (timer_push(io, req->offset, token) < 0) {
             tv_ps_unpark_self(&proc->packed_state, TV_PROC_RUNNING);
             tv_ps_set_token(&proc->packed_state, 0);
             return -1;
@@ -1453,8 +1467,8 @@ static uint32_t io_epoll_reap(tv_io_backend* io, tv_runtime* rt, tv_io_fd_reg* r
     return live;
 }
 
-int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
-                 tv_io_request* req) {
+static int io_submit_backend(struct tv_worker* worker, struct tv_process* proc,
+                             tv_io_request* req) {
     if (ps_kill_flags(tv_ps_load(&proc->packed_state)) & TV_KILL_FATAL)
         return -1;
 
@@ -1692,8 +1706,8 @@ static int io_kq_reap(tv_io_backend* io, tv_runtime* rt, int fd, tv_io_fd_reg* r
     return armed;
 }
 
-int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
-                 tv_io_request* req) {
+static int io_submit_backend(struct tv_worker* worker, struct tv_process* proc,
+                             tv_io_request* req) {
     if (ps_kill_flags(tv_ps_load(&proc->packed_state)) & TV_KILL_FATAL)
         return -1;
 
@@ -1831,14 +1845,28 @@ int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
 
 #else
 
-int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
-                 tv_io_request* req) {
+static int io_submit_backend(struct tv_worker* worker, struct tv_process* proc,
+                             tv_io_request* req) {
     (void)worker; (void)proc; (void)req;
     return -1;
 }
 
 #endif
 
+
+/* Record the entry function before parking hands the process to another thread.
+ * A resumed process can finish on a short dispatch even after many socket waits. */
+int tv_io_submit(struct tv_worker* worker, struct tv_process* proc,
+                 tv_io_request* req) {
+    if (req->fd_kind == TV_FD_SOCKET) {
+        proc->accepting = req->op == TV_IO_OP_ACCEPT;
+        if (!proc->accepting)
+            tv_scheduler_note_io(worker->scheduler, proc->spawn_func_idx, TV_SITE_SOCKET);
+    } else if (req->fd_kind == TV_FD_TIMER) {
+        tv_scheduler_note_io(worker->scheduler, proc->spawn_func_idx, TV_SITE_TIMER);
+    }
+    return io_submit_backend(worker, proc, req);
+}
 
 void tv_io_flush(struct tv_worker* worker) {
 #if TV_IO_HAS_URING
@@ -2119,9 +2147,7 @@ static int iocp_drain(struct tv_worker* worker, DWORD timeout_ms) {
     ULONG count = 0;
 
     if (io->timer_n && timeout_ms) {
-        uint64_t now = tv_now_ns(), dl = io->timers[0].deadline_ns;
-        uint64_t left = dl > now ? (dl - now + 999999u) / 1000000u : 0;
-        if (left < timeout_ms) timeout_ms = (DWORD)left;
+        timeout_ms = tv_io_timer_wait_ms(tv_now_ns(), io->timers[0].deadline_ns, timeout_ms);
     }
 
     BOOL ok = GetQueuedCompletionStatusEx(io->iocp, entries,
