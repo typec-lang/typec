@@ -216,7 +216,8 @@ void tvgc_vm_scan_roots(tvgc* gc, void* ctx) {
 
         if (fn) {
             uint32_t wlo = base + FRAME_STRIDE((uint32_t)fn->max_reg);
-            uint32_t whi = wlo + 256;
+            uint32_t whi = base + fn->framesize;
+            if (whi > wlo + 256) whi = wlo + 256;
             if (whi > rf->capacity) whi = rf->capacity;
             mark_words(gc, rf, wlo, whi);
         }

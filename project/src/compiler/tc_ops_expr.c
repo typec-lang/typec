@@ -199,8 +199,7 @@ static int member(ops_lower *L, tc_expr *e, int *open) {
 }
 
 static int index_values(ops_lower *L, tc_expr *e) {
-    int reverse = e->nlist == 1 && e->list[0] && e->list[0]->kind == TC_E_UNARY && e->list[0]->op == TC_TOK_MINUS && e->rmethod &&
-                  (tc_method_answers_to(e->rmethod, "[-]", 3) || tc_method_answers_to(e->rmethod, "[-]=", 4));
+    int reverse = tc_reverse_index(e);
     for (int i = 0; i < e->nlist; i++) ops_push(L, ops_expr(L, reverse ? e->list[i]->a : e->list[i]));
     return e->nlist;
 }
@@ -222,7 +221,8 @@ static int index_value(ops_lower *L, tc_expr *e, int *open) {
         L->ntmp = mark;
         return holder->kind == TCS_ARRAY ? ops_read(L, b, TC_PART_ELEMENT, 0, e->sem, e) : TC_OPS_NONE;
     }
-    return unknown_call(L, e, "[]", 2, b, mark, e->sem);
+    const char *op = tc_index_operator(e, 0);
+    return unknown_call(L, e, op, (int)strlen(op), b, mark, e->sem);
 }
 
 static int chain(ops_lower *L, tc_expr *e, int *open) {
@@ -330,21 +330,23 @@ static int index_store(ops_lower *L, const tc_expr *at, tc_method *set, tc_expr 
 }
 
 static int index_get(ops_lower *L, tc_expr *t, int recv, int from, int n) {
-    if (ops_union_bound(L, ops_bare(L, t->a->sem))) return unknown_call(L, t, "[]", 2, recv, repush(L, from, n), t->sem);
-    tc_method *get = t->rmethod ? (tc_method *)t->rmethod : bound_method(L, t->a->sem, "[]", 2);
+    const char *op = tc_index_operator(t, 0);
+    if (ops_union_bound(L, ops_bare(L, t->a->sem))) return unknown_call(L, t, op, (int)strlen(op), recv, repush(L, from, n), t->sem);
+    tc_method *get = t->rmethod ? (tc_method *)t->rmethod : bound_method(L, t->a->sem, op, (int)strlen(op));
     if (get) return ops_method_call(L, t, get, t->a->sem, recv, repush(L, from, n), t->sem);
     ops_unhandled(L, "INDEX", "a read with no '[]' method", t->line);
     return TC_OPS_NONE;
 }
 
 static void index_set(ops_lower *L, const tc_expr *at, tc_method *set, tc_expr *t, int recv, int from, int n, int v) {
+    const char *op = tc_index_operator(t, 1);
     if (ops_union_bound(L, ops_bare(L, t->a->sem))) {
         int mark = repush(L, from, n);
         ops_push(L, v);
-        unknown_call(L, at, "[]=", 3, recv, mark, &ops_void);
+        unknown_call(L, at, op, (int)strlen(op), recv, mark, &ops_void);
         return;
     }
-    if (!set) set = bound_method(L, t->a->sem, "[]=", 3);
+    if (!set) set = bound_method(L, t->a->sem, op, (int)strlen(op));
     if (set) index_store(L, at, set, t, recv, from, n, v);
     else ops_unhandled(L, "ASSIGN", "an index store with no '[]=' method", at->line);
 }

@@ -601,7 +601,7 @@ static tc_vreg step_operator(cg_ctx *cg, tc_expr *e, int okind, const char *onm,
         m->a = reg_ident(cg, bv, expr_sem(cg, t->a), t->a); t = m;
     } else if (t->kind == TC_E_INDEX && t->a && t->nlist >= 1 && expr_sem(cg, t->a)) {
         tc_sem *rsem = expr_sem(cg, t->a);
-        int rev = t->rmethod && tc_method_answers_to((const tc_method *)t->rmethod, "[-]", 3);
+        int rev = tc_reverse_index(t);
         tc_vreg bv = lower_expr(cg, t->a);
         if (bv == TC_VREG_NONE) return TC_VREG_NONE;
         tc_expr *m = expr_copy(cg, t);

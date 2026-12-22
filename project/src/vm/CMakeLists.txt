@@ -17,9 +17,9 @@ else()
 endif()
 
 # The DynASM backend. On Windows the x86-64 .dasc builds its Win64 arm (X64WIN).
-option(TV_ENABLE_JIT "Build the DynASM machine-code interpreter" ON)
+option(TV_ENABLE_ASM "Build the DynASM machine-code interpreter" ON)
 
-if(TV_ENABLE_JIT)
+if(TV_ENABLE_ASM)
 
 # ================================================================
 # DynASM: generate native interpreter from .dasc source
@@ -206,10 +206,10 @@ set(HEADERS
 add_library(typev_lib ${SOURCES} ${HEADERS})
 
 # Ensure generated headers are ready before compiling
-if(TV_ENABLE_JIT)
+if(TV_ENABLE_ASM)
     add_dependencies(typev_lib dynasm_gen)
 else()
-    target_compile_definitions(typev_lib PUBLIC TV_ENABLE_JIT=0)
+    target_compile_definitions(typev_lib PUBLIC TV_ENABLE_ASM=0)
 endif()
 
 # Include directories
@@ -297,7 +297,7 @@ target_compile_definitions(typev_lib INTERFACE ${tv_vm_definitions})
 if(THRD_SAN)
     # The generated DynASM emitter writes byte-aligned and does NULL+0 arithmetic by
     # design, and emits machine code TSan cannot instrument in any case.
-    if(TV_ENABLE_JIT)
+    if(TV_ENABLE_ASM)
         set_source_files_properties(${DYNASM_HOST_C} PROPERTIES
             COMPILE_OPTIONS "-fno-sanitize=thread")
     endif()
@@ -312,7 +312,7 @@ if(ADDR_SAN)
     # TVGC_ASAN_NOFILL=1 disables the 0xA5 fill of freshly handed-out cells.
     # Same DynASM carve-out, for UBSan: byte-aligned stores, NULL+0 arithmetic and
     # null-pointer offsetof are all deliberate there. ASan stays on for that file.
-    if(TV_ENABLE_JIT AND NOT MSVC)
+    if(TV_ENABLE_ASM AND NOT MSVC)
         set_source_files_properties(${DYNASM_HOST_C} PROPERTIES
             COMPILE_OPTIONS "-fno-sanitize=undefined")
     endif()
@@ -331,7 +331,7 @@ if(TV_DEBUG_COUNTERS)
     target_compile_definitions(typev_lib PRIVATE TV_DEBUG_COUNTERS)
 endif()
 
-if(TV_ENABLE_JIT AND (TV_TESTING OR TV_DEBUG_COUNTERS))
+if(TV_ENABLE_ASM AND (TV_TESTING OR TV_DEBUG_COUNTERS))
     target_compile_definitions(typev_lib PUBLIC TV_ASM_COUNTERS)
 endif()
 
@@ -862,12 +862,7 @@ target_link_libraries(typev_integration_test PRIVATE typev_lib)
 add_executable(typev_completeness_test test/typev_completeness_test.c)
 target_link_libraries(typev_completeness_test PRIVATE typev_lib)
 
-# Every test below compares the C interpreter against the assembler one, so all
-# six need a backend to compare with. Without TV_ENABLE_JIT there is nothing on
-# the other side of the comparison and they are not built: an interpreter-only
-# build has no dual-engine claim to check, and a parity test that silently
-# compared the C interpreter with itself would pass while proving nothing.
-if(TV_ENABLE_JIT)
+if(TV_ENABLE_ASM)
 
 add_executable(typev_null_stack_test test/typev_null_stack_test.c)
 target_link_libraries(typev_null_stack_test PRIVATE typev_lib)
@@ -907,7 +902,7 @@ target_link_libraries(typev_asm_bnt_struct_parity_test PRIVATE typev_lib)
 add_executable(typev_asm_bnt_lifecycle_test test/test_asm_bnt_lifecycle.c)
 target_link_libraries(typev_asm_bnt_lifecycle_test PRIVATE typev_lib)
 
-endif() # TV_ENABLE_JIT — the six dual-engine comparisons above
+endif() # TV_ENABLE_ASM
 
 # Deterministic regression: tv_regfile_grow stale-cache
 # detection. Asserts the contract that callsites (dasc grow paths +

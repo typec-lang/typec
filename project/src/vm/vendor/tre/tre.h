@@ -31,6 +31,7 @@
 
 #include <stdint.h>
 #include "tvre.h"
+#include "../../tv_utf8.h"
 #include <wchar.h>
 #include <wctype.h>
 
@@ -47,38 +48,52 @@
 #define TRE_REGEX_T_FIELD __opaque
 typedef int reg_errcode_t;
 
-typedef wchar_t tre_char_t;
+typedef uint32_t tre_char_t;
 
 #define DPRINT(msg) do { } while(0)
 
 #define elementsof(x)	( sizeof(x) / sizeof(x[0]) )
 
-#define tre_mbrtowc(pwc, s, n, ps) (mbtowc((pwc), (s), (n)))
+static inline int tre_read_char(tre_char_t* out, const char* text)
+{
+    const uint8_t* p = (const uint8_t*)text;
+    if (*p < 0x80) {
+        *out = *p;
+        return *p != 0;
+    }
+    int width = tv_utf8_seq_len(*p);
+    for (int i = 1; i < width; ++i)
+        if (!p[i]) return -1;
+    int valid;
+    tv_utf8_seq_scan(p, p + width, &valid);
+    if (!valid) return -1;
+    return tv_utf8_decode(p, p + width, out);
+}
 
 /* Wide characters. */
-typedef wint_t tre_cint_t;
+typedef uint32_t tre_cint_t;
 #define TRE_CHAR_MAX 0x10ffff
 
-#define tre_isalnum iswalnum
+#define tre_isalnum(c) ((c) <= WCHAR_MAX && iswalnum((wint_t)(c)))
 #define tre_isalpha iswalpha
 #define tre_isblank iswblank
 #define tre_iscntrl iswcntrl
 #define tre_isdigit iswdigit
 #define tre_isgraph iswgraph
-#define tre_islower iswlower
+#define tre_islower(c) ((c) <= WCHAR_MAX && iswlower((wint_t)(c)))
 #define tre_isprint iswprint
 #define tre_ispunct iswpunct
 #define tre_isspace iswspace
-#define tre_isupper iswupper
+#define tre_isupper(c) ((c) <= WCHAR_MAX && iswupper((wint_t)(c)))
 #define tre_isxdigit iswxdigit
 
-#define tre_tolower towlower
-#define tre_toupper towupper
+#define tre_tolower(c) ((c) <= WCHAR_MAX ? towlower((wint_t)(c)) : (tre_cint_t)(c))
+#define tre_toupper(c) ((c) <= WCHAR_MAX ? towupper((wint_t)(c)) : (tre_cint_t)(c))
 #define tre_strlen  wcslen
 
 /* Use system provided iswctype() and wctype(). */
 typedef wctype_t tre_ctype_t;
-#define tre_isctype iswctype
+#define tre_isctype(c, cls) ((c) <= WCHAR_MAX && iswctype((wint_t)(c), (cls)))
 #define tre_ctype   wctype
 
 /* Returns number of bytes to add to (char *)ptr to make it

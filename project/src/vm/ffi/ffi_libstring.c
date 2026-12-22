@@ -331,265 +331,218 @@ static void ffi_str_last_index_of2(tv_core* core, tv_reg* args) {
     }
 }
 
-static void ffi_str_matches(tv_core* core, tv_reg* args) {
-    tv_string* s = (tv_string*)args[0].ptr;
-    tv_string* pattern = (tv_string*)args[1].ptr;
+static void regex_dealloc(void* ptr) {
+    regfree((regex_t*)ptr);
+    free(ptr);
+}
 
-    const char* subject = tvffi_cstr(core, s);
-    const char* pattern_text = tvffi_cstr(core, pattern);
-    if (!subject || !pattern_text) return;
-
-    regex_t re;
-    if (regcomp(&re, pattern_text, REG_EXTENDED | REG_NOSUB) != 0) {
-        args[0].i64 = 0;
+static void ffi_regex_compile(tv_core* core, tv_reg* args) {
+    const char* pattern = tvffi_cstr(core, (tv_string*)args[0].ptr);
+    if (!pattern) return;
+    regex_t* re = malloc(sizeof(*re));
+    if (!re) {
+        tvffi_host->fail(core, TV_ERR_FFI_ERROR, "regex_compile: out of memory");
         return;
     }
-    int result = regexec(&re, subject, 0, NULL, 0);
-    regfree(&re);
-    args[0].i64 = result == 0 ? 1 : 0;
+    int flags = REG_EXTENDED | ((args[1].u64 & 1) ? REG_ICASE : 0);
+    int rc = regcomp(re, pattern, flags);
+    if (rc) {
+        free(re);
+        TV_FFI_SET_PTR(core, args, 0, NULL);
+        return;
+    }
+    tv_uobj* handle = tvffi_uobj_new(core, (uintptr_t)re, regex_dealloc);
+    if (!handle) {
+        regex_dealloc(re);
+        tvffi_host->fail(core, TV_ERR_FFI_ERROR, "regex_compile: cannot register handle");
+        return;
+    }
+    TV_FFI_SET_PTR(core, args, 0, handle);
+}
+
+typedef struct {
+    size_t start;
+    size_t end;
+    size_t next;
+} regex_cursor;
+
+static int regex_next(const regex_t* re, const tv_string* s, regex_cursor* cursor) {
+    size_t offset = cursor->next;
+    if (!re || offset > s->len) return 0;
+    regmatch_t match;
+    int rc = regexec(re, (const char*)s->data + offset, 1, &match, offset ? REG_NOTBOL : 0);
+    if (rc) return rc == REG_NOMATCH ? 0 : -1;
+    cursor->start = offset + (size_t)match.rm_so;
+    cursor->end = offset + (size_t)match.rm_eo;
+    cursor->next = cursor->end;
+    if (cursor->start == cursor->end) {
+        cursor->next += cursor->end == s->len ? 1 :
+            utf8_scalar_len(s->data + cursor->end, s->len - cursor->end);
+    }
+    return 1;
+}
+
+static tv_string* regex_piece(tv_core* core, const tv_string* s, size_t start, size_t end) {
+    if (s->len == s->char_count)
+        return tvffi_string_new(core, s->data + start, end - start);
+    return tvffi_string_new_lossy(core, s->data + start, end - start);
+}
+
+static tv_array* regex_array(tv_core* core, const regex_t* re, const tv_string* s, int split) {
+    regex_cursor cur = {0};
+    size_t count = 0;
+    int rc;
+    while ((rc = regex_next(re, s, &cur)) > 0) count++;
+    if (rc < 0 || count >= (SIZE_MAX - sizeof(tv_array)) / sizeof(uintptr_t)) return NULL;
+    tv_array* arr = alloc_ptr_array(core, count + split);
+    if (!arr) return NULL;
+    uintptr_t* out = (uintptr_t*)arr->data;
+    size_t from = 0;
+    cur.next = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (regex_next(re, s, &cur) != 1) return NULL;
+        tv_string* elem = split ? regex_piece(core, s, from, cur.start)
+                                : regex_piece(core, s, cur.start, cur.end);
+        if (!elem) return NULL;
+        out[i] = (uintptr_t)elem;
+        from = cur.end;
+    }
+    if (split) {
+        tv_string* tail = regex_piece(core, s, from, s->len);
+        if (!tail) return NULL;
+        out[count] = (uintptr_t)tail;
+    }
+    return arr;
+}
+
+static tv_string* regex_replace(tv_core* core, const regex_t* re, const tv_string* s,
+                                const tv_string* replacement) {
+    regex_cursor cur = {0};
+    size_t from = 0, len = 0, cap = s->len + 1;
+    char* buf = malloc(cap);
+    if (!buf) return NULL;
+    int rc;
+    while ((rc = regex_next(re, s, &cur)) > 0) {
+        size_t before = cur.start - from;
+        size_t remaining = s->len - cur.end;
+        if (replacement->len > SIZE_MAX - len - before - remaining) goto fail;
+        size_t need = len + before + replacement->len + remaining;
+        if (need > cap) {
+            cap = need <= SIZE_MAX / 2 ? need * 2 : need;
+            char* grown = realloc(buf, cap);
+            if (!grown) goto fail;
+            buf = grown;
+        }
+        memcpy(buf + len, s->data + from, before);
+        len += before;
+        memcpy(buf + len, replacement->data, replacement->len);
+        len += replacement->len;
+        from = cur.end;
+    }
+    if (rc < 0) goto fail;
+    memcpy(buf + len, s->data + from, s->len - from);
+    len += s->len - from;
+    tv_string* result = s->len == s->char_count ? tvffi_string_new(core, buf, len)
+                                                : tvffi_string_new_lossy(core, buf, len);
+    free(buf);
+    return result;
+fail:
+    free(buf);
+    return NULL;
+}
+
+typedef enum {
+    RX_MATCHES, RX_SEARCH, RX_REPLACE, RX_SPLIT, RX_EXTRACT
+} regex_op;
+
+static void regex_run(tv_core* core, tv_reg* args, regex_op op, int compiled) {
+    tv_string* s = (tv_string*)args[0].ptr;
+    const char* subject = tvffi_cstr(core, s);
+    if (!subject) return;
+    regex_t local;
+    const regex_t* re;
+    if (compiled) {
+        tv_uobj* handle = (tv_uobj*)args[1].ptr;
+        if (!tvffi_host->object_has_type(handle, TV_OBJ_UOBJ) ||
+            handle->dealloc != regex_dealloc || !handle->ptr) {
+            tvffi_host->fail(core, TV_ERR_FFI_ERROR, "invalid compiled regex");
+            return;
+        }
+        re = (const regex_t*)handle->ptr;
+    } else {
+        const char* pattern = tvffi_cstr(core, (tv_string*)args[1].ptr);
+        if (!pattern) return;
+        int flags = REG_EXTENDED | (op == RX_MATCHES ? REG_NOSUB : 0);
+        int rc = regcomp(&local, pattern, flags);
+        re = rc == 0 ? &local : NULL;
+    }
+
+    int failed = 0;
+    if (op == RX_MATCHES) {
+        int rc = re ? regexec(re, subject, 0, NULL, 0) : REG_NOMATCH;
+        args[0].i64 = rc == 0;
+        failed = rc && rc != REG_NOMATCH;
+    } else if (op == RX_SEARCH) {
+        regex_cursor cur = {0};
+        int rc = regex_next(re, s, &cur);
+        if (rc == 0 && compiled) {
+            TV_FFI_SET_PTR(core, args, 0, NULL);
+        } else {
+            tv_string* result = rc < 0 ? NULL : regex_piece(core, s, cur.start, cur.end);
+            TV_FFI_SET_PTR(core, args, 0, result);
+            failed = !result;
+        }
+    } else if (op == RX_REPLACE) {
+        tv_string* result = regex_replace(core, re, s, (tv_string*)args[2].ptr);
+        TV_FFI_SET_PTR(core, args, 0, result);
+        failed = !result;
+    } else {
+        tv_array* result = regex_array(core, re, s, op == RX_SPLIT);
+        TV_FFI_SET_PTR(core, args, 0, result);
+        failed = !result;
+    }
+    if (!compiled && re) regfree(&local);
+    if (failed) tvffi_host->fail(core, TV_ERR_FFI_ERROR, "regex: execution or allocation failed");
+}
+
+static void ffi_str_matches(tv_core* core, tv_reg* args) {
+    regex_run(core, args, RX_MATCHES, 0);
+}
+
+static void ffi_regex_matches(tv_core* core, tv_reg* args) {
+    regex_run(core, args, RX_MATCHES, 1);
 }
 
 static void ffi_str_search(tv_core* core, tv_reg* args) {
-    tv_string* s = (tv_string*)args[0].ptr;
-    tv_string* pattern = (tv_string*)args[1].ptr;
+    regex_run(core, args, RX_SEARCH, 0);
+}
 
-    const char* subject = tvffi_cstr(core, s);
-    const char* pattern_text = tvffi_cstr(core, pattern);
-    if (!subject || !pattern_text) return;
-
-    regex_t re;
-    if (regcomp(&re, pattern_text, REG_EXTENDED) != 0) {
-        ffi_return_string(core, args, "", 0);
-        return;
-    }
-    regmatch_t match;
-    if (regexec(&re, subject, 1, &match, 0) == 0) {
-        size_t len = (size_t)(match.rm_eo - match.rm_so);
-        ffi_return_string(core, args, (const char*)s->data + match.rm_so, len);
-    } else {
-        ffi_return_string(core, args, "", 0);
-    }
-    regfree(&re);
+static void ffi_regex_search(tv_core* core, tv_reg* args) {
+    regex_run(core, args, RX_SEARCH, 1);
 }
 
 static void ffi_str_replace_pattern(tv_core* core, tv_reg* args) {
-    tv_string* s = (tv_string*)args[0].ptr;
-    tv_string* pattern = (tv_string*)args[1].ptr;
-    tv_string* replacement = (tv_string*)args[2].ptr;
+    regex_run(core, args, RX_REPLACE, 0);
+}
 
-    const char* subject = tvffi_cstr(core, s);
-    const char* pattern_text = tvffi_cstr(core, pattern);
-    if (!subject || !pattern_text) return;
-
-    regex_t re;
-    if (regcomp(&re, pattern_text, REG_EXTENDED) != 0) {
-        ffi_return_string(core, args, (const char*)s->data, s->len);
-        return;
-    }
-
-    size_t cap = s->len + replacement->len * 4 + 1;
-    char* result = malloc(cap);
-    if (TV_UNLIKELY(!result)) {
-        regfree(&re);
-        ffi_return_string(core, args, (const char*)s->data, s->len);
-        return;
-    }
-    size_t rlen = 0;
-    const char* src = (const char*)s->data;
-    size_t src_len = s->len;
-    size_t offset = 0;
-    regmatch_t match;
-
-    while (offset <= src_len && regexec(&re, src + offset, 1, &match, offset > 0 ? REG_NOTBOL : 0) == 0) {
-        size_t match_start = offset + (size_t)match.rm_so;
-        size_t match_end = offset + (size_t)match.rm_eo;
-
-        size_t before_len = match_start - offset;
-        if (rlen + before_len + replacement->len >= cap) {
-            cap = (rlen + before_len + replacement->len) * 2 + 1;
-            char* grown = realloc(result, cap);
-            if (TV_UNLIKELY(!grown)) {
-                free(result);
-                regfree(&re);
-                ffi_return_string(core, args, (const char*)s->data, s->len);
-                return;
-            }
-            result = grown;
-        }
-        memcpy(result + rlen, src + offset, before_len);
-        rlen += before_len;
-        memcpy(result + rlen, replacement->data, replacement->len);
-        rlen += replacement->len;
-
-        if (match_end == match_start) {
-            if (match_end >= src_len) {
-                offset = match_end;
-                break;
-            }
-            if (rlen + 1 >= cap) {
-                cap *= 2;
-                char* grown = realloc(result, cap);
-                if (TV_UNLIKELY(!grown)) {
-                    free(result);
-                    regfree(&re);
-                    ffi_return_string(core, args, (const char*)s->data, s->len);
-                    return;
-                }
-                result = grown;
-            }
-            result[rlen++] = src[match_end];
-            offset = match_end + 1;
-        } else {
-            offset = match_end;
-        }
-    }
-
-    size_t remaining = offset < src_len ? src_len - offset : 0;
-    if (rlen + remaining >= cap) {
-        cap = rlen + remaining + 1;
-        char* grown = realloc(result, cap);
-        if (TV_UNLIKELY(!grown)) {
-            free(result);
-            regfree(&re);
-            ffi_return_string(core, args, (const char*)s->data, s->len);
-            return;
-        }
-        result = grown;
-    }
-    memcpy(result + rlen, src + offset, remaining);
-    rlen += remaining;
-
-    ffi_return_string(core, args, result, rlen);
-    free(result);
-    regfree(&re);
+static void ffi_regex_replace(tv_core* core, tv_reg* args) {
+    regex_run(core, args, RX_REPLACE, 1);
 }
 
 static void ffi_str_split_by_pattern(tv_core* core, tv_reg* args) {
-    tv_string* s = (tv_string*)args[0].ptr;
-    tv_string* pattern = (tv_string*)args[1].ptr;
+    regex_run(core, args, RX_SPLIT, 0);
+}
 
-    const char* subject = tvffi_cstr(core, s);
-    const char* pattern_text = tvffi_cstr(core, pattern);
-    if (!subject || !pattern_text) return;
-
-    regex_t re;
-    if (regcomp(&re, pattern_text, REG_EXTENDED) != 0) {
-        tv_array* arr = alloc_ptr_array(core, 1);
-        if (arr) {
-            tv_string* elem = tvffi_string_new(core, s->data, s->len);
-            ((uintptr_t*)arr->data)[0] = (uintptr_t)elem;
-        }
-        TV_FFI_SET_PTR(core, args, 0, arr);
-        return;
-    }
-
-    size_t count = 0;
-    size_t offset = 0;
-    regmatch_t match;
-    const char* src = (const char*)s->data;
-    size_t src_len = s->len;
-
-    while (offset <= src_len && regexec(&re, src + offset, 1, &match, offset > 0 ? REG_NOTBOL : 0) == 0) {
-        count++;
-        size_t match_end = offset + (size_t)match.rm_eo;
-        if (match_end == offset + (size_t)match.rm_so) {
-            if (match_end >= src_len) { offset = match_end; break; }
-            offset = match_end + 1;
-        } else {
-            offset = match_end;
-        }
-    }
-    count++;
-
-    tv_array* arr = alloc_ptr_array(core, count);
-    if (!arr) {
-        TV_FFI_SET_PTR(core, args, 0, NULL);
-        regfree(&re);
-        return;
-    }
-
-    offset = 0;
-    size_t idx = 0;
-    while (offset <= src_len && regexec(&re, src + offset, 1, &match, offset > 0 ? REG_NOTBOL : 0) == 0) {
-        size_t seg_start = offset;
-        size_t seg_end = offset + (size_t)match.rm_so;
-        tv_string* elem = tvffi_string_new(core, src + seg_start, seg_end - seg_start);
-        ((uintptr_t*)arr->data)[idx++] = (uintptr_t)elem;
-
-        size_t match_end = offset + (size_t)match.rm_eo;
-        if (match_end == offset + (size_t)match.rm_so) {
-            if (match_end >= src_len) { offset = match_end; break; }
-            offset = match_end + 1;
-        } else {
-            offset = match_end;
-        }
-    }
-    tv_string* elem = tvffi_string_new(core, src + offset,
-                                       offset < src_len ? src_len - offset : 0);
-    ((uintptr_t*)arr->data)[idx] = (uintptr_t)elem;
-
-    TV_FFI_SET_PTR(core, args, 0, arr);
-    regfree(&re);
+static void ffi_regex_split(tv_core* core, tv_reg* args) {
+    regex_run(core, args, RX_SPLIT, 1);
 }
 
 static void ffi_str_extract_all(tv_core* core, tv_reg* args) {
-    tv_string* s = (tv_string*)args[0].ptr;
-    tv_string* pattern = (tv_string*)args[1].ptr;
+    regex_run(core, args, RX_EXTRACT, 0);
+}
 
-    const char* subject = tvffi_cstr(core, s);
-    const char* pattern_text = tvffi_cstr(core, pattern);
-    if (!subject || !pattern_text) return;
-
-    regex_t re;
-    if (regcomp(&re, pattern_text, REG_EXTENDED) != 0) {
-        tv_array* arr = alloc_ptr_array(core, 0);
-        TV_FFI_SET_PTR(core, args, 0, arr);
-        return;
-    }
-
-    size_t count = 0;
-    size_t offset = 0;
-    regmatch_t match;
-    const char* src = (const char*)s->data;
-    size_t src_len = s->len;
-
-    while (offset <= src_len && regexec(&re, src + offset, 1, &match, offset > 0 ? REG_NOTBOL : 0) == 0) {
-        count++;
-        size_t match_end = offset + (size_t)match.rm_eo;
-        if (match_end == offset + (size_t)match.rm_so) {
-            if (match_end >= src_len) { offset = match_end; break; }
-            offset = match_end + 1;
-        } else {
-            offset = match_end;
-        }
-    }
-
-    tv_array* arr = alloc_ptr_array(core, count);
-    if (!arr) {
-        TV_FFI_SET_PTR(core, args, 0, NULL);
-        regfree(&re);
-        return;
-    }
-
-    offset = 0;
-    size_t idx = 0;
-    while (offset <= src_len && regexec(&re, src + offset, 1, &match, offset > 0 ? REG_NOTBOL : 0) == 0) {
-        size_t mstart = offset + (size_t)match.rm_so;
-        size_t mlen = (size_t)(match.rm_eo - match.rm_so);
-        tv_string* elem = tvffi_string_new(core, src + mstart, mlen);
-        ((uintptr_t*)arr->data)[idx++] = (uintptr_t)elem;
-
-        size_t match_end = offset + (size_t)match.rm_eo;
-        if (match_end == offset + (size_t)match.rm_so) {
-            if (match_end >= src_len) { offset = match_end; break; }
-            offset = match_end + 1;
-        } else {
-            offset = match_end;
-        }
-    }
-
-    TV_FFI_SET_PTR(core, args, 0, arr);
-    regfree(&re);
+static void ffi_regex_extract_all(tv_core* core, tv_reg* args) {
+    regex_run(core, args, RX_EXTRACT, 1);
 }
 
 static void ffi_str_replace_first(tv_core* core, tv_reg* args) {
@@ -1612,7 +1565,7 @@ static void ffi_str_next_uint(tv_core* core, tv_reg* args) {
     args[0].u64 = v;
 }
 
-#define LIBSTRING_NUM_FUNCTIONS 57
+#define LIBSTRING_NUM_FUNCTIONS 63
 
 static void ffi_str_pad(tv_core* core, tv_reg* args, int at_start) {
     tv_string* s      = (tv_string*)args[0].ptr;
@@ -1711,6 +1664,12 @@ static tv_ffi_func libstring_functions[LIBSTRING_NUM_FUNCTIONS] = {
     ffi_str_find_bytes,
     ffi_str_copy_within,
     ffi_str_next_uint,
+    ffi_regex_compile,
+    ffi_regex_matches,
+    ffi_regex_search,
+    ffi_regex_replace,
+    ffi_regex_split,
+    ffi_regex_extract_all,
 };
 
 static const char* libstring_method_names[LIBSTRING_NUM_FUNCTIONS] = {
@@ -1771,6 +1730,12 @@ static const char* libstring_method_names[LIBSTRING_NUM_FUNCTIONS] = {
     "find_bytes",
     "copy_within",
     "next_uint",
+    "regex_compile",
+    "regex_matches",
+    "regex_search",
+    "regex_replace",
+    "regex_split",
+    "regex_extract_all",
 };
 
 static tvffi_plugin_method_desc libstring_methods[LIBSTRING_NUM_FUNCTIONS];
@@ -1803,7 +1768,7 @@ static void libstring_init_plugin_descriptor(void) {
 TVFFI_PLUGIN_HOST_STORAGE
 
 DYNLIB_EXPORT const tvffi_plugin_library_desc* typev_ffi_open(const tvffi_host_api* host) {
-    TVFFI_PLUGIN_BIND_HOST(host);
+    TVFFI_PLUGIN_BIND_HOST_IF(host, host->object_has_type);
 
     libstring_init_plugin_descriptor();
     return &libstring_lib;

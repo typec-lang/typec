@@ -169,7 +169,7 @@ TEST_EXECUTABLES=(
     "typev_select_ch_test"
     "typev_null_chan_panic_test"  # the abort a null channel handle must raise
     "typev_race_test"          # added post-Test-2/Test-4/leak closure
-    # Export/pid-lifetime series (ported from legacy jit2)
+    # Export and process ID lifetime
     "typev_export_dir_test"    # dir growth vs cross-thread clear
     "typev_p10_visibility_m1"  # export routing across death+adoption
     "typev_p10_visibility_m2"  # pid-refcount balance, ordinary timing
@@ -185,6 +185,7 @@ TEST_EXECUTABLES=(
     "typev_ffi_blocking_test"
     "typev_file_ffi_test"
     "typev_proc_ffi_test"
+    "tv_subprocess_test"
     "typev_signal_queue_test"
     "tvffi_runtime_test"
     # Runtime checks

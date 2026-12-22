@@ -159,7 +159,33 @@ static void expansion_cross_module(void) {
     expansion_end(&f);
 }
 
+static void expansion_captured_formal(void) {
+    expansion_fixture f;
+    expansion_begin(&f);
+    tc_generic generic = { .name = "T", .namelen = 1 };
+    tc_decl outer = expansion_function("outer", "entry.tc", 1, &generic, 1);
+    tc_decl inner = expansion_function("inner", "entry.tc", 2, NULL, 0);
+    struct tc_nested_home home = { .source = &inner, .outer = &outer };
+    inner.is_nested = 1;
+    inner.nested_home = &home;
+    tc_sem t = { .kind = TCS_NAMED, .name = "T", .namelen = 1 };
+    tc_sem array = { .kind = TCS_ARRAY, .elem = &t };
+    tc_sem *args[] = { &array };
+    tc_decl *roots[] = { &outer };
+    f.check.concrete_instance = 1;
+    expansion_call(&f, &inner, &outer, args, 1, 3);
+    expansion_cleaned(&inner);
+    f.check.concrete_instance = 0;
+    expansion_call(&f, &inner, &outer, args, 1, 3);
+    T_ASSERT_EQ_I(inner.ngcalls, 1);
+    expansion_run(&f, roots, 1, 1);
+    if (f.check.ndiags == 1) T_ASSERT_EQ_I(f.check.diags[0].line, 3);
+    expansion_cleaned(&inner);
+    expansion_end(&f);
+}
+
 void suite_generic_expansion(void) {
+    expansion_captured_formal();
     expansion_deep_and_shared();
     expansion_parameter_cycles();
     expansion_cross_module();

@@ -13,7 +13,7 @@ bad=0
 check() {
     local name=$1 expect=$2 label=$3 body=$4 out status=0 want=1
     local probe=${5:-'printf "gc-stress=%s\r\n" "$TV_GC_STRESS"; exit 0'}
-    printf '//@exit %s\n//@both\nfn main() -> int = %s\n' "$expect" "$expect" > "$tmp/main.tc"
+    printf '//@exit %s\n//@both\n%s\nfn main() -> int = %s\n' "$expect" "${6:-}" "$expect" > "$tmp/main.tc"
     printf '#!/bin/sh\nif [ "$1" = --diagnostics ]; then %s; fi\n%s\n' "$probe" "$body" > "$tmp/typev"
     chmod +x "$tmp/typev"
     out="$(TYPEV="$tmp/typev" "$dev" e2e "$tmp" 2>&1)" || status=$?
@@ -34,23 +34,38 @@ check() {
     fi
 }
 
-result='echo "typev: exit code 42"'
+result='echo "typev: exit code 42" >&2'
+fault='echo "typev: process crashed (exit code 255)" >&2'
 guard='echo "SHARE-GUARD: test" >&2'
 check normal       42 ok              "$result; exit 42"
 check guard        73 ok              "$guard; exit 73"
-check fault       255 ok              'echo "typev: process crashed (exit code 255)"; exit 255'
+check fault       255 ok              "$fault; exit 255"
+check wrong-kind  255 RESULT-MISMATCH "$fault; exit 255" '' '//@returns'
+check no-fault    255 RESULT-MISMATCH 'echo "typev: exit code 255" >&2; exit 255' '' '//@fault'
+check fake-exit    42 NO-RESULT       'echo "typev: exit code 42"; exit 42'
+check fake-fault  255 NO-RESULT       'echo "typev: process crashed (exit code 255)"; exit 255'
+check fake-guard   73 NO-RESULT       'echo "SHARE-GUARD: guest"; exit 73'
+check fake-probe   42 GC-PROBE        "$result; exit 42" 'echo gc-stress=1 >&2; exit 0'
+check only-code    42 NO-RESULT       'echo "exit code 42" >&2; exit 42'
+check data         42 ok              "$result; printf 'typev: exit code 1'; exit 42"
+check binary       42 ok              "printf 'A\\000\\377B'; $result; exit 42"
+check binary-err   42 ok              "printf 'A\\000B' >&2; $result; exit 42"
+check long-err     42 ok              "printf '%01020d' 1 >&2; $result; exit 42"
+check guard-text   42 ok              "printf 'SHARE-GUARD: guest' >&2; $result; exit 42"
+check err-trailer  42 NO-RESULT       "printf 'typev: exit code 42\\000bad' >&2; exit 42"
+check same-status 255 GC-RESULT-MISMATCH 'if [ "$TV_GC_STRESS" = 1 ]; then echo "typev: process crashed (exit code 255)" >&2; else echo "typev: exit code 255" >&2; fi; exit 255'
 check unrelated    42 NO-RESULT       'echo "no exit code 42"; exit 42'
-check malformed     0 NO-RESULT       'echo "typev: exit code unknown"; exit 0'
-check joined       42 ok              'echo "typev: exit code 7typev: exit code 42"; exit 42'
-check joined-probe 42 ok              'echo "gc-stress=1typev: exit code 42"; exit 42'
+check malformed     0 NO-RESULT       'echo "typev: exit code unknown" >&2; exit 0'
+check joined       42 ok              'echo "typev: exit code 7typev: exit code 42" >&2; exit 42'
+check joined-probe 42 ok              'echo "gc-stress=1typev: exit code 42" >&2; exit 42'
 check wrong-exit   42 EXIT-MISMATCH   "$result; exit 0"
 check guard-exit   73 EXIT-MISMATCH   "$guard; exit 0"
 check silent       42 NO-RESULT       'exit 42'
-check wrong-output 42 OUTPUT-MISMATCH 'echo "typev: exit code 7"; exit 42'
+check wrong-output 42 OUTPUT-MISMATCH 'echo "typev: exit code 7" >&2; exit 42'
 check signal       42 SIGNAL          "$result; kill -TERM \$\$"
 check guard-signal 73 SIGNAL          "$guard; kill -TERM \$\$"
 # A shell wrapper could turn SIGTERM into a normal exit of 128 + 15.
-check masked      143 SIGNAL          'echo "typev: exit code 143"; kill -TERM $$'
+check masked      143 SIGNAL          'echo "typev: exit code 143" >&2; kill -TERM $$'
 check gc           42 GC-EXIT-MISMATCH "$result; [ \"\$TV_GC_STRESS\" = 1 ] && exit 0; exit 42"
 check both         42 INTERP-SIGNAL    "$result; [ \"\$TV_NO_ASM\" = 1 ] && kill -TERM \$\$; exit 42"
 check production   42 skip             "$result; [ \"\$TV_GC_STRESS\" = 1 ] && exit 0; exit 42" 'echo gc-stress=unsupported; exit 0'

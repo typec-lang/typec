@@ -36,6 +36,7 @@ typedef enum tc_sem_kind {
 
 #define TCS_PRIM_COUNT TCS_NULLABLE   /* number of leaf kinds (first composite) */
 #define TC_SEM_CONST 1u
+#define TC_SEM_DEFERRED 2u
 
 typedef struct tc_sem tc_sem;
 typedef struct tc_fn_contract {
@@ -154,6 +155,10 @@ tc_sem *tc_sem_struct_named(tc_sem_ctx *c, void *decl, const char *name, int nam
 
 /* Internal canonical views; source qualifier validation belongs to the checker.
  * unqual changes outer identity only and never grants mutation permission. */
+tc_sem *tc_sem_deferred_result(tc_sem_ctx *c);
+static inline int tc_sem_is_deferred(const tc_sem *t) {
+    return t && (t->qualifiers & TC_SEM_DEFERRED) != 0;
+}
 tc_sem *tc_sem_const(tc_sem_ctx *c, tc_sem *t);
 tc_sem *tc_sem_unqual(tc_sem_ctx *c, tc_sem *t);
 static inline int tc_sem_is_const(const tc_sem *t) {

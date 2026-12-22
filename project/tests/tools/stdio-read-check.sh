@@ -11,7 +11,7 @@ for prog in stdio-read io-read; do
     "$build/bin/typec" -c "$here/tools/$prog.tc" -o "$tmp/$prog.tvbc" >/dev/null 2>&1 \
         || { echo "stdio-read-check: cannot compile $prog.tc"; exit 2; }
 done
-hex() { grep -av '^typev: ' "$1" | od -An -tx1 | tr -d ' \n'; }
+hex() { od -An -tx1 "$1" | tr -d ' \n'; }
 # check <name> <program> <stdin bytes (printf format)> <stdout (printf format)> <stderr text>
 check() {
     local name=$1 prog=$2 input=$3 want_out want_err=$5
@@ -42,8 +42,8 @@ done
 awk 'BEGIN { for (i = 0; i < 20000; i++) { s = "row-" i "-"; while (length(s) < 63) s = s "y"; print s "z" } }' > "$tmp/many.in"
 for engine in asm interp; do
     if [ "$engine" = interp ]; then export TV_NO_ASM=1; else unset TV_NO_ASM; fi
-    got="$("$build/bin/typev" "$tmp/many.tvbc" < "$tmp/many.in" 2>&1 | grep -av '^typev: ')"
-    if [ "$got" != "read 20000" ]; then
+    if ! got="$("$build/bin/typev" "$tmp/many.tvbc" < "$tmp/many.in" 2>"$tmp/err")" || [ "$got" != "read 20000" ]; then
+        cat "$tmp/err" >&2
         echo "stdio-read-check: FAILED concurrent readers ($engine): $got"
         fail=1
     fi

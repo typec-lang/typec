@@ -28,6 +28,7 @@ static void check_scan(unsigned offset, enum scan_path path, int expect_mark) {
     functions[0].base = code;
     functions[0].code_size = 1;
     functions[0].max_reg = 1;
+    functions[0].framesize = FRAME_STRIDE(1) + 2;
     if (path == MAPPED) {
         functions[0].gc_map_count = 1;
         functions[0].gc_map_bpe = 1;
@@ -35,6 +36,7 @@ static void check_scan(unsigned offset, enum scan_path path, int expect_mark) {
     }
     functions[1].base = code;
     functions[1].code_size = 1;
+    functions[1].framesize = FRAME_STRIDE(0);
     tv_loaded_program program = {0};
     program.functions = functions;
     program.num_functions = 2;
@@ -113,6 +115,55 @@ static void check_scan(unsigned offset, enum scan_path path, int expect_mark) {
     tv_gc_destroy(gc);
 }
 
+static void check_window(unsigned offset, unsigned params, unsigned declared, unsigned capacity, unsigned end) {
+    tv_gc* gc = tv_gc_init();
+    if (!gc) { failures++; return; }
+    tv_reg regs[264] = {{0}};
+    tv_regfile rf = { .regs = regs, .capacity = capacity };
+    tv_loaded_function fn = { .max_reg = 1, .num_params = params,
+                              .framesize = FRAME_STRIDE(1) + declared };
+    tv_loaded_program prog = { .num_functions = 1, .functions = &fn };
+    tv_core core = { .gc = gc, .program = &prog, .active_regfile = &rf, .base = regs + offset };
+    if (offset) ((uint8_t*)&core.base[-1].u64)[FRAME_META_MR] = 0;
+    tv_struct* live = tv_gc_calloc_nogc(gc, sizeof *live, TV_OBJ_STRUCT_PTR);
+    tv_struct* stale = tv_gc_calloc_nogc(gc, sizeof *stale, TV_OBJ_STRUCT_PTR);
+    CHECK(live && stale, "allocate staged argument and stale callee value");
+    if (live && stale) {
+        if (end > offset + FRAME_STRIDE(1)) regs[end - 1].ptr = (uintptr_t)live;
+        else core.base[0].ptr = (uintptr_t)live;
+        regs[end].ptr = (uintptr_t)stale;
+        gc->scan_roots(gc, &core);
+        CHECK(tvgc_is_marked(gc, live), "last live slot lost");
+        CHECK(!tvgc_is_marked(gc, stale), "first dead slot retained");
+    }
+    tv_gc_destroy(gc);
+}
+
+static void check_legacy_tail(void) {
+    unsigned offset = 0;
+    uint32_t tail[] = {0, make_ad(TAILREC, 10, 1)};
+    uint32_t other[] = {0, make_abc(MB_POST, 0, 0, 1), 1, make_ad(TAILREC, 10, 1),
+                        make_abc(SHARED_SPAWN, 0, 0, 0), 0, make_ad(FS_RET, 0, 1)};
+    tv_loaded_function fns[2] = {
+        { .max_reg = 9, .num_params = 10, .framesize = 13, .const_pool_slots = 1,
+          .memory = tail, .base = tail + 1, .code_size = 1 },
+        { .max_reg = 9, .num_params = 10, .framesize = 13, .const_pool_slots = 1,
+          .memory = other, .base = other + 1, .code_size = 6 },
+    };
+    tv_loaded_program prog = { .version = TVBC_VERSION, .num_functions = 2, .functions = fns };
+    unsigned char* bytes = NULL;
+    size_t size = 0;
+    CHECK(tv_serialize_program(&prog, &bytes, &size) == 0, "serialize legacy frames");
+    if (!bytes) return;
+    tv_loaded_program* loaded = tv_load_buffer(bytes, size);
+    free(bytes);
+    CHECK(loaded != NULL, "load legacy frames");
+    if (!loaded) return;
+    CHECK(loaded->functions[0].framesize == 22, "reserve ten arguments before staging");
+    CHECK(loaded->functions[1].framesize == 13, "ignore tail opcode in capture data");
+    tv_program_free(loaded);
+}
+
 int main(void) {
     if (test_gc_stress() < 0) return 2;
     int mode = tv_env_int("TV_PARANOID_ROOTS", 0);
@@ -130,6 +181,11 @@ int main(void) {
     check_scan(0, MAPPED, mode == 1 || mode == 2);  /* reported in modes 2 and 4 */
     check_scan(0, CALLER, mode == 1);
     check_scan(0, SAVED_CALLER, mode == 1);
+    check_window(0, 0, 0, 264, 4);
+    check_window(FRAME_STRIDE(0), 0, 2, 264, 9);
+    check_window(FRAME_STRIDE(0), 2, 1, 264, 8);
+    check_window(0, 0, 8, 7, 7);
+    check_legacy_tail();
     if (failures) fprintf(stderr, "%d root scan failures\n", failures);
     else printf("Root scan mode %d passed\n", mode);
     return failures ? 1 : 0;

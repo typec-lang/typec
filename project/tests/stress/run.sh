@@ -17,6 +17,8 @@ else OUT=$ROOT/tests/stress/results/results.tsv; fi
 mkdir -p "$(dirname "$OUT")"   # generated, gitignored — the runner owns creating it
 : > "$OUT"
 n_ok=0; n_fail=0
+tmp=$(mktemp -d) || exit 2
+trap 'rm -rf "$tmp"' EXIT
 for d in "$PROGS"/*/; do
     name=$(basename "$d")
     [ -n "$FILTER" ] && case "$name" in *"$FILTER"*) ;; *) continue;; esac
@@ -63,16 +65,15 @@ for d in "$PROGS"/*/; do
         else echo -e "$name\tBUILD-FAIL\t$detail" >> "$OUT"; fi
         n_fail=$((n_fail+1)); continue
     fi
-    out=$(cd "$d" && TV_NO_ASM=1 timeout "${STRESS_TIMEOUT:-20}" "$TYPEV" "$tvbc" 2>&1); rc=$?   # forced-GC sweeps need ~120s: compute-heavy programs are slow, not hung
-    prog_out=$(echo "$out" | grep -v '^typev:' | grep -v '^tvloader:')
+    (cd "$d" && TV_NO_ASM=1 timeout "${STRESS_TIMEOUT:-20}" "$TYPEV" "$tvbc") >"$tmp/stdout" 2>"$tmp/stderr"; rc=$?
+    got=$(LC_ALL=C sed -En 's/.*typev: (process crashed \(exit code |exit code )([0-9]+)\)?[[:space:]]*$/\2/p' "$tmp/stderr" | tail -1)
     if [ $rc -eq 124 ]; then echo -e "$name\tHANG\t" >> "$OUT"; n_fail=$((n_fail+1))
-    elif [ $rc -eq 139 ] || echo "$out" | grep -qi "segmentation"; then echo -e "$name\tSEGV\t" >> "$OUT"; n_fail=$((n_fail+1))
-    elif ! echo "$out" | grep -q "exit code"; then
-        detail=$(echo "$out" | tail -2 | tr '\n' ' ' | tr '\t' ' '); echo -e "$name\tVMERR\t$detail" >> "$OUT"; n_fail=$((n_fail+1))
+    elif [ $rc -eq 139 ] || grep -qi "segmentation" "$tmp/stderr"; then echo -e "$name\tSEGV\t" >> "$OUT"; n_fail=$((n_fail+1))
+    elif [ -z "$got" ]; then
+        detail=$(tail -2 "$tmp/stderr" | tr '\n' ' ' | tr '\t' ' '); echo -e "$name\tVMERR\t$detail" >> "$OUT"; n_fail=$((n_fail+1))
     else
-        got=$(echo "$out" | sed -n 's/.*exit code \([0-9]*\).*/\1/p' | tail -1)
-        if [ "$got" != "$want" ]; then echo -e "$name\tWRONG-EXIT\tgot $got want $want" >> "$OUT"; n_fail=$((n_fail+1))
-        elif [ -f "$d/expect.out" ] && [ "$prog_out" != "$(cat "$d/expect.out")" ]; then
+        if [ "$got" != "$want" ] || [ "$rc" != "$want" ]; then echo -e "$name\tWRONG-EXIT\tgot $got status $rc want $want" >> "$OUT"; n_fail=$((n_fail+1))
+        elif [ -f "$d/expect.out" ] && ! cmp -s "$tmp/stdout" "$d/expect.out"; then
             echo -e "$name\tWRONG-OUT\t" >> "$OUT"; n_fail=$((n_fail+1))
         else echo -e "$name\tOK\t" >> "$OUT"; n_ok=$((n_ok+1)); fi
     fi

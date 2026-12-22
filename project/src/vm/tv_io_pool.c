@@ -27,6 +27,15 @@
 
 static int32_t io_pool_execute_file_syscall(tv_io_pool_request* req) {
     switch (req->file.op) {
+        case TV_IO_OP_READ_NEXT: {
+            ssize_t n = tv_read(req->file.fd, req->file.buf, req->file.len);
+            return (n < 0) ? -(int32_t)errno : (int32_t)n;
+        }
+        case TV_IO_OP_WRITE_NEXT: {
+            ssize_t n = tv_write(req->file.fd, req->file.buf, req->file.len,
+                                 req->file.offset != 0);
+            return (n < 0) ? -(int32_t)errno : (int32_t)n;
+        }
         case TV_IO_OP_READ: {
             ssize_t n = tv_pread(req->file.fd, req->file.buf,
                               req->file.len, req->file.offset);
@@ -122,53 +131,25 @@ static void io_pool_push_file_completion(tv_io_pool_request* req, int32_t result
 }
 
 
-static void io_worker_exit(tv_io_pool* pool) {
-    tv_mutex_lock(&pool->queue_mutex);
-    uint32_t prev = atomic_fetch_sub_explicit(&pool->alive_threads, 1,
-                                               memory_order_release);
-    if (prev == 1)
-        tv_cond_signal(&pool->drain_cond);
-    tv_mutex_unlock(&pool->queue_mutex);
-}
-
 static void* io_worker_thread(void* arg) {
     tv_io_pool* pool = (tv_io_pool*)arg;
 
+    tv_mutex_lock(&pool->queue_mutex);
     while (!atomic_load_explicit(&pool->shutdown, memory_order_acquire)) {
-        tv_mutex_lock(&pool->queue_mutex);
-
-        int timed_out = 0;
         while (!pool->queue_head &&
                !atomic_load_explicit(&pool->shutdown, memory_order_acquire)) {
-            /* tv_cond_timedwait_ms takes the interval directly and builds the
-               absolute deadline itself on the arms that want one. */
             int rc = tv_cond_timedwait_ms(&pool->queue_cond, &pool->queue_mutex,
                                           (uint64_t)IO_IDLE_TIMEOUT_SEC * 1000u);
-            if (rc == 1 && !pool->queue_head &&
-                !atomic_load_explicit(&pool->shutdown, memory_order_acquire)) {
-                timed_out = 1;
-                break;
-            }
+            if (rc == 1) break;
         }
-
-        if (timed_out) {
-            tv_mutex_unlock(&pool->queue_mutex);
-            io_worker_exit(pool);
-            return NULL;
-        }
-
-        if (atomic_load_explicit(&pool->shutdown, memory_order_acquire) &&
-            !pool->queue_head) {
-            tv_mutex_unlock(&pool->queue_mutex);
-            break;
-        }
+        if (!pool->queue_head) break;
 
         tv_io_pool_request* req = pool->queue_head;
         pool->queue_head = req->next;
         if (!pool->queue_head) pool->queue_tail = NULL;
-        tv_mutex_unlock(&pool->queue_mutex);
-
+        pool->queued_requests--;
         atomic_fetch_add_explicit(&pool->busy_threads, 1, memory_order_relaxed);
+        tv_mutex_unlock(&pool->queue_mutex);
 
         if (req->type == TV_IO_POOL_REQ_FFI) {
             tv_core* fc = &req->ffi.process->core;
@@ -190,19 +171,17 @@ static void* io_worker_thread(void* arg) {
         }
 
         TV_FREE(req);
+        tv_mutex_lock(&pool->queue_mutex);
     }
 
-    io_worker_exit(pool);
+    if (atomic_fetch_sub_explicit(&pool->alive_threads, 1, memory_order_release) == 1)
+        tv_cond_signal(&pool->drain_cond);
+    tv_mutex_unlock(&pool->queue_mutex);
     return NULL;
 }
 
 
 static void io_pool_spawn_one(tv_io_pool* pool) {
-    uint32_t alive = atomic_load_explicit(&pool->alive_threads,
-                                           memory_order_relaxed);
-    if (alive >= pool->max_threads) return;
-
-    /* Detached: the pool never joins its workers, they exit on idle timeout. */
     int rc = tv_thread_create(NULL, io_worker_thread, pool, 1);
     if (rc != 0) {
         fprintf(stderr, "FATAL: io_pool_spawn_one: thread create failed (%d)\n", rc);
@@ -222,6 +201,7 @@ tv_io_pool* tv_io_pool_init(uint32_t max_threads, struct tv_scheduler* sched) {
     pool->scheduler = sched;
     pool->queue_head = NULL;
     pool->queue_tail = NULL;
+    pool->queued_requests = 0;
     atomic_store_explicit(&pool->shutdown, 0, memory_order_relaxed);
     atomic_store_explicit(&pool->alive_threads, 0, memory_order_relaxed);
     atomic_store_explicit(&pool->busy_threads, 0, memory_order_relaxed);
@@ -230,6 +210,29 @@ tv_io_pool* tv_io_pool_init(uint32_t max_threads, struct tv_scheduler* sched) {
     tv_cond_init(&pool->drain_cond);
 
     return pool;
+}
+
+static int io_pool_enqueue(tv_io_pool* pool, tv_io_pool_request* req) {
+    tv_mutex_lock(&pool->queue_mutex);
+    if (pool->queue_tail) {
+        pool->queue_tail->next = req;
+    } else {
+        pool->queue_head = req;
+    }
+    pool->queue_tail = req;
+    pool->queued_requests++;
+
+    uint32_t alive = atomic_load_explicit(&pool->alive_threads,
+                                           memory_order_relaxed);
+    uint32_t busy = atomic_load_explicit(&pool->busy_threads,
+                                          memory_order_relaxed);
+    if (alive < pool->max_threads && busy + pool->queued_requests > alive) {
+        io_pool_spawn_one(pool);
+    }
+
+    tv_cond_signal(&pool->queue_cond);
+    tv_mutex_unlock(&pool->queue_mutex);
+    return 0;
 }
 
 int tv_io_pool_submit(tv_io_pool* pool, struct tv_process* proc,
@@ -247,25 +250,7 @@ int tv_io_pool_submit(tv_io_pool* pool, struct tv_process* proc,
     req->ffi.fn = fn;
     req->next = NULL;
 
-    tv_mutex_lock(&pool->queue_mutex);
-    if (pool->queue_tail) {
-        pool->queue_tail->next = req;
-    } else {
-        pool->queue_head = req;
-    }
-    pool->queue_tail = req;
-
-    uint32_t alive = atomic_load_explicit(&pool->alive_threads,
-                                           memory_order_relaxed);
-    uint32_t busy = atomic_load_explicit(&pool->busy_threads,
-                                          memory_order_relaxed);
-    if (alive == 0 || busy >= alive) {
-        io_pool_spawn_one(pool);
-    }
-
-    tv_cond_signal(&pool->queue_cond);
-    tv_mutex_unlock(&pool->queue_mutex);
-    return 0;
+    return io_pool_enqueue(pool, req);
 }
 
 int tv_io_pool_submit_file(tv_io_pool* pool,
@@ -297,25 +282,7 @@ int tv_io_pool_submit_file(tv_io_pool* pool,
     req->file.pid = pid;
     req->file.io_gen_snapshot = io_gen_snapshot;
 
-    tv_mutex_lock(&pool->queue_mutex);
-    if (pool->queue_tail) {
-        pool->queue_tail->next = req;
-    } else {
-        pool->queue_head = req;
-    }
-    pool->queue_tail = req;
-
-    uint32_t alive = atomic_load_explicit(&pool->alive_threads,
-                                           memory_order_relaxed);
-    uint32_t busy = atomic_load_explicit(&pool->busy_threads,
-                                          memory_order_relaxed);
-    if (alive == 0 || busy >= alive) {
-        io_pool_spawn_one(pool);
-    }
-
-    tv_cond_signal(&pool->queue_cond);
-    tv_mutex_unlock(&pool->queue_mutex);
-    return 0;
+    return io_pool_enqueue(pool, req);
 }
 
 void tv_io_pool_shutdown(tv_io_pool* pool) {

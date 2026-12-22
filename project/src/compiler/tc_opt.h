@@ -26,7 +26,7 @@ enum {
     TC_OPT_LAYOUT,     /* jump-to-fallthrough elision (at emit) */
     TC_OPT_COALESCE,   /* move coalescing (at regalloc; activates self-move elision) */
     TC_OPT_COPYPROP,   /* straight-line copy propagation (IR pass) */
-    TC_OPT_DCE,        /* dead pure code + unreachable code (IR pass) */
+    TC_OPT_DCE,
     TC_OPT_B01LOADS,   /* bool memory loads marked provably-0/1 (at codegen) */
     TC_OPT_CSE,        /* common-subexpression elimination (IR pass, later) */
     TC_OPT_LICM,       /* loop-invariant hoisting (IR pass, later) */

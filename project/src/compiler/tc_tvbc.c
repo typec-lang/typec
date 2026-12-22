@@ -267,6 +267,28 @@ static void append_native_shapes(const tc_ir_program *prog, const tc_ir_instr **
     }
 }
 
+static int frame_window(const tc_ir_func *f) {
+    int slots = 0;
+    for (int i = 0; i < f->ncode; i++) {
+        const tc_ir_instr *in = &f->code[i];
+        switch (in->op) {
+            case TC_IROP_CALL: case TC_IROP_CALL_INDIRECT: case TC_IROP_CALL_METHOD:
+            case TC_IROP_FFI_CALL: case TC_IROP_TAILREC:
+                if (in->ndests > slots) slots = in->ndests;
+                if (in->nvals > slots) slots = in->nvals;
+                break;
+            case TC_IROP_RET:
+                if (in->nvals > slots) slots = in->nvals;
+                break;
+            case TC_IROP_ARRAY_SLICE:
+                if (slots < 2) slots = 2;
+                break;
+            default: break;
+        }
+    }
+    return slots;
+}
+
 int tc_tvbc_build(const tc_ir_program *prog, unsigned char **out_data, size_t *out_size) {
     int nf = prog->nfuncs;
     int entry = 0;
@@ -537,17 +559,7 @@ int tc_tvbc_build(const tc_ir_program *prog, unsigned char **out_data, size_t *o
             return 1;
         }
 
-        int max_nargs = 0, max_nrets = 0;                       /* largest call arg-window + tuple result count */
-        for (int c = 0; c < f->ncode; c++) {
-            tc_ir_op o = f->code[c].op;
-            if (o == TC_IROP_CALL || o == TC_IROP_CALL_INDIRECT || o == TC_IROP_CALL_METHOD || o == TC_IROP_FFI_CALL) {   /* all put args in the window */
-                if (f->code[c].nvals > max_nargs) max_nargs = f->code[c].nvals;
-                if (f->code[c].ndests > max_nargs) max_nargs = f->code[c].ndests;   /* results land in the window */
-            }
-            if (o == TC_IROP_ARRAY_SLICE && max_nargs < 2) max_nargs = 2;   /* start/end in window[0..1] */
-            if (o == TC_IROP_RET && f->code[c].nvals > max_nrets) max_nrets = f->code[c].nvals;
-        }
-        if (max_nrets > max_nargs) max_nargs = max_nrets;       /* return scratch at maxReg+1.. also fits in the margin */
+        int max_nargs = frame_window(f);
 
         tc_constpool cp = { 0 };
         uint32_t *words = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(f->ncode * 4 + 16));
@@ -944,17 +956,7 @@ int tc_tvbc_build_program(const tc_ir_program *prog, tv_loaded_program **out_pro
             tc_emit_struct_map = NULL; tc_emit_class_map = NULL; rc = 1; goto cleanup;
         }
 
-        int max_nargs = 0, max_nrets = 0;
-        for (int c = 0; c < f->ncode; c++) {
-            tc_ir_op o = f->code[c].op;
-            if (o == TC_IROP_CALL || o == TC_IROP_CALL_INDIRECT || o == TC_IROP_CALL_METHOD || o == TC_IROP_FFI_CALL) {
-                if (f->code[c].nvals > max_nargs) max_nargs = f->code[c].nvals;
-                if (f->code[c].ndests > max_nargs) max_nargs = f->code[c].ndests;
-            }
-            if (o == TC_IROP_ARRAY_SLICE && max_nargs < 2) max_nargs = 2;
-            if (o == TC_IROP_RET && f->code[c].nvals > max_nrets) max_nrets = f->code[c].nvals;
-        }
-        if (max_nrets > max_nargs) max_nargs = max_nrets;
+        int max_nargs = frame_window(f);
 
         tc_constpool cp = { 0 };
         uint32_t *words = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(f->ncode * 4 + 16));

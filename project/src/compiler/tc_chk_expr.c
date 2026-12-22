@@ -775,7 +775,7 @@ static tc_sem *type_of_binary(tc_check *cc, tc_expr *e) {
         void_not_a_value(cc, e->b, b, "it cannot be an operand")) return P(cc, TCS_ERROR);
     if (tuple_not_destructured(cc, e->a, a) | tuple_not_destructured(cc, e->b, b)) return P(cc, TCS_ERROR);
     if (a->kind == TCS_ERROR || b->kind == TCS_ERROR) return P(cc, TCS_ERROR);
-    if (a->kind == TCS_STRUCT && a->name && a->namelen) {   /* `v1 + v2` via a named struct's `prototype` operator */
+    if ((a->kind == TCS_STRUCT || a->kind == TCS_NOMINAL) && sem_is_value_struct(a) && a->name && a->namelen) {
         const char *opn = NULL;
         /* TC_OP_SHR is a synthetic AST operator, not a lexical token. */
         switch ((int)e->op) {
@@ -790,7 +790,7 @@ static tc_sem *type_of_binary(tc_check *cc, tc_expr *e) {
             default: break;
         }
         if (opn) {                                    /* the one-operand form: a unary `-()` is not a binary minus */
-            tc_sem *m = proto_method_arity(cc, a, opn, (int)strlen(opn), 1);
+            tc_sem *m = proto_method_sig(cc, a, opn, (int)strlen(opn), 1);
             if (m && m->kind == TCS_FUNCTION) {
                 tc_method *pme = proto_method_decl(cc, a, opn, (int)strlen(opn), 1);
                 e->rmethod = pme;
@@ -1013,37 +1013,48 @@ static const char *index_recv_name(tc_sem *b, char *buf, int cap) {
 
 static void index_store_call(tc_check *cc, tc_expr *e, tc_sem *ib, tc_expr *ix, tc_expr *val, tc_sem *vt) {
     int n = ix->nlist > 8 ? 8 : ix->nlist;
-    int rev = ix->nlist == 1 && ix->list[0] && ix->list[0]->kind == TC_E_UNARY && ix->list[0]->op == TC_TOK_MINUS;
-    tc_sem *rwm = rev && ib->kind == TCS_NOMINAL ? member_type(cc, NULL, ib, "[-]=", 4) : NULL;
-    const char *wop = rwm && rwm->kind == TCS_FUNCTION ? "[-]=" : "[]=";
+    const char *wop = tc_index_operator(ix, 1);
     int wol = (int)strlen(wop);
+    tc_expr *wargs[9]; tc_sem *wat[9];
+    int reverse = tc_reverse_index(ix);
+    for (int i = 0; i < n; i++) { wargs[i] = reverse ? ix->list[i]->a : ix->list[i]; wat[i] = type_of(cc, wargs[i]); }
+    wargs[n] = val; wat[n] = vt;
+    if (ib->kind == TCS_NAMED) {
+        if (!union_bound_operator(cc, e, ib, wop, wol, wargs, wat, n + 1, 0))
+            diag(cc, e, TC_RULE_INDEX_TOO_MANY, "an indexed write through a union bound accepts at most seven indices");
+        return;
+    }
     tc_sem *m = member_type(cc, NULL, ib, wop, wol);
     if (!m || m->kind != TCS_FUNCTION) {
         char rn[128];
         diag(cc, e, TC_RULE_EXPR_BAD_OPERAND, "'%s' has no '%s' operator: it cannot be assigned through an index", index_recv_name(ib, rn, sizeof rn), wop);
         return;
     }
-    tc_expr *wargs[9]; tc_sem *wat[9];
-    for (int i = 0; i < n; i++) { wargs[i] = wol == 4 ? ix->list[i]->a : ix->list[i]; wat[i] = type_of(cc, wargs[i]); }
-    wargs[n] = val; wat[n] = vt;
     tc_sem *wsig = resolve_method_call(cc, e, ib, wop, wol, wargs, wat, n + 1, 1);
     if (!wsig) proto_operator_call(cc, e, ib, wop, wol, wargs, wat, n + 1);
     else if (e->rmethod && ((tc_method *)e->rmethod)->ngenerics > 0)
         bind_method_generics(cc, e, (tc_method *)e->rmethod, wsig, ib, wargs, wat, n + 1);
 }
 
-/* The receiver whose `[]=` an index store calls: a type parameter stores through its bound. */
-static tc_sem *index_store_receiver(tc_check *cc, tc_sem *ib) {
-    if (!ib || ib->kind != TCS_NAMED || !scope_param_in(cc, ib, 0)) return ib;
-    tc_sem *rb = call_receiver(cc, ib, "[]=", 3);
-    return rb != ib && rb->kind == TCS_NOMINAL ? rb : ib;
+static tc_sem *index_store_receiver(tc_check *cc, tc_expr *ix) {
+    tc_sem *ib = type_of(cc, ix->a);
+    if (!ib) return NULL;
+    if (ib->kind == TCS_NAMED && scope_param_in(cc, ib, 0)) {
+        const char *op = tc_index_operator(ix, 1);
+        int ol = (int)strlen(op);
+        ib = call_receiver(cc, ib, op, ol);
+        if (ib && ib->kind == TCS_NAMED && union_bound_operator(cc, NULL, ib, op, ol, NULL, NULL, 0, 0)) return ib;
+    }
+    if (ib && (ib->kind == TCS_NOMINAL || ib->kind == TCS_JOIN ||
+               (ib->kind == TCS_STRUCT && ib->name && ib->namelen))) return ib;
+    return NULL;
 }
 
 static void step_index_store(tc_check *cc, tc_expr *e, tc_sem *res) {
     tc_expr *ix = e->a;
     if ((e->op != TC_TOK_INC && e->op != TC_TOK_DEC) || !ix || ix->kind != TC_E_INDEX || !ix->rmethod || res->kind == TCS_ERROR) return;
-    tc_sem *ib = index_store_receiver(cc, type_of(cc, ix->a));
-    if (ib->kind != TCS_NOMINAL && !(ib->kind == TCS_STRUCT && ib->name && ib->namelen)) return;
+    tc_sem *ib = index_store_receiver(cc, ix);
+    if (!ib) return;
     tc_expr *nodes = (tc_expr *)tc_arena_alloc(cc->scratch, 2 * sizeof(tc_expr)); memset(nodes, 0, 2 * sizeof(tc_expr));
     tc_expr *st = &nodes[0], *val = &nodes[1];
     val->kind = e->kind; val->op = e->op; val->a = ix; val->sem = res; val->line = e->line; val->col = e->col; val->tok = e->tok;
@@ -1093,8 +1104,8 @@ static tc_sem *type_of_assign(tc_check *cc, tc_expr *e) {
                                 * (codegen calls it on the target loaded once), and its result must store back into the target */
     tc_sem *tb = t->kind == TCS_NULLABLE ? t->elem : t;   /* a nullable target: the operator rules report the missing null check */
     tc_token_kind base = e->op != TC_TOK_ASSIGN ? compound_base_op(e->op) : (tc_token_kind)0;
-    tc_sem *ib = base && e->a && e->a->kind == TC_E_INDEX && e->a->a ? index_store_receiver(cc, type_of(cc, e->a->a)) : NULL;
-    if (ib && (ib->kind == TCS_NOMINAL || (ib->kind == TCS_STRUCT && ib->name && ib->namelen))) {
+    tc_sem *ib = base && e->a && e->a->kind == TC_E_INDEX && e->a->a ? index_store_receiver(cc, e->a) : NULL;
+    if (ib) {
         /* `obj[i, j] op= v` is `obj[i, j] = obj[i, j] op v`: `[]` typed the target (stamped on the index node), the
          * operator applies to it, and `[]=` (`[-]=` for a reverse index) takes the result as its value; the setter is
          * stamped on the assignment node */
@@ -1623,7 +1634,7 @@ static int ambiguous_reverse_index(const tc_expr *ix) {
     if (!ix || ix->kind != TC_E_BINARY || ix->paren) return 0;
     const tc_expr *x = ix;
     while (x && x->kind == TC_E_BINARY && !x->paren) x = x->a;
-    return x && x->kind == TC_E_UNARY && x->op == TC_TOK_MINUS && !x->paren;
+    return tc_reverse_marker(x);
 }
 
 /* A built-in index or reverse distance is a `uint`; a bare literal takes that type here. */
@@ -1662,32 +1673,38 @@ static tc_sem *type_of_index(tc_check *cc, tc_expr *e) {
         ib = P(cc, TCS_STRING);
         if (base->kind != TCS_NULLABLE) base = ib;
     }
-    {   /* the operator's parameters are the context of its indices, and of the stored value */
-        int wr = cc->assign_index == (const void *)e && cc->assign_value != NULL;
-        tc_expr *xa[9]; int xn = e->nlist > 8 ? 8 : e->nlist;
-        for (int i = 0; i < xn; i++) xa[i] = e->list[i];
-        if (wr) xa[xn++] = (tc_expr *)cc->assign_value;
-        fn_args_context(cc, e, ib, wr ? "[]=" : "[]", wr ? 3 : 2, xa, xn);
+    if (e->nlist > 1 && ib->kind != TCS_ARRAY && ib->kind != TCS_STRING) {
+        for (int i = 0; i < e->nlist; i++) if (tc_reverse_marker(e->list[i])) {
+            diag(cc, e, TC_RULE_INDEX_TOO_MANY, "a reverse index takes one distance. Parenthesize negative forward keys");
+            return r;
+        }
     }
-    if (!e->rest_done && (ib->kind == TCS_NOMINAL || (ib->kind == TCS_STRUCT && ib->name && ib->namelen))) {   /* an `[]` / `[]=` with a rest group regroups the indices */
-        int wr = cc->assign_index == (const void *)e && cc->assign_value != NULL;
-        const char *op = wr ? "[]=" : "[]"; int ol = wr ? 3 : 2;
+    int reverse = tc_reverse_index(e);
+    int wr = cc->assign_index == (const void *)e && cc->assign_value != NULL;
+    const char *op = tc_index_operator(e, wr);
+    int ol = (int)strlen(op);
+    {
+        tc_expr *xa[9]; int xn = e->nlist > 8 ? 8 : e->nlist;
+        for (int i = 0; i < xn; i++) xa[i] = reverse ? e->list[i]->a : e->list[i];
+        if (wr) xa[xn++] = (tc_expr *)cc->assign_value;
+        fn_args_context(cc, e, ib, op, ol, xa, xn);
+    }
+    if (!reverse && !e->rest_done && (ib->kind == TCS_NOMINAL || (ib->kind == TCS_STRUCT && ib->name && ib->namelen))) {
         tc_method *me = ib->kind == TCS_NOMINAL ? resolve_recv_method(ib, op, ol) : proto_method_decl(cc, ib, op, ol, -1);
         if (me && !me->rest_bad) rest_rewrite_call(cc, e, me->params, me->nparams, wr ? 1 : 0, op, ol);
     }
     tc_sem *unbound = NULL;                      /* a type parameter whose bound defines no `[]` */
     int nullable_param = 0;                      /* `x: T?` whose bound defines `[]`: not indexed without `!` */
     int chain_null = base->kind == TCS_NULLABLE && in_optional_chain(e->a);   /* `c?.x[i]`: indexed as `x`, the result nullable */
-    if (ib->kind == TCS_NAMED && scope_param_in(cc, ib, 0) && union_bound_operator(cc, NULL, ib, "[]", 2, NULL, NULL, 0, 0)) {
-        /* `x[i]` with `x: T`, `T: A | B` of classes or interfaces: every alternative's `[]`, `[-]`, `[]=` or `[-]=` */
-        int rev = e->nlist == 1 && e->list[0] && e->list[0]->kind == TC_E_UNARY && e->list[0]->op == TC_TOK_MINUS;
-        int wr = cc->assign_index == (const void *)e && cc->assign_value != NULL;
-        if (rev && wr && !union_bound_operator(cc, NULL, ib, "[-]=", 4, NULL, NULL, 0, 1)) rev = 0;   /* no `[-]=`: `[]=` takes the index as written */
-        const char *op = wr ? (rev ? "[-]=" : "[]=") : (rev ? "[-]" : "[]");
+    if (ib->kind == TCS_NAMED && scope_param_in(cc, ib, 0) && union_bound_operator(cc, NULL, ib, op, ol, NULL, NULL, 0, 0)) {
         tc_expr *xa[9]; tc_sem *xt[9]; int xn = e->nlist > 8 ? 8 : e->nlist;
-        for (int i = 0; i < xn; i++) { xa[i] = rev ? e->list[i]->a : e->list[i]; xt[i] = type_of(cc, xa[i]); }
+        for (int i = 0; i < xn; i++) { xa[i] = reverse ? e->list[i]->a : e->list[i]; xt[i] = type_of(cc, xa[i]); }
         if (wr) { xa[xn] = (tc_expr *)cc->assign_value; xt[xn] = type_of(cc, xa[xn]); xn++; }
-        tc_sem *us = union_bound_operator(cc, e, ib, op, (int)strlen(op), xa, xt, xn, 0);
+        tc_sem *us = union_bound_operator(cc, e, ib, op, ol, xa, xt, xn, 0);
+        if (!us) {
+            diag(cc, e, TC_RULE_INDEX_TOO_MANY, "an indexed write through a union bound accepts at most seven indices");
+            return P(cc, TCS_ANY);
+        }
         if (us->kind != TCS_FUNCTION) return P(cc, TCS_ANY);
         if (base->kind == TCS_NULLABLE && !chain_null)
             diag(cc, e, TC_RULE_CALL_NULLABLE_CALLEE, "a nullable value is not indexed with '[]': test it for null or use '!' first");
@@ -1696,22 +1713,21 @@ static tc_sem *type_of_index(tc_check *cc, tc_expr *e) {
                ? tc_sem_nullable(cc->sem, us->elem) : us->elem;
     }
     if (ib->kind == TCS_NAMED && scope_param_in(cc, ib, 0)) {   /* `x[i]` with `x: T`: through T's bound, like a method call */
-        const char *op = cc->assign_index == (const void *)e ? "[]=" : "[]";
-        tc_sem *rb = call_receiver(cc, ib, op, (int)strlen(op));   /* a join offers every member's overloads */
-        tc_sem *m = rb != ib && (rb->kind == TCS_NOMINAL || rb->kind == TCS_JOIN) ? member_type(cc, NULL, rb, op, (int)strlen(op)) : NULL;
-        if (m && m->kind == TCS_FUNCTION) { nullable_param = base->kind == TCS_NULLABLE && !in_optional_chain(e->a); ib = base = rb; }
-        else unbound = ib;
+        tc_sem *rb = call_receiver(cc, ib, op, ol);
+        int bound = rb && rb != ib && (rb->kind == TCS_NOMINAL || rb->kind == TCS_JOIN);
+        tc_sem *m = bound && !reverse ? member_type(cc, NULL, rb, op, ol) : NULL;
+        if (bound && (reverse || (m && m->kind == TCS_FUNCTION))) {
+            nullable_param = base->kind == TCS_NULLABLE && !in_optional_chain(e->a);
+            ib = base = rb;
+        } else unbound = ib;
     }
-    /* a class with a `fn [-](…)` reverse-index operator: `r[-1u]` applies it (the minus is
-     * operator syntax there too — layered clo_reverse_index_last, cloex_index_negative) */
-    int obj = ib->kind == TCS_NOMINAL || ib->kind == TCS_JOIN;   /* a class, an interface or a join of them */
+    int obj = ib->kind == TCS_NOMINAL || ib->kind == TCS_JOIN || (ib->kind == TCS_STRUCT && ib->name);
     char rn[128];
-    tc_sem *revm = (obj && e->nlist == 1 && e->list[0] && e->list[0]->kind == TC_E_UNARY &&
-                    e->list[0]->op == TC_TOK_MINUS) ? member_type(cc, NULL, ib, "[-]", 3) : NULL;
+    tc_sem *revm = obj && reverse ? member_type(cc, NULL, ib, op, ol) : NULL;
     if (revm && revm->kind != TCS_FUNCTION) revm = NULL;
     for (int i = 0; i < e->nlist; i++) {
         tc_expr *ix = e->list[i];
-        int rev = ix && ix->kind == TC_E_UNARY && ix->op == TC_TOK_MINUS;   /* `a[-i]`: the minus is reverse-index syntax, not negation */
+        int rev = tc_reverse_marker(ix);
         int builtin = ib->kind == TCS_ARRAY || ib->kind == TCS_STRING;
         if (rev && ib->kind == TCS_STRING && e->nlist == 2) {
             type_of(cc, ix->a);
@@ -1719,9 +1735,9 @@ static tc_sem *type_of_index(tc_check *cc, tc_expr *e) {
         }
         else if (rev && builtin) check_index_uint(cc, ix->a, type_of(cc, ix->a), "a reverse index distance");
         else if (rev && revm) type_of(cc, ix->a);
-        else if (rev && obj && e->nlist == 1) {   /* a class with no `[-]`: no reverse index */
+        else if (rev && obj && e->nlist == 1) {
             type_of(cc, ix->a);
-            diag(cc, e, TC_RULE_EXPR_BAD_OPERAND, "'%s' has no '[-]' operator: a reverse index needs one", index_recv_name(ib, rn, sizeof rn));
+            diag(cc, e, TC_RULE_EXPR_BAD_OPERAND, "'%s' has no '%s' operator for this reverse index", index_recv_name(ib, rn, sizeof rn), op);
             return P(cc, TCS_ANY);
         }
         else if (i < 8 && ambiguous[i]) continue;
@@ -1734,8 +1750,8 @@ static tc_sem *type_of_index(tc_check *cc, tc_expr *e) {
             diag(cc, e, TC_RULE_GENERIC_MISSING_OPERATOR_CONSTRAINT, "a value of type parameter '%.*s' cannot be indexed: an inline interface bound is not resolved; declare the interface with 'type' and bound '%.*s' by its name",
                  unbound->namelen, unbound->name, unbound->namelen, unbound->name);
         else
-            diag(cc, e, TC_RULE_GENERIC_MISSING_OPERATOR_CONSTRAINT, "a value of type parameter '%.*s' cannot be indexed: no bound of '%.*s' defines '[]'",
-                 unbound->namelen, unbound->name, unbound->namelen, unbound->name);
+            diag(cc, e, TC_RULE_GENERIC_MISSING_OPERATOR_CONSTRAINT, "a value of type parameter '%.*s' cannot be indexed: no bound of '%.*s' defines '%s'",
+                 unbound->namelen, unbound->name, unbound->namelen, unbound->name, op);
         return P(cc, TCS_ANY);
     }
     int null_reported = 0;
@@ -1757,22 +1773,18 @@ static tc_sem *type_of_index(tc_check *cc, tc_expr *e) {
              cc->assign_index == (const void *)e && cc->assign_value) {
         /* `x[i, j] = v`: the `[]=` overload chosen by the indices and the value; the target's type is the setter's value parameter */
         tc_expr *val = (tc_expr *)cc->assign_value;
-        int rev = e->nlist == 1 && e->list[0] && e->list[0]->kind == TC_E_UNARY && e->list[0]->op == TC_TOK_MINUS;
-        tc_sem *rwm = rev ? member_type(cc, NULL, ib, "[-]=", 4) : NULL;
-        const char *wop = rwm && rwm->kind == TCS_FUNCTION ? "[-]=" : "[]=";
-        int wol = (int)strlen(wop);
         tc_expr *wargs[9]; tc_sem *wat[9]; int wna = e->nlist > 8 ? 8 : e->nlist;
-        for (int i = 0; i < wna; i++) { wargs[i] = wol == 4 ? e->list[i]->a : e->list[i]; wat[i] = type_of(cc, wargs[i]); }
+        for (int i = 0; i < wna; i++) { wargs[i] = reverse ? e->list[i]->a : e->list[i]; wat[i] = type_of(cc, wargs[i]); }
         wargs[wna] = val; wat[wna] = type_of(cc, val); wna++;
-        tc_sem *m = member_type(cc, NULL, base, wop, wol);
+        tc_sem *m = reverse ? revm : member_type(cc, NULL, base, op, ol);
         if (!m || m->kind != TCS_FUNCTION) {
-            diag(cc, e, TC_RULE_EXPR_BAD_OPERAND, "'%s' has no '%s' operator: it cannot be assigned through an index", index_recv_name(base, rn, sizeof rn), wop);
+            diag(cc, e, TC_RULE_EXPR_BAD_OPERAND, "'%s' has no '%s' operator: it cannot be assigned through an index", index_recv_name(base, rn, sizeof rn), op);
             r = P(cc, TCS_ANY);
         } else {
-            int open = operator_overloads_open(cc, e, base, wop, wol, wat, wna);
-            tc_sem *wsig = resolve_method_call(cc, e, base, wop, wol, open ? NULL : wargs, wat, wna, 1);
+            int open = operator_overloads_open(cc, e, base, op, ol, wat, wna);
+            tc_sem *wsig = resolve_method_call(cc, e, base, op, ol, open ? NULL : wargs, wat, wna, 1);
             r = wsig && wsig->nmembers > 0 ? wsig->members[wsig->nmembers - 1] : m->members[m->nmembers - 1];
-            if (!wsig) proto_operator_call(cc, e, base, wop, wol, wargs, wat, wna);
+            if (!wsig) proto_operator_call(cc, e, base, op, ol, wargs, wat, wna);
             if (wsig && wsig->nmembers > 0 && e->rmethod && ((tc_method *)e->rmethod)->ngenerics > 0) {   /* `fn []=<U>(k, v: U)`: the value parameter as bound */
                 tc_method *wme = (tc_method *)e->rmethod;
                 bind_method_generics(cc, e, wme, wsig, base, wargs, wat, wna);
@@ -1823,6 +1835,7 @@ tc_sem *proto_operator_call(tc_check *cc, tc_expr *e, tc_sem *base, const char *
         diag(cc, e, opn[0] == '[' ? TC_RULE_INDEX_TOO_MANY : TC_RULE_CALL_ARGUMENT_COUNT, "'%s' call argument count mismatch: got %d", opn, na);
         return P(cc, TCS_ANY);
     }
+    if (opl == 3 && memcmp(opn, "[]=", 3) == 0) m = setter_call_sig(cc, m, na);
     tc_method *pme = proto_method_decl(cc, base, opn, opl, na);
     e->rmethod = pme;
     int own = pme && pme->ngenerics > 0;       /* `fn []<U>(k: U)`: the operands bind the operator's own type parameters */
@@ -1988,11 +2001,15 @@ static tc_sem *type_of_new(tc_check *cc, tc_expr *e) {
             r = tc_sem_nominal_g(cc->sem, cd, cd->name, cd->namelen, ga, nb);
         }
     }
-    if (r->kind == TCS_NOMINAL) check_instance_overloads(cc, r, e->line, e->col);
-    if (r->kind == TCS_NOMINAL && !type_args_satisfy_bounds(cc, r))   /* `new Box<string>()` / inferred `new Box("a")` */
+    if (r->kind == TCS_NOMINAL && !type_args_satisfy_bounds(cc, r)) {
         diag(cc, e, TC_RULE_GENERIC_BOUND_NOT_SATISFIED, "type argument does not satisfy constraint");
-    else if (r->kind == TCS_NOMINAL && !type_args_satisfy_opcons(cc, r))
+        return P(cc, TCS_ERROR);
+    }
+    if (r->kind == TCS_NOMINAL && !type_args_satisfy_opcons(cc, r)) {
         diag(cc, e, TC_RULE_GENERIC_OPERATOR_NOT_SATISFIED, "operator constraint not satisfied by the type argument");
+        return P(cc, TCS_ERROR);
+    }
+    if (r->kind == TCS_NOMINAL) check_instance_overloads(cc, r, e->line, e->col);
     if (r->kind == TCS_NOMINAL && e->nlist > 0) {   /* `new C(args)`: THE overload resolver picks the `init`, stamps it, validates the args (TCE09047) */
         tc_decl *cd = (tc_decl *)r->decl;
         if (cd && cd->kind == TC_D_TYPE && cd->aliased && cd->aliased->kind == TC_T_CLASS)
@@ -2170,14 +2187,13 @@ static tc_sem *type_of_coroutine(tc_check *cc, tc_expr *e) {
     if (e->a && e->a->kind == TC_E_IDENT && cc->scope && fn && fn->kind == TCS_FUNCTION) {   /* a generic cfn is instantiated by its type arguments, never inferred */
         tc_sym *s = tc_scope_lookup(cc->scope, e->a->name, e->a->namelen);
         tc_decl *d = s && s->kind == TC_SYM_FN ? (s->decl ? s->decl : (s->noverloads > 0 ? s->overloads[0] : NULL)) : NULL;
+        if (d && d->is_cfn && s->noverloads <= 1) e->a->rdecl = d;
         if (d && d->ngenerics > 0) {
             if (e->a->ntlist == 0)
                 diag(cc, e, TC_RULE_GENERIC_CANNOT_INFER, "cannot infer the type arguments of a generic coroutine function - write 'coro %.*s<...>'", e->a->namelen, e->a->name);
             else {
-                tc_gbind binds[16]; int nb = d->ngenerics > 16 ? 16 : d->ngenerics;
-                for (int g = 0; g < nb; g++) { binds[g].name = d->generics[g].name; binds[g].len = d->generics[g].namelen;
-                                               binds[g].type = g < e->a->ntlist ? tc_lower_type_scoped(cc->sem, cc->scope, e->a->tlist[g]) : NULL; }
-                fn = tc_subst(cc->sem, fn, binds, nb);
+                fn = generic_fn_value(cc, e->a, d, fn);
+                e->a->sem = fn;
             }
         }
     }

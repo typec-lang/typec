@@ -154,7 +154,35 @@ static int check_output(tv_ffi_func fn, tv_core* core, tv_uobj* h) {
     return ok;
 }
 
-enum scenario { FAIL_ALLOC, FAIL_REGISTER, MISSING_CHILD, START_CHILD, READ_OUTPUT };
+enum scenario {
+    FAIL_ALLOC, FAIL_REGISTER, MISSING_CHILD, START_CHILD, READ_OUTPUT,
+#ifndef _WIN32
+    REAP_BEFORE_WAIT, REAP_BEFORE_POLL,
+#endif
+    SCENARIO_COUNT
+};
+
+#ifndef _WIN32
+static int check_missing_status(const tvffi_plugin_library_desc* plugin, tv_core* core,
+                                tv_uobj* h, enum scenario scenario) {
+    tv_reg args[3] = { { .ptr = (uintptr_t)h } };
+    plugin->methods[1].fn(core, args);
+    pid_t pid = (pid_t)args[0].i64;
+    if (pid <= 0) return 0;
+    int status;
+    pid_t rc;
+    do { rc = waitpid(pid, &status, 0); } while (rc < 0 && errno == EINTR);
+    if (rc != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 17) return 0;
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        int poll = (scenario == REAP_BEFORE_POLL) ^ (i & 1);
+        args[0].ptr = (uintptr_t)h;
+        plugin->methods[poll ? 7 : 6].fn(core, args);
+        ok &= !args[0].i64 && !args[1].i64 && args[2].i64 == (poll ? 0 : TV_SP_ERR_SYSTEM);
+    }
+    return ok;
+}
+#endif
 
 static int check_spawn(const char* self, enum scenario scenario) {
     static tvffi_host_api host;
@@ -192,15 +220,22 @@ static int check_spawn(const char* self, enum scenario scenario) {
     denied = NULL;
     tv_uobj* h = (tv_uobj*)args[0].ptr;
     int64_t result = args[1].i64;
-    int started = scenario == START_CHILD || scenario == READ_OUTPUT;
+    int started = scenario >= START_CHILD;
     int expected = started ? TV_SP_OK :
                    scenario == MISSING_CHILD ? TV_SP_ERR_NOTFOUND : TV_SP_ERR_NOMEM;
     int ok = result == expected && !!h == started;
     if (h) {
         if (!h->ptr || !h->dealloc || resources() < before + 3) ok = 0;
         if (scenario == READ_OUTPUT) ok &= check_output(plugin->methods[11].fn, &core, h);
-        plugin->methods[6].fn(&core, args);
-        if (args[0].i64 != 17 || args[1].i64 || args[2].i64) ok = 0;
+#ifndef _WIN32
+        if (scenario == REAP_BEFORE_WAIT || scenario == REAP_BEFORE_POLL) {
+            ok &= check_missing_status(plugin, &core, h, scenario);
+        } else
+#endif
+        {
+            plugin->methods[6].fn(&core, args);
+            if (args[0].i64 != 17 || args[1].i64 || args[2].i64) ok = 0;
+        }
     }
 
     size_t finalized = tvgc_run_finalizers_all(core.gc);
@@ -232,7 +267,7 @@ int main(int argc, char** argv) {
         return !strcmp(argv[0], "child alias") ? 17 : 3;
     }
     int failures = check_environment();
-    for (int i = FAIL_ALLOC; i <= READ_OUTPUT; i++)
+    for (int i = FAIL_ALLOC; i < SCENARIO_COUNT; i++)
         failures += check_spawn(argv[0], (enum scenario)i);
     return failures;
 }

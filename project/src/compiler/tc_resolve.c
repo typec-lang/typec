@@ -99,18 +99,13 @@ static tc_sym *lookup_std_marked(tc_scope *s, const char *name, int len, int mar
     return NULL;
 }
 
-static tc_sym *lookup_local_kind(tc_scope *s, const char *name, int len, int decl_kind) {
+tc_sym *tc_scope_lookup_local(tc_scope *s, const char *name, int len) {
     if (name == tc_kw_shared_type) return lookup_std_marked(s, name, len, TC_STD_SHARED);
     if (name == tc_kw_shared_spawn) return lookup_std_marked(s, name, len, TC_STD_SHARED_SPAWN);
     tc_sym *first = NULL, *exported = NULL, *imported = NULL;
-    int own_other = 0;
     for (int i = 0; i < s->nsyms; i++) {
         tc_sym *y = &s->syms[i];
         if (y->namelen != len || memcmp(y->name, name, (size_t)len) != 0) continue;
-        if (decl_kind >= 0 && (!y->decl || (int)y->decl->kind != decl_kind || (y->kind == TC_SYM_VAR && decl_kind != TC_D_LET))) {
-            own_other |= y->home == tl_prefer_src;
-            continue;
-        }
         const char *src = y->home;
         if (src == tl_prefer_src) {                             /* declared (or aliased) in the file being resolved: wins outright */
             if (y->import_item) atomic_store_explicit(&y->import_item->used, 1, memory_order_relaxed);
@@ -122,23 +117,12 @@ static tc_sym *lookup_local_kind(tc_scope *s, const char *name, int len, int dec
         if (!exported) exported = y;
         if (!imported && imported_from(name, len, src)) imported = y;   /* the file this one imports it from */
     }
-    if (own_other) return NULL;
     return imported ? imported : exported ? exported : first;
 }
-
-tc_sym *tc_scope_lookup_local(tc_scope *s, const char *name, int len) { return lookup_local_kind(s, name, len, -1); }
 
 tc_sym *tc_scope_lookup(tc_scope *s, const char *name, int len) {
     for (; s; s = s->parent) {
         tc_sym *sym = tc_scope_lookup_local(s, name, len);
-        if (sym) return sym;
-    }
-    return NULL;
-}
-
-tc_sym *tc_scope_lookup_decl_kind(tc_scope *s, const char *name, int len, int decl_kind) {
-    for (; s; s = s->parent) {
-        tc_sym *sym = lookup_local_kind(s, name, len, decl_kind);
         if (sym) return sym;
     }
     return NULL;

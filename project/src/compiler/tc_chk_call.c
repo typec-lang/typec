@@ -482,10 +482,6 @@ static int call_variant_ctor(tc_check *cc, tc_expr *e, tc_sem **at, int na, tc_s
     return 0;
 }
 
-/* Does some non-generic overload accept these argument types? Generic overloads infer their own
- * parameters and are re-checked after the pick, so they count as accepting. */
-/* Does some overload accept these argument types? A generic overload (`generic[o]`) infers its own
- * parameters and is re-checked after the pick, so it counts as accepting. */
 static int some_overload_accepts(tc_check *cc, tc_sem **sigs, const int *minar, const int *generic, int nc, tc_sem **at, int na) {
     for (int o = 0; o < nc; o++) {
         if (na < minar[o] || na > sigs[o]->nmembers) continue;
@@ -497,35 +493,36 @@ static int some_overload_accepts(tc_check *cc, tc_sem **sigs, const int *minar, 
     return 0;
 }
 
-/* An argument typed by a type parameter of the enclosing body (`x: T`, `xs: T[]`) is settled per
- * instantiation: codegen's reresolve_overload picks the overload for each type argument. The call is
- * valid when, for EVERY type the bound admits, some overload accepts the arguments: each member of a
- * union bound (`T: int | f64` against `(int)` and `(f64)`), or the bound itself. An unbounded `T` is
- * decided per instance (tc_chk_instance.c). On failure `*miss` is the admitted type no overload
- * accepts and `*param` the parameter. */
-int overload_covers_params(tc_check *cc, tc_sem **sigs, const int *minar, const int *generic, int nc,
-                           tc_sem **at, int na, tc_sem **miss, tc_sem **param) {
+static int cover_alternatives(tc_check *cc, tc_sem **sigs, const int *minar, const int *generic, int nc,
+                              tc_sem **at, int na, tc_sem **miss, tc_sem **param, const tc_bound_path *path, int bounded) {
     if (na > 64) return 1;
     tc_sem *t = NULL;
-    for (int i = 0; i < na && !t; i++) t = scope_param_in(cc, at[i], 0);
+    for (int i = 0; i < na && !t; i++) t = scope_param_in(cc, at[i], path);
     if (!t) {
-        if (some_overload_accepts(cc, sigs, minar, generic, nc, at, na)) return 1;
+        if (!bounded || some_overload_accepts(cc, sigs, minar, generic, nc, at, na)) return 1;
         *param = NULL;
         return 0;
     }
     tc_sem *bound = generic_constraint(cc, t);
-    if (!bound || bound == t) return 1;
+    tc_bound_path next = { t, path };
+    int open = !bound || bound == t;
+    if (open) bound = P(cc, TCS_ANY);
     int nm = bound->kind == TCS_UNION ? bound->nmembers : 1;
     for (int m = 0; m < nm; m++) {
         tc_gbind b = { t->name, t->namelen, bound->kind == TCS_UNION ? bound->members[m] : bound };
         tc_sem *at2[64];
         for (int j = 0; j < na; j++) at2[j] = at[j] ? tc_subst(cc->sem, at[j], &b, 1) : NULL;
-        if (!overload_covers_params(cc, sigs, minar, generic, nc, at2, na, miss, param)) {
-            if (!*param) { *miss = b.type; *param = t; }
+        if (!cover_alternatives(cc, sigs, minar, generic, nc, at2, na, miss, param, &next, bounded || !open)) {
+            if (!open && !*param) { *miss = b.type; *param = t; }
             return 0;
         }
     }
     return 1;
+}
+
+int overload_covers_params(tc_check *cc, tc_sem **sigs, const int *minar, const int *generic, int nc,
+                           tc_sem **at, int na, tc_sem **miss, tc_sem **param) {
+    return cover_alternatives(cc, sigs, minar, generic, nc, at, na, miss, param, NULL, 0);
 }
 
 /* TCE09032 for a call no overload covers, named by the admitted type that fails. */
@@ -535,25 +532,45 @@ void report_uncovered(tc_check *cc, tc_expr *e, const char *nm, int nl, tc_sem *
          nl, nm, mb, param->namelen, param->name);
 }
 
-static int has_scope_param(tc_check *cc, tc_sem **at, int na) {
-    for (int i = 0; i < na; i++) if (scope_param_in(cc, at[i], 0)) return 1;
+tc_sem *open_overload_result(tc_check *cc, tc_sem **sigs, const int *minar, int nc, tc_sem **at, int na) {
+    tc_sem *first = NULL;
+    int varies = 0;
+    for (int c = 0; c < nc; c++) {
+        if (na < minar[c] || na > sigs[c]->nmembers) continue;
+        if (!first) first = sigs[c]->elem;
+        if (first != sigs[c]->elem) varies = 1;
+    }
+    if (!varies) return NULL;
+    for (int i = 0; i < na; i++) {
+        if (!result_has_deferred_type(at[i]) && !scope_param_in(cc, at[i], NULL)) continue;
+        int preserves = 1;
+        for (int c = 0; c < nc; c++) {
+            if (na < minar[c] || na > sigs[c]->nmembers) continue;
+            if (sigs[c]->members[i] != sigs[c]->elem) { preserves = 0; break; }
+        }
+        if (preserves) return at[i];
+    }
+    return tc_sem_deferred_result(cc->sem);
+}
+
+static int has_open_argument(tc_check *cc, tc_sem **at, int na) {
+    for (int i = 0; i < na; i++) if (result_has_deferred_type(at[i]) || scope_param_in(cc, at[i], NULL)) return 1;
     return 0;
 }
 
-/* The cfn `f` of `coro f`, when `f` names a single declaration. */
-tc_decl *coro_expr_src(tc_check *cc, tc_expr *init) {
-    if (!init || init->kind != TC_E_COROUTINE || !init->a || init->a->kind != TC_E_IDENT || !cc->scope) return NULL;
-    tc_sym *s = tc_scope_lookup(cc->scope, init->a->name, init->a->namelen);
-    return s && s->kind == TC_SYM_FN && s->noverloads <= 1 ? s->decl ? s->decl : s->noverloads ? s->overloads[0] : NULL : NULL;
-}
-
-/* The cfn behind the instance a resume calls: `(coro f)(…)`, or a name bound once to `coro f`. */
-static tc_decl *coro_instance_src(tc_check *cc, tc_expr *callee) {
-    if (!callee) return NULL;
-    if (callee->kind == TC_E_COROUTINE) return coro_expr_src(cc, callee);
-    if (callee->kind != TC_E_IDENT || !cc->scope) return NULL;
-    tc_sym *s = tc_scope_lookup(cc->scope, callee->name, callee->namelen);
-    return s ? s->coro_src : NULL;
+static tc_decl *coro_instance_src(tc_check *cc, tc_expr *e) {
+    tc_expr *callee = e->a, *name = NULL;
+    if (callee && callee->kind == TC_E_COROUTINE) name = callee->a;
+    else if (callee && callee->kind == TC_E_IDENT && cc->scope) {
+        tc_sym *s = tc_scope_lookup(cc->scope, callee->name, callee->namelen);
+        if (s) name = s->coro_fn;
+    }
+    if (!name || (name->kind != TC_E_IDENT && name->kind != TC_E_MEMBER)) return NULL;
+    tc_decl *src = name->rdecl ? name->rdecl : name->rfn;
+    if (!src || src->kind != TC_D_FN || !src->is_cfn) return NULL;
+    e->targs = name->targs;
+    e->ntargs = name->ntargs;
+    return src;
 }
 
 /* spec 2.5.10: a coroutine function is never called directly; a `spawn` of it reports TCE34021 alone */
@@ -799,8 +816,11 @@ static int call_overload_set(tc_check *cc, tc_expr *e, tc_sem **at, int na, tc_s
             cc->ovl_args = saved_args;
             if (cc->ovl_literal_ambiguous)
                 diag(cc, e, TC_RULE_LITERAL_AMBIGUOUS, "a literal argument of '%.*s' could take more than one numeric type - give it a suffix", e->a->namelen, e->a->name);
-            if (pick == TC_OVL_AMBIGUOUS)
+            if (pick == TC_OVL_AMBIGUOUS) {
                 diag(cc, e, TC_RULE_CALL_AMBIGUOUS, "ambiguous call: more than one '%.*s' overload accepts these argument types", e->a->namelen, e->a->name);
+                *rp = P(cc, TCS_ERROR);
+                return 1;
+            }
             if (pick < 0) pick = first_ok;
             if (pick < 0) {                            /* no candidate accepts this many arguments */
                 if (!(nc == 1 && direct_cfn_call(cc, e, ovl[0])) && e->rest_k >= 0)
@@ -812,7 +832,8 @@ static int call_overload_set(tc_check *cc, tc_expr *e, tc_sem **at, int na, tc_s
             if (nsd) e->a->rfn = chosen_d;
             direct_cfn_call(cc, e, chosen_d);
             tc_sem *miss = NULL, *param = NULL;
-            if (chosen_d->ngenerics == 0 && nc > 1 && has_scope_param(cc, at, na)) {
+            int open = chosen_d->ngenerics == 0 && nc > 1 && has_open_argument(cc, at, na);
+            if (open) {
                 int gen[64];
                 for (int o = 0; o < nc; o++) gen[o] = ovl[o]->ngenerics > 0;
                 if (!overload_covers_params(cc, sigs, minar, gen, nc, at, na, &miss, &param))
@@ -835,28 +856,8 @@ static int call_overload_set(tc_check *cc, tc_expr *e, tc_sem **at, int na, tc_s
                 } else {
                     if (e->ntlist > 0)
                         diag(cc, e, TC_RULE_TYPE_NOT_GENERIC, "'%.*s' is not generic: it takes no type arguments", chosen_d->namelen, chosen_d->name);
-                    /* The pick may have been made against an argument still typed by an UNBOUND
-                     * type parameter, and then WHICH overload applies is settled per instantiation
-                     * — pick_overload says so itself (its `open` flag suppresses ambiguity for
-                     * exactly this reason) and codegen's reresolve_overload does the deciding.
-                     *
-                     * Answering with the chosen candidate's CONCRETE return poisons any enclosing
-                     * generic call. `clamp(addVal(x, lo), lo, hi)` with `x, lo: T` typed addVal as
-                     * `int`, so clamp saw one witness saying `int` and two saying `T`, and
-                     * generic_infer_binds applied a sound rule to a false premise. The reference
-                     * accepts that program and it runs correctly.
-                     *
-                     * Where the candidate is shape-preserving at that position — its return IS
-                     * that parameter's type — the honest answer is the parameter itself. Where it
-                     * is not, the concrete return stands: the result does not vary with the pick. */
-                    tc_sem *deferred = NULL;
-                    int same_ret = 1;                     /* every candidate returns the same type: the pick does not change it */
-                    for (int o = 0; o < nc && same_ret; o++)
-                        if (na >= minar[o] && na <= sigs[o]->nmembers && sigs[o]->elem != chosen->elem) same_ret = 0;
-                    for (int i = 0; i < na && i < chosen->nmembers && !same_ret; i++)
-                        if (at[i] && tc_sem_contains_named(at[i]) &&
-                            chosen->members[i] == chosen->elem) { deferred = at[i]; break; }
-                    (*rp) = deferred ? deferred : chosen->elem;
+                    tc_sem *result = open ? open_overload_result(cc, sigs, minar, nc, at, na) : NULL;
+                    *rp = result ? result : chosen->elem;
                 }
                 return 1;
             }
@@ -999,15 +1000,20 @@ static void call_apply(tc_check *cc, tc_expr *e, tc_sem *fn, tc_sem **at, int na
         }
         int m = na < fn->nmembers ? na : fn->nmembers;
         if (cc->self_hidden_call == (const void *)e) m = 0;   /* a hidden Self was reported: the arguments cannot be judged */
-        int is_ffi = e->a && e->a->kind == TC_E_MEMBER && extern_of_path(cc, e->a->a);   /* extern-member callee → FFI marshalling rules */
+        int is_ffi = e->a && e->a->kind == TC_E_MEMBER && e->a->rextern;
         tc_method *gme = (e->a && e->a->kind == TC_E_MEMBER && e->a->a)
             ? (e->rmethod ? (tc_method *)e->rmethod : (tc_method *)e->a->rmethod) : NULL;
+        tc_sem *open_result = NULL;
         int ovl_method = 0;
-        if (gme && e->a && e->a->kind == TC_E_MEMBER && e->a->a && has_scope_param(cc, at, na))
-            ovl_method = method_overloads_cover(cc, e, type_of(cc, e->a->a), e->a->name, e->a->namelen, at, na);
+        if (gme && e->a && e->a->kind == TC_E_MEMBER && e->a->a && has_open_argument(cc, at, na))
+            ovl_method = method_overloads_cover(cc, e, type_of(cc, e->a->a), e->a->name, e->a->namelen, at, na, &open_result);
         {   /* `Ns.f(args)` naming a generic function: bound, checked and stamped like an unqualified call */
             tc_decl *nfd = e->a && e->a->kind == TC_E_MEMBER && e->a->a ? namespace_fn_decl(cc, e->a) : NULL;
-            if (nfd && nfd->ngenerics > 0) { (*rp) = bind_generic_fn_call(cc, e, nfd, fn, at, na); return; }
+            if (nfd && nfd->ngenerics > 0) {
+                e->rdecl = nfd;
+                *rp = bind_generic_fn_call(cc, e, nfd, fn, at, na);
+                return;
+            }
         }
         tc_sem *holder = e->a && e->a->kind == TC_E_MEMBER && e->a->a ? (tc_sem *)e->a->a->sem : NULL;
         while (holder && holder->kind == TCS_NULLABLE) holder = holder->elem;
@@ -1041,7 +1047,7 @@ static void call_apply(tc_check *cc, tc_expr *e, tc_sem *fn, tc_sem **at, int na
                      cc->concrete_instance ? TC_RULE_CALL_NO_OVERLOAD_FOR_MEMBER : TC_RULE_CALL_NO_MATCHING_OVERLOAD),
                      "argument %d not assignable to the parameter type", i + 1);
         }
-        (*rp) = fn->elem;
+        (*rp) = open_result ? open_result : fn->elem;
         /* METHOD-LEVEL generics (`fn first<T>(xs: T[]) -> T` on a class). `fn` is the
          * method's signature with the RECEIVER's class-level arguments substituted; the
          * method's own T is still TCS_NAMED, so the loop above accepted anything and the
@@ -1058,7 +1064,7 @@ static void call_apply(tc_check *cc, tc_expr *e, tc_sem *fn, tc_sem **at, int na
     } else if (fn->kind == TCS_NOMINAL && fn->decl == &tc_b_coroutine &&   /* resuming an instance */
                fn->nmembers > 0 && fn->members[0]->kind == TCS_FUNCTION) {
         tc_sem *F = fn->members[0];
-        tc_decl *src = coro_instance_src(cc, e->a);   /* defaults are not part of the type: only a known cfn gives them */
+        tc_decl *src = coro_instance_src(cc, e);   /* defaults are not part of the type: only a known cfn gives them */
         int req = F->nmembers;
         if (src && src->nparams == F->nmembers) { req = 0; for (int i = 0; i < src->nparams; i++) if (!src->params[i].def) req++; }
         e->coro_src = src;

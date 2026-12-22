@@ -1,0 +1,62 @@
+from std.common import Status, Result, isDone, unwrap
+from std.fs.fs import replaceBytes
+from std.fs.fs import File, Writer, open, RDONLY, WRONLY, TRUNCATE, readBytes, writeBytes, appendBytes
+from std.io import eprintln
+from std._ffi.file_raw import raw
+from std._ffi.stdfile import fault, payload
+
+fn reusedDescriptor(path: string) -> int {
+    let fd = raw.file_open(path, RDONLY, 0)
+    if fd < 0 { return 2 }
+    let first = new File(fd)
+    let writer: Writer = first
+    let outcome = first.closeChecked()
+    if !(outcome is Status.Failed && outcome.error == -5) { return 3 }
+    let fresh = raw.file_open(path, RDONLY, 0)
+    if fresh != fd { return 4 }
+    writer.close()
+    if !isDone(first.closeChecked()) { return 5 }
+    let buf = new byte[](1u, 0)
+    if raw.file_read_next(fresh, buf, 0u, 1u) != 1 || buf[0u] != (112 as byte) { return 6 }
+    return raw.file_close(fresh)
+}
+
+fn flushChunks(path: string) -> int {
+    let f = unwrap(open(path, WRONLY | TRUNCATE))
+    let writer: Writer = f
+    foreach i: uint in 0u, 4u {
+        if unwrap(writer.write(payload, payload.length)) != payload.length { return 8 }
+        writer.flush()
+        eprintln("flushed")
+    }
+    let status = f.sync()
+    if !isDone(f.closeChecked()) { return 9 }
+    if fault == "syncfail" {
+        return if status is Status.Failed && status.error == -5 => 0 else 10
+    }
+    return if isDone(status) => 0 else 11
+}
+
+fn main(args: string[]) -> int {
+    if args.length == 2u && args[1] == "replace" {
+        let target = if args[0] == "unicode" => "東京/dest" else if args[0] == "folder" => "東京" else args[0]
+        let r = replaceBytes(target, payload)
+        let code = if r is Status.Failed => r.error else 0
+        eprintln("result " + code)
+        return 0
+    }
+    if args.length != 1u { return 64 }
+    if fault == "sync" || fault == "syncfail" { return flushChunks(args[0]) }
+    if fault == "reuse" { return reusedDescriptor(args[0]) }
+    if fault == "readclose" {
+        let r = readBytes(args[0])
+        return if r is Result.Err && r.error == -5 => 0 else 7
+    }
+    let status = if fault == "uneven" => appendBytes(args[0], payload) else writeBytes(args[0], payload)
+    let code = match status {
+        Status.Done => 0,
+        Status.Failed(e) => e
+    }
+    let expected = if fault == "zero" || fault == "writeclose" => -5 else if fault == "late" || fault == "lateclose" => -28 else 0
+    return if code == expected => 0 else 1
+}

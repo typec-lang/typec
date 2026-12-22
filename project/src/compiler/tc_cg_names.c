@@ -153,8 +153,10 @@ int static_attr_global(cg_ctx *cg, tc_expr *base, const char *nm, int nl) {
 
 static tc_decl *cg_decl_of_kind(cg_ctx *cg, const char *name, int len, tc_decl_kind kind) {
     if (cg->cc && cg->cc->scope) {
-        tc_sym *y = tc_scope_lookup_decl_kind(cg->cc->scope, name, len, (int)kind);
-        return y ? y->decl : NULL;
+        tc_sym *y = tc_scope_lookup(cg->cc->scope, name, len);
+        if (!y || !y->decl || y->decl->kind != kind) return NULL;
+        if (y->kind == TC_SYM_VAR && kind != TC_D_LET) return NULL;
+        return y->decl;
     }
     for (int i = 0; cg->mod && i < cg->mod->ndecls; i++) {
         tc_decl *d = cg->mod->decls[i];
@@ -208,21 +210,6 @@ tc_decl *impl_decl_of(cg_ctx *cg, const tc_decl *cls, const tc_type *sup) {
     if (!sup || sup->kind != TC_T_NAME || !sup->name) return NULL;
     tc_decl *d = cg_type_seen_from(cg, cls, sup->name, sup->namelen);
     return d && d->aliased && d->aliased->kind == TC_T_IMPL ? d : NULL;
-}
-
-/* The extern declaration a PATH expression names: `lib` (through an import alias, or a sibling of
- * the namespace being lowered) or `Outer.Inner.lib`, provided the head is not a local variable. */
-tc_decl *cg_extern_of_path(cg_ctx *cg, tc_expr *e) {
-    if (!e) return NULL;
-    if (e->kind == TC_E_IDENT) {
-        if (cg_lookup(cg, e->name, e->namelen) != TC_VREG_NONE) return NULL;
-        tc_decl *sib = cg_ns_lookup(cg, e->name, e->namelen, NULL, NULL);
-        if (sib && sib->kind == TC_D_EXTERN) return sib;
-        return cg_decl_of_kind(cg, e->name, e->namelen, TC_D_EXTERN);
-    }
-    if (e->kind != TC_E_MEMBER || e->op == TC_TOK_QDOT) return NULL;
-    tc_decl *sd = tc_namespace_child(cg_namespace_of_path(cg, e->a), e->name, e->namelen, NULL);
-    return sd && sd->kind == TC_D_EXTERN ? sd : NULL;
 }
 
 /* the program global a plain identifier names, or -1: a namespace const through the enclosing chain,

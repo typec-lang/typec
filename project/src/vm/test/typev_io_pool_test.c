@@ -12,6 +12,56 @@
 #include <assert.h>
 #include "tv_compat.h"
 #include <stdatomic.h>
+#include "../tv_time.h"
+
+static tv_io_pool* gated_pool;
+static tv_mutex_t start_gate;
+static void* gated_start(void* arg);
+
+enum { INACTIVE, FORCE_TIMEOUT, TIMED_OUT, UNLOCKED, RESUME };
+static _Atomic int retirement;
+
+static int controlled_wait(tv_cond_t* cond, tv_mutex_t* mutex, uint64_t ms) {
+    int expected = FORCE_TIMEOUT;
+    if (atomic_compare_exchange_strong(&retirement, &expected, TIMED_OUT)) return 1;
+    return tv_cond_timedwait_ms(cond, mutex, ms);
+}
+
+static void controlled_unlock(tv_mutex_t* mutex) {
+    int retiring = atomic_load(&retirement) == TIMED_OUT;
+    tv_mutex_unlock(mutex);
+    int expected = TIMED_OUT;
+    if (retiring && atomic_compare_exchange_strong(&retirement, &expected, UNLOCKED)) {
+        while (atomic_load(&retirement) == UNLOCKED) tv_thread_yield();
+    }
+}
+
+#define tv_thread_create(out, fn, arg, detached) \
+    tv_thread_create(out, (arg) == gated_pool ? gated_start : (fn), arg, detached)
+#define tv_cond_timedwait_ms controlled_wait
+#define tv_mutex_unlock controlled_unlock
+#include "../tv_io_pool.c"
+#undef tv_mutex_unlock
+#undef tv_cond_timedwait_ms
+#undef tv_thread_create
+
+static void* gated_start(void* arg) {
+    tv_mutex_lock(&start_gate);
+    tv_mutex_unlock(&start_gate);
+    return io_worker_thread(arg);
+}
+
+static void hold_workers(tv_io_pool* pool) {
+    gated_pool = pool;
+    tv_mutex_init(&start_gate);
+    tv_mutex_lock(&start_gate);
+}
+
+static void finish_workers(tv_io_pool* pool) {
+    tv_io_pool_shutdown(pool);
+    tv_mutex_destroy(&start_gate);
+    gated_pool = NULL;
+}
 
 
 static void build_function(tv_loaded_function* fn,
@@ -345,80 +395,95 @@ static _Atomic uint32_t test5_gate = 0;
 static void test5_blocking_fn(tv_core* core, tv_reg* args) {
     (void)core;
     atomic_fetch_add_explicit(&test5_running, 1, memory_order_release);
-    while (!atomic_load_explicit(&test5_gate, memory_order_acquire)) {
-        tv_sleep_us(1000);
+    while (!atomic_load_explicit(&test5_gate, memory_order_acquire)) tv_thread_yield();
+}
+
+static tv_process* waiting_ffi(test_env* env) {
+    tv_process* proc = tv_process_create(&env->rt, NULL, 0);
+    proc->core.scheduler = &env->rt.scheduler;
+    tv_ps_set_blind(&proc->packed_state, TV_PROC_WAITING_IO);
+    return proc;
+}
+
+static int wait_ready(tv_process* proc) {
+    uint64_t until = tv_now_ns() + 3000000000ull;
+    while (ps_state(tv_ps_load(&proc->packed_state)) != TV_PROC_READY) {
+        if (tv_now_ns() > until) return 0;
+        tv_thread_yield();
     }
+    return 1;
 }
 
 static int test_io_pool_elastic_grow(void) {
-    printf("\n=== Test 5: Elastic Grow ===\n");
-
+    printf("\n=== Test 5: Burst before the first dequeue ===\n");
     test_env env;
     test_env_init(&env);
-    tv_io_pool* pool = tv_io_pool_init(8, &env.rt.scheduler);
-
-    atomic_store_explicit(&test5_running, 0, memory_order_relaxed);
-    atomic_store_explicit(&test5_gate, 0, memory_order_relaxed);
-
-    tv_process* procs[4];
-    for (int i = 0; i < 4; i++) {
-        procs[i] = tv_process_create(&env.rt, NULL, 0);
-        procs[i]->core.scheduler = (struct tv_scheduler*)&env.rt.scheduler;
-        {
-            tv_packed_state_t ps_old = tv_ps_load(&procs[i]->packed_state);
-            while (1) {
-                tv_packed_state_t ps_des = ps_set_state(ps_old, TV_PROC_WAITING_IO);
-                if (tv_ps_cas(&procs[i]->packed_state, &ps_old, ps_des))
-                    break;
-            }
-        }
-        tv_io_pool_submit(pool, procs[i], test5_blocking_fn);
-        tv_sleep_us(10000);
+    tv_io_pool* pool = tv_io_pool_init(2, &env.rt.scheduler);
+    tv_process* procs[3];
+    int failed = 0;
+    atomic_store(&test5_running, 0);
+    atomic_store(&test5_gate, 0);
+    hold_workers(pool);
+    for (int i = 0; i < 3; i++) {
+        procs[i] = waiting_ffi(&env);
+        if (tv_io_pool_submit(pool, procs[i], test5_blocking_fn)) failed = 1;
+        uint32_t live = atomic_load(&pool->alive_threads);
+        printf("  queued=%d live=%u\n", i + 1, live);
+        if (live != (i == 0 ? 1u : 2u)) failed = 1;
     }
-
-    for (int i = 0; i < 2000; i++) {
-        if (atomic_load_explicit(&test5_running, memory_order_acquire) >= 4)
-            break;
-        tv_sleep_us(1000);
-    }
-
-    uint32_t running = atomic_load_explicit(&test5_running,
-                                             memory_order_acquire);
-    uint32_t alive = atomic_load_explicit(&pool->alive_threads,
-                                           memory_order_acquire);
-    printf("  running: %u (expected 4), alive_threads: %u (expected >= 4)\n",
-           running, alive);
-    assert(running == 4);
-    assert(alive >= 4);
-
-    atomic_store_explicit(&test5_gate, 1, memory_order_release);
-
-    for (int i = 0; i < 2000; i++) {
-        int all_ready = 1;
-        for (int j = 0; j < 4; j++) {
-            uint8_t proc_st = ps_state(tv_ps_load(&procs[j]->packed_state));
-            if (proc_st != TV_PROC_READY) {
-                all_ready = 0;
-                break;
-            }
-        }
-        if (all_ready) break;
-        tv_sleep_us(1000);
-    }
-
-    tv_io_pool_shutdown(pool);
+    tv_mutex_unlock(&start_gate);
+    uint64_t until = tv_now_ns() + 3000000000ull;
+    while (!failed && atomic_load(&test5_running) < 2 && tv_now_ns() < until)
+        tv_thread_yield();
+    tv_mutex_lock(&pool->queue_mutex);
+    if (atomic_load(&test5_running) != 2 || !pool->queue_head ||
+        pool->queue_head->ffi.process != procs[2] || pool->queue_head->next) failed = 1;
+    tv_mutex_unlock(&pool->queue_mutex);
+    atomic_store(&test5_gate, 1);
+    for (int i = 0; i < 3; i++)
+        if (!wait_ready(procs[i])) failed = 1;
+    finish_workers(pool);
+    if (atomic_load(&test5_running) != 3) failed = 1;
     test_env_destroy(&env);
-
-    printf("  PASSED\n");
-    return 0;
+    return failed;
 }
 
+static void finish_call(tv_core* core, tv_reg* args) {
+    (void)core;
+    (void)args;
+}
 
-/* Only the completion-based backends route a sleep through the pool, and
-   the sleeper wakes only if the pool pushes a completion the worker then drains. */
-#if TV_IO_HAS_KQUEUE || TV_IO_HAS_IOCP
-static int test_io_pool_sleep_wakes(void) {
-    printf("\n=== Test 6: Pool Sleep Wakes The Sleeper ===\n");
+static int test_submit_at_idle_exit(void) {
+    printf("\n=== Submit at idle exit ===\n");
+    test_env env;
+    test_env_init(&env);
+    tv_io_pool* pool = tv_io_pool_init(1, &env.rt.scheduler);
+    tv_process* a = waiting_ffi(&env);
+    tv_process* b = waiting_ffi(&env);
+    atomic_store(&retirement, FORCE_TIMEOUT);
+    int failed = tv_io_pool_submit(pool, a, finish_call) != 0;
+    uint64_t until = tv_now_ns() + 3000000000ull;
+    while (atomic_load(&retirement) != UNLOCKED && tv_now_ns() < until)
+        tv_thread_yield();
+    uint32_t live = atomic_load(&pool->alive_threads);
+    printf("  live at timeout unlock=%u\n", live);
+    if (atomic_load(&retirement) != UNLOCKED) {
+        atomic_store(&retirement, RESUME);
+        failed = 1;
+    }
+    if (live != 0) failed = 1;
+    if (tv_io_pool_submit(pool, b, finish_call)) failed = 1;
+    atomic_store(&retirement, RESUME);
+    if (!wait_ready(a) || !wait_ready(b)) failed = 1;
+    tv_io_pool_shutdown(pool);
+    atomic_store(&retirement, INACTIVE);
+    test_env_destroy(&env);
+    return failed;
+}
+
+#if TV_IO_HAS_KQUEUE || TV_IO_HAS_IOCP || TV_IO_HAS_EPOLL
+static int test_io_pool_file_burst(void) {
+    printf("\n=== Test 6: File work beside a held foreign call ===\n");
 
     test_env env;
     test_env_init(&env);
@@ -451,22 +516,28 @@ static int test_io_pool_sleep_wakes(void) {
     uint64_t token = ((uint64_t)(uint32_t)gen << 32) | (uint64_t)proc->pid;
     tv_pid_ref_inc(&env.rt.pid_table, proc->pid);
 
+    tv_process* blocker = waiting_ffi(&env);
+    atomic_store(&test5_running, 0);
+    atomic_store(&test5_gate, 0);
+    hold_workers(pool);
+    int failures = tv_io_pool_submit(pool, blocker, test5_blocking_fn) != 0;
     int rc = tv_io_pool_submit_file(pool, TV_IO_OP_SLEEP,
                                     TV_IO_RES_NONE, TV_IO_RES_NONE,
-                                    -1, NULL, 0, 20 /* ms */,
+                                    -1, NULL, 0, 0,
                                     token, &w, (struct tv_runtime*)&env.rt,
                                     proc->pid, gen);
 
-    int failures = 0;
+    uint32_t live = atomic_load(&pool->alive_threads);
+    printf("  queued FFI then file, live=%u\n", live);
+    if (live != 2) failures++;
+    tv_mutex_unlock(&start_gate);
     if (rc < 0) {
+        tv_pid_ref_dec(&env.rt, proc->pid);
         printf("  FAIL: submit returned %d\n", rc);
         failures++;
     } else {
-        /* The claim is that nothing is pushed, so the completion list
-           is the thing to watch; draining it needs a whole live scheduler. */
         tv_io_file_completion* fc = NULL;
 #if TV_IO_HAS_IOCP
-        /* The completion port receives it as a packet instead of a list entry. */
         {
             DWORD n = 0; ULONG_PTR key = 0; LPOVERLAPPED ov = NULL;
             if (GetQueuedCompletionStatus(w.io.iocp, &n, &key, &ov, 4000)
@@ -484,17 +555,25 @@ static int test_io_pool_sleep_wakes(void) {
         if (!fc) {
             printf("  FAIL: no completion was pushed for the sleep\n");
             failures++;
-        } else if (fc->io_token != token) {
-            printf("  FAIL: completion token %llu, expected %llu\n",
-                   (unsigned long long)fc->io_token,
-                   (unsigned long long)token);
+        } else if (fc->io_token != token || fc->req.op != TV_IO_OP_SLEEP || fc->result != 0) {
+            printf("  FAIL: unexpected completion token, operation or result\n");
             failures++;
         } else {
-            printf("  ok   the sleep pushed a completion carrying its token\n");
+            printf("  ok   file work completed before the other call was released\n");
         }
+#if TV_IO_HAS_IOCP
+        TV_FREE(fc);
+#endif
     }
 
-    tv_io_pool_shutdown(pool);
+    uint64_t until = tv_now_ns() + 3000000000ull;
+    while (!atomic_load(&test5_running) && tv_now_ns() < until)
+        tv_thread_yield();
+    if (atomic_load(&test5_running) != 1 ||
+        ps_state(tv_ps_load(&blocker->packed_state)) != TV_PROC_WAITING_IO) failures++;
+    atomic_store(&test5_gate, 1);
+    if (!wait_ready(blocker)) failures++;
+    finish_workers(pool);
     tv_io_backend_destroy(&w.io);
     test_env_destroy(&env);
     return failures;
@@ -582,10 +661,11 @@ int main(void) {
     failures += test_io_pool_shutdown();
     failures += test_io_pool_lazy_init();
     failures += test_io_pool_elastic_grow();
-#if TV_IO_HAS_KQUEUE || TV_IO_HAS_IOCP
-    failures += test_io_pool_sleep_wakes();
+    failures += test_submit_at_idle_exit();
+#if TV_IO_HAS_KQUEUE || TV_IO_HAS_IOCP || TV_IO_HAS_EPOLL
+    failures += test_io_pool_file_burst();
 #else
-    printf("\n=== Test 6: skipped — this backend does not route sleep "
+    printf("\n=== Test 6: skipped — this backend does not route file work "
            "through the pool ===\n");
 #endif
 #if TV_IO_HAS_KQUEUE || TV_IO_HAS_IOCP || TV_IO_HAS_EPOLL

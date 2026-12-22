@@ -8,17 +8,14 @@
 
 void bind_generics(tc_check *cc, tc_scope *s, const tc_generic *gs, int n) {
     tc_sem *ct[64]; int m = n > 64 ? 64 : n;
-    if (cc->ninstance_binds) {
-        const tc_gbind *ib = cc->instance_binds;
-        int bound = 0;
-        for (int i = 0; i < m; i++)
-            for (int k = 0; k < cc->ninstance_binds; k++)
-                if (name_eq(gs[i].name, gs[i].namelen, ib[k].name, ib[k].len)) {
-                    tc_sym *y = tc_scope_add(s, TC_SYM_TYPE, gs[i].name, gs[i].namelen, NULL);
-                    y->type = ib[k].type; bound++;
-                    break;
-                }
-        if (bound == m) return;
+    for (int k = 0; k < cc->ninstance_binds; k++) {
+        const tc_instance_bind *ib = &cc->instance_binds[k];
+        if (gs != ib->params) continue;
+        for (int i = 0; i < m; i++) {
+            tc_sym *y = tc_scope_add(s, TC_SYM_TYPE, gs[i].name, gs[i].namelen, NULL);
+            y->type = ib->args[i];
+        }
+        return;
     }
     int base = s->nsyms;
     for (int i = 0; i < m; i++)
@@ -651,11 +648,10 @@ void generic_recheck_args(tc_check *cc, tc_expr *e, tc_sem *sig,
     }
 }
 
-/* Calls retain symbolic arguments; the post-body graph maps only the caller's own formals.
- * Each body-checking job owns its declaration's call list. */
 void record_generic_call(tc_check *cc, tc_decl *callee, tc_gbind *binds, int nb, uint32_t line, uint32_t col) {
+    if (cc->concrete_instance || !callee || callee->kind != TC_D_FN || !callee->ngenerics) return;
     tc_decl *cur = (tc_decl *)cc->cur_decl;
-    if (!cur || cur->kind != TC_D_FN || cur->ngenerics == 0 || !callee || callee->kind != TC_D_FN || callee->ngenerics == 0) return;
+    if (!cur || cur->kind != TC_D_FN || (!cur->ngenerics && !cur->nested_home)) return;
     if (!cur->gcalls && cc->gcall_decls) {
         tc_decl *head = atomic_load_explicit(cc->gcall_decls, memory_order_relaxed);
         do cur->gcalls_next = head;
@@ -700,7 +696,9 @@ typedef struct {
 
 typedef struct { tc_sem *type; unsigned modes; } expansion_mark;
 typedef struct { tc_sem *type; int grows; } expansion_term;
-typedef struct { const char *name; int len, node; } expansion_name;
+typedef struct expansion_walk expansion_walk;
+
+static int expansion_parameter(const expansion_walk *w, int site, const tc_sem *type);
 
 static size_t expansion_hash(const tc_sem *type) {
     return ((uintptr_t)type >> 3) * (size_t)2654435761u;
@@ -740,8 +738,7 @@ static void expansion_add(expansion_graph *graph, int from, int to, int grows, i
     graph->heads[from] = graph->reverse[to] = at;
 }
 
-/* `names`: the type parameters the calling body sees, each with its node. */
-static void expansion_argument(expansion_graph *graph, const expansion_name *names, int nnames,
+static void expansion_argument(expansion_graph *graph, const expansion_walk *w,
                                 int target, tc_sem *type, int site, uint32_t line, uint32_t col) {
     if (!type || (type->kind != TCS_NAMED && !type->elem && !type->nmembers)) return;
     expansion_term *terms = NULL;
@@ -753,9 +750,8 @@ static void expansion_argument(expansion_graph *graph, const expansion_name *nam
         if (expansion_mark_new(&marks, &mark_cap, &used, current.type, current.grows)) {
             tc_sem *t = current.type;
             if (t->kind == TCS_NAMED) {
-                for (int g = 0; g < nnames; g++)
-                    if (name_eq(t->name, t->namelen, names[g].name, names[g].len))
-                        expansion_add(graph, names[g].node, target, current.grows, site, line, col);
+                int node = expansion_parameter(w, site, t);
+                if (node >= 0) expansion_add(graph, node, target, current.grows, site, line, col);
             } else {
                 int grows = current.grows || t->kind != TCS_NULLABLE;
                 int extra = t->nmembers + (t->elem != NULL);
@@ -825,23 +821,21 @@ static int *expansion_components(const expansion_graph *graph, int nodes, int *n
 typedef struct {
     const tc_decl *decl;
     const tc_method *method;
-    int base;
+    int base, parent;
 } expansion_owner;
 
-/* One type argument of one use: `caller` (and `caller_type`, a method's type, or -1) sees the
- * names; `target`'s parameter `g` receives `type`. */
 typedef struct {
-    int caller, caller_type, target, g;
+    int caller, target, g;
     tc_sem *type;
     uint32_t line, col;
 } expansion_use;
 
-typedef struct {
+struct expansion_walk {
     expansion_owner *owners;
     int nowners, owner_cap;
     expansion_use *uses;
     int nuses, use_cap;
-} expansion_walk;
+};
 
 static const tc_generic *owner_generics(const expansion_owner *o, int *n) {
     if (o->method) { *n = o->method->ngenerics; return o->method->generics; }
@@ -849,15 +843,32 @@ static const tc_generic *owner_generics(const expansion_owner *o, int *n) {
     return o->decl->generics;
 }
 
+static int expansion_parameter(const expansion_walk *w, int site, const tc_sem *type) {
+    for (int i = site; i >= 0; i = w->owners[i].parent) {
+        const expansion_owner *o = &w->owners[i];
+        int n;
+        const tc_generic *gs = owner_generics(o, &n);
+        for (int g = 0; g < n; g++)
+            if (name_eq(type->name, type->namelen, gs[g].name, gs[g].namelen)) return o->base + g;
+    }
+    return -1;
+}
+
 static int expansion_owner_of(expansion_walk *w, const tc_decl *decl, const tc_method *method) {
     for (int i = 0; i < w->nowners; i++)
         if (w->owners[i].decl == decl && w->owners[i].method == method) return i;
+    int parent = -1;
+    const struct tc_nested_home *home = decl->nested_home;
+    if (method) parent = expansion_owner_of(w, decl, NULL);
+    else if (home && home->outer) parent = expansion_owner_of(w, home->outer, NULL);
+    else if (home && home->method && home->method->lexical_owner)
+        parent = expansion_owner_of(w, home->method->lexical_owner, home->method);
     if (w->nowners == w->owner_cap) {
         w->owner_cap = w->owner_cap ? w->owner_cap * 2 : 32;
         w->owners = realloc(w->owners, sizeof(*w->owners) * (size_t)w->owner_cap);
         if (!w->owners) abort();
     }
-    w->owners[w->nowners] = (expansion_owner){decl, method, 0};
+    w->owners[w->nowners] = (expansion_owner){decl, method, 0, parent};
     return w->nowners++;
 }
 
@@ -867,30 +878,26 @@ static int expansion_owner_at(const expansion_walk *w, int node) {
     return owner;
 }
 
-static void expansion_use_add(expansion_walk *w, int caller, int caller_type, int target, int g, tc_sem *type, uint32_t line, uint32_t col) {
+static void expansion_use_add(expansion_walk *w, int caller, int target, int g, tc_sem *type, uint32_t line, uint32_t col) {
     if (!type) return;
     if (w->nuses == w->use_cap) {
         w->use_cap = w->use_cap ? w->use_cap * 2 : 64;
         w->uses = realloc(w->uses, sizeof(*w->uses) * (size_t)w->use_cap);
         if (!w->uses) abort();
     }
-    w->uses[w->nuses++] = (expansion_use){caller, caller_type, target, g, type, line, col};
+    w->uses[w->nuses++] = (expansion_use){caller, target, g, type, line, col};
 }
 
-/* An instance a generic body creates (tc_check_instances_edges). A function's call of a function
- * comes from the recorded calls instead, which also see namespace-qualified calls. */
 static void expansion_instance_use(void *ctx, const tc_decl *caller, const tc_method *caller_method, uint32_t line, uint32_t col,
                                    const tc_decl *original, const tc_method *method, tc_sem *const *args, int nargs) {
     expansion_walk *w = ctx;
-    if (!method && !caller_method) return;
     int from = expansion_owner_of(w, caller, caller_method);
-    int from_type = caller_method ? expansion_owner_of(w, caller, NULL) : -1;
-    int nclass = method ? original->ngenerics : 0;
+    int nclass = instance_owner_arity(original, method);
     int to_type = method ? expansion_owner_of(w, original, NULL) : -1;
     int to = expansion_owner_of(w, original, method);
     for (int g = 0; g < nargs; g++)
-        if (g < nclass) expansion_use_add(w, from, from_type, to_type, g, args[g], line, col);
-        else expansion_use_add(w, from, from_type, to, g - nclass, args[g], line, col);
+        if (g < nclass) expansion_use_add(w, from, to_type, g, args[g], line, col);
+        else expansion_use_add(w, from, to, g - nclass, args[g], line, col);
 }
 
 /* Every function declaration of the module, including namespaces. */
@@ -906,6 +913,9 @@ static void collect_fns(expansion_walk *w, tc_decl **decls, int n) {
 void check_expanding_chains(tc_check *cc, tc_module *m) {
     expansion_walk w = {0};
     collect_fns(&w, m->decls, m->ndecls);
+    if (cc->gcall_decls)
+        for (const tc_decl *d = atomic_load_explicit(cc->gcall_decls, memory_order_acquire); d; d = d->gcalls_next)
+            if (d->is_nested) expansion_owner_of(&w, d, NULL);
     tc_check_instances_edges(cc, m, expansion_instance_use, &w);
     for (int i = 0; i < w.nowners; i++) {
         const tc_decl *d = w.owners[i].decl;
@@ -914,7 +924,7 @@ void check_expanding_chains(tc_check *cc, tc_module *m) {
         for (int c = 0; c < d->ngcalls; c++) {
             int to = expansion_owner_of(&w, calls[c].callee, NULL);
             for (int g = 0; g < calls[c].nargs; g++)
-                expansion_use_add(&w, i, -1, to, g, calls[c].args[g], calls[c].line, calls[c].col);
+                expansion_use_add(&w, i, to, g, calls[c].args[g], calls[c].line, calls[c].col);
         }
     }
     int nodes = 0;
@@ -932,16 +942,7 @@ void check_expanding_chains(tc_check *cc, tc_module *m) {
             expansion_use *use = &w.uses[u];
             int ntarget; owner_generics(&w.owners[use->target], &ntarget);
             if (use->g >= ntarget) continue;
-            expansion_name names[TC_MAX_GENERICS * 2];
-            int nnames = 0;
-            int seen[2] = {use->caller, use->caller_type};
-            for (int k = 0; k < 2; k++) {
-                if (seen[k] < 0) continue;
-                int n; const tc_generic *gs = owner_generics(&w.owners[seen[k]], &n);
-                for (int g = 0; g < n && nnames < TC_MAX_GENERICS * 2; g++)
-                    names[nnames++] = (expansion_name){gs[g].name, gs[g].namelen, w.owners[seen[k]].base + g};
-            }
-            expansion_argument(&graph, names, nnames, w.owners[use->target].base + use->g, use->type, use->caller, use->line, use->col);
+            expansion_argument(&graph, &w, w.owners[use->target].base + use->g, use->type, use->caller, use->line, use->col);
         }
         int nc = 0;
         int *component = expansion_components(&graph, nodes, &nc);

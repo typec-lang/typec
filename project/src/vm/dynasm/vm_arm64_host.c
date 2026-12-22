@@ -43,9 +43,9 @@ static int tv_dasm_extern(void *ctx, unsigned char *addr, unsigned int idx, int 
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
-#define TV_JIT_MAP_FLAGS (MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT)
+#define TV_ASM_MAP_FLAGS (MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT)
 #else
-#define TV_JIT_MAP_FLAGS (MAP_PRIVATE | MAP_ANONYMOUS)
+#define TV_ASM_MAP_FLAGS (MAP_PRIVATE | MAP_ANONYMOUS)
 #endif
 
 /* Resolve `bl extern NAME` → C function address. For a BL, dasm_encode wants the byte offset from
@@ -93,7 +93,7 @@ void** tv_dynasm_build(void) {
     /* Allocate executable memory */
     void* code = mmap(NULL, code_size,
                       PROT_READ | PROT_WRITE | PROT_EXEC,
-                      TV_JIT_MAP_FLAGS, -1, 0);
+                      TV_ASM_MAP_FLAGS, -1, 0);
     if (code == MAP_FAILED) {
         fprintf(stderr, "typev: mmap for DynASM code failed\n");
         dasm_free(&state);

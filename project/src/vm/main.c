@@ -13,6 +13,13 @@
 #include "tv_compat.h"
 #include "tv_sysinfo.h"
 #include <signal.h>
+#if defined(_WIN32)
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #ifdef TV_DEBUG_COUNTERS
 #include "tv_thread.h"
@@ -114,6 +121,25 @@ static void tv_ignore_invalid_param(const wchar_t* expr, const wchar_t* fn,
 }
 #endif
 
+static FILE* result_stream(void) {
+#if defined(_WIN32)
+    int fd = _dup(2);
+    if (fd < 0) return NULL;
+    if (fd >= 3 && SetHandleInformation((HANDLE)_get_osfhandle(fd), HANDLE_FLAG_INHERIT, 0)) {
+        FILE* stream = _fdopen(fd, "w");
+        if (stream) return stream;
+    }
+    _close(fd);
+#else
+    int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0) return NULL;
+    FILE* stream = fdopen(fd, "w");
+    if (stream) return stream;
+    close(fd);
+#endif
+    return NULL;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--diagnostics")) return tv_print_diagnostics();
 #if defined(_MSC_VER)
@@ -195,6 +221,7 @@ int main(int argc, char** argv) {
         }
     }
     tv_env_free(nw);
+    FILE* report = result_stream();
     tv_runtime* rt = tv_runtime_create(prog, (uint32_t)ncpu, 4, TV_PID_CAPACITY);
 
     int user_argi = argi + 1;
@@ -209,13 +236,11 @@ int main(int argc, char** argv) {
 
     tv_runtime_wait(rt);
 
-    int result;
-    if (rt->root_exit_status != 0) {
-        result = rt->root_error_code;
-        printf("typev: process crashed (exit code %d)\n", result);
-    } else {
-        result = (int)(uint8_t)rt->root_result.u64;
-        printf("typev: exit code %d\n", result);
+    int failed = rt->root_exit_status != 0;
+    int result = failed ? rt->root_error_code : (int)(uint8_t)rt->root_result.u64;
+    if (report) {
+        fprintf(report, failed ? "typev: process crashed (exit code %d)\n" : "typev: exit code %d\n", result);
+        fclose(report);
     }
 
 #ifdef TV_DEBUG_COUNTERS

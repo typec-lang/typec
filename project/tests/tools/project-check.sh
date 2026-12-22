@@ -56,6 +56,15 @@ expect "check a file without main" "$fx" 0 "check: 0 error(s)" "TCE05039" -- --c
 expect "type errors before a missing main" "$fx" 65 "TCE30001" "TCE05039" -- no-main-type-error.tc
 expect "an imported module may declare main" "$fx" 5 "" "TCE05014" -- mainmods
 argbc=$(mktemp -d)
+expect "bound failure in check" "$here/../checker" 65 "1 error(s), 0 warning(s)" "instance '" -- --check generic-invalid-new.tc
+expect "bound failure in compile" "$here/../checker" 65 "0 parse + 1 check error(s)" "instance '" -- -c generic-invalid-new.tc -o "$argbc/invalid.tvbc"
+expect "deferred result diagnostics in check" "$here/../checker" 65 "17 error(s), 0 warning(s)" "TCE900" -- --check deferred-overload-results.tc
+expect "deferred result diagnostics in compile" "$here/../checker" 65 "0 parse + 17 check error(s)" "TCE900" -- -c deferred-overload-results.tc -o "$argbc/deferred.tvbc"
+expect "initializer diagnostics in check" "$here/../checker" 65 "13 error(s), 0 warning(s)" "TCE900" -- --check deferred-overload-initializers.tc
+expect "initializer diagnostics in compile" "$here/../checker" 65 "0 parse + 13 check error(s)" "TCE900" -- -c deferred-overload-initializers.tc -o "$argbc/initializers.tvbc"
+expect "nested imported overloads check" "$fx/deferred" 0 "0 error(s), 0 warning(s)" "TCE900" -- --check main.tc
+expect "nested imported overloads compile" "$fx/deferred" 0 "" "TCE900" -- -c main.tc -o "$argbc/local.tvbc"
+expect "nested imported overloads run" "$fx/deferred" 42 "" "TCE900" -- vm "$argbc/local.tvbc"
 expect "compile main with arguments" "$fx" 0 "" "VALIDATION" -- -c main-args.tc -o "$argbc/main-args.tvbc"
 expect "main receives the arguments from bytecode" "$fx" 13 "" "" -- --run "$argbc/main-args.tvbc" one "two words" $'\xff'
 expect "main receives the arguments under typev" "$fx" 13 "exit code 13" "" -- vm "$argbc/main-args.tvbc" one "two words" $'\xff'

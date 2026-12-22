@@ -1,0 +1,53 @@
+from std._ffi.file_raw import raw
+from std._ffi.stdfs import fs
+from std.io import eprintln
+from std.os import env
+
+// Installed only in a temporary stdlib. The original declarations live in file_raw.tc.
+let const fault = env.getOr("TYPEC_FILE_TEST", "none")
+
+local fn pattern(size: uint) -> byte[] {
+    let buf = new byte[](size, 0)
+    foreach i: uint in 0u, size { buf[i] = (i % 256u) as byte }
+    return buf
+}
+
+let const payload = pattern(if fault == "empty" => 0u else if fault == "small" => 17u else 513u)
+
+namespace file {
+    fn file_open(path: string, flags: int, mode: int) -> int = raw.file_open(path, flags, mode)
+    fn file_stat(fd: int) -> (uint, int) = raw.file_stat(fd)
+    fn file_seek(fd: int, offset: int, whence: uint) -> int = raw.file_seek(fd, offset, whence)
+    fn file_read(fd: int, mut buf: byte[], len: uint, offset: uint) -> int = raw.file_read(fd, buf, len, offset)
+    fn file_read_next(fd: int, mut buf: byte[], start: uint, len: uint) -> int = raw.file_read_next(fd, buf, start, len)
+    fn file_write(fd: int, buf: byte[], len: uint, offset: uint) -> int = raw.file_write(fd, buf, len, offset)
+    fn file_close(fd: int) -> int {
+        let result = raw.file_close(fd)
+        if fault == "vanish" {
+            eprintln("unlink " + fs.fs_unlink("東京/dest.typec-fixed-012345-0"))
+        }
+        if fault == "reuse" || fault == "readclose" || fault == "writeclose" || fault == "lateclose" {
+            eprintln("close " + result)
+            if result == 0 { return -5 }
+        }
+        return result
+    }
+    fn file_fsync(fd: int) -> int {
+        eprintln("sync")
+        if fault == "syncfail" { return -5 }
+        return raw.file_fsync(fd)
+    }
+
+    fn file_write_next(fd: int, buf: byte[], start: uint, len: uint, append: bool) -> int {
+        if buf != payload || start > buf.length || len != buf.length - start { return -22 }
+        eprintln("write " + start + " " + len)
+        if start > 0u {
+            if fault == "zero" { return 0 }
+            if fault == "late" || fault == "lateclose" { return -28 }
+        }
+        let limit = if fault == "uneven" => 1u + start % 13u else 1u
+        let capped = fault == "small" || fault == "one" || fault == "uneven" || fault == "late" || fault == "lateclose" || fault == "zero"
+        let n = if capped && len > limit => limit else len
+        return raw.file_write_next(fd, buf, start, n, append)
+    }
+}

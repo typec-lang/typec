@@ -66,21 +66,24 @@ static tc_expr *int_literal_of(tc_expr *e) {
     return e && e->kind == TC_E_INT ? e : NULL;
 }
 
-/* The integer literal `e`, sign included, takes the type `k`: its value must fit. */
+int int_literal_in_range(tc_expr *e, tc_sem_kind k) {
+    tc_expr *lit = int_literal_of(e);
+    uint64_t v;
+    if (!lit || lit->tok.num_err || !tc_int_literal_value(lit->tok.start, &v)) return 1;
+    int negative = e->kind == TC_E_UNARY && e->op == TC_TOK_MINUS;
+    switch (k) {
+        case TCS_INT:  return v <= (uint64_t)INT64_MAX + (negative ? 1u : 0u);
+        case TCS_UINT: return !negative || v == 0;
+        case TCS_BYTE: return negative ? v == 0 : v <= 255;
+        default: return 1;
+    }
+}
+
 void check_literal_range(tc_check *cc, tc_expr *e, tc_sem_kind k) {
     tc_expr *lit = int_literal_of(e);
     if (!lit || lit->tok.num_err) return;
     lit->lit_ok = 1;
-    uint64_t v, limit;
-    int negative = e->kind == TC_E_UNARY && e->op == TC_TOK_MINUS;
-    if (!tc_int_literal_value(lit->tok.start, &v)) return;      /* reported at the literal */
-    switch (k) {
-        case TCS_INT:  limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u); break;
-        case TCS_UINT: limit = negative ? 0 : UINT64_MAX; break;
-        case TCS_BYTE: limit = negative ? 0 : 255; break;
-        default: return;
-    }
-    if (v > limit) diag(cc, e, TC_RULE_LITERAL_OUT_OF_RANGE, "the literal's value does not fit '%s'", k == TCS_INT ? "int" : k == TCS_UINT ? "uint" : "byte");
+    if (!int_literal_in_range(e, k)) diag(cc, e, TC_RULE_LITERAL_OUT_OF_RANGE, "the literal's value does not fit '%s'", k == TCS_INT ? "int" : k == TCS_UINT ? "uint" : "byte");
 }
 
 /* A value above int's maximum needs a context that takes it; whether one does is known at the end of the body. */
@@ -499,7 +502,11 @@ static void named_scan_push(named_scan *scan, tc_sem *type) {
 }
 
 /* Discovery visits each semantic node once, including guard-only generic claims. */
-static tc_sem *find_named(tc_check *cc, tc_sem *type, const char *name, int len, int structural, int scoped) {
+typedef enum { FIND_PARAM, FIND_SCOPED_PARAM, FIND_DEFERRED } type_search;
+
+static tc_sem *find_component(tc_check *cc, tc_sem *type, type_search search, const char *name, int len,
+                              int structural, const tc_bound_path *path) {
+    int scoped = search == FIND_SCOPED_PARAM;
     if (!type || (structural && type->kind == TCS_NAMED) || (scoped && (!cc || !cc->scope))) return NULL;
     named_scan scan = {0};
     scan.seen = scan.local_seen;
@@ -510,11 +517,14 @@ static tc_sem *find_named(tc_check *cc, tc_sem *type, const char *name, int len,
     while (scan.nstack) {
         tc_sem *t = scan.stack[--scan.nstack];
         if (named_scan_seen(&scan, t)) continue;
-        if (t->kind == TCS_NAMED) {
+        if (search == FIND_DEFERRED ? tc_sem_is_deferred(t) : t->kind == TCS_NAMED) {
             if (name && !name_eq(t->name, t->namelen, name, len)) continue;
             if (scoped) {
                 tc_sym *symbol = tc_scope_lookup(cc->scope, t->name, t->namelen);
                 if (!symbol || symbol->kind != TC_SYM_GENERIC) continue;
+                const tc_bound_path *p = path;
+                while (p && !name_eq(p->param->name, p->param->namelen, t->name, t->namelen)) p = p->prev;
+                if (p) continue;
             }
             found = t;
             break;
@@ -532,13 +542,18 @@ static tc_sem *find_named(tc_check *cc, tc_sem *type, const char *name, int len,
     return found;
 }
 
-tc_sem *scope_param_in(tc_check *cc, tc_sem *t, int depth) {
-    (void)depth;
-    return find_named(cc, t, NULL, 0, 0, 1);
+int result_has_deferred_type(tc_sem *t) {
+    if (!t || t->kind < TCS_PRIM_COUNT) return tc_sem_is_deferred(t);
+    return find_component(NULL, t, FIND_DEFERRED, NULL, 0, 0, NULL) != NULL;
+}
+
+tc_sem *scope_param_in(tc_check *cc, tc_sem *t, const tc_bound_path *path) {
+    return find_component(cc, t, FIND_SCOPED_PARAM, NULL, 0, 0, path);
 }
 
 int names_scope_param(tc_check *cc, tc_sem *t, int depth) {
-    return scope_param_in(cc, t, depth) != NULL;
+    (void)depth;
+    return scope_param_in(cc, t, NULL) != NULL;
 }
 
 /* The type an operator constraint declares for its result: `-> R` (a type parameter), `-> string`,
@@ -2750,18 +2765,18 @@ int assignable_ctx(tc_check *cc, tc_expr *e, tc_sem *from, tc_sem *to) {
  * exactly (mutable positions are invariant), so bare `T` arguments must then fit THAT T rather
  * than widening it. Used by the generic call-site re-check. */
 int sem_mentions_named_structurally(tc_sem *t, const char *name, int len, int depth) {
-    return find_named(NULL, t, name, len, depth == 0, 0) != NULL;
+    return find_component(NULL, t, FIND_PARAM, name, len, depth == 0, NULL) != NULL;
 }
 
 /* Does `t` mention the generic parameter `name` at all, including guard claims? */
 int sem_mentions_named(tc_sem *t, const char *name, int len, int depth) {
     (void)depth;
-    return find_named(NULL, t, name, len, 0, 0) != NULL;
+    return find_component(NULL, t, FIND_PARAM, name, len, 0, NULL) != NULL;
 }
 
 int sem_has_named(tc_sem *t, int depth) {
     (void)depth;
-    return find_named(NULL, t, NULL, 0, 0, 0) != NULL;
+    return find_component(NULL, t, FIND_PARAM, NULL, 0, 0, NULL) != NULL;
 }
 
 /* An integer-backed enum — the nominal member of the BNT family below. A STRING enum is not one:

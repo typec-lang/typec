@@ -38,7 +38,7 @@ def check(ms, action, expected, env):
             if proc.poll() is None:
                 proc.kill()
         output += proc.stdout.read()
-        lines = [line for line in output.splitlines() if not line.startswith(b"typev: ")]
+        lines = output.splitlines()
         if proc.returncode or lines != [ready, b"timeout=%d" % expected]:
             raise RuntimeError(f"exit {proc.returncode}, got {lines!r}, expected {expected}, "
                                f"stderr {proc.stderr.read()[-200:]!r}")

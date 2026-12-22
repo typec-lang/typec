@@ -192,6 +192,46 @@ static void instance_selected_overloads(void) {
     instance_end(&f);
 }
 
+static void instance_initializer_bodies(void) {
+    instance_fixture f;
+    instance_begin(&f,
+        "fn pick(x:int)->uint=1u\n"
+        "fn pick(x:string)->uint=2u\n"
+        "cfn gen<K>(a:K, f:fn(K)->uint=fn(x:K)->uint=pick(x))->uint { yield f(a) return 0u }\n"
+        "type Box<T> = class {\n"
+        "    let f:fn(T)->uint=fn(x:T)->uint=pick(x)\n"
+        "    mut fn init(g:fn(T)->uint=fn(x:T)->uint=pick(x)) {}\n"
+        "}\n"
+        "fn test()->uint {\n"
+        "    let a=coro gen<int> let b=coro gen<string>\n"
+        "    return a(1)+b(\"two\")+new Box<int>().f(1)+new Box<string>().f(\"two\")\n"
+        "}\n");
+    T_ASSERT_EQ_I(f.check.errors, 0);
+    tc_decl *gen = instance_find(&f, "gen"), *box = instance_find(&f, "Box");
+    const tc_method *ctor = &box->aliased->methods[0];
+    tc_sem_kind kinds[] = { TCS_INT, TCS_STRING };
+    for (int i = 0; i < 2; i++) {
+        tc_sem *arg = tc_sem_prim(&f.sem, kinds[i]);
+        tc_decl *stream = tc_check_instance_body(&f.check, gen, &arg, 1);
+        tc_decl *fields = tc_check_instance_body(&f.check, box, &arg, 1);
+        tc_method *init = tc_check_instance_method_body(&f.check, box, ctor, &arg, 1);
+        T_ASSERT(stream && stream != gen);
+        T_ASSERT(fields && fields != box);
+        T_ASSERT(init && init != ctor);
+        if (!stream || !fields || !init) continue;
+        tc_expr *values[] = { stream->params[1].def, fields->aliased->attrs[0].init, init->params[0].def };
+        tc_expr *sources[] = { gen->params[1].def, box->aliased->attrs[0].init, ctor->params[0].def };
+        for (int j = 0; j < 3; j++) {
+            T_ASSERT(values[j] && values[j] != sources[j]);
+            if (!values[j] || !sources[j]) continue;
+            const tc_expr *call = values[j]->a;
+            T_ASSERT(call && call != sources[j]->a && call->rdecl == f.module->decls[i]);
+            T_ASSERT(call && call->nlist == 1 && call->list[0]->sem == arg);
+        }
+    }
+    instance_end(&f);
+}
+
 static void instance_result_dependencies(void) {
     instance_fixture f;
     instance_begin(&f,
@@ -763,6 +803,7 @@ static void instance_registry_root_identity(void) {
 
 void suite_generic_instances(void) {
     instance_selected_overloads();
+    instance_initializer_bodies();
     instance_result_dependencies();
     instance_existing_permissions();
     instance_generic_shadowing();

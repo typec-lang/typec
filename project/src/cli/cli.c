@@ -29,6 +29,7 @@
 #  endif
 #else
 #  include <unistd.h>
+#  include <fcntl.h>
 #  include <sys/wait.h>
 #  include <sys/select.h>
 #  include <dirent.h>
@@ -1834,10 +1835,13 @@ static int parse_expect(const char *src, long *expect) {
 #define TYPEC_E2E_TIMEOUT_SEC 60
 
 enum { GC_PROBE_PENDING = 1, GC_PROBE_OK, GC_PROBE_UNSUPPORTED, GC_PROBE_INVALID };
+enum { E2E_RETURN = 1, E2E_FAULT, E2E_GUARD };
 
 typedef struct {
     long printed;
-    int found, code, signal, gc_stress;
+    int kind, code, signal, gc_stress;
+    char line[1024];
+    size_t used;
 } e2e_result;
 
 static void e2e_result_line(char *line, e2e_result *result) {
@@ -1851,13 +1855,13 @@ static void e2e_result_line(char *line, e2e_result *result) {
         else result->gc_stress = GC_PROBE_INVALID;
         return;
     }
-    if (strncmp(line, "SHARE-GUARD:", 12) == 0) {
+    const char *report = strstr(line, "typev: ");
+    if (!report && strncmp(line, "SHARE-GUARD:", 12) == 0) {
         result->printed = 73;
-        result->found = 1;
+        result->kind = E2E_GUARD;
         return;
     }
-    /* Program output need not end in a newline before the VM prints its result. */
-    const char *report = line;
+    if (!report) return;
     const char *marker;
     while ((marker = strstr(report, "typev: ")) != NULL)
         report = marker + sizeof("typev: ") - 1;
@@ -1873,7 +1877,24 @@ static void e2e_result_line(char *line, e2e_result *result) {
     if (crashed && *end++ != ')') return;
     if (end[strspn(end, " \t\r\n")]) return;
     result->printed = code;
-    result->found = 1;
+    result->kind = crashed ? E2E_FAULT : E2E_RETURN;
+}
+
+static void e2e_capture(e2e_result *result, const char *buf, size_t n) {
+    const size_t half = sizeof result->line / 2;
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == '\n') {
+            result->line[result->used] = 0;
+            e2e_result_line(result->line, result);
+            result->used = 0;
+            continue;
+        }
+        if (result->used == sizeof result->line - 1) {
+            memmove(result->line, result->line + half, result->used - half);
+            result->used -= half;
+        }
+        result->line[result->used++] = buf[i] ? buf[i] : '\1';
+    }
 }
 
 #if defined(_WIN32)
@@ -1905,9 +1926,9 @@ static int run_on_typev(const char *typev_bin, const char *tvbc, e2e_result *res
     memset(&opts, 0, sizeof opts);
     opts.argv = argv;
     opts.inherit_env = 1;
-    opts.out.kind = TV_SP_STDIO_FD;
-    opts.out.fd = out_fd;
-    opts.combine_stderr = 1;
+    opts.out.kind = result->gc_stress ? TV_SP_STDIO_FD : TV_SP_STDIO_IGNORE;
+    opts.err.kind = result->gc_stress ? TV_SP_STDIO_IGNORE : TV_SP_STDIO_FD;
+    opts.out.fd = opts.err.fd = out_fd;
     opts.in.kind = TV_SP_STDIO_IGNORE;
 
     tv_subprocess *p = tv_subprocess_spawn(&opts, NULL);
@@ -1928,10 +1949,10 @@ static int run_on_typev(const char *typev_bin, const char *tvbc, e2e_result *res
     _lseek(out_fd, 0, SEEK_SET);
     f = _fdopen(out_fd, "rb");
     if (f) {
-        char line[1024];
-        while (fgets(line, sizeof line, f)) {
-            e2e_result_line(line, result);
-        }
+        char buf[4096];
+        size_t count;
+        while ((count = fread(buf, 1, sizeof buf, f)) != 0) e2e_capture(result, buf, count);
+        e2e_capture(result, "\n", 1);
         fclose(f);           /* closes out_fd too */
     } else {
         _close(out_fd);
@@ -1951,9 +1972,14 @@ static int run_on_typev(const char *typev_bin, const char *tvbc, e2e_result *res
     if (pid < 0) { close(fds[0]); close(fds[1]); return 0; }
     if (pid == 0) {
         setpgid(0, 0);
-        dup2(fds[1], 1);
-        dup2(fds[1], 2);
-        close(fds[0]); close(fds[1]);
+        close(fds[0]);
+        int capture = result->gc_stress ? STDOUT_FILENO : STDERR_FILENO;
+        int discard = result->gc_stress ? STDERR_FILENO : STDOUT_FILENO;
+        if (dup2(fds[1], capture) < 0) _exit(127);
+        if (fds[1] != capture) close(fds[1]);
+        int sink = open("/dev/null", O_WRONLY);
+        if (sink < 0 || dup2(sink, discard) < 0) _exit(127);
+        if (sink != discard) close(sink);
         if (stress && setenv("TV_GC_STRESS", "1", 1) != 0) _exit(127);
         if (interp && setenv("TV_NO_ASM", "1", 1) != 0) _exit(127);
         execlp(typev_bin, typev_bin, tvbc, (char *)NULL);
@@ -1962,7 +1988,7 @@ static int run_on_typev(const char *typev_bin, const char *tvbc, e2e_result *res
     setpgid(pid, pid);   /* both sides set it, so neither ordering leaves a window */
     close(fds[1]);
 
-    char buf[4096]; char line[1024]; size_t ll = 0;
+    char buf[4096];
     int timed_out = 0;
     time_t deadline = time(NULL) + TYPEC_E2E_TIMEOUT_SEC;
     for (;;) {
@@ -1973,24 +1999,25 @@ static int run_on_typev(const char *typev_bin, const char *tvbc, e2e_result *res
             ssize_t n = read(fds[0], buf, sizeof buf);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
-            for (ssize_t i = 0; i < n; i++) {
-                if (buf[i] == '\n' || ll == sizeof line - 1) {
-                    line[ll] = 0; ll = 0;
-                    e2e_result_line(line, result);
-                } else line[ll++] = (char)buf[i];
-            }
+            e2e_capture(result, buf, (size_t)n);
         }
         if (time(NULL) >= deadline) { timed_out = 1; break; }
     }
-    if (ll > 0) {
-        line[ll] = 0;
-        e2e_result_line(line, result);
-    }
+    e2e_capture(result, "\n", 1);
     close(fds[0]);
-    if (timed_out) kill(-pid, SIGKILL);
     int st = 0;
     pid_t waited;
-    do { waited = waitpid(pid, &st, 0); } while (waited < 0 && errno == EINTR);
+    for (;;) {
+        if (timed_out) kill(-pid, SIGKILL);
+        waited = waitpid(pid, &st, timed_out ? 0 : WNOHANG);
+        if (waited < 0 && errno == EINTR) continue;
+        if (waited != 0) break;
+        if (time(NULL) >= deadline) timed_out = 1;
+        else {
+            struct timeval delay = { 0, 1000 };
+            select(0, NULL, NULL, NULL, &delay);
+        }
+    }
     if (timed_out) return -1;
     if (waited != pid) return 0;
     if (WIFSIGNALED(st)) result->signal = WTERMSIG(st);
@@ -2001,7 +2028,7 @@ static int run_on_typev(const char *typev_bin, const char *tvbc, e2e_result *res
 #endif /* _WIN32 */
 
 static int e2e_check(const char *typev_bin, const char *tvbc, const char *name,
-                     long expect, int stress, int interp, const char *prefix) {
+                     long expect, int stress, int interp, const char *prefix, int *kind) {
     e2e_result r = {0};
     int run = run_on_typev(typev_bin, tvbc, &r, stress, interp);
     if (run < 0) {
@@ -2012,11 +2039,16 @@ static int e2e_check(const char *typev_bin, const char *tvbc, const char *name,
         printf("  FAIL %-20s no normal exit status  [%sRUN-FAIL]\n", name, prefix);
     } else if (r.code != expect) {
         printf("  FAIL %-20s expected %ld, process exited %d  [%sEXIT-MISMATCH]\n", name, expect, r.code, prefix);
-    } else if (!r.found) {
+    } else if (!r.kind) {
         printf("  FAIL %-20s exited %d without a printed result  [%sNO-RESULT]\n", name, r.code, prefix);
     } else if (r.printed != expect) {
         printf("  FAIL %-20s exited %d, printed %ld  [%sOUTPUT-MISMATCH]\n", name, r.code, r.printed, prefix);
-    } else return 1;
+    } else if (*kind && *kind != r.kind) {
+        printf("  FAIL %-20s unexpected termination kind at exit %d  [%sRESULT-MISMATCH]\n", name, r.code, prefix);
+    } else {
+        *kind = r.kind;
+        return 1;
+    }
     return 0;
 }
 
@@ -2094,6 +2126,7 @@ int cmd_e2e(const char *dir) {
          * for this to paper over one of our own GC-map bugs — GC stress is how those get caught.
          * Skips are counted and printed, so they can never pass silently. */
         int nogc = strstr(src, "//@nogc") != NULL;
+        int kind = strstr(src, "//@fault") ? E2E_FAULT : strstr(src, "//@returns") ? E2E_RETURN : 0;
         int both = strstr(src, "//@both") != NULL && !interp;     /* the result must agree on the C interpreter too */
         free(src);
         /* Probe the selected VM once. Compile-only fixtures need no VM. */
@@ -2111,12 +2144,13 @@ int cmd_e2e(const char *dir) {
         total++;
         if (compile_to_tvbc(path, tvbc, 1, NULL) != 0) {
             printf("  FAIL %-20s [COMPILE-FAIL]\n", names[i]);
-        } else if (e2e_check(typev_bin, tvbc, names[i], expect, 0, interp, "") &&
-                   (nogc || gc_stress == GC_PROBE_UNSUPPORTED || e2e_check(typev_bin, tvbc, names[i], expect, 1, interp, "GC-")) &&
-                   (!both || e2e_check(typev_bin, tvbc, names[i], expect, 0, 1, "INTERP-"))) {
+        } else if (e2e_check(typev_bin, tvbc, names[i], expect, 0, interp, "", &kind) &&
+                   (nogc || gc_stress == GC_PROBE_UNSUPPORTED || e2e_check(typev_bin, tvbc, names[i], expect, 1, interp, "GC-", &kind)) &&
+                   (!both || e2e_check(typev_bin, tvbc, names[i], expect, 0, 1, "INTERP-", &kind))) {
             passed++;
             if (nogc) nogc_skipped++;
-            printf("  ok   %-20s = %ld\n", names[i], expect);
+            printf("  ok   %-20s = %ld%s\n", names[i], expect,
+                   kind == E2E_FAULT ? " [VM-FAULT]" : kind == E2E_GUARD ? " [SHARE-GUARD]" : "");
         }
         fflush(stdout);
     }

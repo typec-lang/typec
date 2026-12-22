@@ -101,6 +101,33 @@ static void hold_generic_nested(cg_ctx *cg, tc_decl *d) {
     n->cap_names = cn; n->cap_lens = cl;
 }
 
+tc_decl *cg_checked_body(cg_ctx *cg, tc_decl *d, const tc_gbind *binds, int n) {
+    if (!d->ngenerics) return d;
+    if (d->ngenerics <= n && d->ngenerics <= TC_MAX_GENERICS) {
+        tc_sem *args[TC_MAX_GENERICS];
+        for (int i = 0; i < d->ngenerics; i++) args[i] = binds[i].type;
+        tc_decl *body = tc_check_instance_body(cg->cc, d, args, d->ngenerics);
+        if (body) return body;
+    }
+    tc_diag_print(TC_RULE_TCE900, "internal: missing checked instance of '%.*s'\n", d->namelen, d->name);
+    cg->fn->errors++;
+    return NULL;
+}
+
+const tc_method *cg_checked_method(cg_ctx *cg, const tc_decl *owner, const tc_method *me, const tc_gbind *binds, int n) {
+    if (!n && !me->ngenerics && (!owner->ngenerics ||
+        (me->is_static && owner->aliased && owner->aliased->kind == TC_T_CLASS))) return me;
+    if (n <= TC_MAX_GENERICS * 2) {
+        tc_sem *args[TC_MAX_GENERICS * 2];
+        for (int i = 0; i < n; i++) args[i] = binds[i].type;
+        const tc_method *body = tc_check_instance_method_body(cg->cc, owner, me, args, n);
+        if (body) return body;
+    }
+    tc_diag_print(TC_RULE_TCE900, "internal: missing checked instance of '%.*s.%.*s'\n", owner->namelen, owner->name, me->namelen, me->name);
+    cg->fn->errors++;
+    return NULL;
+}
+
 /* The instance of generic nested function `n` at `binds`, as this body calls it. */
 cg_nested *nested_instance(cg_ctx *cg, cg_nested *n, tc_gbind *binds, int nb) {
     for (cg_nested *q = n; q; q = q == n ? n->insts : q->next) {
@@ -127,6 +154,8 @@ cg_nested *nested_instance(cg_ctx *cg, cg_nested *n, tc_gbind *binds, int nb) {
         return q;
     }
     tc_decl *d = n->decl;
+    const tc_decl *body = cg_checked_body(cg, d, binds, nb);
+    if (!body) return NULL;
     tc_gbind *held = (tc_gbind *)tc_arena_alloc(cg->arena, sizeof(tc_gbind) * (size_t)(nb > 0 ? nb : 1));
     memcpy(held, binds, sizeof(tc_gbind) * (size_t)nb);
     tc_gbind *all = (tc_gbind *)tc_arena_alloc(cg->arena, sizeof(tc_gbind) * (size_t)(nb + cg->ngbinds + 1));
@@ -142,8 +171,8 @@ cg_nested *nested_instance(cg_ctx *cg, cg_nested *n, tc_gbind *binds, int nb) {
     signature.kind = TCS_FUNCTION; signature.elem = rs;
     tc_expr lambda; memset(&lambda, 0, sizeof lambda);
     lambda.kind = TC_E_LAMBDA; lambda.line = d->line; lambda.col = d->col;
-    lambda.params = d->params; lambda.nparams = d->nparams;
-    lambda.a = d->body_expr; lambda.block = d->body_block; lambda.is_cfn = d->is_cfn;
+    lambda.params = body->params; lambda.nparams = body->nparams;
+    lambda.a = body->body_expr; lambda.block = body->body_block; lambda.is_cfn = d->is_cfn;
     lambda.sem = &signature;
     tc_vreg caps[64]; int ncaps = 0, nl = 0;
     cg_lifted **tree = n->tree;
@@ -432,8 +461,9 @@ tc_ir_func *lower_fn_inst(cg_ctx *parent, tc_decl *d, const char *name, int name
     }
 
     if (f->is_coroutine) coro_copy_params(&cg);
-    if (d->body_expr) lower_return(&cg, d->body_expr);
-    else if (d->body_block) { lower_stmt(&cg, d->body_block); emit_fallthrough_ret(&cg); }  /* fall-off terminator (skipped when the body already returned) */
+    d = cg_checked_body(&cg, d, gbinds, ngbinds);
+    if (d && d->body_expr) lower_return(&cg, d->body_expr);
+    else if (d && d->body_block) { lower_stmt(&cg, d->body_block); emit_fallthrough_ret(&cg); }  /* fall-off terminator (skipped when the body already returned) */
     free(cg.snull); free(cg.b01); free(cg.ovr_e); free(cg.ovr_s); free(cg.pre);
     tc_scope_prefer_src(prev_src, cg.mod);
     return f;
@@ -836,8 +866,10 @@ tc_ir_func *lower_method_inst_g(cg_ctx *parent, tc_decl *cls, tc_method *me,
         cg.ret_sem = rs;                 /* expected type for `return <literal>` */
     }
 
-    if (me->body_expr) lower_return(&cg, me->body_expr);
-    else { lower_stmt(&cg, me->body_block); emit_fallthrough_ret(&cg); }  /* fall-off terminator (skipped when the body already returned) */
+    int nargs = written == cls ? cg.ngbinds : nmbinds;
+    const tc_method *body = cg_checked_method(&cg, written, me, cg.gbinds, nargs);
+    if (body && body->body_expr) lower_return(&cg, body->body_expr);
+    else if (body) { lower_stmt(&cg, body->body_block); emit_fallthrough_ret(&cg); }  /* fall-off terminator (skipped when the body already returned) */
     free(cg.snull); free(cg.b01); free(cg.ovr_e); free(cg.ovr_s); free(cg.pre);
     tc_scope_prefer_src(prev_src, cg.mod);
     return f;

@@ -82,6 +82,8 @@ typedef enum tv_io_op {
     TV_IO_OP_RECV_BUFRING    = 11,
     TV_IO_OP_CLOSE_NOTICE = 13,
     TV_IO_OP_SLEEP           = 12,
+    TV_IO_OP_READ_NEXT       = 14,
+    TV_IO_OP_WRITE_NEXT      = 15,
 } tv_io_op;
 
 

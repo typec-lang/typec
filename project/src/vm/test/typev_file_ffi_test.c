@@ -144,7 +144,10 @@ static int test_open_close(void) {
     printf("\n=== File FFI Test 1: Open + Close ===\n");
 
     const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
-    assert(plugin && plugin->num_methods >= 6);
+    if (!plugin || plugin->num_methods < 9) {
+        printf("  FAILED: missing file methods\n");
+        return 1;
+    }
     tv_ffi_func ffi_open  = plugin->methods[0].fn;
     tv_ffi_func ffi_close = plugin->methods[3].fn;
 
@@ -192,7 +195,7 @@ static int test_open_close(void) {
     }
 #endif
 
-    core->base[0].u32 = (uint32_t)fd;
+    core->base[0].i64 = fd;
     ffi_close(core, &core->base[0]);
     int32_t close_rc = core->base[0].i32;
     printf("  file_close returned %d\n", close_rc);
@@ -230,7 +233,7 @@ static int test_stat(void) {
     fd = (int)tv_open(temp_path, O_RDONLY, 0);
     assert(fd >= 0);
 
-    core->base[0].u32 = (uint32_t)fd;
+    core->base[0].i64 = fd;
     ffi_stat(core, &core->base[0]);
 
     uint64_t size = core->base[0].u64;
@@ -268,7 +271,7 @@ static int test_write_io_request(void) {
     arr->data = (uint8_t*)tv_arr_data_alloc(core->gc, 16);
     memcpy(arr->data, "test data 12345", 16);
 
-    core->base[0].u32 = (uint32_t)42;
+    core->base[0].i64 = 42;
     core->base[1].ptr = arr_addr;
     core->base[2].u64 = 16;
     core->base[3].u64 = 100;
@@ -318,7 +321,7 @@ static int test_read_io_request(void) {
     arr->data = (uint8_t*)tv_arr_data_alloc(core->gc, 32);
     memset(arr->data, 0, 32);
 
-    core->base[0].u32 = (uint32_t)7;
+    core->base[0].i64 = 7;
     core->base[1].ptr = arr_addr;
     core->base[2].u64 = 32;
     core->base[3].u64 = 0;
@@ -359,7 +362,7 @@ static int test_fsync_io_request(void) {
     tv_process* proc = tv_process_create(&env.rt, NULL, 0);
     tv_core* core = &proc->core;
 
-    core->base[0].u32 = (uint32_t)10;
+    core->base[0].i64 = 10;
     ffi_fsync(core, &core->base[0]);
 
     int failed = 0;
@@ -513,6 +516,66 @@ cleanup:
 }
 
 
+static int test_sequential_requests(void) {
+    printf("\n=== File FFI Test 7: Sequential requests and seek ===\n");
+    const tvffi_plugin_library_desc* plugin = typev_ffi_open(tv_ffi_host_table());
+    const char* names[] = { "file_read_next", "file_write_next", "file_seek" };
+    const uint8_t arity[] = { 4, 5, 3 };
+    for (unsigned i = 0; i < 3; i++) {
+        const tvffi_plugin_method_desc* m = &plugin->methods[6 + i];
+        if (m->ordinal != 6 + i || strcmp(m->signature.name, names[i]) ||
+            m->signature.num_args != arity[i] || m->signature.num_rets != 1) {
+            printf("  FAILED: signature for %s\n", names[i]);
+            return 1;
+        }
+    }
+
+    test_env env;
+    test_env_init(&env);
+    tv_process* proc = tv_process_create(&env.rt, NULL, 0);
+    tv_core* core = &proc->core;
+    int failed = 0;
+    uint8_t bytes[7] = {0};
+    tv_array arr = {0};
+    arr.data = bytes;
+    arr.len = arr.cap = sizeof(bytes);
+    arr.esize = 1;
+    tv_reg args[5] = {0};
+    args[0].i64 = 42;
+    args[1].ptr = (uintptr_t)&arr;
+    args[2].u64 = 3;
+    args[3].u64 = UINT64_MAX;
+    args[4].u64 = 1;
+    for (unsigned i = 0; i < 2; i++) {
+        core->io_request_pending = 0;
+        plugin->methods[6 + i].fn(core, args);
+        const tv_io_request* req = &core->io_req;
+        if (!core->io_request_pending || req->fd != 42 || req->fd_kind != TV_FD_FILE ||
+            req->op != (i ? TV_IO_OP_WRITE_NEXT : TV_IO_OP_READ_NEXT) ||
+            req->result_type != TV_IO_RES_I64 || req->buf != bytes + 3 || req->len != 4 ||
+            req->offset != i) {
+            printf("  FAILED: sequential buffer range for %s\n", names[i]);
+            failed = 1;
+        }
+    }
+    core->io_request_pending = 0;
+    make_temp_file();
+    int fd = (int)tv_open(temp_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    args[0].i64 = fd;
+    args[1].i64 = 3;
+    args[2].u64 = 0;
+    plugin->methods[8].fn(core, args);
+    if (fd < 0 || core->io_request_pending || args[0].i64 != 3 || tv_seek(fd, 0, SEEK_CUR) != 3) {
+        printf("  FAILED: inline seek did not change the descriptor position\n");
+        failed = 1;
+    }
+    if (fd >= 0) tv_close(fd);
+    unlink(temp_path);
+    test_env_destroy(&env);
+    if (!failed) printf("  PASSED\n");
+    return failed;
+}
+
 int main(void) {
     /* Unbuffered: this suite writes real files, and a fault before the first
        flush otherwise leaves nothing to say where it got to. */
@@ -522,12 +585,13 @@ int main(void) {
     printf("============================================\n");
 
     int failures = 0;
-    failures += test_open_close();
+    if (test_open_close()) return 1;
     failures += test_stat();
     failures += test_write_io_request();
     failures += test_read_io_request();
     failures += test_fsync_io_request();
     failures += test_full_round_trip();
+    failures += test_sequential_requests();
 
     printf("\n============================================\n");
     if (failures == 0) {

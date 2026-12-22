@@ -60,6 +60,11 @@
 #elif defined(__linux__)
 #include <sys/syscall.h>
 #endif
+#if !defined(__linux__) && !(defined(__APPLE__) && defined(__MAC_27_0) &&      \
+                            __MAC_OS_X_VERSION_MIN_REQUIRED >= __MAC_27_0)
+#include <pthread.h>
+#define TV_SP_PIPE_LOCK 1
+#endif
 #if !defined(__APPLE__)
 extern char **environ;
 #endif
@@ -866,28 +871,46 @@ static tv_subprocess_error subprocess_err_from_errno(int e) {
   }
 }
 
-/* Create a pipe with both ends FD_CLOEXEC so it cannot leak into an unrelated
- * child spawned concurrently. Returns 0 on success, -1 on failure (errno set,
- * both ends set to -1). */
+#ifdef TV_SP_PIPE_LOCK
+static pthread_mutex_t subprocess_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 static int subprocess_cloexec_pipe(int fds[2]) {
-#if defined(__linux__)
-  return pipe2(fds, O_CLOEXEC);
-#else
-  if (0 != pipe(fds)) {
-    return -1;
-  }
-  if (-1 == fcntl(fds[0], F_SETFD, FD_CLOEXEC) ||
-      -1 == fcntl(fds[1], F_SETFD, FD_CLOEXEC)) {
+#ifdef TV_SP_PIPE_LOCK
+  pthread_mutex_lock(&subprocess_pipe_lock);
+  int rc = pipe(fds);
+  if (rc == 0 && (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == -1 ||
+                  fcntl(fds[1], F_SETFD, FD_CLOEXEC) == -1)) {
     int saved = errno;
     close(fds[0]);
     close(fds[1]);
-    fds[0] = -1;
-    fds[1] = -1;
     errno = saved;
+    rc = -1;
+  }
+  pthread_mutex_unlock(&subprocess_pipe_lock);
+  if (rc != 0) {
     return -1;
   }
-  return 0;
+#else
+  if (pipe2(fds, O_CLOEXEC) != 0) {
+    return -1;
+  }
 #endif
+  for (int i = 0; i < 2; i++) {
+    if (fds[i] <= STDERR_FILENO) {
+      int high = fcntl(fds[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      if (high == -1) {
+        int saved = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = saved;
+        return -1;
+      }
+      close(fds[i]);
+      fds[i] = high;
+    }
+  }
+  return 0;
 }
 
 /* Decode a waitpid status word into the public struct and cache it. */
@@ -927,8 +950,32 @@ subprocess_setup_stream(posix_spawn_file_actions_t *actions,
   *child_close_fd = -1;
 
   switch (cfg->kind) {
-  case TV_SP_STDIO_INHERIT:
+  case TV_SP_STDIO_INHERIT: {
+#if defined(__APPLE__)
+    int flags, rc;
+#ifdef TV_SP_PIPE_LOCK
+    pthread_mutex_lock(&subprocess_pipe_lock);
+#endif
+    do {
+      flags = fcntl(target, F_GETFD);
+    } while (flags == -1 && errno == EINTR);
+#ifdef TV_SP_PIPE_LOCK
+    pthread_mutex_unlock(&subprocess_pipe_lock);
+#endif
+    if (flags == -1) {
+      return errno == EBADF ? TV_SP_OK : TV_SP_ERR_SPAWN;
+    }
+    if (flags & FD_CLOEXEC) {
+      return TV_SP_OK;
+    }
+    rc = posix_spawn_file_actions_addinherit_np(actions, target);
+    if (rc != 0) {
+      errno = rc;
+      return TV_SP_ERR_SPAWN;
+    }
+#endif
     return TV_SP_OK;
+  }
 
   case TV_SP_STDIO_IGNORE:
     if (0 != posix_spawn_file_actions_addopen(actions, target, "/dev/null",
@@ -1031,6 +1078,9 @@ tv_subprocess *tv_subprocess_spawn(const tv_subprocess_options *opts,
    * does not inherit the embedder's blocked/ignored signals. */
   {
     short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#if defined(__APPLE__)
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
     sigemptyset(&empty_set);
     sigfillset(&full_set);
     if (0 != posix_spawnattr_setsigmask(&attr, &empty_set) ||
@@ -1128,6 +1178,9 @@ tv_subprocess *tv_subprocess_spawn(const tv_subprocess_options *opts,
       child_argv = argv_copy;
     }
 
+#if defined(TV_SP_PIPE_LOCK) && !defined(__APPLE__)
+    pthread_mutex_lock(&subprocess_pipe_lock);
+#endif
     if (opts->search_path) {
       rc = posix_spawnp(&child, opts->argv[0], &actions, &attr, child_argv,
                         child_env);
@@ -1135,6 +1188,9 @@ tv_subprocess *tv_subprocess_spawn(const tv_subprocess_options *opts,
       rc = posix_spawn(&child, opts->argv[0], &actions, &attr, child_argv,
                        child_env);
     }
+#if defined(TV_SP_PIPE_LOCK) && !defined(__APPLE__)
+    pthread_mutex_unlock(&subprocess_pipe_lock);
+#endif
   }
   if (0 != rc) {
     err = subprocess_err_from_errno(rc);

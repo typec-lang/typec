@@ -4,12 +4,16 @@ static int is_name(const tc_expr *e, const char *s) {
     return e->namelen == (int)strlen(s) && !memcmp(e->name, s, (size_t)e->namelen);
 }
 
-ops_target ops_fn_target(ops_lower *L, const tc_decl *d, const tc_expr *e) {
-    const tc_decl *use = d;
-    if (d->ngenerics > 0 && e && e->ntargs == d->ngenerics) {
+const tc_decl *ops_fn_instance(ops_lower *L, const tc_decl *d, const tc_expr *e) {
+    if (d && !d->is_nested && d->ngenerics > 0 && e && e->ntargs == d->ngenerics) {
         const tc_decl *inst = tc_check_instance_body(L->cc, d, (tc_sem *const *)e->targs, e->ntargs);
-        if (inst) use = inst;
+        if (inst) return inst;
     }
+    return d;
+}
+
+ops_target ops_fn_target(ops_lower *L, const tc_decl *d, const tc_expr *e) {
+    const tc_decl *use = ops_fn_instance(L, d, e);
     int id = use->body_expr || use->body_block ? ops_map_get(L, use) : TC_OPS_NONE;
     if (id >= 0) return (ops_target){ TC_TARGET_BODY, (uint32_t)id, use->params, use->nparams };
     return (ops_target){ TC_TARGET_DECLARED, (uint32_t)ops_contract(L, TC_CONTRACT_FN, NULL, NULL, d, NULL), d->params, d->nparams };
@@ -19,13 +23,16 @@ static ops_target method_target(ops_lower *L, const tc_method *m, const tc_sem *
     const tc_method *use = m;
     const tc_sem *r = ops_bare(L, recv_type);
     const tc_decl *cls = ops_type_decl(r, -1);
+    if (!cls && r && r->kind == TCS_STRUCT && m->lexical_owner && m->lexical_owner->kind == TC_D_PROTOTYPE)
+        cls = r->decl;
     int nt = e ? e->ntargs : 0, has_body = m->body_expr || m->body_block;
-    if (has_body && cls && (cls->ngenerics || m->ngenerics) && r->nmembers == cls->ngenerics && nt == m->ngenerics &&
-        cls->ngenerics + m->ngenerics <= 2 * TC_MAX_GENERICS) {
+    int nclass = instance_owner_arity(cls, m);
+    if (has_body && cls && (nclass || nt) && (r->kind == TCS_NOMINAL ? r->nmembers : 0) == nclass && nt == m->ngenerics &&
+        nclass + nt <= 2 * TC_MAX_GENERICS) {
         tc_sem *args[2 * TC_MAX_GENERICS];
-        for (int i = 0; i < cls->ngenerics; i++) args[i] = r->members[i];
-        for (int i = 0; i < nt; i++) args[cls->ngenerics + i] = (tc_sem *)e->targs[i];
-        const tc_method *inst = tc_check_instance_method_body(L->cc, cls, m, args, cls->ngenerics + nt);
+        for (int i = 0; i < nclass; i++) args[i] = r->members[i];
+        for (int i = 0; i < nt; i++) args[nclass + i] = (tc_sem *)e->targs[i];
+        const tc_method *inst = tc_check_instance_method_body(L->cc, cls, m, args, nclass + nt);
         if (inst) use = inst;
     }
     const tc_decl *lex = m->lexical_owner;
@@ -347,7 +354,7 @@ int ops_call(ops_lower *L, tc_expr *e, int *open) {
         ops_unhandled(L, "CALL", "a callee that is no function, method or function value", e->line);
     mark = ops_mark(L);
     push_args(L, e);
-    return run(L, resume ? TC_OP_RESUME : TC_OP_RUN, e, fn, mark, resume ? e->coro_src : d);
+    return run(L, resume ? TC_OP_RESUME : TC_OP_RUN, e, fn, mark, resume ? ops_fn_instance(L, e->coro_src, e) : d);
 }
 
 int ops_new(ops_lower *L, tc_expr *e) {
@@ -371,9 +378,11 @@ int ops_new(ops_lower *L, tc_expr *e) {
         return obj;
     }
     const tc_type *body = cd->aliased;
+    const tc_decl *fields = cd->ngenerics && t ? tc_check_instance_body(L->cc, cd, t->members, t->nmembers) : NULL;
+    const tc_attr *attrs = fields ? fields->aliased->attrs : body->attrs;
     tc_method *init = (tc_method *)e->rmethod;
     for (int i = 0; i < body->nattrs; i++) {
-        const tc_attr *a = &body->attrs[i];
+        const tc_attr *a = &attrs[i];
         if (a->is_static || !a->init) continue;
         int id = ops_literal(a->init) ? TC_OPS_NONE : ops_map_get(L, a), v = TC_OPS_NONE;
         if (id < 0 && !ops_literal(a->init)) { ops_unhandled(L, "NEW", "an attribute initializer with no body", e->line); continue; }

@@ -8,14 +8,8 @@
 #include "tv_compat.h"
 #include "vm_asm.h"
 
-/* This file is two files in one: the assembler tail, which owns the DynASM
- * globals and the machine-code entry, and ~1,960 lines of helpers the C
- * interpreter calls through 21 entry points. TV_ENABLE_JIT gates only the
- * first; dropping the whole file would fail the link. The CMake option of the
- * same name sets it to 0; every supported platform, Windows included, builds
- * the backend by default. */
-#ifndef TV_ENABLE_JIT
-#define TV_ENABLE_JIT 1
+#ifndef TV_ENABLE_ASM
+#define TV_ENABLE_ASM 1
 #endif
 
 #include "tv_malloc.h"
@@ -49,7 +43,7 @@ _Static_assert(TV_ERR_STACK_OVF == -2,
 #include <inttypes.h>
 #include <math.h>
 #include <errno.h>
-#if TV_ENABLE_JIT
+#if TV_ENABLE_ASM
 extern void** tv_dynasm_build(void);
 #endif
 
@@ -67,7 +61,7 @@ _Static_assert(offsetof(tv_coroutine, regfile.regs) == 16, "DynASM hardcodes tv_
 #include <string.h>
 #include <stdatomic.h>
 
-#if TV_ENABLE_JIT
+#if TV_ENABLE_ASM
 #if defined(__x86_64__) || defined(_M_X64)
 #include "vm_x86_64_globals.h"
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -78,7 +72,7 @@ _Static_assert(offsetof(tv_coroutine, regfile.regs) == 16, "DynASM hardcodes tv_
 
 typedef int (*tv_vm_entry_fn)(tv_core* core, uint32_t* pc, void** dispatch_table);
 static tv_vm_entry_fn vm_entry_fn = NULL;
-#endif /* TV_ENABLE_JIT */
+#endif /* TV_ENABLE_ASM */
 
 
 
@@ -1898,7 +1892,7 @@ int tv_guard_run_child(tv_core* core) {
     static _Atomic int use_asm = -1;                 /* workers run children in place at once: every one may set it, to the same value */
     int ua = atomic_load_explicit(&use_asm, memory_order_relaxed);
     if (ua < 0) {
-        ua = TV_ENABLE_JIT && tv_env_first("TV_NO_ASM") != '1';
+        ua = TV_ENABLE_ASM && tv_env_first("TV_NO_ASM") != '1';
         atomic_store_explicit(&use_asm, ua, memory_order_relaxed);
     }
     if (guard_simple_child(core)) { core->single_step = 0; core->guard_bounce = 0; return tv_core_run(core); }
@@ -3106,7 +3100,7 @@ static int asm_fallback_exec(tv_core* core) {
 
 
 
-#if TV_ENABLE_JIT
+#if TV_ENABLE_ASM
 #define DISPATCH_SIZE   256
 #define HELPER_SLOTS    14
 #define TABLE_SIZE      (DISPATCH_SIZE + HELPER_SLOTS)
@@ -3435,10 +3429,10 @@ void** tv_asm_dispatch_init(void) {
 }
 
 #undef G
-#endif /* TV_ENABLE_JIT */
+#endif /* TV_ENABLE_ASM */
 
 
-#if !TV_ENABLE_JIT
+#if !TV_ENABLE_ASM
 void*  tv_dynasm_code_base = NULL;
 size_t tv_dynasm_code_size = 0;
 #endif
@@ -3603,7 +3597,7 @@ void tv_null_trap_thread_init(void) {
     if (sigaltstack(&ss, NULL) != 0) return;
     g_tls_null_armed = 1;
 }
-#elif defined(_WIN32) && defined(_M_X64) && TV_ENABLE_JIT
+#elif defined(_WIN32) && defined(_M_X64) && TV_ENABLE_ASM
 /* The same classifier as the signal arm, as a vectored exception handler. */
 extern void*  tv_dynasm_code_base;
 extern size_t tv_dynasm_code_size;
@@ -3650,7 +3644,7 @@ void tv_null_trap_install(void* stub_addr) { (void)stub_addr; }
 void tv_null_trap_thread_init(void) {}
 #endif
 
-#if TV_ENABLE_JIT
+#if TV_ENABLE_ASM
 int tv_core_run_asm(tv_core* core) {
     if (!core || !core->program) return -1;
 
@@ -3747,7 +3741,7 @@ int tv_core_run_asm(tv_core* core) {
     return rc;
 }
 
-#else /* !TV_ENABLE_JIT */
+#else /* !TV_ENABLE_ASM */
 
 /* No backend on this platform. The symbol stays so TV_CORE_RUN still links;
  * tv_should_use_asm() is forced off beside it, so this is not reached in
@@ -3756,4 +3750,4 @@ int tv_core_run_asm(tv_core* core) {
     return tv_core_run(core);
 }
 
-#endif /* TV_ENABLE_JIT */
+#endif /* TV_ENABLE_ASM */

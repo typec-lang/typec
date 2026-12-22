@@ -309,6 +309,7 @@ static void ffi_proc_wait(tv_core *core, tv_reg *args) {
     }
     tv_subprocess_status st;
     tv_subprocess_error  err = tv_subprocess_wait(p, &st);
+    if (err == TV_SP_OK && !st.exited && !st.signaled) err = TV_SP_ERR_SYSTEM;
     if (err != TV_SP_OK) {
         args[0].i64 = 0; args[1].i64 = 0; args[2].i64 = (int64_t)err;
         return;
@@ -331,7 +332,7 @@ static void ffi_proc_try_wait(tv_core *core, tv_reg *args) {
         args[0].i64 = 0; args[1].i64 = 0; args[2].i64 = 0;
         return;
     }
-    int exited    = st.running ? 0 : 1;
+    int exited    = st.exited || st.signaled;
     int exit_code = st.signaled ? st.term_signal : st.exit_code;
     args[0].i64 = (int64_t)exited;
     args[1].i64 = exited ? (int64_t)exit_code : 0;

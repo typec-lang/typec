@@ -63,6 +63,31 @@ static int emit_bulk(FILE* dest, int stream) {
 }
 
 static int child_main(const char* mode) {
+#ifndef _WIN32
+    if (!strcmp(mode, "null-streams")) {
+        struct stat expected, actual;
+        if (stat("/dev/null", &expected) != 0) return 1;
+        for (int i = 0; i < 3; i++) {
+            if (fstat(i, &actual) != 0 || !S_ISCHR(actual.st_mode) || actual.st_rdev != expected.st_rdev) return 2;
+        }
+        char ch;
+        return read(0, &ch, 1) != 0 || write(1, "x", 1) != 1 || write(2, "y", 1) != 1;
+    }
+    if (!strcmp(mode, "closed-launch")) {
+        const char* argv[] = {self_path, "cat", NULL};
+        for (int i = 0; i < 3; i++) close(i);
+        tv_subprocess* child = tv_subprocess_spawnv(argv, NULL);
+        if (!child) return 1;
+        int sent = tv_subprocess_write_stdin(child, "x", 1) == 1;
+        tv_subprocess_close_stdin(child);
+        char ch;
+        int echoed = tv_subprocess_read_stdout(child, &ch, 1) == 1 && ch == 'x';
+        tv_subprocess_status st;
+        int done = tv_subprocess_wait(child, &st) == TV_SP_OK && st.exited && st.exit_code == 0;
+        tv_subprocess_destroy(child);
+        return !(sent && echoed && done);
+    }
+#endif
     if (!strcmp(mode, "bulk-out") || !strcmp(mode, "bulk-err") || !strcmp(mode, "early-eof")) {
 #ifdef _WIN32
         _setmode(_fileno(stdout), _O_BINARY);
@@ -232,6 +257,20 @@ static void case_inherited_input(int headless) {
     tv_subprocess_destroy(p);
 }
 #else
+static void case_null_streams(const char* mode) {
+    const char* argv[3];
+    child_argv(mode, argv);
+    tv_subprocess_options opts = {0};
+    opts.argv = argv;
+    opts.in.kind = opts.out.kind = opts.err.kind = TV_SP_STDIO_IGNORE;
+    tv_subprocess* child = tv_subprocess_spawn(&opts, NULL);
+    ok(child != NULL, "start child with ignored streams");
+    if (!child) return;
+    tv_subprocess_status st;
+    ok(tv_subprocess_wait(child, &st) == TV_SP_OK && st.exited && st.exit_code == 0, mode);
+    tv_subprocess_destroy(child);
+}
+
 static void case_capture_error(void) {
     printf("paired read error\n");
     const char* argv[3];
@@ -249,6 +288,54 @@ static void case_capture_error(void) {
     tv_subprocess_kill(p);
     tv_subprocess_wait(p, NULL);
     tv_subprocess_destroy(p);
+}
+#endif
+
+#ifdef __APPLE__
+static void case_unrelated_writer(void) {
+    printf("unrelated pipe writer\n");
+    int fds[2];
+    if (pipe(fds) != 0) {
+        ok(0, "create a pipe before setting close-on-exec");
+        return;
+    }
+    const char* argv[3];
+    child_argv("cat", argv);
+    tv_subprocess_options opts = {0};
+    opts.argv = argv;
+    opts.in.kind = TV_SP_STDIO_PIPE;
+    opts.out.kind = opts.err.kind = TV_SP_STDIO_IGNORE;
+    tv_subprocess* other = tv_subprocess_spawn(&opts, NULL);
+    ok(other != NULL, "start a child blocked on its own stdin");
+
+    child_argv("echo", argv);
+    opts.in.kind = TV_SP_STDIO_IGNORE;
+    opts.out.kind = TV_SP_STDIO_FD;
+    opts.out.fd = fds[1];
+    tv_subprocess* writer = tv_subprocess_spawn(&opts, NULL);
+    close(fds[1]);
+    ok(writer != NULL, "pass the writer explicitly to the intended child");
+    tv_subprocess_status st;
+    if (writer) {
+        ok(tv_subprocess_wait(writer, &st) == TV_SP_OK && st.exited && st.exit_code == 7,
+           "the intended writer exited");
+        tv_subprocess_destroy(writer);
+    }
+    if (tv_subprocess_set_nonblocking(fds[0], 1) != 0) {
+        ok(0, "make the EOF check nonblocking");
+    } else {
+        char buf[32];
+        ok(read(fds[0], buf, sizeof buf) == 9 && !memcmp(buf, "to-stdout", 9),
+           "the selected stdout arrived");
+        ok(read(fds[0], buf, sizeof buf) == 0, "EOF arrives while the unrelated child is alive");
+    }
+    close(fds[0]);
+    if (other) {
+        ok(tv_subprocess_poll(other, &st) == TV_SP_OK && st.running, "the other child is still waiting");
+        tv_subprocess_close_stdin(other);
+        ok(tv_subprocess_wait(other, &st) == TV_SP_OK && st.exited && st.exit_code == 0, "release the other child");
+        tv_subprocess_destroy(other);
+    }
 }
 #endif
 
@@ -585,9 +672,9 @@ int main(int argc, char** argv) {
         printf("%s|%s", argv[0], argv[2]);
         return 0;
     }
+    resolve_self(argv[0]);
     if (argc == 2) return child_main(argv[1]);
 
-    resolve_self(argv[0]);
     printf("driving %s\n\n", self_path);
 
     case_streams_and_exit_code();
@@ -599,6 +686,11 @@ int main(int argc, char** argv) {
     case_inherited_input(1);
 #else
     case_capture_error();
+    case_null_streams("null-streams");
+    case_null_streams("closed-launch");
+#endif
+#ifdef __APPLE__
+    case_unrelated_writer();
 #endif
     case_stdin_round_trip();
     case_combine_stderr();

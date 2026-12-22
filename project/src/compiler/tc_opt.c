@@ -35,7 +35,8 @@ static unsigned default_mask(void) {
     return (1u << TC_OPT_FOLD) | (1u << TC_OPT_LAYOUT) | (1u << TC_OPT_COALESCE) | (1u << TC_OPT_ISEL)
          | (1u << TC_OPT_FORLOOP)   /* family B: both boxes' OFF-vs-ON gates 2830/2830 (x86 d97599fa1, arm64 a50825567) */
          | (1u << TC_OPT_RUNAWAIT)
-         | (1u << TC_OPT_MBPOST);
+         | (1u << TC_OPT_MBPOST)
+         | (1u << TC_OPT_DCE);
 }
 
 static unsigned opt_mask_ = 0;
@@ -403,6 +404,98 @@ static void constfold_func(tc_ir_func *f) {
     free(ndefs); free(known); free(kval);
 }
 
+typedef struct {
+    const tc_ir_func *fn;
+    int index;
+} dce_name;
+
+static int dce_name_order(const tc_ir_func *f, const char *name, int n) {
+    int len = f->namelen < n ? f->namelen : n;
+    int cmp = memcmp(f->name, name, (size_t)len);
+    return cmp ? cmp : f->namelen - n;
+}
+
+static int dce_compare(const void *a, const void *b) {
+    const tc_ir_func *x = ((const dce_name *)a)->fn;
+    const tc_ir_func *y = ((const dce_name *)b)->fn;
+    return dce_name_order(x, y->name, y->namelen);
+}
+
+static int dce_target(const tc_ir_instr *in) {
+    switch (in->op) {
+        case TC_IROP_CALL: case TC_IROP_TAILREC: case TC_IROP_FUNC_REF:
+        case TC_IROP_CLASS_ALLOC:
+            return 1;
+        case TC_IROP_CORO_ALLOC: case TC_IROP_SPAWN:
+            return in->a == TC_VREG_NONE;
+        default:
+            return 0;
+    }
+}
+
+static int dce_lower_bound(const dce_name *names, int n, const char *key, int len) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (dce_name_order(names[mid].fn, key, len) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static void prune_functions(tc_ir_program *p) {
+    int n = p->nfuncs, entry = -1;
+    if (n < 2 || p->nffi) return;
+    for (int i = 0; i < n; i++) {
+        const tc_ir_func *f = p->funcs[i];
+        if (f->errors || !f->name || f->namelen <= 0) return;
+        if (!f->is_entry) continue;
+        if (entry >= 0) return;
+        entry = i;
+    }
+    if (entry < 0) return;
+
+    dce_name *names = malloc((size_t)n * sizeof *names);
+    int *queue = malloc((size_t)n * sizeof *queue);
+    unsigned char *live = calloc((size_t)n, 1);
+    if (!names || !queue || !live) goto cleanup;
+    for (int i = 0; i < n; i++) names[i] = (dce_name){ p->funcs[i], i };
+    qsort(names, (size_t)n, sizeof *names, dce_compare);
+
+    live[entry] = 1;
+    queue[0] = entry;
+    int count = 1;
+    for (int i = 0; i < count; i++) {
+        const tc_ir_func *f = p->funcs[queue[i]];
+        for (int j = 0; j < f->ncode; j++) {
+            const tc_ir_instr *in = &f->code[j];
+            if (!dce_target(in)) continue;
+            const char *key = in->name;
+            int len = in->namelen;
+            if (!key || len <= 0) goto cleanup;
+            for (int k = dce_lower_bound(names, n, key, len); k < n; k++) {
+                const tc_ir_func *g = names[k].fn;
+                if (g->namelen < len || memcmp(g->name, key, (size_t)len)) break;
+                if (in->op == TC_IROP_CLASS_ALLOC) {
+                    if (g->namelen - len <= 1 || g->name[len] != '.') continue;
+                } else if (g->namelen != len) break;
+                int next = names[k].index;
+                if (!live[next]) {
+                    live[next] = 1;
+                    queue[count++] = next;
+                }
+            }
+        }
+    }
+
+    p->nfuncs = 0;
+    for (int i = 0; i < n; i++) if (live[i]) p->funcs[p->nfuncs++] = p->funcs[i];
+cleanup:
+    free(live);
+    free(queue);
+    free(names);
+}
+
 int tc_opt_run(tc_ir_program *p) {
     opt_init();
     int bad = validate_all(p, "post-lowering");        /* baseline: the lowerer itself must be sound */
@@ -421,8 +514,13 @@ int tc_opt_run(tc_ir_program *p) {
                     memcmp(p->funcs[i]->name, dfn, (size_t)p->funcs[i]->namelen) == 0)
                     tc_ir_func_dump(p->funcs[i], stderr);
     }
-    /* transform passes are appended here one at a time, each followed by
-     * validate_all(p, "after <pass>") — see the /goal contract. */
+    if (!bad && tc_opt_enabled(TC_OPT_DCE)) {
+        int before = p->nfuncs;
+        prune_functions(p);
+        if (p->nfuncs != before) bad = validate_all(p, "after function reachability");
+        if (getenv("TYPEC_OPT_VERBOSE"))
+            fprintf(stderr, "typec: opt: dce: retained %d of %d functions\n", p->nfuncs, before);
+    }
     if (getenv("TYPEC_OPT_VERBOSE"))
         fprintf(stderr, "typec: opt: validated %d function(s), %d violation(s), passes:%s\n",
                 p->nfuncs, bad, opt_mask_ ? "" : " (none)");

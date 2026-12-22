@@ -257,7 +257,6 @@ const char *fn_value_name(cg_ctx *cg, tc_expr *e, tc_decl *fd, int *outlen);
 int call_binds(cg_ctx *cg, tc_decl *cd, tc_expr *e, tc_gbind *binds, int *nb);
 tc_decl *impl_decl_of(cg_ctx *cg, const tc_decl *cls, const tc_type *sup);
 int impl_adoption_binds(cg_ctx *cg, const tc_decl *host, const tc_decl *impl, tc_gbind *cb, int ncb, tc_gbind *out, int cap);
-tc_decl *cg_extern_of_path(cg_ctx *cg, tc_expr *e);
 int global_of_ident(cg_ctx *cg, const char *name, int len);
 tc_decl *cg_namespace_of_path(cg_ctx *cg, tc_expr *e);
 const char *mono_get(cg_ctx *cg, tc_decl *d, tc_gbind *binds, int nbinds, int *out_len);
@@ -309,7 +308,6 @@ int lower_coro_saved_args(cg_ctx *cg, tc_expr *e, tc_vreg **args, signed char **
 tc_vreg emit_coro_saved_resume(cg_ctx *cg, tc_vreg coro, tc_sem *inst, tc_vreg *args, signed char *nb, int nargs);
 tc_vreg yield_input_dests(cg_ctx *cg, tc_ir_instr *in, tc_sem *rs);
 tc_sem *coro_fn_sem(cg_ctx *cg, tc_sem *cs);
-tc_vreg lower_coro_resume_n(cg_ctx *cg, tc_vreg coro, tc_sem *fnsem, tc_expr **argv, int nargs);
 tc_sem *method_ret_sem_at(cg_ctx *cg, const tc_method *me, const method_ctx *mc);
 /* Type a multi-dest call's results from its TUPLE return sem (fills desttypes
  * + per-dest null bits). Every hand-rolled dests[]/ndests site MUST call this —
@@ -391,6 +389,8 @@ tc_vreg lower_e_when(cg_ctx *cg, tc_expr *e);
 tc_vreg lower_e_with(cg_ctx *cg, tc_expr *e);
 /* how a message crosses (tc_cg_calls.c): 0 a scalar, 1 a channel, 6 a lightweight object copied into a packet, 4 a when body, 2 an exported object (never admitted) */
 int chan_send_prefix(cg_ctx *cg, tc_expr *val, tc_sem *payload);
+tc_decl *cg_checked_body(cg_ctx *cg, tc_decl *d, const tc_gbind *binds, int n);
+const tc_method *cg_checked_method(cg_ctx *cg, const tc_decl *owner, const tc_method *method, const tc_gbind *binds, int n);
 tc_ir_func *lower_fn_inst(cg_ctx *parent, tc_decl *d, const char *name, int namelen, tc_gbind *gbinds, int ngbinds);
 tc_ir_func *lower_fn(cg_ctx *parent, tc_decl *d);
 cg_nested *nested_find(cg_ctx *cg, const tc_decl *d);

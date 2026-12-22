@@ -108,7 +108,7 @@ static void clear_stmt(tc_stmt *s) {
         for (int k = 0; k < c->nalts; k++) clear_expr(c->alts[k]);
     }
     if (s->fndecl) { clear_fn(s->fndecl); s->fndecl->sem_ret = NULL; }
-    s->range_sem = NULL; s->exhaustive = 0;
+    s->coro_inst = s->range_sem = NULL; s->direct_iter = s->exhaustive = 0;
 }
 
 static void clear_method(tc_method *m) {

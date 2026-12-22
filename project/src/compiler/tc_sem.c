@@ -470,6 +470,10 @@ static int nominal_has_const_view(tc_sem *t) {
     }
 }
 
+tc_sem *tc_sem_deferred_result(tc_sem_ctx *c) {
+    return requal(c, tc_sem_prim(c, TCS_ANY), TC_SEM_DEFERRED, NULL);
+}
+
 tc_sem *tc_sem_const(tc_sem_ctx *c, tc_sem *t) {
     if (!t || tc_sem_is_const(t)) return t;
     tc_sem *cached = atomic_load_explicit(&t->cq, memory_order_acquire);

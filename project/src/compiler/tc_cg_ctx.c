@@ -241,8 +241,8 @@ tc_sem *expr_sem(cg_ctx *cg, tc_expr *e) {
         cg->ovr_stack[cg->novr_stack++] = e;             /* re-entrancy guard: args call expr_sem */
         tc_decl *cd = reresolve_overload(cg, e, (tc_decl *)e->rdecl);
         cg->novr_stack--;
-        if (cd && cd != (tc_decl *)e->rdecl && cd->ret) {
-            tc_sem *crs = cg_decl_type(cg, cd, cd->ret);
+        if (cd && (cd != (tc_decl *)e->rdecl || (tc_sem_is_deferred(s) && !cd->ngenerics))) {
+            tc_sem *crs = cd->ret ? cg_decl_type(cg, cd, cd->ret) : (tc_sem *)cd->sem_ret;
             if (crs) crs = tc_subst(cg->cc->sem, crs, cg->gbinds, cg->ngbinds);
             if (crs) s = crs;
         }

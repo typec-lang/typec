@@ -94,9 +94,11 @@ tc_vreg emit_type_test(cg_ctx *cg, tc_vreg v, tc_sem *ssem, tc_type *target) {
     if (ts && cg->ngbinds > 0) ts = tc_subst(cg->cc->sem, ts, cg->gbinds, cg->ngbinds);
     tc_vreg r = lower_is_iface(cg, v, ssem, ts);
     if (r != TC_VREG_NONE || cg->fn->errors) return r;
-    if (class_decl_of(ts)) {
-        tc_gbind gb[TC_MAX_GENERICS]; int ngb = 0, cl = 0;
-        const char *cn = class_mono_name(cg, ts, &cl, gb, &ngb);
+    tc_decl *cls = class_decl_of(ts);
+    if (cls) {
+        tc_gbind gb[TC_MAX_GENERICS]; int cl = 0;
+        int ngb = recv_class_binds(ts, gb, TC_MAX_GENERICS);
+        const char *cn = ngb ? struct_mono_name(cg, cls, gb, ngb, &cl) : type_ir_name(cls, &cl);
         if (cn) {
             tc_vreg d = tc_ir_new_reg(cg->fn);
             tc_ir_instr *ck = tc_ir_emit(cg->fn, TC_IROP_IS_CLASS);

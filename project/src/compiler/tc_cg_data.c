@@ -141,7 +141,7 @@ tc_sem *struct_field_sem(cg_ctx *cg, tc_sem *st, const char *nm, int nl) {
  * `arr[-i]` ≡ `arr[arr.length - i]`. Others lower normally. */
 static tc_vreg lower_array_index(cg_ctx *cg, tc_vreg arr, tc_expr *ix) {
     tc_ir_func *f = cg->fn;
-    if (ix && ix->kind == TC_E_UNARY && ix->op == TC_TOK_MINUS) {
+    if (tc_reverse_marker(ix)) {
         tc_vreg off = lower_expr(cg, ix->a);
         if (off == TC_VREG_NONE) return TC_VREG_NONE;
         tc_ir_type u64 = tc_ir_scalar_t(TC_IRS_U64);
@@ -308,12 +308,24 @@ tc_vreg lower_e_bool(cg_ctx *cg, tc_expr *e) {
     return d;
 }
 
+static tc_vreg lower_fn_value(cg_ctx *cg, tc_expr *e, tc_decl *d) {
+    int len;
+    const char *name = fn_value_name(cg, e, d, &len);
+    if (!name) return TC_VREG_NONE;
+    tc_vreg ref = tc_ir_new_reg(cg->fn);
+    tc_ir_instr *in = tc_ir_emit(cg->fn, TC_IROP_FUNC_REF);
+    in->dest = ref; in->name = name; in->namelen = len; in->type = tc_ir_ptr_t(TC_IRP_CLOSURE);
+    return ref;
+}
+
 /* `TC_E_IDENT` */
 tc_vreg lower_e_ident(cg_ctx *cg, tc_expr *e) {
     tc_ir_func *f = cg->fn;
     cg_nested *nested = e->rdecl ? nested_find(cg, (tc_decl *)e->rdecl) : NULL;
     if (nested && !(nested = nested_of_use(cg, nested, e))) return TC_VREG_NONE;
     if (nested) return nested_value(cg, nested);
+    tc_decl *local = e->rdecl;
+    if (local && local->kind == TC_D_FN && local->is_nested && local->ngenerics) return lower_fn_value(cg, e, local);
     tc_vreg r = cg_lookup(cg, e->name, e->namelen);       /* param / local register */
     if (r != TC_VREG_NONE) return cg_held_read(cg, r, expr_irtype(cg, e));
     {   /* a namespace member through the enclosing chain: a fn used as a value (its dotted name); a
@@ -323,11 +335,7 @@ tc_vreg lower_e_ident(cg_ctx *cg, tc_expr *e) {
             tc_decl *picked = (tc_decl *)e->rfn;              /* the overload the checker took for this value */
             if (picked && picked->kind == TC_D_FN && picked->parent_ns == nsm->parent_ns && picked->name &&
                 picked->namelen == nsm->namelen && memcmp(picked->name, nsm->name, (size_t)nsm->namelen) == 0) nsm = picked;
-            int dl; const char *dn = fn_value_name(cg, e, nsm, &dl);
-            if (!dn) return TC_VREG_NONE;
-            tc_vreg d = tc_ir_new_reg(f);
-            tc_ir_instr *in = tc_ir_emit(f, TC_IROP_FUNC_REF); in->dest = d; in->name = dn; in->namelen = dl; in->type = tc_ir_ptr_t(TC_IRP_CLOSURE);
-            return d;
+            return lower_fn_value(cg, e, nsm);
         }
     }
     {   int gi = global_of_ident(cg, e->name, e->namelen);   /* module-level / namespace const → GLOBAL_GET */
@@ -339,13 +347,7 @@ tc_vreg lower_e_ident(cg_ctx *cg, tc_expr *e) {
          * files' same-name fns and `import f as g` aliases resolve to the right declaration) */
         tc_sym *fy = (cg->cc && cg->cc->scope) ? tc_scope_lookup(cg->cc->scope, e->name, e->namelen) : NULL;
         tc_decl *fd = (fy && fy->kind == TC_SYM_FN) ? (e->rfn ? e->rfn : fy->decl ? fy->decl : (fy->noverloads > 0 ? fy->overloads[0] : NULL)) : NULL;
-        if (fd) {
-            int dl; const char *dn = fn_value_name(cg, e, fd, &dl);
-            if (!dn) return TC_VREG_NONE;
-            tc_vreg d = tc_ir_new_reg(f);
-            tc_ir_instr *in = tc_ir_emit(f, TC_IROP_FUNC_REF); in->dest = d; in->name = dn; in->namelen = dl; in->type = tc_ir_ptr_t(TC_IRP_CLOSURE);
-            return d;
-        }
+        if (fd) return lower_fn_value(cg, e, fd);
     }
     /* A bare name inside a method IS `this.<name>` — `value` means `this.value`.
      * The checker already resolved it and stamped this node with the
@@ -452,10 +454,9 @@ tc_vreg lower_e_assign(cg_ctx *cg, tc_expr *e) {
     if (e->a && e->a->kind == TC_E_INDEX && e->a->a && e->a->nlist >= 1 && e->op != TC_TOK_ASSIGN) {
         /* `v[i, j] op= x` on a class/struct-proto/interface: base and indices once, "[]"(v, i, j), the operator, "[]="(v, i, j, r) */
         int n = e->a->nlist;
-        int rev = n == 1 && e->a->list[0]->kind == TC_E_UNARY && e->a->list[0]->op == TC_TOK_MINUS;
-        int wnl = 0; const char *wnm = NULL; const char *wop = "[-]="; int wol = 4;
-        int wkind = rev ? op_dispatch(cg, e, expr_sem(cg, e->a->a), wop, wol, 2, &wnm, &wnl) : 0;
-        if (!wkind) { wop = "[]="; wol = 3; wkind = op_dispatch(cg, e, expr_sem(cg, e->a->a), wop, wol, n + 1, &wnm, &wnl); }
+        int rev = tc_reverse_index(e->a);
+        int wnl = 0; const char *wnm = NULL; const char *wop = tc_index_operator(e->a, 1); int wol = rev ? 4 : 3;
+        int wkind = op_dispatch(cg, e, expr_sem(cg, e->a->a), wop, wol, n + 1, &wnm, &wnl);
         int rnl = 0; const char *rnm = NULL; const char *rop = wol == 4 ? "[-]" : "[]"; int rol = wol - 1;
         int rkind = wkind ? op_dispatch(cg, e->a, expr_sem(cg, e->a->a), rop, rol, wol == 4 ? 1 : n, &rnm, &rnl) : 0;
         if (wkind && rkind) {
@@ -489,10 +490,9 @@ tc_vreg lower_e_assign(cg_ctx *cg, tc_expr *e) {
     }
     if (e->a && e->a->kind == TC_E_INDEX && e->a->a && e->a->nlist >= 1 && e->op == TC_TOK_ASSIGN) {
         int n = e->a->nlist;
-        int rev = n == 1 && e->a->list[0]->kind == TC_E_UNARY && e->a->list[0]->op == TC_TOK_MINUS;
-        int onl = 0; const char *onm = NULL; const char *opn = "[-]="; int opl = 4;
-        int okind = rev ? op_dispatch(cg, e->a, expr_sem(cg, e->a->a), opn, opl, 2, &onm, &onl) : 0;
-        if (!okind) { opn = "[]="; opl = 3; okind = op_dispatch(cg, e->a, expr_sem(cg, e->a->a), opn, opl, n + 1, &onm, &onl); }
+        int rev = tc_reverse_index(e->a);
+        int onl = 0; const char *onm = NULL; const char *opn = tc_index_operator(e->a, 1); int opl = rev ? 4 : 3;
+        int okind = op_dispatch(cg, e->a, expr_sem(cg, e->a->a), opn, opl, n + 1, &onm, &onl);
         if (okind) {                                      /* `v[i, j] = x` on a class/struct-proto/interface → "[]="(v, i, j, x) */
             tc_sem *rsem = expr_sem(cg, e->a->a);
             int arity = opl == 4 ? 2 : n + 1;
@@ -743,7 +743,7 @@ tc_vreg lower_e_index(cg_ctx *cg, tc_expr *e) {
             tc_vreg sv = lower_expr(cg, e->a);
             if (sv == TC_VREG_NONE) return TC_VREG_NONE;
             tc_ir_type u64 = tc_ir_scalar_t(TC_IRS_U64);
-            int rev = e->nlist == 1 && e->list[0]->kind == TC_E_UNARY && e->list[0]->op == TC_TOK_MINUS;
+            int rev = tc_reverse_index(e);
             tc_vreg ix[2];
             for (int i = 0; i < e->nlist; i++)
                 if ((ix[i] = lower_expr(cg, rev ? e->list[i]->a : e->list[i])) == TC_VREG_NONE) return TC_VREG_NONE;
@@ -791,13 +791,11 @@ tc_vreg lower_e_index(cg_ctx *cg, tc_expr *e) {
         }
     }
     if (e->nlist < 1) return TC_VREG_NONE;
-    {   /* `v[i, j]` on a class/struct-proto with `fn [](…)` → CALL "<n>.[]"(v, i, j);
-         * `v[-i]` prefers a `fn [-](…)` reverse-index overload (index passed positive) */
+    {
         int n = e->nlist;
-        int rev = n == 1 && e->list[0]->kind == TC_E_UNARY && e->list[0]->op == TC_TOK_MINUS;
-        int onl = 0; const char *onm = NULL; const char *opn = "[-]"; int opl = 3;
-        int okind = rev ? op_dispatch(cg, e, expr_sem(cg, e->a), opn, opl, 1, &onm, &onl) : 0;
-        if (!okind) { opn = "[]"; opl = 2; okind = op_dispatch(cg, e, expr_sem(cg, e->a), opn, opl, n, &onm, &onl); }
+        int rev = tc_reverse_index(e);
+        int onl = 0; const char *onm = NULL; const char *opn = tc_index_operator(e, 0); int opl = rev ? 3 : 2;
+        int okind = op_dispatch(cg, e, expr_sem(cg, e->a), opn, opl, n, &onm, &onl);
         if (okind) {
             tc_sem *rsem = expr_sem(cg, e->a);
             int cap = operator_param_count(cg, e, rsem, opn, opl, n) + 1;

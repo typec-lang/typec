@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build typev with -DTV_TESTING=ON -DTV_TEST_PUBLIC_PID_START=4294967295 and the default JIT.
+# Build typev with -DTV_TESTING=ON -DTV_TEST_PUBLIC_PID_START=4294967295 and the default DynASM interpreter.
 # BUILD_DIR=build/bin TYPEV=build-high/bin/typev bash tests/tools/share-guard-pid.sh
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

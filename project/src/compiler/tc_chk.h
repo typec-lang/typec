@@ -110,6 +110,7 @@ int in_std_shared(const tc_check *cc);
 /* inside a `when` body, run by its owner (a spawned lambda in it is not) */
 int tc_in_when_body(tc_check *cc);
 int int_literal_fits(tc_expr *lit, tc_sem_kind k);
+int int_literal_in_range(tc_expr *e, tc_sem_kind k);
 int tc_arena_scalar(tc_sem *t);
 int tc_lightweight(tc_check *cc, tc_sem *t);   /* a channel message copies: 1 yes, 0 no, 2 undecided until substitution */
 int tc_scope_in_when_body(const tc_scope *q);
@@ -122,6 +123,7 @@ tc_scope *ns_member_scope(tc_check *cc, tc_scope *g, tc_decl *nsd);
 tc_method *builtin_proto_decl(tc_check *cc, const char *proto, int plen, const char *nm, int nl);
 tc_method *proto_method_decl(tc_check *cc, const tc_sem *recv, const char *nm, int nl, int want_np);
 tc_sem *proto_method_arity(tc_check *cc, const tc_sem *recv, const char *nm, int nl, int want_np);
+tc_sem *setter_call_sig(tc_check *cc, tc_sem *sig, int na);
 tc_sem *proto_method_sig(tc_check *cc, tc_sem *recv, const char *nm, int nl, int want_np);
 tc_sem *proto_method(tc_check *cc, const tc_sem *recv, const char *nm, int nl);
 tc_sem *proto_operator_call(tc_check *cc, tc_expr *e, tc_sem *base, const char *opn, int opl, tc_expr **args, tc_sem **at, int na);
@@ -166,12 +168,23 @@ tc_sem *check_compare(tc_check *cc, tc_expr *e, tc_sem *a, tc_sem *b);
 tc_sem *try_operator(tc_check *cc, tc_expr *e, tc_sem *a, tc_sem *b, tc_token_kind op);
 int opcon_satisfied(tc_check *cc, tc_expr *e, tc_gbind *b, int nb);
 tc_sem *generic_unary_operator(tc_check *cc, tc_expr *e, tc_sem *a);
-tc_sem *scope_param_in(tc_check *cc, tc_sem *t, int depth);
+typedef struct tc_instance_bind {
+    const tc_generic *params;
+    tc_sem *const *args;
+} tc_instance_bind;
+
+typedef struct tc_bound_path {
+    const tc_sem *param;
+    const struct tc_bound_path *prev;
+} tc_bound_path;
+int result_has_deferred_type(tc_sem *t);
+tc_sem *scope_param_in(tc_check *cc, tc_sem *t, const tc_bound_path *path);
 int overload_covers_params(tc_check *cc, tc_sem **sigs, const int *minar, const int *generic, int nc,
                            tc_sem **at, int na, tc_sem **miss, tc_sem **param);
 void report_uncovered(tc_check *cc, tc_expr *e, const char *nm, int nl, tc_sem *miss, tc_sem *param);
+tc_sem *open_overload_result(tc_check *cc, tc_sem **sigs, const int *minar, int nc, tc_sem **at, int na);
 int method_is_overloaded(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm, int nl);
-int method_overloads_cover(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm, int nl, tc_sem **at, int na);
+int method_overloads_cover(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm, int nl, tc_sem **at, int na, tc_sem **result);
 int operator_overloads_open(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm, int nl, tc_sem **at, int na);
 int is_iface_nominal(tc_sem *t);
 int sem_is_value_struct(tc_sem *t);
@@ -179,7 +192,6 @@ tc_sem *class_iface_lub(tc_check *cc, tc_sem *a, tc_sem *b);
 tc_sem *join_nominals(tc_check *cc, tc_sem *a, tc_sem *b);   /* class_iface_lub through a nullable on either side */
 int assignable_ctx(tc_check *cc, tc_expr *e, tc_sem *from, tc_sem *to);
 int strenum_names_literal(tc_sem *t, const tc_expr *e);
-tc_decl *extern_of_path(tc_check *cc, tc_expr *e);
 int variant_constructor_contextual(tc_check *cc, tc_expr *e, tc_sem *actual, tc_sem *expected);
 /* Strict scoped proof; supplies no literal conversions or recovery-type evidence. */
 int prove_type_ctx(tc_check *cc, tc_sem *from, tc_sem *to, tc_relation_proof_kind kind);
@@ -257,6 +269,22 @@ int ffi_result_fault(tc_check *cc, tc_sem *t);
 
 /* tc_chk_instance.c: after abstract body checking; isolated checker owns its scratch arena. */
 /* Returns a private checked body in scratch; original declarations and flows stay unchanged. */
+static inline int instance_owner_arity(const tc_decl *owner, const tc_method *method) {
+    if (!owner || !method) return 0;
+    if (method->is_static && (!owner->aliased || owner->aliased->kind != TC_T_IMPL)) return 0;
+    return owner->ngenerics;
+}
+
+struct tc_nested_home {
+    const tc_decl *source;
+    const tc_decl *outer;
+    const tc_method *method;
+    tc_scope *scope;
+    tc_sem *self;
+    int in_static;
+};
+
+void save_nested_home(tc_check *cc, tc_decl *d, tc_scope *scope);
 tc_decl *tc_check_fn_instance(tc_check *isolated, const tc_decl *original, tc_sem **args, int nargs);
 tc_method *tc_check_method_instance(tc_check *isolated, const tc_decl *cls, const tc_method *method, tc_sem **args, int nargs);
 
@@ -405,7 +433,6 @@ int declared_later(const tc_check *cc, const char *name, int len);
 int declared_later_than(const tc_check *cc, const tc_sym *s, const char *name, int len);
 int params_overlap(tc_check *cc, tc_scope *g, tc_param *a, tc_param *b, int n);
 void check_fn(tc_check *cc, tc_decl *d, tc_scope *parent);
-tc_decl *coro_expr_src(tc_check *cc, tc_expr *init);
 tc_sem *coro_input_sem(tc_check *cc, tc_sem **params, int n);
 tc_sem *cfn_result(tc_check *cc);
 int stmt_has_yield(const tc_stmt *st);
@@ -413,6 +440,7 @@ void check_cfn_body(tc_check *cc, const tc_stmt *block, uint32_t line, uint32_t 
 void check_body_end(tc_check *cc, tc_sem *result, int is_cfn, void *end_flow, uint32_t line, uint32_t col);
 tc_sem *self_nominal(tc_check *cc, tc_scope *sc, tc_decl *cd);
 void check_method(tc_check *cc, tc_decl *clsdecl, tc_method *m, tc_scope *parent);
+void check_class_initializers(tc_check *cc, tc_decl *d, tc_type *b, tc_scope *hs);
 tc_sem *infer_fn_ret(tc_check *cc, tc_decl *d);
 tc_type *find_self_type(tc_type *t, int depth);
 void check_dup_params(tc_check *cc, tc_param *params, int n, uint32_t line, uint32_t col);

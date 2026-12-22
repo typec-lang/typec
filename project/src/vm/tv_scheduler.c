@@ -20,10 +20,8 @@
 #include <assert.h>
 #include <errno.h>
 
-/* TV_NO_ASM turns the backend off at run time; TV_ENABLE_JIT=0 means the build
- * has no backend to turn on, so the choice is not the environment's to make. */
-#ifndef TV_ENABLE_JIT
-#define TV_ENABLE_JIT 1
+#ifndef TV_ENABLE_ASM
+#define TV_ENABLE_ASM 1
 #endif
 
 /* A thread's load for placement: what is waiting to run there (children
@@ -62,7 +60,7 @@ static inline void release_placement(tv_scheduler* sched, struct tv_process* pro
 
 static _Atomic int tv_use_asm = -1;
 static inline int tv_should_use_asm(void) {
-#if !TV_ENABLE_JIT
+#if !TV_ENABLE_ASM
     return 0;
 #else
     int use = atomic_load_explicit(&tv_use_asm, memory_order_relaxed);

@@ -479,7 +479,7 @@ static void reg_method(ops_lower *L, const tc_decl *owner, tc_method *m, const t
     const tc_decl *lex = m->lexical_owner ? m->lexical_owner : owner;
     int kind = lex && lex->kind == TC_D_PROTOTYPE ? TC_BODY_PROTOTYPE : TC_BODY_METHOD;
     char ta[256], on[256];
-    int nc = owner ? owner->ngenerics : 0;
+    int nc = instance_owner_arity(owner, m);
     type_args(ta, sizeof ta, targs, ntargs < nc ? ntargs : nc);
     snprintf(on, sizeof on, "%.*s%s", owner ? owner->namelen : 0, owner ? owner->name : "", ta);
     if (!m->body_expr && !m->body_block) {
@@ -525,13 +525,20 @@ static void reg_bundles(ops_lower *L, tc_decl *d) {
 }
 
 static void reg_init(ops_lower *L, int kind, const tc_decl *owner, const tc_attr *attr, const tc_vardecl *var, tc_expr *init,
-                     const tc_stmt *block, int rank, const char *name, int len, int nth) {
-    int id = body_add(L, kind, kind == TC_BODY_ATTR && owner->ngenerics ? TC_BODYF_GENERIC : 0);
+                     const tc_stmt *block, int rank, const char *name, int len, int nth, const tc_instance_view *instance) {
+    int flags = kind == TC_BODY_ATTR && owner->ngenerics ? TC_BODYF_GENERIC : 0;
+    int id = body_add(L, kind, instance ? TC_BODYF_INSTANCE : flags);
     tc_ops_body *b = &L->p->bodies[id];
     b->owner = owner; b->attr = attr; b->var = var; b->expr = init; b->block = block; b->rank = rank;
     b->path = b->src = path_of(L, owner);
     b->line = init ? init->line : block ? block->line : 0; b->col = init ? init->col : block ? block->col : 0;
-    if (kind == TC_BODY_STATIC_BLOCK) body_name(L, id, "%.*s.static#%d", owner->namelen, owner->name, nth);
+    if (instance) {
+        char ta[256];
+        b->origin = ops_map_get(L, &owner->aliased->attrs[nth]);
+        b->targs = instance->args; b->ntargs = instance->nargs;
+        type_args(ta, sizeof ta, b->targs, b->ntargs);
+        body_name(L, id, "%.*s%s.%.*s=", owner->namelen, owner->name, ta, len, name);
+    } else if (kind == TC_BODY_STATIC_BLOCK) body_name(L, id, "%.*s.static#%d", owner->namelen, owner->name, nth);
     else if (owner && kind != TC_BODY_GLOBAL) body_name(L, id, "%.*s.%.*s=", owner->namelen, owner->name, len, name);
     else body_name(L, id, "%.*s=", len, name);
 }
@@ -552,14 +559,14 @@ static void reg_type(ops_lower *L, tc_decl *d) {
                     int g = global_add(L, a, d, NULL, a);
                     if (ops_literal(a->init)) continue;
                     L->p->globals[g].body = L->p->nbodies;
-                    reg_init(L, TC_BODY_STATIC_ATTR, d, a, NULL, a->init, NULL, a->init_rank, a->name, a->namelen, 0);
+                    reg_init(L, TC_BODY_STATIC_ATTR, d, a, NULL, a->init, NULL, a->init_rank, a->name, a->namelen, 0, NULL);
                 } else if (!ops_literal(a->init)) {
                     ops_map_put(L, a, L->p->nbodies);
-                    reg_init(L, TC_BODY_ATTR, d, a, NULL, a->init, NULL, 0, a->name, a->namelen, 0);
+                    reg_init(L, TC_BODY_ATTR, d, a, NULL, a->init, NULL, 0, a->name, a->namelen, 0, NULL);
                 }
             }
             for (int i = 0; i < t->n_static_blocks; i++)
-                if (t->static_blocks[i]) reg_init(L, TC_BODY_STATIC_BLOCK, d, NULL, NULL, NULL, t->static_blocks[i], 0, NULL, 0, i);
+                if (t->static_blocks[i]) reg_init(L, TC_BODY_STATIC_BLOCK, d, NULL, NULL, NULL, t->static_blocks[i], 0, NULL, 0, i, NULL);
             break;
         case TC_T_NAME: case TC_T_ARRAY: case TC_T_NULLABLE: case TC_T_TUPLE: case TC_T_UNION: case TC_T_JOIN: case TC_T_FN:
         case TC_T_STRUCT: case TC_T_VARIANT: case TC_T_ENUM: case TC_T_OPAQUE: case TC_T_STRENUM: case TC_T_GUARD:
@@ -582,7 +589,7 @@ static void reg_let(ops_lower *L, tc_decl *d) {
         const char *name = v->name ? v->name : "(pattern)";
         int len = v->name ? v->namelen : 9;
         if (d->parent_ns) name = tc_decl_dotted_name(&L->p->arena, d->parent_ns, name, len, &len);
-        reg_init(L, TC_BODY_GLOBAL, d, NULL, v, v->init, NULL, v->init_rank, name, len, 0);
+        reg_init(L, TC_BODY_GLOBAL, d, NULL, v, v->init, NULL, v->init_rank, name, len, 0, NULL);
     }
 }
 
@@ -610,8 +617,18 @@ static void reg_instances(ops_lower *L) {
     for (int i = 0; i < n; i++) {
         tc_instance_view v;
         if (!tc_check_instance_at(L->cc, i, &v)) continue;
+        if (v.method_body && v.original->aliased->kind == TC_T_IMPL) continue;
         if (v.method_body) reg_method(L, v.original, v.method_body, v.method, v.args, v.nargs, NULL, NULL);
-        else if (v.body) reg_fn(L, v.body, v.original, v.args, v.nargs);
+        else if (v.body && v.original->kind == TC_D_TYPE) {
+            const tc_type *t = v.body->aliased;
+            for (int k = 0; k < t->nattrs; k++) {
+                const tc_attr *a = &t->attrs[k];
+                if (!a->init || ops_literal(a->init)) continue;
+                int id = L->p->nbodies;
+                ops_map_put(L, a, id);
+                reg_init(L, TC_BODY_ATTR, v.original, a, NULL, a->init, NULL, 0, a->name, a->namelen, k, &v);
+            }
+        } else if (v.body && !v.original->is_nested) reg_fn(L, v.body, v.original, v.args, v.nargs);
     }
 }
 

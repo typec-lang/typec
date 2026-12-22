@@ -23,8 +23,7 @@ OUT="${OUT:-$ROOT/tests/layered/results-tsan.tsv}"
 WARN_LOG="${OUT%.tsv}-warnings.log"
 mkdir -p "$(dirname "$OUT")"
 
-# The concurrency set. Grown, not shrunk: add tests when new concurrent
-# surface lands (the JIT will bring some).
+# Add tests here when the VM gains concurrent code paths.
 TESTS=(
     typev_concurrency_test
     typev_pid_gen_wrap_test

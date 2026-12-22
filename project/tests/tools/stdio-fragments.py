@@ -26,7 +26,7 @@ def check(name, size, ending, *fragments, at_eof=False):
                                  input=prefix + ending, capture_output=True,
                                  timeout=30, env=env)
             count = b"lines=%d eof" % len(lines)
-            if (run.returncode or not run.stdout.startswith(expected)
+            if (run.returncode or run.stdout != expected
                     or count not in run.stderr.splitlines()):
                 sys.exit(f"{name} ({program}, {engine}) failed: "
                          f"{run.stdout[-100:]!r} {run.stderr[-200:]!r}")

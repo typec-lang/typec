@@ -524,6 +524,20 @@ static int load_functions(tv_reader* r, tv_loaded_program* prog) {
         for (uint32_t j = 0; j < fn->code_size; j++) {
             fn->base[j] = read_u32(r);
         }
+
+        uint32_t tail_size = FRAME_STRIDE((uint32_t)fn->max_reg) + fn->num_params;
+        if (fn->framesize < tail_size) {
+            for (size_t pc = 0; pc < fn->code_size; pc++) {
+                uint32_t word = fn->base[pc];
+                uint8_t op = bc_op(word);
+                if (op == TAILREC) {
+                    fn->framesize = tail_size;
+                    break;
+                }
+                if (op == MB_POST || op == ASK) pc += 1 + (bc_c(word) + 3) / 4;
+                if (op == SHARED_SPAWN) pc++;
+            }
+        }
     }
 
     return 0;

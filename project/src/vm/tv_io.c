@@ -159,7 +159,14 @@ static tv_process* io_claim_waiter(tv_runtime* rt, const tv_io_waiter* w, int er
     if (!proc || !tv_ps_wake_on(&proc->packed_state, TV_PROC_WAITING_FD,
                                 (uintptr_t)(uint32_t)w->io_gen))
         return NULL;
-    if (!err) return proc;
+    if (!err) {
+        if (!w->retry || proc->core.io_req.op != TV_IO_OP_CONNECT) return proc;
+        int fd = proc->core.io_req.fd;
+        int len = (int)sizeof(err);
+        if (w->fd_epoch != io_fd_epoch_now(fd)) err = EBADF;
+        else if (tv_sock_getopt((tv_fd_t)fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
+            err = tv_sock_errno();
+    }
     uint8_t base = proc->core.ffi_base;
     uint8_t rtype = proc->core.io_req.result_type;
     if (rtype == TV_IO_RES_I32 || rtype == TV_IO_RES_I64) {
@@ -1257,6 +1264,8 @@ static inline int io_uring_op_known(uint8_t op) {
     switch (op) {
         case TV_IO_OP_READ:
         case TV_IO_OP_WRITE:
+        case TV_IO_OP_READ_NEXT:
+        case TV_IO_OP_WRITE_NEXT:
         case TV_IO_OP_WRITEV:
         case TV_IO_OP_RECV_SEND_LINKED:
         case TV_IO_OP_ACCEPT:
@@ -1312,6 +1321,12 @@ static int io_submit_backend(struct tv_worker* worker, struct tv_process* proc,
             } else {
                 io_uring_prep_write(sqe, req->fd, req->buf, req->len, req->offset);
             }
+            break;
+        case TV_IO_OP_READ_NEXT:
+            io_uring_prep_read(sqe, req->fd, req->buf, req->len, UINT64_MAX);
+            break;
+        case TV_IO_OP_WRITE_NEXT:
+            io_uring_prep_write(sqe, req->fd, req->buf, req->len, UINT64_MAX);
             break;
         case TV_IO_OP_WRITEV: {
             req->iov[0].iov_base = req->buf;
@@ -2732,9 +2747,6 @@ static int tv_io_process_events(struct tv_worker* worker,
 
         int fd = tv_epoll_data_fd(data);
         int is_timer = tv_epoll_data_is_timer(data);
-
-        /* EPOLLERR and EPOLLHUP are not handled here: the woken process retries
-         * the syscall, which reports the real error itself. */
 
         if ((uint32_t)fd < io->fd_regs_cap) {
             tv_io_fd_reg* reg = &io->fd_regs[fd];

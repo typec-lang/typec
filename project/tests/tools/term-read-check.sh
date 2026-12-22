@@ -17,7 +17,7 @@ check() {
         if [ "$engine" = interp ]; then export TV_NO_ASM=1; else unset TV_NO_ASM; fi
         eval "$feed" | "$build/bin/typev" "$tmp/term.tvbc" "$mode" >"$tmp/out" 2>"$tmp/err"
         local got
-        got="$(grep -av '^typev: ' "$tmp/out")"
+        got="$(cat "$tmp/out")"
         if [ "$got" != "$want" ] || grep -q $'\x1b' "$tmp/out"; then
             echo "term-read-check: FAILED $name ($engine): got '$got', wanted '$want'"
             fail=1
@@ -26,7 +26,7 @@ check() {
 }
 check "redirected info" "printf ''" info "tty=0,0 size=80x24 raw=-1,-1 cursor=0,0"
 python3 "$here/tools/term-cursor-check.py" "$build/bin/typev" "$tmp/term.tvbc" 2>"$tmp/cursor.err" || fail=1
-grep -v '^typev: loaded ' "$tmp/cursor.err" >&2 || true
+grep -Ev '^typev: (loaded |exit code 0$)' "$tmp/cursor.err" >&2 || true
 check "zero-length read" "printf 'x'" zero "zero=0 next=120"
 check "one byte then EOF" "printf 'a'" one "one=97 eof=-1"
 check "clamped reads" "printf 'abcdef'" bytes "bytes=4 abcd rest=2 eof=-1"

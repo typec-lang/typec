@@ -2,29 +2,19 @@
 #ifndef TV_FILE_H
 #define TV_FILE_H
 
-/* Positional file I/O: read and write at an explicit offset without moving the
- * file pointer. The interpreter takes this path inline when a worker has no
- * other runnable work, so it must not disturb shared file state.
- *
- * POSIX has pread/pwrite for exactly this. Windows has no positional call on a
- * CRT descriptor, but ReadFile/WriteFile take the offset in an OVERLAPPED and
- * do not move the handle's pointer either, which is the same guarantee. */
-
 #include "tv_fd.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <errno.h>
+#include <stdio.h>
 
 #if defined(_WIN32)
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include "tv_win_path.h"
 #include <io.h>
 #include <fcntl.h>
 #include <share.h>
 #include <sys/stat.h>
-#include <errno.h>
 #include <string.h>
 #include <stdlib.h>   /* _set_thread_local_invalid_parameter_handler */
 
@@ -77,6 +67,51 @@ static inline HANDLE tv_osfhandle_(tv_fd_t fd) {
     return (HANDLE)h;
 }
 
+static inline ssize_t tv_read(tv_fd_t fd, void* buf, size_t len) {
+    HANDLE h = tv_osfhandle_(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (!len) return 0;
+    DWORD got;
+    if (!ReadFile(h, buf, (DWORD)len, &got, NULL)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_HANDLE_EOF || e == ERROR_BROKEN_PIPE) return 0;
+        errno = e == ERROR_ACCESS_DENIED ? EBADF : tv_win_errno_(e);
+        return -1;
+    }
+    return (ssize_t)got;
+}
+
+static inline ssize_t tv_write(tv_fd_t fd, const void* buf, size_t len, int append) {
+    HANDLE h = tv_osfhandle_(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (!len) return 0;
+    OVERLAPPED end = {0};
+    end.Offset = end.OffsetHigh = MAXDWORD;
+    DWORD put;
+    if (!WriteFile(h, buf, (DWORD)len, &put, append ? &end : NULL)) {
+        DWORD e = GetLastError();
+        errno = e == ERROR_NO_DATA ? EPIPE : e == ERROR_ACCESS_DENIED ? EBADF : tv_win_errno_(e);
+        return -1;
+    }
+    return (ssize_t)put;
+}
+
+static inline int64_t tv_seek(tv_fd_t fd, int64_t offset, int whence) {
+    HANDLE h = tv_osfhandle_(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (GetFileType(h) != FILE_TYPE_DISK) { errno = ESPIPE; return -1; }
+    if (whence == SEEK_SET && offset < 0) { errno = EINVAL; return -1; }
+    LARGE_INTEGER move, position;
+    move.QuadPart = offset;
+    DWORD origin = whence == SEEK_SET ? FILE_BEGIN : whence == SEEK_CUR ? FILE_CURRENT : FILE_END;
+    if (!SetFilePointerEx(h, move, &position, origin)) {
+        DWORD e = GetLastError();
+        errno = e == ERROR_NEGATIVE_SEEK ? EINVAL : tv_win_errno_(e);
+        return -1;
+    }
+    return position.QuadPart;
+}
+
 static inline ssize_t tv_pread(tv_fd_t fd, void* buf, size_t len, uint64_t off) {
     HANDLE h = tv_osfhandle_(fd);
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
@@ -86,9 +121,9 @@ static inline ssize_t tv_pread(tv_fd_t fd, void* buf, size_t len, uint64_t off) 
     ov.OffsetHigh = (DWORD)(off >> 32);
     DWORD got = 0;
     if (!ReadFile(h, buf, (DWORD)len, &got, &ov)) {
-        /* Reading at or past end of file is not an error, it is zero bytes. */
-        if (GetLastError() == ERROR_HANDLE_EOF) return 0;
-        errno = tv_win_errno_(GetLastError());
+        DWORD e = GetLastError();
+        if (e == ERROR_HANDLE_EOF) return 0;
+        errno = e == ERROR_ACCESS_DENIED ? EBADF : tv_win_errno_(e);
         return -1;
     }
     return (ssize_t)got;
@@ -103,7 +138,8 @@ static inline ssize_t tv_pwrite(tv_fd_t fd, const void* buf, size_t len, uint64_
     ov.OffsetHigh = (DWORD)(off >> 32);
     DWORD put = 0;
     if (!WriteFile(h, buf, (DWORD)len, &put, &ov)) {
-        errno = tv_win_errno_(GetLastError());
+        DWORD e = GetLastError();
+        errno = e == ERROR_ACCESS_DENIED ? EBADF : tv_win_errno_(e);
         return -1;
     }
     return (ssize_t)put;
@@ -125,26 +161,16 @@ static inline int tv_close(tv_fd_t fd) {
     return rc;
 }
 
-/* NOTE: the open flags arriving here are the guest's, which are POSIX-shaped.
- * MSVC's _O_* happen to agree on the low bits that matter (RDONLY/WRONLY/RDWR,
- * CREAT, TRUNC, APPEND) but not on the rest, and there is no O_NONBLOCK at all.
- * _O_BINARY is forced because the guest asked for bytes, not text, and without
- * it the CRT rewrites newlines. Mapping the full flag set is the open
- * TV_IO_OP_OPEN question, not something this shim settles. */
 static inline tv_fd_t tv_open(const char* path, int flags, int mode) {
+    wchar_t name[TV_FILE_WPATH_MAX];
+    if (tv_file_wpath(path, name) < 0) return (tv_fd_t)-1;
     int fd = -1;
-    /* _sopen_s rather than _open: it is the non-deprecated spelling, and it
-       makes the sharing mode explicit. _SH_DENYNO is what POSIX open gives —
-       other processes may open the same file concurrently. Anything stricter
-       would make a guest program that opens one file twice fail on Windows
-       alone. */
-    /* Windows keeps one permission bit, not nine: a file is writable or it is
-       read-only. Take that from the owner-write bit of the POSIX mode the
-       caller passed rather than assuming, and ignore the rest, which has no
-       meaning here. */
     int pmode = _S_IREAD | ((mode & 0200) ? _S_IWRITE : 0);
-    if (_sopen_s(&fd, path, flags | _O_BINARY, _SH_DENYNO, pmode) != 0)
+    int rc = _wsopen_s(&fd, name, flags | _O_BINARY, _SH_DENYNO, pmode);
+    if (rc != 0) {
+        errno = rc;
         return (tv_fd_t)-1;
+    }
     return (tv_fd_t)fd;
 }
 
@@ -152,6 +178,23 @@ static inline tv_fd_t tv_open(const char* path, int flags, int mode) {
 
 #include <unistd.h>
 #include <fcntl.h>
+
+static inline ssize_t tv_read(tv_fd_t fd, void* buf, size_t len) {
+    ssize_t n;
+    do { n = read((int)fd, buf, len); } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static inline ssize_t tv_write(tv_fd_t fd, const void* buf, size_t len, int append) {
+    (void)append;
+    ssize_t n;
+    do { n = write((int)fd, buf, len); } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static inline int64_t tv_seek(tv_fd_t fd, int64_t offset, int whence) {
+    return (int64_t)lseek((int)fd, (off_t)offset, whence);
+}
 
 static inline ssize_t tv_pread(tv_fd_t fd, void* buf, size_t len, uint64_t off) {
     return pread((int)fd, buf, len, (off_t)off);

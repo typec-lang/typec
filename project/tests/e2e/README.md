@@ -5,7 +5,7 @@ exits with the code its annotation names.
 
 ```
 //@exit 42      required — the expected exit code
-//@interp       run under the interpreter, not the JIT
+//@interp       force the C interpreter, even in a build with DynASM
 //@nogc         skip the GC-stress re-run (for behaviour the VM cannot survive under stress)
 //@both         run on the C interpreter too: the exit code must agree
 //@nulltrap     the program ends by a null dereference in generated code; an AddressSanitizer

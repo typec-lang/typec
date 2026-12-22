@@ -7,7 +7,7 @@
 # nothing else in the loop, so both backends run the loop in assembly: the
 # count of all fallbacks of the run must stay near the number of growths, far under 1,000.
 #
-# Build typec with -DTV_TESTING=ON and the default JIT.
+# Build typec with -DTV_TESTING=ON and the default DynASM interpreter.
 # Usage: TYPEC=<path> tests/tools/asm-push-check.sh
 set -u
 [ -n "${TYPEC:-}" ] || { echo "asm-push: TYPEC is not set" >&2; exit 3; }

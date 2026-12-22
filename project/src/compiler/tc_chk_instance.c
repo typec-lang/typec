@@ -88,7 +88,7 @@ static tc_expr *copy_expr(body_copy *c, const tc_expr *e) {
     out->sem = NULL;
     out->nctor = NULL; out->nctorlen = 0;
     out->rdecl = NULL; out->rmethod = NULL; out->rstore = NULL; out->pat_type = NULL;
-    out->targs = NULL; out->ntargs = 0;
+    out->targs = NULL; out->ntargs = 0; out->coro_src = NULL;
     out->flow = NULL; out->is_callee = 0;
     out->end_flow = NULL; out->exhaustive = 0; out->const_truth = 0; out->writes_local = 0;
     out->end_flow = NULL; out->exhaustive = 0; out->const_truth = 0;
@@ -119,7 +119,8 @@ static tc_stmt *copy_stmt(body_copy *c, const tc_stmt *s) {
     int fresh;
     tc_stmt *out = copy_node(c, s, sizeof(*out), COPY_STMT, &fresh);
     if (!fresh) return out;
-    out->range_sem = NULL;
+    out->coro_inst = out->range_sem = NULL;
+    out->direct_iter = 0;
     out->flow = NULL; out->end_flow = NULL; out->exhaustive = 0;
     out->stmts = copy_array(c, s->stmts, s->nstmts, sizeof(*out->stmts));
     for (int i = 0; i < s->nstmts; i++) out->stmts[i] = copy_stmt(c, s->stmts[i]);
@@ -174,22 +175,9 @@ static tc_method *copy_method(body_copy *c, const tc_method *m) {
     return out;
 }
 
-static void copy_dispose(body_copy *c) {
-    for (size_t i = 0; i < c->capacity; i++) {
-        copy_entry *entry = &c->entries[i];
-        if (!entry->source || entry->kind != COPY_DECL) continue;
-        tc_decl *d = entry->target;
-        tc_gcall *calls = d->gcalls;
-        for (int j = 0; j < d->ngcalls; j++) free(calls[j].args);
-        free(calls);
-        d->gcalls = NULL; d->ngcalls = d->gcalls_cap = 0;
-    }
-    free(c->entries);
-}
-
-static tc_scope *copy_scope(tc_arena *arena, const tc_scope *source) {
-    if (!source) return NULL;
-    tc_scope *parent = copy_scope(arena, source->parent);
+static tc_scope *copy_scope_to(tc_arena *arena, const tc_scope *source, const tc_scope *stop, tc_scope *tail) {
+    if (!source || source == stop) return tail;
+    tc_scope *parent = copy_scope_to(arena, source->parent, stop, tail);
     tc_scope *out = tc_scope_new(arena, parent);
     *out = *source;
     out->parent = parent;
@@ -203,6 +191,24 @@ static tc_scope *copy_scope(tc_arena *arena, const tc_scope *source) {
     return out;
 }
 
+static tc_scope *copy_scope(tc_arena *arena, const tc_scope *source) {
+    return copy_scope_to(arena, source, NULL, NULL);
+}
+
+void save_nested_home(tc_check *cc, tc_decl *d, tc_scope *scope) {
+    if (!d->src_path) d->src_path = tc_scope_cur_src();
+    const tc_decl *outer = cc->cur_decl;
+    if (!d->ngenerics && !cc->cur_method && (!outer || (!outer->ngenerics && !outer->nested_home))) return;
+    struct tc_nested_home *home = tc_arena_alloc(cc->scratch, sizeof(*home));
+    home->source = cc->concrete_instance && d->nested_home ? d->nested_home->source : d;
+    home->outer = outer;
+    home->method = outer ? NULL : cc->cur_method;
+    home->scope = d->ngenerics ? copy_scope_to(cc->scratch, scope, cc->global_scope, NULL) : NULL;
+    home->self = cc->this_type;
+    home->in_static = cc->in_static;
+    d->nested_home = home;
+}
+
 static void bind_instance_args(tc_scope *scope, const tc_generic *generics, int n, tc_sem *const *args) {
     for (int i = 0; i < n; i++) {
         tc_sym *binding = tc_scope_add(scope, TC_SYM_TYPE, generics[i].name, generics[i].namelen, NULL);
@@ -213,7 +219,9 @@ static void bind_instance_args(tc_scope *scope, const tc_generic *generics, int 
 
 tc_method *tc_check_method_instance(tc_check *isolated, const tc_decl *cls, const tc_method *method,
                                     tc_sem **args, int nargs) {
-    if (!isolated || !isolated->scratch || !cls || !method || nargs != cls->ngenerics + method->ngenerics) abort();
+    if (!isolated || !isolated->scratch || !cls || !method) abort();
+    int nclass = instance_owner_arity(cls, method);
+    if (nargs != nclass + method->ngenerics) abort();
     body_copy copy = { .arena = isolated->scratch };
     tc_method *out = copy_method(&copy, method);
     tc_scope *saved_scope = isolated->scope, *saved_global = isolated->global_scope;
@@ -235,10 +243,10 @@ tc_method *tc_check_method_instance(tc_check *isolated, const tc_decl *cls, cons
     tc_module module = { .decls = &holder_ptr, .ndecls = 1 };
     tc_flow_build_module(isolated->scratch, &module);
     tc_dataflow_reset();
-    tc_gbind binds[TC_MAX_GENERICS * 2];
+    tc_instance_bind binds[2];
     int nb = 0;
-    for (int i = 0; i < cls->ngenerics; i++) binds[nb++] = (tc_gbind){cls->generics[i].name, cls->generics[i].namelen, args[i]};
-    for (int i = 0; i < method->ngenerics; i++) binds[nb++] = (tc_gbind){method->generics[i].name, method->generics[i].namelen, args[cls->ngenerics + i]};
+    if (nclass) binds[nb++] = (tc_instance_bind){cls->generics, args};
+    if (method->ngenerics) binds[nb++] = (tc_instance_bind){method->generics, args + nclass};
     int saved_instance = isolated->concrete_instance;
     isolated->concrete_instance = 1;
     isolated->instance_binds = binds; isolated->ninstance_binds = nb;
@@ -249,7 +257,42 @@ tc_method *tc_check_method_instance(tc_check *isolated, const tc_decl *cls, cons
     isolated->scope = saved_scope; isolated->global_scope = saved_global;
     isolated->path = saved_path;
     tc_scope_prefer_src(saved_source, saved_module);
-    copy_dispose(&copy);
+    free(copy.entries);
+    return out;
+}
+
+static tc_decl *check_field_instance(tc_check *cc, const tc_decl *cls, tc_sem **args) {
+    body_copy copy = { .arena = cc->scratch };
+    tc_decl *out = tc_arena_alloc(cc->scratch, sizeof(*out));
+    *out = *cls;
+    tc_type *b = tc_arena_alloc(cc->scratch, sizeof(*b));
+    *b = *cls->aliased;
+    out->aliased = b;
+    b->nmethods = b->n_static_blocks = 0;
+    b->attrs = copy_array(&copy, b->attrs, b->nattrs, sizeof(*b->attrs));
+    int has_init = 0;
+    for (int i = 0; i < b->nattrs; i++) {
+        tc_attr *a = &b->attrs[i];
+        a->init = a->is_static ? NULL : copy_expr(&copy, a->init);
+        if (a->init) { a->sem_type = NULL; has_init = 1; }
+    }
+    if (!has_init) return out;
+    const char *saved_source = tc_scope_cur_src();
+    const tc_module *saved_module = tc_scope_cur_module();
+    cc->scope = cc->global_scope = copy_scope(cc->scratch, cc->global_scope ? cc->global_scope : cc->scope);
+    cc->path = cls->src_path ? cls->src_path : cc->path;
+    tc_scope_prefer_src(cls->src_path, cc->module);
+    tc_module module = { .decls = &out, .ndecls = 1 };
+    tc_flow_build_module(cc->scratch, &module);
+    tc_dataflow_reset();
+    tc_instance_bind bind = {cls->generics, args};
+    cc->concrete_instance = 1;
+    cc->instance_binds = &bind; cc->ninstance_binds = 1;
+    check_class_initializers(cc, (tc_decl *)cls, b, decl_home_scope(cc, (tc_decl *)cls));
+    cc->instance_binds = NULL; cc->ninstance_binds = 0;
+    tc_dataflow_reset();
+    tc_scope_prefer_src(saved_source, saved_module);
+    free(copy.entries);
     return out;
 }
 
@@ -267,7 +310,9 @@ tc_decl *tc_check_fn_instance(tc_check *isolated, const tc_decl *original, tc_se
     isolated->scope = isolated->global_scope;
     isolated->path = original->src_path ? original->src_path : saved_path;
     tc_scope_prefer_src(original->src_path, isolated->module);
-    tc_scope *parent = tc_scope_new(isolated->scratch, decl_home_scope(isolated, out));
+    const struct tc_nested_home *home = original->nested_home;
+    tc_scope *outer = home ? copy_scope_to(isolated->scratch, home->scope, NULL, isolated->global_scope) : decl_home_scope(isolated, out);
+    tc_scope *parent = tc_scope_new(isolated->scratch, outer);
     bind_instance_args(parent, original->generics, original->ngenerics, args);
     tc_module module = { .decls = &out, .ndecls = 1 };
     tc_flow_build_module(isolated->scratch, &module);
@@ -278,13 +323,25 @@ tc_decl *tc_check_fn_instance(tc_check *isolated, const tc_decl *original, tc_se
     for (int i = 0; i < original->nparams; i++) check_instance_types(isolated, original->params[i].type);
     check_instance_types(isolated, original->ret);
     isolated->scope = isolated->global_scope;
+    void *saved_this = isolated->this_type;
+    int saved_static = isolated->in_static;
+    if (home) {
+        isolated->this_type = home->self;
+        isolated->in_static = home->in_static;
+        isolated->lambda_depth++;
+    }
     check_fn(isolated, out, parent);
+    if (home) {
+        isolated->lambda_depth--;
+        isolated->this_type = saved_this;
+        isolated->in_static = saved_static;
+    }
     isolated->concrete_instance = saved_instance;
     tc_dataflow_reset();
     isolated->scope = saved_scope; isolated->global_scope = saved_global;
     isolated->path = saved_path;
     tc_scope_prefer_src(saved_source, saved_module);
-    copy_dispose(&copy);
+    free(copy.entries);
     return out;
 }
 
@@ -490,6 +547,7 @@ void tc_check_instance_refuse(tc_check *cc, const tc_decl *original, const tc_me
 }
 
 static int instance_refused(const struct tc_instance_registry *registry, const tc_decl *original, const tc_method *method) {
+    if (original->is_nested && original->nested_home) original = original->nested_home->source;
     for (size_t i = 0; i < registry->nrefused; i++)
         if (registry->refused[i].original == original && (!registry->refused[i].method || registry->refused[i].method == method)) return 1;
     return 0;
@@ -568,7 +626,10 @@ typedef struct {
 
 static void scan_use(instance_scan *x, const tc_expr *e, const tc_decl *original, const tc_method *method,
                      tc_sem *const *args, int nargs) {
-    if (x->edge) { x->edge(x->ctx, x->caller, x->caller_method, e->line, e->col, original, method, args, nargs); return; }
+    if (x->edge) {
+        if (x->caller) x->edge(x->ctx, x->caller, x->caller_method, e->line, e->col, original, method, args, nargs);
+        return;
+    }
     if (!instance_concrete(args, nargs)) return;
     instance_job *job = instance_job_get(x->cc, original, method, args, nargs);
     if (!job) return;
@@ -586,38 +647,45 @@ static void scan_use(instance_scan *x, const tc_expr *e, const tc_decl *original
 
 static int class_declares(const tc_decl *cls, const tc_method *m) {
     if (!cls || cls->kind != TC_D_TYPE || !cls->aliased || cls->aliased->kind != TC_T_CLASS) return 0;
-    return m >= cls->aliased->methods && m < cls->aliased->methods + cls->aliased->nmethods;
+    return m->lexical_owner == cls;
 }
 
-/* A prototype method of the generic struct `cls`. */
 static int struct_prototype_declares(tc_check *cc, const tc_decl *cls, const tc_method *m) {
-    if (!cls || cls->kind != TC_D_TYPE || !cls->ngenerics || !cls->aliased || cls->aliased->kind != TC_T_STRUCT) return 0;
+    if (!cls || cls->kind != TC_D_TYPE || !cls->aliased) return 0;
     const tc_decl *owner = m->lexical_owner;
     return owner && owner->kind == TC_D_PROTOTYPE && owner->namelen == cls->namelen &&
            memcmp(owner->name, cls->name, (size_t)cls->namelen) == 0 && proto_target_decl(cc, (tc_decl *)owner) == cls;
 }
 
+static void scan_class_use(instance_scan *x, const tc_expr *e, tc_sem *t);
+
 static void scan_method_use(instance_scan *x, const tc_expr *e, tc_sem *recv, const tc_method *m) {
     if (recv && recv->kind == TCS_NULLABLE) recv = recv->elem;
-    if (!recv || recv->kind != TCS_NOMINAL || !m->body_expr && !m->body_block) return;
+    if (!recv || (recv->kind != TCS_NOMINAL && recv->kind != TCS_STRUCT) || (!m->body_expr && !m->body_block)) return;
     const tc_decl *cls = recv->decl;
-    if ((!class_declares(cls, m) && !struct_prototype_declares(x->cc, cls, m)) || recv->nmembers != cls->ngenerics || e->ntargs != m->ngenerics) return;
-    if (!cls->ngenerics && !m->ngenerics) return;
-    int nargs = cls->ngenerics + m->ngenerics;
+    if (!cls || cls->kind != TC_D_TYPE || (!m->ngenerics && !cls->ngenerics)) return;
+    if (!m->is_static && cls->ngenerics && cls->aliased && cls->aliased->kind == TC_T_CLASS) {
+        scan_class_use(x, e, recv);
+        if (!m->ngenerics) return;
+    }
+    if (!class_declares(cls, m) && !struct_prototype_declares(x->cc, cls, m)) return;
+    int nclass = instance_owner_arity(cls, m);
+    if ((recv->kind == TCS_NOMINAL ? recv->nmembers : 0) != nclass || e->ntargs != m->ngenerics) return;
+    int nargs = nclass + m->ngenerics;
+    if (!nargs) return;
     tc_sem **args = instance_alloc((size_t)nargs, sizeof(*args));
-    for (int i = 0; i < cls->ngenerics; i++) args[i] = recv->members[i];
-    for (int i = 0; i < m->ngenerics; i++) args[cls->ngenerics + i] = e->targs[i];
+    for (int i = 0; i < nclass; i++) args[i] = recv->members[i];
+    for (int i = 0; i < m->ngenerics; i++) args[nclass + i] = e->targs[i];
     scan_use(x, e, cls, m, args, nargs);
     free(args);
 }
 
-/* The prototype methods named `nm` of a generic struct receiver: the checker stamps a call only
- * when the choice needed it, so every candidate is an instance this use may run. */
 static void scan_struct_use(instance_scan *x, const tc_expr *e, tc_sem *recv, const char *nm, int nl) {
     if (recv && recv->kind == TCS_NULLABLE) recv = recv->elem;
-    if (!recv || recv->kind != TCS_NOMINAL || !x->cc->module) return;
+    if (!recv || (recv->kind != TCS_NOMINAL && recv->kind != TCS_STRUCT) || !x->cc->module) return;
     const tc_decl *cls = recv->decl;
-    if (!cls || cls->kind != TC_D_TYPE || !cls->ngenerics || !cls->aliased || cls->aliased->kind != TC_T_STRUCT) return;
+    if (!cls || cls->kind != TC_D_TYPE || (!cls->ngenerics && !e->ntargs) || !cls->aliased ||
+        (cls->aliased->kind != TC_T_STRUCT && cls->aliased->kind != TC_T_NAME)) return;
     const tc_module *mod = x->cc->module;
     for (int i = 0; i < mod->ndecls; i++) {
         const tc_decl *d = mod->decls[i];
@@ -628,15 +696,47 @@ static void scan_struct_use(instance_scan *x, const tc_expr *e, tc_sem *recv, co
     }
 }
 
-static void scan_new(instance_scan *x, const tc_expr *e) {
-    tc_sem *t = e->sem;
+static void scan_adoptions(instance_scan *x, const tc_expr *use, const tc_decl *cls, tc_sem *host) {
+    const tc_type *b = cls->aliased;
+    if (!b->n_impl_supers || b->n_impl_supers > b->nsupers) return;
+    tc_gbind binds[TC_MAX_GENERICS];
+    int nb = host ? nominal_arg_binds(host, binds) : 0;
+    for (int i = b->nsupers - b->n_impl_supers; i < b->nsupers; i++) {
+        tc_type *sup = b->supers[i];
+        if (!sup) continue;
+        tc_sem *t = lower_decl_type(x->cc, (tc_decl *)cls, sup);
+        if (nb) t = tc_subst(x->cc->sem, t, binds, nb);
+        const tc_decl *impl = t && t->kind == TCS_NOMINAL ? t->decl : NULL;
+        if (!impl || !impl->aliased || impl->aliased->kind != TC_T_IMPL || !impl->ngenerics || impl->ngenerics != t->nmembers) continue;
+        tc_expr site = { .line = sup->line, .col = sup->col };
+        for (int j = 0; j < impl->aliased->nmethods; j++) {
+            const tc_method *m = &impl->aliased->methods[j];
+            if (cls->ngenerics && m->is_static != (host == NULL)) continue;
+            if (!m->ngenerics && (m->body_expr || m->body_block))
+                scan_use(x, use ? use : &site, impl, m, t->members, t->nmembers);
+        }
+    }
+}
+
+static void scan_class_use(instance_scan *x, const tc_expr *e, tc_sem *t) {
     if (!t || t->kind != TCS_NOMINAL || !t->nmembers) return;
     const tc_decl *cls = t->decl;
     if (!cls || cls->kind != TC_D_TYPE || !cls->aliased || cls->aliased->kind != TC_T_CLASS ||
         t->nmembers != cls->ngenerics) return;
+    scan_use(x, e, cls, NULL, t->members, t->nmembers);
+    if (x->edge) scan_adoptions(x, e, cls, t);
+}
+
+static void scan_class_bodies(instance_scan *x, const instance_job *job) {
+    const tc_decl *cls = job->original;
+    tc_expr site = { .line = cls->line, .col = cls->col };
+    if (cls->aliased->n_impl_supers) {
+        tc_sem *t = tc_sem_nominal_g(x->cc->sem, (tc_decl *)cls, cls->name, cls->namelen, job->args, job->nargs);
+        scan_adoptions(x, &site, cls, t);
+    }
     for (int i = 0; i < cls->aliased->nmethods; i++) {
         const tc_method *m = &cls->aliased->methods[i];
-        if (!m->ngenerics && (m->body_expr || m->body_block)) scan_use(x, e, cls, m, t->members, t->nmembers);
+        if (!m->is_static && !m->ngenerics && (m->body_expr || m->body_block)) scan_use(x, &site, cls, m, job->args, job->nargs);
     }
 }
 
@@ -647,26 +747,38 @@ static void scan_expr(instance_scan *x, const tc_expr *e) {
     if (!e) return;
     if ((e->kind == TC_E_CALL || e->kind == TC_E_IDENT || e->kind == TC_E_MEMBER) && e->rdecl && e->ntargs > 0) {
         const tc_decl *d = e->rdecl;
-        if (d->kind == TC_D_FN && !d->is_nested && d->ngenerics == e->ntargs)
+        if (d->kind == TC_D_FN && (!d->is_nested || d->nested_home) && d->ngenerics == e->ntargs)
             scan_use(x, e, d, NULL, (tc_sem *const *)e->targs, e->ntargs);
     }
-    if (e->kind == TC_E_CALL && e->rmethod && e->a && e->a->kind == TC_E_MEMBER && e->a->a)
-        scan_method_use(x, e, e->a->a->sem, e->rmethod);
-    if (e->kind == TC_E_NEW) scan_new(x, e);
-    if (e->kind == TC_E_CALL && !e->rmethod && e->a && e->a->kind == TC_E_MEMBER && e->a->a)
+    const tc_method *method = e->kind == TC_E_WHEN || e->kind == TC_E_MEMBER ? NULL : e->rmethod;
+    if (!method && e->kind == TC_E_CALL && e->a && e->a->kind == TC_E_MEMBER) method = e->a->rmethod;
+    if (method) {
+        const tc_expr *recv = method_receiver(e);
+        if (e->kind == TC_E_ASSIGN && recv && recv->kind == TC_E_INDEX) recv = recv->a;
+        if (recv) scan_method_use(x, e, recv->sem, method);
+    }
+    if (e->rstore && e->rstore->rmethod && e->a && e->a->a)
+        scan_method_use(x, e->rstore, e->a->a->sem, e->rstore->rmethod);
+    if (e->kind == TC_E_NEW) scan_class_use(x, e, e->sem);
+    if (e->kind == TC_E_CALL && !method && e->a && e->a->kind == TC_E_MEMBER && e->a->a)
         scan_struct_use(x, e, e->a->a->sem, e->a->name, e->a->namelen);
-    if (e->kind == TC_E_INDEX && e->a) scan_struct_use(x, e, e->a->sem, "[]", 2);
-    if (e->kind == TC_E_BINARY && e->a) {
+    if (e->kind == TC_E_INDEX && e->a && !e->rmethod) scan_struct_use(x, e, e->a->sem, "[]", 2);
+    if (e->kind == TC_E_BINARY && e->a && !e->rmethod) {
         int nl; const char *nm = tc_op_method_name(e->op, &nl);
         if (nm) scan_struct_use(x, e, e->a->sem, nm, nl);
     }
-    scan_expr(x, e->a);
-    scan_expr(x, e->b);
-    if (e->kind != TC_E_ASSIGN && e->kind != TC_E_WHEN) scan_expr(x, e->c);
+    if (e->kind == TC_E_ASSIGN && e->c) {
+        scan_expr(x, e->c);
+    } else {
+        scan_expr(x, e->a);
+        scan_expr(x, e->b);
+        if (e->kind != TC_E_WHEN) scan_expr(x, e->c);
+    }
     for (int i = 0; i < e->nlist; i++) scan_expr(x, e->list[i]);
     scan_params(x, e->params, e->nparams);
     scan_stmt(x, e->block);
     for (int i = 0; i < e->ncases; i++) {
+        if (e->kind == TC_E_SELECT) scan_expr(x, e->cases[i].pat);
         scan_expr(x, e->cases[i].guard);
         for (int j = 0; j < e->cases[i].nalts; j++) scan_expr(x, e->cases[i].alts[j]);
         scan_expr(x, e->cases[i].body);
@@ -682,14 +794,26 @@ static void scan_stmt(instance_scan *x, const tc_stmt *s) {
     for (int i = 0; i < s->nstmts; i++) scan_stmt(x, s->stmts[i]);
     for (int i = 0; i < s->nvars; i++) scan_expr(x, s->vars[i].init);
     scan_expr(x, s->expr); scan_expr(x, s->cond); scan_expr(x, s->update);
+    if (s->iter && !s->is_range && s->iterator_sem) {
+        tc_sem *coll = s->iter->sem;
+        if (coll && coll->kind == TCS_NULLABLE) coll = coll->elem;
+        scan_class_use(x, s->iter, coll);
+        if (s->iterator_sem != coll) scan_class_use(x, s->iter, s->iterator_sem);
+    }
     scan_expr(x, s->iter); scan_expr(x, s->iter_end); scan_expr(x, s->iter_step);
     scan_stmt(x, s->then_s); scan_stmt(x, s->else_s); scan_stmt(x, s->init);
-    if (s->fndecl && !s->fndecl->ngenerics) {
-        scan_params(x, s->fndecl->params, s->fndecl->nparams);
-        scan_expr(x, s->fndecl->body_expr);
-        scan_stmt(x, s->fndecl->body_block);
+    if (s->fndecl && (!s->fndecl->ngenerics || x->edge)) {
+        instance_scan child = *x;
+        if (s->fndecl->ngenerics) {
+            child.caller = s->fndecl;
+            child.caller_method = NULL;
+        }
+        scan_params(&child, s->fndecl->params, s->fndecl->nparams);
+        scan_expr(&child, s->fndecl->body_expr);
+        scan_stmt(&child, s->fndecl->body_block);
     }
     for (int i = 0; i < s->nscases; i++) {
+        if (s->kind == TC_S_SELECT) scan_expr(x, s->scases[i].pat);
         scan_expr(x, s->scases[i].guard);
         for (int j = 0; j < s->scases[i].nalts; j++) scan_expr(x, s->scases[i].alts[j]);
         scan_expr(x, s->scases[i].body_expr);
@@ -724,9 +848,14 @@ static void scan_decl(instance_scan *x, const tc_decl *d) {
             break;
         case TC_D_TYPE: {
             const tc_type *b = d->aliased;
-            if (d->ngenerics || !b || (b->kind != TC_T_CLASS)) return;
-            for (int i = 0; i < b->nattrs; i++) scan_expr(x, b->attrs[i].init);
-            for (int i = 0; i < b->nmethods; i++) if (!b->methods[i].ngenerics) scan_method(x, &b->methods[i]);
+            if (!b || (b->kind != TC_T_CLASS && b->kind != TC_T_IMPL)) return;
+            if (b->kind == TC_T_CLASS) scan_adoptions(x, NULL, d, NULL);
+            for (int i = 0; i < b->nattrs; i++)
+                if (!d->ngenerics || b->attrs[i].is_static) scan_expr(x, b->attrs[i].init);
+            for (int i = 0; i < b->nmethods; i++) {
+                const tc_method *m = &b->methods[i];
+                if ((!d->ngenerics || (m->is_static && b->kind == TC_T_CLASS)) && !m->ngenerics) scan_method(x, m);
+            }
             for (int i = 0; i < b->n_static_blocks; i++) scan_stmt(x, b->static_blocks[i]);
             break;
         }
@@ -741,8 +870,8 @@ void tc_check_instances_scan(tc_check *cc, const tc_module *m) {
 
 static void edges_method(instance_scan *x, const tc_decl *cls, const tc_method *m) {
     if (!m->body_expr && !m->body_block) return;
-    if (!cls->ngenerics && !m->ngenerics) return;
-    x->caller = cls; x->caller_method = m;
+    x->caller = cls->ngenerics || m->ngenerics ? cls : NULL;
+    x->caller_method = m;
     scan_method(x, m);
 }
 
@@ -751,8 +880,8 @@ static void edges_decl(instance_scan *x, const tc_decl *d) {
     x->path = d->src_path ? d->src_path : x->cc->path;
     switch (d->kind) {
         case TC_D_FN:
-            if (!d->ngenerics) return;
-            x->caller = d; x->caller_method = NULL;
+            x->caller = d->ngenerics ? d : NULL;
+            x->caller_method = NULL;
             scan_params(x, d->params, d->nparams);
             scan_expr(x, d->body_expr);
             scan_stmt(x, d->body_block);
@@ -767,7 +896,12 @@ static void edges_decl(instance_scan *x, const tc_decl *d) {
             break;
         }
         case TC_D_TYPE:
-            if (!d->aliased || d->aliased->kind != TC_T_CLASS) return;
+            if (!d->aliased || (d->aliased->kind != TC_T_CLASS && d->aliased->kind != TC_T_IMPL)) return;
+            if (d->ngenerics) {
+                x->caller = d; x->caller_method = NULL;
+                for (int i = 0; i < d->aliased->nattrs; i++)
+                    if (!d->aliased->attrs[i].is_static) scan_expr(x, d->aliased->attrs[i].init);
+            }
             for (int i = 0; i < d->aliased->nmethods; i++) edges_method(x, d, &d->aliased->methods[i]);
             break;
         default: break;
@@ -784,7 +918,7 @@ void tc_check_instances_edges(tc_check *cc, const tc_module *m, tc_instance_edge
 static int body_reported(const tc_check *cc, const tc_diag *inner) {
     for (int i = 0; i < cc->ndiags; i++) {
         const tc_diag *d = &cc->diags[i];
-        if (d->rule == inner->rule && d->line == inner->line && d->col == inner->col &&
+        if (!d->warn && d->line == inner->line && d->col == inner->col &&
             (d->path == inner->path || (d->path && inner->path && strcmp(d->path, inner->path) == 0))) return 1;
     }
     return 0;
@@ -804,13 +938,9 @@ static void instance_report_job(tc_check *cc, const instance_root *root, const i
     int namelen = job->method ? job->method->namelen : job->original->namelen;
     for (int i = 0; i < job->ndiags; i++) {
         const tc_diag *inner = &job->diags[i];
-        if (inner->rule != TC_RULE_CALL_NO_OVERLOAD_FOR_MEMBER && inner->rule != TC_RULE_CALL_AMBIGUOUS && inner->rule != TC_RULE_FUNCTION_DUPLICATE_OVERLOAD && inner->rule != TC_RULE_CALL_NOT_CALLABLE && inner->rule != TC_RULE_FOREACH_NOT_ITERABLE &&
-            inner->rule != TC_RULE_CAST_IMPOSSIBLE && inner->rule != TC_RULE_CHANNEL_NOT_LIGHTWEIGHT && inner->rule != TC_RULE_EXPR_VOID_VALUE &&
-            inner->rule != TC_RULE_TYPE_NULLABLE_VOID &&
-            !strstr(inner->msg, "channel message type") && !strstr(inner->msg, "result is a process or channel handle")) continue;
+        if (inner->warn || inner->rule == TC_RULE_MUTABILITY_CONST_ESCAPE || body_reported(cc, inner)) continue;
         int read = inner->rule == TC_RULE_EXPR_VOID_VALUE;
         if (read || inner->rule == TC_RULE_TYPE_NULLABLE_VOID) {
-            if (read && body_reported(cc, inner)) continue;
             tc_diag *same = read ? void_on_line(cc, root) : NULL;
             if (same && strncmp(same->msg, "instance ", 9) != 0)
                 snprintf(same->msg, sizeof same->msg, "instance '%.*s': %.150s (line %u)", namelen, name, inner->msg, inner->line);
@@ -874,10 +1004,10 @@ void tc_check_instances_drain(tc_check *cc) {
         tc_check isolated;
         tc_check_init(&isolated, cc->sem, cc->global_scope ? cc->global_scope : cc->scope, cc->path);
         isolated.scratch = &job->arena;
-        isolated.gcall_decls = cc->gcall_decls;
         isolated.module = cc->module; isolated.builtins = cc->builtins;
         isolated.writes = cc->writes;
         if (job->method) job->method_body = tc_check_method_instance(&isolated, job->original, job->method, job->args, job->nargs);
+        else if (job->original->kind == TC_D_TYPE) job->body = check_field_instance(&isolated, job->original, job->args);
         else job->body = tc_check_fn_instance(&isolated, job->original, job->args, job->nargs);
         job->diags = isolated.diags; job->ndiags = isolated.ndiags;
         job->status = isolated.errors ? INSTANCE_FAILED : INSTANCE_CHECKED;
@@ -886,7 +1016,11 @@ void tc_check_instances_drain(tc_check *cc) {
         tc_check_dispose(&isolated);
         instance_scan x = { cc, job, cc->path, NULL, NULL, NULL, NULL };
         if (job->method) scan_method(&x, job->method_body);
-        else { scan_params(&x, job->body->params, job->body->nparams); scan_expr(&x, job->body->body_expr); scan_stmt(&x, job->body->body_block); }
+        else if (job->original->kind == TC_D_TYPE) {
+            scan_class_bodies(&x, job);
+            tc_type *b = job->body->aliased;
+            for (int k = 0; k < b->nattrs; k++) scan_expr(&x, b->attrs[k].init);
+        } else { scan_params(&x, job->body->params, job->body->nparams); scan_expr(&x, job->body->body_expr); scan_stmt(&x, job->body->body_block); }
     }
     for (size_t i = 0; i < registry->nroots; i++) {
         instance_root *root = &registry->roots[i];

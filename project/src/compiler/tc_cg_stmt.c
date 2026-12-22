@@ -704,41 +704,20 @@ static void lower_foreach_iterable(cg_ctx *cg, tc_stmt *s, const foreach_labels 
      * while it.hasNext() { let (k, v) = it.next(); body } — all virtual dispatch */
     tc_vreg coll = lower_saved(cg, s->iter);
     if (coll == TC_VREG_NONE) return;
-    int direct_iter = 0;                 /* the collection IS the iterator (hasNext/next, no getIterator) */
-    {
-        tc_sem *isem = expr_sem(cg, s->iter);
-        if (isem && isem->kind == TCS_NULLABLE) isem = isem->elem;
-        if (isem && isem->kind == TCS_NOMINAL && isem->decl) {
-            tc_decl *idc = (tc_decl *)isem->decl;
-            if (idc->kind == TC_D_TYPE && idc->aliased && idc->aliased->kind == TC_T_CLASS) {
-                int has_gi = 0, has_next = 0;
-                for (int q = 0; q < idc->aliased->nmethods; q++) {
-                    tc_method *mm = &idc->aliased->methods[q];
-                    if (mm->namelen == 11 && memcmp(mm->name, "getIterator", 11) == 0) has_gi = 1;
-                    if (mm->namelen == 4 && memcmp(mm->name, "next", 4) == 0) has_next = 1;
-                }
-                direct_iter = !has_gi && has_next;
-            }
-        }
-    }
     /* the protocol's three calls dispatch like any method call: the receiver's method by name
      * (through impls / super interfaces), keyed by its DISPATCH name — a class overloading
      * `next` by type elsewhere in the program must not turn every foreach into slot -1 */
     tc_sem *csem = expr_sem(cg, s->iter);
     tc_vreg it;
-    if (direct_iter) it = coll;          /* reference protocol: iterate the object itself */
+    if (s->direct_iter) it = coll;          /* reference protocol: iterate the object itself */
     else {
         it = tc_ir_new_reg(f);
         tc_ir_instr *in = emit_protocol_call(cg, coll, csem, "getIterator", 11, tc_ir_ptr_t(TC_IRP_CLASS));
         if (!in) return;
         in->dests = (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg)); in->dests[0] = it; in->ndests = 1;
     }
-    tc_sem *itsem = direct_iter ? csem : NULL;   /* the iterator's static type: getIterator's declared result */
-    if (!direct_iter) {
-        const tc_method *gim = resolved_method(cg, NULL, csem, "getIterator", 11, 0);
-        tc_gbind cgb2[TC_MAX_GENERICS]; method_ctx cmc2 = { cgb2, recv_class_binds(csem, cgb2, TC_MAX_GENERICS), NULL, 0, class_decl_of(csem) };
-        itsem = gim ? method_ret_sem_at(cg, gim, &cmc2) : NULL;
-    }
+    tc_sem *itsem = s->iterator_sem;
+    if (itsem && cg->ngbinds) itsem = tc_subst(cg->cc->sem, itsem, cg->gbinds, cg->ngbinds);
     emit_label(cg, lb->cond);
     tc_vreg hn = tc_ir_new_reg(f);
     {

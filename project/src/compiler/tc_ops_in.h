@@ -126,6 +126,7 @@ int    ops_call(ops_lower *L, tc_expr *e, int *open);
 int    ops_new(ops_lower *L, tc_expr *e);
 int    ops_spawn(ops_lower *L, tc_expr *e);
 int    ops_method_call(ops_lower *L, const tc_expr *at, tc_method *m, const tc_sem *recv_type, int recv, int mark, const tc_sem *result);
+const tc_decl *ops_fn_instance(ops_lower *L, const tc_decl *d, const tc_expr *e);
 ops_target ops_fn_target(ops_lower *L, const tc_decl *d, const tc_expr *e);
 int    ops_default(ops_lower *L, const tc_param *p, const tc_expr *at);
 int    ops_operator(ops_lower *L, const tc_expr *e);

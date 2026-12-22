@@ -245,7 +245,8 @@ static void foreach(ops_lower *L, tc_stmt *s) {
     } else if (s->coro_inst && it && it->kind == TC_E_CALL) {
         int co = ops_expr(L, it->a), n = it->nlist;
         for (int i = 0; i < n; i++) ops_push(L, ops_expr(L, it->list[i]));
-        for (int i = n; it->coro_src && i < it->coro_src->nparams; i++, n++) ops_push(L, ops_default(L, &it->coro_src->params[i], it));
+        const tc_decl *src = ops_fn_instance(L, it->coro_src, it);
+        for (int i = n; src && i < src->nparams; i++, n++) ops_push(L, ops_default(L, &src->params[i], it));
         at = c->loop = ops_open(L, TC_OP_LOOP, line, col);
         ops_emit(L, TC_OP_BREAKIF, line, col)->a = at;
         int mark = ops_mark(L);

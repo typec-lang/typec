@@ -3,8 +3,10 @@
 #include "../tvbc.h"
 #include "../tvloader.h"
 #include "../tv_runtime.h"
+#include "../tv_time.h"
 #include "../tv_ffi_raw.h"
 #include "../tcffi/tvffi_desc.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -457,6 +459,201 @@ static int test_blocking_concurrent(void) {
 }
 
 
+enum { POOL_LIMIT = 4, SHORT_CALLS = 32 };
+enum { PROBE_HOLD, PROBE_OCCUPANCY, PROBE_WARM, PROBE_MARK_SUBMIT,
+       PROBE_SHORT_CALL, PROBE_CHECK_PROGRESS, PRESSURE_ENTRIES };
+
+static struct {
+    uint32_t target;
+    _Atomic uint32_t done;
+    _Atomic uint32_t entered;
+    _Atomic uint32_t failed;
+    _Atomic uint64_t released;
+    _Atomic uint64_t submitted;
+    _Atomic uint64_t started;
+    _Atomic uint64_t finished;
+    _Atomic uint32_t calls;
+    uint32_t threads;
+    uint64_t queued;
+    uint64_t turns;
+} pressure;
+
+static void* pressure_watchdog(void* arg) {
+    (void)arg;
+    uint64_t start = tv_now_ns();
+    while (!atomic_load(&pressure.done)) {
+        uint64_t now = tv_now_ns();
+        if (now - start >= 5000000000ull) {
+            atomic_store(&pressure.failed, 1);
+            atomic_store(&pressure.released, now);
+            if (now - start >= 7000000000ull) {
+                fprintf(stderr, "blocking pool did not drain after release\n");
+                _Exit(1);
+            }
+        }
+        tv_sleep_us(1000);
+    }
+    return NULL;
+}
+
+static void ffi_hold(tv_core* core, tv_reg* args) {
+    (void)core;
+    atomic_fetch_add(&pressure.entered, 1);
+    while (!atomic_load(&pressure.released))
+        tv_sleep_us(200);
+    args[0].u64 = 1;
+}
+
+static void ffi_occupancy(tv_core* core, tv_reg* args) {
+    (void)core;
+    args[0].u64 = atomic_load(&pressure.failed) ? POOL_LIMIT : atomic_load(&pressure.entered);
+}
+
+static void ffi_mark_submit(tv_core* core, tv_reg* args) {
+    (void)core;
+    atomic_store(&pressure.submitted, tv_now_ns());
+    args[0].u64 = 0;
+}
+
+static void ffi_short_call(tv_core* core, tv_reg* args) {
+    (void)core;
+    uint64_t now = tv_now_ns();
+    uint32_t n = atomic_fetch_add(&pressure.calls, 1) + 1;
+    if (n == 1) {
+        atomic_store(&pressure.started, now);
+        if (pressure.target == POOL_LIMIT && !atomic_load(&pressure.released))
+            atomic_store(&pressure.failed, 1);
+    }
+    if (n == SHORT_CALLS) atomic_store(&pressure.finished, now);
+    args[0].u64 = n;
+}
+
+static void ffi_check_progress(tv_core* core, tv_reg* args) {
+    tv_io_pool* pool = core->runtime->io_pool;
+    args[0].u64 = 1;
+    pressure.threads = atomic_load(&pool->alive_threads);
+    if (atomic_load(&pressure.failed)) {
+        atomic_store(&pressure.released, tv_now_ns());
+        return;
+    }
+    args[0].u64 = 0;
+    if (pressure.target == POOL_LIMIT) {
+        tv_mutex_lock(&pool->queue_mutex);
+        tv_io_pool_request* head = pool->queue_head;
+        int waiting = head && head->type == TV_IO_POOL_REQ_FFI &&
+                      head->ffi.fn == ffi_short_call &&
+                      atomic_load(&pool->busy_threads) == POOL_LIMIT;
+        tv_mutex_unlock(&pool->queue_mutex);
+        if (!waiting) return;
+        pressure.turns++;
+        if (!pressure.queued) pressure.queued = tv_now_ns();
+        if (pressure.turns < 2 || tv_now_ns() - pressure.queued < 10000000u) return;
+    } else if (!atomic_load(&pressure.finished)) {
+        return;
+    }
+    atomic_store(&pressure.released, tv_now_ns());
+    args[0].u64 = 1;
+}
+
+static void yield_until(uint32_t* code, int* pc, int ffi, int threshold) {
+    code[(*pc)++] = make_ad(MOV_RI, 5, threshold);
+    int back = *pc;
+    code[(*pc)++] = make_ad(PROC_YIELD, 0, 0);
+    code[(*pc)++] = make_ad(FFI_CALL_D, 6, ffi);
+    code[(*pc)++] = make_abc(LT_I, 6, 5, 0);
+    code[(*pc)++] = make_aj(JMP, 0, 1);
+    code[*pc] = make_aj(JMP, 0, back - *pc - 1);
+    (*pc)++;
+}
+
+static int pool_scenario(uint32_t held) {
+    tv_loaded_program* prog = create_program(3, 2, 0);
+    setup_ffi_table(prog, PRESSURE_ENTRIES);
+    set_ffi_entry(prog, PROBE_HOLD, ffi_hold, TVFFI_SIG_FLAG_BLOCKING, 0, 1);
+    set_ffi_entry(prog, PROBE_OCCUPANCY, ffi_occupancy, 0, 0, 1);
+    set_ffi_entry(prog, PROBE_WARM, ffi_blocking_const_42, TVFFI_SIG_FLAG_BLOCKING, 0, 1);
+    set_ffi_entry(prog, PROBE_MARK_SUBMIT, ffi_mark_submit, 0, 0, 1);
+    set_ffi_entry(prog, PROBE_SHORT_CALL, ffi_short_call, TVFFI_SIG_FLAG_BLOCKING, 0, 1);
+    set_ffi_entry(prog, PROBE_CHECK_PROGRESS, ffi_check_progress, 0, 0, 1);
+
+    uint32_t block[] = { make_ad(FFI_CALL_D, 0, PROBE_HOLD), make_ad(FS_RET, 0, 1) };
+    build_function(&prog->functions[0], NULL, 0, block, 2, 0, 1);
+    uint32_t batch[SHORT_CALLS + 2];
+    batch[0] = make_ad(FFI_CALL_D, 0, PROBE_MARK_SUBMIT);
+    for (int i = 1; i <= SHORT_CALLS; i++) batch[i] = make_ad(FFI_CALL_D, 0, PROBE_SHORT_CALL);
+    batch[SHORT_CALLS + 1] = make_ad(FS_RET, 0, 1);
+    build_function(&prog->functions[1], NULL, 0, batch, SHORT_CALLS + 2, 0, 1);
+
+    uint32_t consts[] = { 1, 0 };
+    uint32_t code[64];
+    int pc = 0;
+    for (uint32_t i = 0; i < held; i++) {
+        code[pc++] = make_ad(PROC_SPAWN, i, 1);
+        code[pc++] = make_ad(PROC_START, i, 0);
+        yield_until(code, &pc, PROBE_OCCUPANCY, i + 1);
+    }
+    if (held < POOL_LIMIT) code[pc++] = make_ad(FFI_CALL_D, 6, PROBE_WARM);
+    code[pc++] = make_ad(PROC_SPAWN, 4, 2);
+    code[pc++] = make_ad(PROC_START, 4, 0);
+    yield_until(code, &pc, PROBE_CHECK_PROGRESS, 1);
+    code[pc++] = make_ad(MOV_RI, 7, 0);
+    for (uint32_t i = 0; i <= held; i++) {
+        uint8_t child = i == held ? 4 : (uint8_t)i;
+        code[pc++] = make_abc(PROC_AWAIT, 8, child, 9);
+        code[pc++] = make_abc(PROC_GET_RET, 8, child, 0);
+        code[pc++] = make_abc(ADD_IU_RR, 7, 7, 8);
+    }
+    code[pc++] = make_ad(FS_RET, 7, 1);
+    build_function(&prog->functions[2], consts, 2, code, pc, 0, 10);
+
+    pressure.target = held;
+    atomic_store(&pressure.done, 0);
+    atomic_store(&pressure.entered, 0);
+    atomic_store(&pressure.failed, 0);
+    atomic_store(&pressure.released, 0);
+    atomic_store(&pressure.submitted, 0);
+    atomic_store(&pressure.started, 0);
+    atomic_store(&pressure.finished, 0);
+    atomic_store(&pressure.calls, 0);
+    pressure.threads = 0;
+    pressure.queued = 0;
+    pressure.turns = 0;
+    tv_thread_t watchdog;
+    if (tv_thread_create(&watchdog, pressure_watchdog, NULL, 0)) {
+        free_program(prog);
+        return 1;
+    }
+    uint8_t status;
+    uint64_t result = run_and_get_result(prog, 2, &status);
+    atomic_store(&pressure.done, 1);
+    tv_thread_join(watchdog, NULL);
+    free_program(prog);
+
+    uint64_t submit = atomic_load(&pressure.submitted);
+    uint64_t start = atomic_load(&pressure.started);
+    uint64_t end = atomic_load(&pressure.finished);
+    uint64_t release = atomic_load(&pressure.released);
+    int order = held < POOL_LIMIT ? end <= release :
+        submit <= pressure.queued && pressure.queued < release && release <= start && pressure.turns >= 2;
+    int ok = !status && result == held + SHORT_CALLS && !atomic_load(&pressure.failed) &&
+        atomic_load(&pressure.calls) == SHORT_CALLS && atomic_load(&pressure.entered) == held &&
+        pressure.threads == (held < POOL_LIMIT ? held + 1 : POOL_LIMIT) &&
+        submit && submit <= start && start <= end && release && order;
+    printf("  held=%u threads=%u turns=%llu first_ns=%llu release_ns=%llu batch_ns=%llu %s\n",
+           held, pressure.threads, (unsigned long long)pressure.turns,
+           (unsigned long long)(start - submit), (unsigned long long)(release - submit),
+           (unsigned long long)(end - submit), ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
+static int test_pool_saturation(void) {
+    printf("\n=== Blocking pool occupancy ===\n");
+    int failures = pool_scenario(0);
+    failures += pool_scenario(3);
+    failures += pool_scenario(4);
+    return failures != 0;
+}
+
 int main(void) {
     printf("=== TVFFI_SIG_FLAG_BLOCKING return-value delivery tests ===\n");
     tl_on_main_thread = 1;
@@ -472,6 +669,7 @@ int main(void) {
     RUN_TEST(test_blocking_nrets_gt_nargs);
     RUN_TEST(test_blocking_back_to_back);
     RUN_TEST(test_blocking_concurrent);
+    RUN_TEST(test_pool_saturation);
     RUN_TEST(test_root_flagged_call_leaves_the_main_thread);
     RUN_TEST(test_child_flagged_call_runs_on_a_pool_thread);
 

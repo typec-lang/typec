@@ -36,7 +36,7 @@ typedef struct tc_sym {
     void       *unbound_type;                /* tc_sem*, a `let const` local: its type without the binding's read-only access */
     const void *flow_origin;                 /* exact local tc_vardecl/tc_param identity; NULL for other bindings */
     int         fixed;                       /* the binding cannot be reassigned (`let const`, an unmarked parameter) */
-    struct tc_decl *coro_src;                /* a name bound once to `coro f`: the cfn f, whose defaults its resumes use */
+    tc_expr    *coro_fn;
     int         const_truthy;                /* const with a folded literal init: 0=unknown, 1=truthy, 2=falsy */
     int         is_iter;                     /* a `foreach` iterator variable — immutable (TCE192) */
     /* Move state and flow-narrowing state used to live here, mutated forward as the
@@ -68,7 +68,6 @@ tc_scope *tc_scope_new(tc_arena *a, tc_scope *parent);
 tc_sym   *tc_scope_add(tc_scope *s, tc_sym_kind k, const char *name, int len, tc_decl *decl);
 tc_sym   *tc_scope_lookup(tc_scope *s, const char *name, int len);        /* walks parents */
 tc_sym   *tc_scope_lookup_local(tc_scope *s, const char *name, int len);
-tc_sym   *tc_scope_lookup_decl_kind(tc_scope *s, const char *name, int len, int decl_kind);
 /* The variable or parameter declared at `name` (the declaring occurrence's own text pointer) under a
  * fn_boundary scope around `s`, even when its block is closed. NULL when there is none. */
 tc_sym   *tc_scope_find_binding(tc_scope *s, const char *name);

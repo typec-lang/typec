@@ -3,6 +3,7 @@
 #include "../tv_utf8.h"
 #include "../tv_ffi_raw.h"
 #include "../tcffi/tvffi_desc.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,7 +66,14 @@ static size_t incomplete_suffix(const char *buf, size_t len) {
     return 0;
 }
 
-static void ffi_stdio_read_line(tv_core *core, tv_reg *args) {
+static int stdin_error(void) {
+    int code = errno;
+    if (!ferror(stdin)) return 0;
+    clearerr(stdin);
+    return code ? -code : -EIO;
+}
+
+static int read_line(tv_core *core, tv_reg *args) {
     static char pending[3];
     static size_t pending_len;
     char   stack_buf[READ_LINE_STACK_CAP];
@@ -73,8 +81,10 @@ static void ffi_stdio_read_line(tv_core *core, tv_reg *args) {
     size_t cap = READ_LINE_STACK_CAP;
     size_t len = 0;
     int    any = 0;
+    int    error = 0;
 
     STDIN_LOCK();
+    errno = 0;
     if (pending_len) {
         memcpy(buf, pending, pending_len);
         len = pending_len;
@@ -83,7 +93,10 @@ static void ffi_stdio_read_line(tv_core *core, tv_reg *args) {
     }
     for (;;) {
         int ch = STDIN_GETC();
-        if (ch == EOF) break;
+        if (ch == EOF) {
+            error = stdin_error();
+            break;
+        }
         any = 1;
         if (ch == '\n') {
             if (len > 0 && buf[len - 1] == '\r') len--;
@@ -102,37 +115,51 @@ static void ffi_stdio_read_line(tv_core *core, tv_reg *args) {
                 }
             }
             int next = STDIN_GETC();
-            if (next == '\n') {
+            if (next == EOF) {
+                error = stdin_error();
+            } else if (next == '\n') {
                 if (buf[len - 1] == '\r') len--;
             } else if (next == '\r') {
                 int after = STDIN_GETC();
                 if (after != '\n') {
                     pending[0] = '\r';
                     pending_len = 1;
-                    if (after != EOF) STDIN_UNGETC(after);
+                    if (after == EOF) error = stdin_error();
+                    else if (STDIN_UNGETC(after) == EOF) error = -EIO;
                 }
-            } else if (next != EOF) {
+            } else {
                 if ((next & 0xC0) == 0x80) {
                     pending_len = incomplete_suffix(buf, len);
                     len -= pending_len;
                     memcpy(pending, buf + len, pending_len);
                 }
-                STDIN_UNGETC(next);
+                if (STDIN_UNGETC(next) == EOF) error = -EIO;
             }
             break;
         }
     }
+    if (error) pending_len = 0;
     STDIN_UNLOCK();
 
-    tv_string *str = any ? tvffi_string_new_lossy(core, buf, len) : NULL;
+    tv_string *str = any && !error ? tvffi_string_new_lossy(core, buf, len) : NULL;
     if (buf != stack_buf) free(buf);
+    TV_FFI_SET_PTR(core, args, 0, str);
+    if (error) return error;
     if (any && !str) {
         tvffi_host->fail(core, TV_ERR_FFI_ERROR, "read_line: out of memory for the line");
-        return;
+        return -ENOMEM;
     }
-    TV_FFI_SET_PTR(core, args, 0, str);
+    return 0;
 }
 
+static void ffi_stdio_read_line(tv_core *core, tv_reg *args) {
+    (void)read_line(core, args);
+}
+
+static void ffi_stdio_read_line_checked(tv_core *core, tv_reg *args) {
+    int error = read_line(core, args);
+    args[1].i64 = error;
+}
 
 static const tvffi_plugin_method_desc k_methods[] = {
     { 0, 0, { "print_str",    0,                       1, 0 }, ffi_stdio_print_str      },
@@ -142,12 +169,13 @@ static const tvffi_plugin_method_desc k_methods[] = {
     { 4, 0, { "flush",        0,                       0, 0 }, ffi_stdio_flush           },
     { 5, 0, { "flush_stderr", 0,                       0, 0 }, ffi_stdio_flush_stderr    },
     { 6, 0, { "read_line",    TVFFI_SIG_FLAG_BLOCKING, 0, 1 }, ffi_stdio_read_line       },
+    { 7, 0, { "read_line_checked", TVFFI_SIG_FLAG_BLOCKING, 0, 2 }, ffi_stdio_read_line_checked },
 };
 
 static const tvffi_plugin_library_desc k_lib = {
     .abi_version  = TVFFI_PLUGIN_ABI_VERSION,
     .library_name = "stdio",
-    .num_methods  = 7,
+    .num_methods  = 8,
     .reserved     = 0,
     .methods      = k_methods,
 };

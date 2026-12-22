@@ -82,18 +82,18 @@ run_gated "mt ON"   env TYPEC_OPT="${PASSES:-}" "$TYPECDEV" mt-check "$ROOT/test
 # on every engine, both sides, deterministically). The OFF-nondeterminism
 # guard only catches that when the two OFF runs happen to disagree.
 run() {
-    local bc=$1 mode=$2 dir=$3 out rc
+    local bc=$1 mode=$2 dir=$3 out=$1.stdout rc
     # The fs dir-tests build ./<prog>_scratch in their cwd; a lane that crashed
     # or timed out leaves the tree and poisons every later lane of the same
     # program (the double-OFF check below then reads it as nondeterminism).
     # Lanes of one program are sequential within check_one, so this is safe.
     rm -rf "$dir"/*_scratch 2>/dev/null
     case $mode in
-        asm)      out=$(cd "$dir" && timeout 30 "$TYPEV" "$bc" 2>/dev/null); rc=$? ;;
-        interp)   out=$(cd "$dir" && TV_NO_ASM=1 timeout 30 "$TYPEV" "$bc" 2>/dev/null); rc=$? ;;
-        gcstress) out=$(cd "$dir" && TV_NO_ASM=1 TV_GC_STRESS=1 timeout 120 "$TYPEV" "$bc" 2>/dev/null); rc=$? ;;
+        asm)      (cd "$dir" && timeout 30 "$TYPEV" "$bc") >"$out" 2>/dev/null; rc=$? ;;
+        interp)   (cd "$dir" && TV_NO_ASM=1 timeout 30 "$TYPEV" "$bc") >"$out" 2>/dev/null; rc=$? ;;
+        gcstress) (cd "$dir" && TV_NO_ASM=1 TV_GC_STRESS=1 timeout 120 "$TYPEV" "$bc") >"$out" 2>/dev/null; rc=$? ;;
     esac
-    printf '%s|%s' "$rc" "$(printf '%s' "$out" | grep -v '^typev:' | sha256sum | cut -c1-16)"
+    printf '%s|%s' "$rc" "$(sha256sum <"$out" | cut -c1-16)"
 }
 
 echo "== behavioural differential (OFF vs ON), exit code + stdout, asm / interp / gcstress  (PAR=$PAR)"

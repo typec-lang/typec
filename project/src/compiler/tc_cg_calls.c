@@ -9,22 +9,23 @@
 #include "tc_cg.h"
 #include "tc_chk.h"
 
-/* Re-pick an overloaded callee against the CONCRETE argument types of this instantiation.
- * The checker resolves an overload once, while the enclosing generic's T is still abstract,
- * and stamps e->rdecl — that binding is never revisited after monomorphization, so every
- * instantiation called whichever overload was declared textually first, silently converting
- * the arguments to its parameter types (`addOne<f64>` called the int
- * `addVals`, truncating 3.5+2.25 to 5.0). Types are interned, so an exact match is a pointer
- * compare; two overloads fitting concrete arguments is TCE09028; a type still open keeps the checker's choice. */
+static int provisional_args(tc_expr **args, int n) {
+    for (int i = 0; i < n; i++) {
+        tc_sem *raw = args[i] ? args[i]->sem : NULL;
+        if (tc_sem_is_deferred(raw) || (raw && tc_sem_contains_named(raw))) return 1;
+    }
+    return 0;
+}
+
 tc_decl *reresolve_overload(cg_ctx *cg, tc_expr *e, tc_decl *cur) {
     if (!cur || cg->ngbinds <= 0 || !cg->cc || !cg->cc->scope) return cur;
     if (!e->a) return cur;
     tc_decl **set = NULL; int nset = 0;
     tc_decl *members[64];
-    if (e->a->kind == TC_E_IDENT) {
+    if (e->a->kind == TC_E_IDENT && !cur->parent_ns) {
         tc_sym *sy = tc_scope_lookup(cg->cc->scope, e->a->name, e->a->namelen);
         if (sy && sy->kind == TC_SYM_FN) { set = sy->overloads; nset = sy->noverloads; }
-    } else if (e->a->kind == TC_E_MEMBER && e->a->op != TC_TOK_QDOT && cur->parent_ns) {
+    } else if (cur->parent_ns && (e->a->kind == TC_E_IDENT || (e->a->kind == TC_E_MEMBER && e->a->op != TC_TOK_QDOT))) {
         const tc_decl *ns = cur->parent_ns;
         for (int i = 0; i < ns->nsubdecls && nset < 64; i++) {
             tc_decl *sd = ns->subdecls[i];
@@ -32,13 +33,14 @@ tc_decl *reresolve_overload(cg_ctx *cg, tc_expr *e, tc_decl *cur) {
         }
         set = members;
     }
-    if (nset < 2) return cur;
+    if (nset < 2 || !provisional_args(e->list, e->nlist)) return cur;
     /* exact first; then "fits" (assignable, or a class for an interface it implements) */
     for (int tier = 0; tier < 2; tier++) {
         tc_decl *best = NULL; int nbest = 0, open = 0;
         for (int o = 0; o < nset; o++) {
             tc_decl *cand = set[o];
-            if (!cand || cand->ngenerics != 0 || cand->nparams != e->nlist) continue;
+            if (!cand || cand->ngenerics != 0 || e->nlist > cand->nparams) continue;
+            if (e->nlist < cand->nparams && !cand->params[e->nlist].def) continue;
             if (cand->is_local && cand->src_path != cur->src_path) continue;
             int all = 1;
             for (int i = 0; i < e->nlist && all; i++) {
@@ -68,14 +70,11 @@ tc_decl *reresolve_overload(cg_ctx *cg, tc_expr *e, tc_decl *cur) {
     return cur;
 }
 
-/* The declared type of `cd`'s parameter `pi` AT A CALL: the enclosing instantiation's binds
- * (cg->gbinds), then the callee's own type arguments `binds` (checker-stamped; NULL/0 for a
- * non-generic callee). `id<int?>(null)` needs the parameter to read as `int?`, not `T`, for the
- * null literal to lower as a BNT null and the arg to carry its bit (layered gfnx_generic_with_bnt,
- * generics_bnt_instantiation). NULL when the parameter has no declared type. */
 static tc_sem *call_param_sem(cg_ctx *cg, tc_decl *cd, int pi, tc_gbind *binds, int nb) {
-    if (!cd || pi < 0 || pi >= cd->nparams || !cd->params[pi].type) return NULL;
-    tc_sem *p = cg_decl_type(cg, cd, cd->params[pi].type);
+    if (!cd || pi < 0 || pi >= cd->nparams) return NULL;
+    const tc_param *param = &cd->params[pi];
+    tc_sem *p = param->type ? cg_decl_type(cg, cd, param->type)
+              : param->def ? param->def->sem : NULL;
     if (p && nb > 0) p = tc_subst(cg->cc->sem, p, binds, nb);
     if (p && cg->ngbinds > 0) p = tc_subst(cg->cc->sem, p, cg->gbinds, cg->ngbinds);
     return p;
@@ -351,6 +350,16 @@ int op_dispatch(cg_ctx *cg, tc_expr *e, tc_sem *rs, const char *opn, int opl, in
 static const tc_method *operator_method(cg_ctx *cg, tc_expr *call, tc_sem *rs, const char *opn, int opl, int arity);
 static signed char *method_arg_nb(cg_ctx *cg, const tc_method *me, const method_ctx *mc, tc_vreg *vals, int nvals);
 
+static method_ctx operator_context(cg_ctx *cg, tc_expr *call, tc_sem *rs, const tc_method *me, tc_gbind *binds) {
+    method_ctx mc = { binds, recv_class_binds(rs, binds, TC_MAX_GENERICS), NULL, 0, class_decl_of(rs) };
+    if (!mc.host) mc.host = proto_decl_of(rs);
+    if (me && me->ngenerics && call) {
+        mc.mbinds = binds + mc.ncb;
+        if (!cg_method_binds_from_targs(cg, call, me, mc.mbinds, &mc.nmb)) mc.nmb = 0;
+    }
+    return mc;
+}
+
 /* Emit the operator call op_dispatch decided (`args[0]` = the receiver); returns the instruction so
  * the caller attaches a dest when the operator yields a value. */
 tc_ir_instr *emit_op_call(cg_ctx *cg, tc_expr *call, tc_sem *rsem, int kind, const char *mname, int mlen,
@@ -366,8 +375,8 @@ tc_ir_instr *emit_op_call(cg_ctx *cg, tc_expr *call, tc_sem *rsem, int kind, con
     tc_sem *rs = rsem && rsem->kind == TCS_NULLABLE ? rsem->elem : rsem;
     if (rs && nargs > 1) {
         const tc_method *me = operator_method(cg, call, rs, opn, opl, nargs - 1);
-        tc_gbind binds[TC_MAX_GENERICS];
-        method_ctx mc = { binds, rs->kind == TCS_NOMINAL ? recv_class_binds(rs, binds, TC_MAX_GENERICS) : 0, NULL, 0, class_decl_of(rs) };
+        tc_gbind binds[TC_MAX_GENERICS * 2];
+        method_ctx mc = operator_context(cg, call, rs, me, binds);
         in->arg_nb = method_arg_nb(cg, me, &mc, args, nargs);
     }
     return in;
@@ -486,6 +495,26 @@ static tc_vreg lower_value_with_bit(cg_ctx *cg, tc_expr *ve, tc_sem *slot) {
     return val;
 }
 
+typedef struct { const char *src; tc_decl *ns; int floor, switched; tc_gbind *binds; int nb; } default_scope;
+static default_scope default_scope_enter(cg_ctx *cg, const tc_decl *owner, tc_gbind *binds, int nb) {
+    default_scope s = { tc_scope_cur_src(), cg->ns, cg->vars_floor, owner && !owner->is_nested, cg->gbinds, cg->ngbinds };
+    if (s.switched) { tc_scope_prefer_src(owner->src_path, cg->mod); cg->ns = owner->parent_ns; }
+    cg->vars_floor = cg->nvars;
+    if (owner && owner->is_nested && cg->ngbinds) {
+        tc_gbind *all = tc_arena_alloc(cg->arena, sizeof(*all) * (size_t)(nb + cg->ngbinds));
+        for (int i = 0; i < nb; i++) all[i] = binds[i];
+        for (int i = 0; i < cg->ngbinds; i++) all[nb + i] = cg->gbinds[i];
+        binds = all; nb += cg->ngbinds;
+    }
+    cg->gbinds = binds; cg->ngbinds = nb;
+    return s;
+}
+static void default_scope_leave(cg_ctx *cg, default_scope s) {
+    cg->vars_floor = s.floor; cg->ns = s.ns;
+    cg->gbinds = s.binds; cg->ngbinds = s.nb;
+    if (s.switched) tc_scope_prefer_src(s.src, cg->mod);
+}
+
 /* THE coroutine resume `co(args)`: CORO_SET_ARG per argument, then CORO_CALL, then the result(s) —
  * shaped like a call's: N dests for a tuple yield (each typed / bit-marked from the yield type by
  * alloc_dests_sem, so `return c()` and `let (a, b) = c()` forward every value) or one dest carrying
@@ -493,14 +522,30 @@ static tc_vreg lower_value_with_bit(cg_ctx *cg, tc_expr *ve, tc_sem *slot) {
  * nullable-scalar parameter ALWAYS travels with a definite bit — CORO_SET_ARG_NB copies the register's
  * bit verbatim, so a non-null value must arrive with it cleared (a plain CALL clears on the window
  * slot; the coroutine's slot is another regfile). `nargs` may be 0 (`foreach v in co`). */
-static int lower_coro_args(cg_ctx *cg, tc_sem *fnsem, tc_expr **argv, int nargs, tc_vreg **argsp, signed char **nbp, int saved) {
+static int lower_coro_args(cg_ctx *cg, tc_expr *e, tc_vreg **argsp, signed char **nbp, int *nargsp, int saved) {
+    tc_sem *fnsem = coro_fn_sem(cg, expr_sem(cg, e->a));
+    int nargs = e->nlist;
+    const tc_decl *src = e->coro_src;
+    tc_gbind binds[TC_MAX_GENERICS]; int nbinds = 0;
+    if (src && nargs < src->nparams) {
+        if (!call_binds(cg, e->coro_src, e, binds, &nbinds)) return 0;
+        src = cg_checked_body(cg, e->coro_src, binds, nbinds);
+        if (!src) return 0;
+        nargs = src->nparams;
+    }
+    *nargsp = nargs;
     tc_vreg *args = nargs > 0 ? (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg) * (size_t)nargs) : NULL;
     signed char *nb = NULL;
     int held = cg->hold_reads;
     cg->hold_reads = held || saved;
     for (int i = 0; i < nargs; i++) {
         tc_sem *psem = fnsem && i < fnsem->nmembers ? fnsem->members[i] : NULL;
-        args[i] = lower_value_with_bit(cg, argv[i], psem);
+        if (i < e->nlist) args[i] = lower_value_with_bit(cg, e->list[i], psem);
+        else {
+            default_scope ds = default_scope_enter(cg, e->coro_src, binds, nbinds);
+            args[i] = lower_value_with_bit(cg, src->params[i].def, psem);
+            default_scope_leave(cg, ds);
+        }
         if (args[i] == TC_VREG_NONE) { cg->hold_reads = held; return 0; }
         if (sem_scalar_nullable(psem)) {
             if (!nb) { nb = (signed char *)tc_arena_alloc(cg->arena, (size_t)nargs); memset(nb, 0, (size_t)nargs); }
@@ -527,27 +572,8 @@ static tc_vreg emit_coro_resume(cg_ctx *cg, tc_vreg coro, tc_sem *fnsem, tc_vreg
     return d;
 }
 
-tc_vreg lower_coro_resume_n(cg_ctx *cg, tc_vreg coro, tc_sem *fnsem, tc_expr **argv, int nargs) {
-    tc_vreg *args = NULL; signed char *nb = NULL;
-    if (!lower_coro_args(cg, fnsem, argv, nargs, &args, &nb, 0)) return TC_VREG_NONE;
-    return emit_coro_resume(cg, coro, fnsem, args, nb, nargs);
-}
-
-/* the arguments of `e` = `co(args)`, the left-out ones taken from the cfn's defaults */
-static tc_expr **coro_call_args(cg_ctx *cg, tc_expr *e, int *nargs) {
-    tc_decl *src = e->coro_src;
-    *nargs = e->nlist;
-    if (!src || e->nlist >= src->nparams) return e->list;
-    tc_expr **argv = (tc_expr **)tc_arena_alloc(cg->arena, sizeof(tc_expr *) * (size_t)src->nparams);
-    for (int i = 0; i < src->nparams; i++) argv[i] = i < e->nlist ? e->list[i] : src->params[i].def;
-    *nargs = src->nparams;
-    return argv;
-}
-
-/* `foreach … in co(args)`: the arguments, evaluated once before the loop */
 int lower_coro_saved_args(cg_ctx *cg, tc_expr *e, tc_vreg **args, signed char **nb, int *nargs) {
-    tc_expr **argv = coro_call_args(cg, e, nargs);
-    return lower_coro_args(cg, coro_fn_sem(cg, expr_sem(cg, e->a)), argv, *nargs, args, nb, 1);
+    return lower_coro_args(cg, e, args, nb, nargs, 1);
 }
 
 /* one resume of the loop over `e` = `co(args)` with the saved arguments */
@@ -558,8 +584,9 @@ tc_vreg emit_coro_saved_resume(cg_ctx *cg, tc_vreg coro, tc_sem *inst, tc_vreg *
 /* `c(args)` as an expression (any resume site: plain call, expression callee, destructuring let) */
 tc_vreg lower_coro_resume(cg_ctx *cg, tc_expr *e, tc_vreg coro) {
     int nargs;
-    tc_expr **argv = coro_call_args(cg, e, &nargs);
-    return lower_coro_resume_n(cg, coro, coro_fn_sem(cg, expr_sem(cg, e->a)), argv, nargs);
+    tc_vreg *args; signed char *nb;
+    if (!lower_coro_args(cg, e, &args, &nb, &nargs, 0)) return TC_VREG_NONE;
+    return emit_coro_saved_resume(cg, coro, expr_sem(cg, e->a), args, nb, nargs);
 }
 
 /* The registers a `yield` hands its resume inputs to, read from the parameter slots right after
@@ -711,11 +738,7 @@ const tc_method *reresolve_method(cg_ctx *cg, tc_expr **args, int na, int arity,
     const tc_decl *dc = (t && t->kind == TCS_NOMINAL) ? (const tc_decl *)t->decl : NULL;
     const tc_decl *co = cur->lexical_owner;
     int promised = class_decl_of(t) && co && co->kind == TC_D_TYPE && co->aliased && co->aliased->kind == TC_T_INTERFACE;   /* an interface's method named on a class: the class's own answers */
-    int provisional = 0;
-    for (int i = 0; i < na && !provisional && cg->ngbinds > 0; i++) {
-        tc_sem *raw = args[i] && args[i]->sem ? (tc_sem *)args[i]->sem : NULL;
-        provisional = raw && tc_sem_contains_named(raw);
-    }
+    int provisional = cg->ngbinds > 0 && provisional_args(args, na);
     if (!provisional && !promised) return cur;
     const tc_method *ms[64]; int n = recv_methods_named(cg, dc, mn, mnlen, ms, 64, 0);
     if (promised) {
@@ -779,7 +802,7 @@ tc_sem *reresolved_method_ret(cg_ctx *cg, tc_expr *e) {
     if (cur->ngenerics > 0 || !tc_method_answers_to(cur, mn, mnlen)) return NULL;
     tc_sem *rsem = expr_sem(cg, recv);
     const tc_method *me = reresolve_method(cg, e->list, e->nlist, e->nlist, rsem, mn, mnlen, cur);
-    if (me == cur) return NULL;
+    if (me == cur && !tc_sem_is_deferred(e->sem)) return NULL;
     tc_gbind cb[16]; method_ctx mc = { cb, recv_class_binds(rsem, cb, 16), NULL, 0, class_decl_of(rsem) };
     return method_ret_sem_at(cg, me, &mc);
 }
@@ -844,8 +867,8 @@ tc_sem *operator_param_sem(cg_ctx *cg, tc_expr *call, tc_sem *rsem, const char *
     if (!rs) return NULL;
     const tc_method *me = operator_method(cg, call, rs, opn, opl, arity);
     if (!me) return NULL;
-    tc_gbind binds[16];
-    method_ctx mc = { binds, rs->kind == TCS_NOMINAL ? recv_class_binds(rs, binds, 16) : 0, NULL, 0, class_decl_of(rs) };
+    tc_gbind binds[TC_MAX_GENERICS * 2];
+    method_ctx mc = operator_context(cg, call, rs, me, binds);
     return method_param_sem(cg, me, pi, &mc);
 }
 
@@ -886,34 +909,26 @@ static tc_vreg lower_method_arg(cg_ctx *cg, tc_expr *arg, const tc_method *me, i
     return v;
 }
 
-/* --- default arguments ------------------------------------------------- */
-/* A default value is lowered at the call site but resolves its names where its function is
- * declared: that declaration's file and namespace, and no local of the calling frame. */
-typedef struct { const char *src; tc_decl *ns; int floor, switched; } default_scope;
-static default_scope default_scope_enter(cg_ctx *cg, const tc_decl *owner) {
-    default_scope s = { tc_scope_cur_src(), cg->ns, cg->vars_floor, owner && !owner->is_nested };
-    if (s.switched) { tc_scope_prefer_src(owner->src_path, cg->mod); cg->ns = owner->parent_ns; }
-    cg->vars_floor = cg->nvars;
-    return s;
-}
-static void default_scope_leave(cg_ctx *cg, default_scope s) {
-    cg->vars_floor = s.floor; cg->ns = s.ns;
-    if (s.switched) tc_scope_prefer_src(s.src, cg->mod);
+static tc_sem *default_param_type(cg_ctx *cg, const tc_decl *owner, const tc_param *p) {
+    tc_sem *type = p->sem;
+    if (!type && p->type) type = cg_decl_type(cg, owner, p->type);
+    if (!type && p->def) type = p->def->sem;
+    return type && cg->ngbinds ? tc_subst(cg->cc->sem, type, cg->gbinds, cg->ngbinds) : type;
 }
 
+/* --- default arguments ------------------------------------------------- */
 /* Materialize the defaults for trailing params a call omitted — the caller has to, since
  * every param is just a register in the callee's frame. Evaluated at
  * the CALL SITE, per call. `off` = leading non-param slots (1 = method receiver).
  * Returns the new argument count. */
 static int fill_default_args(cg_ctx *cg, const tc_decl *owner, const tc_param *params, int nparams,
-                             tc_vreg *args, int nargs, int cap, int off) {
-    if (!params || !args) return nargs;
-    default_scope ds = default_scope_enter(cg, owner);
+                             tc_gbind *binds, int nb, tc_vreg *args, int nargs, int cap, int off) {
+    if (!params || !args || nargs >= cap) return nargs;
+    default_scope ds = default_scope_enter(cg, owner, binds, nb);
     for (int i = nargs; i < nparams + off && i < cap; i++) {
         const tc_param *p = &params[i - off];
         if (!p->def) break;                      /* no default → the checker already reported it */
-        tc_sem *psem = p->type ? tc_lower_type_scoped(cg->cc->sem, cg_scope(cg), p->type) : NULL;
-        if (cg->ngbinds > 0 && psem) psem = tc_subst(cg->cc->sem, psem, cg->gbinds, cg->ngbinds);
+        tc_sem *psem = default_param_type(cg, owner, p);
         tc_vreg v = lower_expr_as(cg, p->def, psem);   /* against the parameter's type (`= null` into `int?` is a BNT null) */
         if (v == TC_VREG_NONE) break;
         if (psem) v = coerce_scalar(cg, v, lowered_irtype(cg, p->def, psem), tc_codegen_irtype(psem));
@@ -926,18 +941,22 @@ static int fill_default_args(cg_ctx *cg, const tc_decl *owner, const tc_param *p
 /* A method's defaults use its parameter types under the receiver's and this call's binds; `off` = 1 with a receiver. */
 static int fill_method_default_args(cg_ctx *cg, const tc_method *me, const method_ctx *mc,
                                     tc_vreg *args, int nargs, int cap, int off) {
-    default_scope ds = default_scope_enter(cg, me->lexical_owner);
-    for (int i = nargs; i < me->nparams + off && i < cap; i++) {
-        const tc_param *p = &me->params[i - off];
-        if (!p->def) break;
-        tc_sem *ps = method_param_sem(cg, me, i - off, mc);
-        tc_vreg v = lower_expr_as(cg, p->def, ps);
-        if (v == TC_VREG_NONE) break;
-        if (ps) v = coerce_scalar(cg, v, lowered_irtype(cg, p->def, ps), tc_codegen_irtype(ps));
-        args[nargs++] = v;
+    if (nargs >= me->nparams + off || nargs >= cap || !me->params[nargs - off].def) return nargs;
+    const tc_decl *lex = me->lexical_owner;
+    const tc_decl *owner = lex && lex->kind == TC_D_PROTOTYPE ? mc->host : lex;
+    tc_gbind binds[TC_MAX_GENERICS * 2];
+    int nb = 0;
+    if (lex && lex->aliased && lex->aliased->kind == TC_T_IMPL) {
+        nb = impl_adoption_binds(cg, mc->host, lex, mc->cbinds, mc->ncb, binds, TC_MAX_GENERICS);
+    } else if (!me->is_static) {
+        for (int j = 0; j < mc->ncb; j++) binds[nb++] = mc->cbinds[j];
     }
-    default_scope_leave(cg, ds);
-    return nargs;
+    for (int j = 0; j < mc->nmb; j++) binds[nb++] = mc->mbinds[j];
+    if (owner && (me->body_block || me->body_expr)) {
+        me = cg_checked_method(cg, owner, me, binds, nb);
+        if (!me) return nargs;
+    }
+    return fill_default_args(cg, lex, me->params, me->nparams, binds, nb, args, nargs, cap, off);
 }
 
 /* The defaults of the parameters an operator use left out, after its written operands: `args` holds
@@ -948,21 +967,10 @@ int fill_operator_defaults(cg_ctx *cg, tc_expr *call, tc_sem *rsem, const char *
     tc_sem *rs = rsem && rsem->kind == TCS_NULLABLE ? rsem->elem : rsem;
     const tc_method *me = rs ? operator_method(cg, call, rs, opn, opl, arity) : NULL;
     if (!me) return nargs;
-    tc_gbind binds[16];
-    method_ctx mc = { binds, rs->kind == TCS_NOMINAL ? recv_class_binds(rs, binds, 16) : 0, NULL, 0, class_decl_of(rs) };
-    int stop = me->nparams - (keep_last ? 1 : 0);
-    default_scope ds = default_scope_enter(cg, me->lexical_owner);
-    for (int i = nargs - 1; i < stop && nargs < cap; i++) {
-        const tc_param *p = &me->params[i];
-        if (!p->def) break;
-        tc_sem *ps = method_param_sem(cg, me, i, &mc);
-        tc_vreg v = lower_expr_as(cg, p->def, ps);
-        if (v == TC_VREG_NONE) break;
-        if (ps) v = coerce_scalar(cg, v, lowered_irtype(cg, p->def, ps), tc_codegen_irtype(ps));
-        args[nargs++] = v;
-    }
-    default_scope_leave(cg, ds);
-    return nargs;
+    tc_gbind binds[TC_MAX_GENERICS * 2];
+    method_ctx mc = operator_context(cg, call, rs, me, binds);
+    int stop = 1 + me->nparams - (keep_last ? 1 : 0);
+    return fill_method_default_args(cg, me, &mc, args, nargs, cap < stop ? cap : stop, 1);
 }
 
 /* Argument-vector size: room for the callee's full parameter list (for the defaults). */
@@ -1055,7 +1063,11 @@ static tc_vreg lower_direct_call(cg_ctx *cg, tc_expr *e, tc_decl *cd, const char
     }
     /* omitted trailing params fall back to their declared defaults.
      * Generic inference above deliberately still runs over the SUPPLIED args only. */
-    if (cd) nargs = fill_default_args(cg, cd, cd->params, cd->nparams, args, nargs, acap, 0);
+    if (cd && nargs < cd->nparams) {
+        const tc_decl *body = cg_checked_body(cg, cd, binds, nb);
+        if (!body) return TC_VREG_NONE;
+        nargs = fill_default_args(cg, cd, body->params, body->nparams, binds, nb, args, nargs, acap, 0);
+    }
     cg_nested *nested = cd ? nested_find(cg, cd) : NULL;
     if (nested && nb > 0) {
         nested = nested_instance(cg, nested, binds, nb);
@@ -1113,19 +1125,6 @@ static tc_vreg lower_direct_call(cg_ctx *cg, tc_expr *e, tc_decl *cd, const char
     return TC_VREG_NONE;
 }
 
-/* The type arguments written on `coro gen<int>`. */
-static int coro_binds(cg_ctx *cg, tc_decl *d, tc_expr *name, tc_gbind *binds) {
-    int nb = d->ngenerics > TC_MAX_GENERICS ? TC_MAX_GENERICS : d->ngenerics;
-    for (int j = 0; j < nb; j++) { binds[j].name = d->generics[j].name; binds[j].len = d->generics[j].namelen; binds[j].type = NULL; }
-    for (int j = 0; j < name->ntlist && j < nb; j++) {
-        tc_sem *ts = tc_lower_type_scoped(cg->cc->sem, cg_scope(cg), name->tlist[j]);
-        if (cg->ngbinds > 0 && ts) ts = tc_subst(cg->cc->sem, ts, cg->gbinds, cg->ngbinds);
-        binds[j].type = ts;
-    }
-    cg_complete_binds(cg, d, binds, nb);
-    return nb;
-}
-
 /* `TC_E_COROUTINE`: `coro f` → CLOSURE_ALLOC + CORO_ALLOC_FROM, or CORO_ALLOC_FROM alone over a cfn value */
 tc_vreg lower_e_coroutine(cg_ctx *cg, tc_expr *e) {
     tc_ir_func *f = cg->fn;
@@ -1135,7 +1134,8 @@ tc_vreg lower_e_coroutine(cg_ctx *cg, tc_expr *e) {
     cg_nested *ncfn = e->a && e->a->kind == TC_E_IDENT && e->a->rdecl ? nested_find(cg, (tc_decl *)e->a->rdecl) : NULL;
     int named = e->a && e->a->kind == TC_E_IDENT && !e->a->rvar && cg_lookup(cg, e->a->name, e->a->namelen) == TC_VREG_NONE;
     if (ncfn && ncfn->decl->ngenerics > 0 && cg->mono) {
-        tc_gbind binds[TC_MAX_GENERICS]; int nb = coro_binds(cg, ncfn->decl, e->a, binds);
+        tc_gbind binds[TC_MAX_GENERICS]; int nb;
+        if (!call_binds(cg, ncfn->decl, e->a, binds, &nb)) return TC_VREG_NONE;
         if (!(ncfn = nested_instance(cg, ncfn, binds, nb))) return TC_VREG_NONE;
     }
     if (ncfn) {                                           /* a nested cfn: its lifted function and captures */
@@ -1152,7 +1152,8 @@ tc_vreg lower_e_coroutine(cg_ctx *cg, tc_expr *e) {
                      : sib ? (sib->kind == TC_D_FN ? sib : NULL) : cg_fn_decl(cg, cn, cnl);
         if (ccd) cn = fn_ir_name(cg, ccd, &cnl);
         if (ccd && ccd->ngenerics > 0 && cg->mono) {
-            tc_gbind binds[TC_MAX_GENERICS]; int nb = coro_binds(cg, ccd, e->a, binds);
+            tc_gbind binds[TC_MAX_GENERICS]; int nb;
+            if (!call_binds(cg, ccd, e->a, binds, &nb)) return TC_VREG_NONE;
             cn = mono_get(cg, ccd, binds, nb, &cnl);
         }
     }
@@ -1184,41 +1185,61 @@ tc_vreg lower_e_spawn(cg_ctx *cg, tc_expr *e) {
     if (!call || call->kind != TC_E_CALL || !call->a) return TC_VREG_NONE;
     tc_expr *callee = call->a;
     cg_nested *nested = call->rdecl ? nested_find(cg, (tc_decl *)call->rdecl) : NULL;
-    int generic_nested = nested && nested->decl->ngenerics > 0;
     if (nested && !(nested = nested_of_use(cg, nested, call))) return TC_VREG_NONE;
-    int by_value = !nested && (callee->kind != TC_E_IDENT || cg_lookup(cg, callee->name, callee->namelen) != TC_VREG_NONE);
-    if (!nested && !by_value && !(call->rdecl && ((tc_decl *)call->rdecl)->kind == TC_D_FN)) {
+    tc_decl *named = call->rdecl ? (tc_decl *)call->rdecl
+                   : callee->kind == TC_E_IDENT || callee->kind == TC_E_MEMBER ? callee->rfn : NULL;
+    int ns = callee->kind == TC_E_MEMBER && named && named->kind == TC_D_FN && named->parent_ns;
+    int by_value = !nested && !ns && (callee->kind != TC_E_IDENT || cg_lookup(cg, callee->name, callee->namelen) != TC_VREG_NONE);
+    if (!nested && !by_value && !(named && named->kind == TC_D_FN)) {
         tc_decl *sib = cg_ns_lookup(cg, callee->name, callee->namelen, NULL, NULL);
         by_value = !(sib && sib->kind == TC_D_FN) && !cg_fn_decl(cg, callee->name, callee->namelen) &&
                    global_of_ident(cg, callee->name, callee->namelen) >= 0;
     }
     if (nested && (nested->closure != TC_VREG_NONE || nested->ncaps > 0)) by_value = 1;
-    const char *spn = NULL; int spnl = 0; tc_decl *sfd = NULL; tc_sem *fsem = NULL; tc_vreg cv = TC_VREG_NONE;
-    tc_gbind sbinds[TC_MAX_GENERICS]; int snb = 0;
+    const char *spn = NULL; int spnl = 0; tc_decl *sfd = nested ? nested->decl : NULL; tc_sem *fsem = NULL; tc_vreg cv = TC_VREG_NONE;
+    tc_gbind local[TC_MAX_GENERICS], *sbinds = nested ? nested->binds : local;
+    int snb = nested ? nested->nbinds : 0;
     if (by_value) {
         cv = nested ? nested_value(cg, nested) : lower_expr(cg, callee);   /* the closure register; live across the spawn's safepoint as a use */
         if (cv == TC_VREG_NONE) return TC_VREG_NONE;
-        fsem = expr_sem(cg, callee);                      /* TCS_FUNCTION: members = the params, typing the transfer below */
-        if (generic_nested || (fsem && fsem->kind != TCS_FUNCTION)) fsem = NULL;
+        if (!nested) fsem = expr_sem(cg, callee);
+        if (fsem && fsem->kind != TCS_FUNCTION) fsem = NULL;
     } else if (nested) {
-        spn = nested->name; spnl = nested->len; sfd = nested->decl;
+        spn = nested->name; spnl = nested->len;
     } else {
         spn = callee->name; spnl = callee->namelen;
-        sfd = call->rdecl && ((tc_decl *)call->rdecl)->kind == TC_D_FN ? (tc_decl *)call->rdecl : cg_fn_decl(cg, spn, spnl);
+        sfd = named && named->kind == TC_D_FN ? named : cg_fn_decl(cg, spn, spnl);
         if (sfd) spn = fn_ir_name(cg, sfd, &spnl);
         if (sfd && sfd->ngenerics > 0 && cg->mono) {
             if (!call_binds(cg, sfd, call, sbinds, &snb)) return TC_VREG_NONE;
             spn = mono_get(cg, sfd, sbinds, snb, &spnl);  /* `spawn worker<T>(…)` (layered generics_spawn_generic_fn) */
         }
     }
-    tc_vreg *args = call->nlist > 0 ? (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg) * (size_t)call->nlist) : NULL;
-    signed char *achan = call->nlist > 0 ? (signed char *)tc_arena_alloc(cg->arena, (size_t)call->nlist) : NULL;
-    for (int i = 0; i < call->nlist; i++) {
-        tc_sem *psem = by_value ? (fsem && i < fsem->nmembers ? fsem->members[i] : NULL) : call_param_sem(cg, sfd, i, sbinds, snb);
-        args[i] = lower_value_with_bit(cg, call->list[i], psem);   /* an int? param: PROC_SET_ARG_NB carries the register's bit as-is */
+    int nargs = call_arg_cap(call->nlist, sfd ? sfd->nparams : 0, 0);
+    const tc_decl *body = NULL;
+    if (nargs > call->nlist) {
+        body = cg_checked_body(cg, sfd, sbinds, snb);
+        if (!body) return TC_VREG_NONE;
+    }
+    tc_vreg *args = nargs ? tc_arena_alloc(cg->arena, sizeof(*args) * (size_t)nargs) : NULL;
+    signed char *achan = nargs ? tc_arena_alloc(cg->arena, (size_t)nargs) : NULL;
+    for (int i = 0; i < nargs; i++) {
+        const tc_param *p = i < call->nlist ? NULL : &body->params[i];
+        tc_expr *arg = p ? p->def : call->list[i];
+        if (!arg) return TC_VREG_NONE;
+        default_scope ds;
+        if (p) ds = default_scope_enter(cg, sfd, sbinds, snb);
+        tc_sem *psem = p ? default_param_type(cg, sfd, p)
+                      : fsem && i < fsem->nmembers ? fsem->members[i]
+                      : call_param_sem(cg, sfd, i, sbinds, snb);
+        args[i] = lower_value_with_bit(cg, arg, psem);
+        tc_ir_type at = psem ? tc_codegen_irtype(psem) : expr_irtype(cg, arg);
+        if (p) {
+            if (args[i] != TC_VREG_NONE && psem)
+                args[i] = coerce_scalar(cg, args[i], lowered_irtype(cg, arg, psem), at);
+            default_scope_leave(cg, ds);
+        }
         if (args[i] == TC_VREG_NONE) return TC_VREG_NONE;
-        /* the PARAM's representation decides the transfer (a `null` literal's own type is a pointer) */
-        tc_ir_type at = psem ? tc_codegen_irtype(psem) : expr_irtype(cg, call->list[i]);
         achan[i] = sem_scalar_nullable(psem) ? 3           /* 3 = nullable scalar: PROC_SET_ARG_NB transfers the null bit cross-regfile */
                  : (at.tag == TC_IRT_PTR && (at.u.ptr == TC_IRP_CHANNEL || at.u.ptr == TC_IRP_SENDER || at.u.ptr == TC_IRP_RECEIVER)) ? 1
                  : (at.tag == TC_IRT_PTR) ? 2 : 0;      /* 2 = GC pointer: PROC_SET_ARG_PTR exports it into the child heap (plain SET_ARG let GC collect it) */
@@ -1228,7 +1249,7 @@ tc_vreg lower_e_spawn(cg_ctx *cg, tc_expr *e) {
     tc_ir_instr *in = tc_ir_emit(f, TC_IROP_SPAWN);
     in->spawn_site = tc_arena_alloc(cg->arena, sizeof *in->spawn_site);
     *in->spawn_site = (tc_spawn_site){ .file = tc_scope_cur_src(), .line = e->line, .col = e->col };
-    in->dest = d; in->a = cv; in->name = spn; in->namelen = spnl; in->vals = args; in->nvals = call->nlist; in->arg_chan = achan; in->type = tc_ir_ptr_t(TC_IRP_PROCESS);
+    in->dest = d; in->a = cv; in->name = spn; in->namelen = spnl; in->vals = args; in->nvals = nargs; in->arg_chan = achan; in->type = tc_ir_ptr_t(TC_IRP_PROCESS);
     return d;
 }
 
@@ -1303,12 +1324,18 @@ tc_vreg lower_e_new(cg_ctx *cg, tc_expr *e) {
     ca->imm = ct ? ct->nattrs : 0;                        /* field count → class shape */
     ca->name = cname; ca->namelen = clen;                 /* class name → method table (writer) */
     tc_sem **fsems = NULL;                                /* per-attr declared types AT THIS INSTANTIATION */
+    const tc_attr *attrs = ct ? ct->attrs : NULL;
     if (ct && ct->nattrs > 0) {
+        if (ncgb) {
+            const tc_decl *body = cg_checked_body(cg, class_decl_of(nt), cgb, ncgb);
+            if (!body) return TC_VREG_NONE;
+            attrs = body->aliased->attrs;
+        }
         ca->field_types = alloc_field_array(cg, ct->nattrs);
         ca->field_null = (signed char *)tc_arena_alloc(cg->arena, (size_t)ct->nattrs);
         fsems = (tc_sem **)tc_arena_alloc(cg->arena, sizeof(tc_sem *) * (size_t)ct->nattrs);
         for (int fi = 0; fi < ct->nattrs; fi++) {
-            tc_sem *fsem = ct->attrs[fi].type ? cg_decl_type(cg, class_decl_of(nt), ct->attrs[fi].type) : (tc_sem *)ct->attrs[fi].sem_type;
+            tc_sem *fsem = attrs[fi].type ? cg_decl_type(cg, class_decl_of(nt), attrs[fi].type) : (tc_sem *)attrs[fi].sem_type;
             if (ncgb > 0 && fsem) fsem = tc_subst(cg->cc->sem, fsem, cgb, ncgb);   /* the instantiation's T */
             if (cg->ngbinds > 0 && fsem) fsem = tc_subst(cg->cc->sem, fsem, cg->gbinds, cg->ngbinds);
             fsems[fi] = fsem;
@@ -1317,11 +1344,13 @@ tc_vreg lower_e_new(cg_ctx *cg, tc_expr *e) {
         }
     }
     for (int fi = 0; ct && fi < ct->nattrs; fi++) {       /* class-body attr defaults (`let z = 42`) run before init */
-        const tc_attr *at2 = &ct->attrs[fi];
+        const tc_attr *at2 = &attrs[fi];
         if (!at2->init || at2->is_static) continue;
         /* against the attr's declared type: `let v: int? = null` needs a BNT null (a plain
          * pointer-0 stored with a CLEARED bit read back as present 0 — layered cld_nullable_*) */
+        default_scope ds = default_scope_enter(cg, class_decl_of(nt), cgb, ncgb);
         tc_vreg v = lower_expr_as(cg, at2->init, fsems ? fsems[fi] : NULL);
+        default_scope_leave(cg, ds);
         if (v == TC_VREG_NONE) continue;
         tc_ir_type fty = ca->field_types ? ca->field_types[fi] : expr_irtype(cg, at2->init);
         v = coerce_scalar(cg, v, lowered_irtype(cg, at2->init, fsems ? fsems[fi] : NULL), fty);
@@ -1500,41 +1529,37 @@ static void native_shapes(cg_ctx *cg, tc_ir_instr *in, tc_sem *t, const shape_vi
 /* one shape of `f(args)`: `extern.method(args)` → FFI */
 static tc_vreg lower_call_extern(cg_ctx *cg, tc_expr *e) {
     tc_ir_func *f = cg->fn;
-    if (!(e->a && e->a->kind == TC_E_MEMBER && e->a->a)) return CG_UNHANDLED;
-    tc_decl *ext = cg_extern_of_path(cg, e->a->a);
-    if (ext && ext->import_path) {
-        tc_scope *home = ext->parent_ns ? tc_scope_decl_home(cg->arena, cg->cc->global_scope ? cg->cc->global_scope : cg->cc->scope, cg->cc->scope, ext) : cg->cc->scope;
-        for (int mi = 0; mi < ext->nmethods; mi++) {
-            tc_method *me = &ext->methods[mi];
-            if (!me->name || me->namelen != e->a->namelen || memcmp(me->name, e->a->name, (size_t)e->a->namelen) != 0) continue;
-            int nrets = 0;                            /* void return → 0 results */
-            tc_sem *ffrs = me->ret ? tc_lower_type_scoped(cg->cc->sem, home, me->ret) : NULL;   /* the extern's declared result(s) */
-            if (ffrs && ffrs->kind != TCS_VOID) nrets = (ffrs->kind == TCS_TUPLE && ffrs->nmembers > 1) ? ffrs->nmembers : 1;
-            tc_vreg *args = e->nlist > 0 ? (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg) * (size_t)e->nlist) : NULL;
-            for (int i = 0; i < e->nlist; i++) {
-                tc_sem *ps = i < me->nparams && me->params[i].type ? tc_lower_type_scoped(cg->cc->sem, home, me->params[i].type) : NULL;
-                args[i] = lower_expr_as(cg, e->list[i], ps);   /* `absd(-3)`: the literal adapts */
-                if (args[i] == TC_VREG_NONE) return TC_VREG_NONE;
-                args[i] = bool_norm2(cg, args[i], expr_irtype(cg, e->list[i]));
-                tc_ir_type pt = ps ? tc_codegen_irtype(ps) : tc_ir_void_t();
-                if (pt.tag == TC_IRT_PTR && pt.u.ptr != TC_IRP_STRING && tc_sem_unqual(cg->cc->sem, ps)->kind != TCS_NULLABLE)
-                    emit_trap_if(cg, emit_null_test(cg, args[i], pt), "Null dereference", TV_TRAP_NULL);
-            }
-            tc_ir_instr *in = tc_ir_emit(f, TC_IROP_FFI_CALL);   /* store lib (name) + ordinal (imm); resolve index at emit (tc_tvbc) */
-            in->name = ext->import_path; in->namelen = ext->import_pathlen; in->imm = mi;
-            in->ffi_method = me->name; in->ffi_methodlen = me->namelen;
-            in->vals = args; in->nvals = e->nlist; in->type = nrets > 1 ? tc_ir_scalar_t(TC_IRS_I64) : expr_irtype(cg, e);
-            native_shapes(cg, in, ffrs, NULL);
-            for (int i = 0; i < me->nparams; i++)
-                if (me->params[i].type && me->params[i].is_mut) {
-                    in->may_write = 1;                     /* the foreign function may change what it is given */
-                    native_shapes(cg, in, tc_lower_type_scoped(cg->cc->sem, home, me->params[i].type), NULL);
-                }
-            if (nrets > 0) return alloc_dests_sem(cg, in, nrets, ffrs);   /* one dest, or N shaped dests for a tuple result */
-            return TC_VREG_NONE;
-        }
+    tc_method *me = e->a && e->a->kind == TC_E_MEMBER ? e->a->rextern : NULL;
+    if (!me) return CG_UNHANDLED;
+    tc_decl *ext = me->lexical_owner;
+    if (!ext || ext->kind != TC_D_EXTERN || !ext->import_path) return CG_UNHANDLED;
+    tc_sem *sig = expr_sem(cg, e->a);
+    if (!sig || sig->kind != TCS_FUNCTION || sig->nmembers != me->nparams) return CG_UNHANDLED;
+    int nrets = 0;
+    tc_sem *ffrs = sig->elem;
+    if (ffrs && ffrs->kind != TCS_VOID) nrets = (ffrs->kind == TCS_TUPLE && ffrs->nmembers > 1) ? ffrs->nmembers : 1;
+    tc_vreg *args = e->nlist > 0 ? (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg) * (size_t)e->nlist) : NULL;
+    for (int i = 0; i < e->nlist; i++) {
+        tc_sem *ps = i < sig->nmembers ? sig->members[i] : NULL;
+        args[i] = lower_expr_as(cg, e->list[i], ps);
+        if (args[i] == TC_VREG_NONE) return TC_VREG_NONE;
+        args[i] = bool_norm2(cg, args[i], expr_irtype(cg, e->list[i]));
+        tc_ir_type pt = ps ? tc_codegen_irtype(ps) : tc_ir_void_t();
+        if (pt.tag == TC_IRT_PTR && pt.u.ptr != TC_IRP_STRING && tc_sem_unqual(cg->cc->sem, ps)->kind != TCS_NULLABLE)
+            emit_trap_if(cg, emit_null_test(cg, args[i], pt), "Null dereference", TV_TRAP_NULL);
     }
-    return CG_UNHANDLED;
+    tc_ir_instr *in = tc_ir_emit(f, TC_IROP_FFI_CALL);
+    in->name = ext->import_path; in->namelen = ext->import_pathlen; in->imm = (int)(me - ext->methods);
+    in->ffi_method = me->name; in->ffi_methodlen = me->namelen;
+    in->vals = args; in->nvals = e->nlist; in->type = nrets > 1 ? tc_ir_scalar_t(TC_IRS_I64) : expr_irtype(cg, e);
+    native_shapes(cg, in, ffrs, NULL);
+    for (int i = 0; i < me->nparams; i++)
+        if (me->params[i].type && me->params[i].is_mut) {
+            in->may_write = 1;
+            native_shapes(cg, in, sig->members[i], NULL);
+        }
+    if (nrets > 0) return alloc_dests_sem(cg, in, nrets, ffrs);
+    return TC_VREG_NONE;
 }
 
 /* one shape of `f(args)`: `C.m(args)` — a class static method */
@@ -2145,7 +2170,7 @@ static tc_vreg lower_call_method(cg_ctx *cg, tc_expr *e) {
         int acap = call_arg_cap(e->nlist + 1, ame ? ame->nparams : 0, 1), nargs = e->nlist + 1;
         tc_vreg *args = (tc_vreg *)tc_arena_alloc(cg->arena, sizeof(tc_vreg) * (size_t)acap);
         args[0] = obj;
-        method_ctx cmc = { mgb, nmgb, mb, nmb, class_decl_of(rsem) };      /* receiver's class binds + this call's method binds */
+        method_ctx cmc = { mgb, nmgb, mb, nmb, ptd ? ptd : class_decl_of(rsem) };      /* receiver's class binds + this call's method binds */
         for (int i = 0; i < e->nlist; i++) { args[i + 1] = lower_method_arg(cg, e->list[i], ame, i, &cmc);
                                             if (args[i + 1] == TC_VREG_NONE) return TC_VREG_NONE; }
         if (ame) nargs = fill_method_default_args(cg, ame, &cmc, args, nargs, acap, 1);
@@ -2236,8 +2261,10 @@ static tc_vreg lower_call_op_paren(cg_ctx *cg, tc_expr *e) {
         tc_vreg od = alloc_dests_sem(cg, oin, 1, NULL);
         tc_sem *ors = expr_sem(cg, e->a);
         tc_sem *ors0 = ors && ors->kind == TCS_NULLABLE ? ors->elem : ors;
-        tc_gbind ocb[16]; method_ctx omc = { ocb, ors0 && ors0->kind == TCS_NOMINAL ? recv_class_binds(ors0, ocb, 16) : 0, NULL, 0, class_decl_of(ors0) };
-        mark_method_ret_snull(cg, ors, "()", 2, od, &omc, NULL);   /* the declared return decides the bit, not the call's type */
+        const tc_method *picked = operator_method(cg, e, ors0, "()", 2, e->nlist);
+        tc_gbind ocb[TC_MAX_GENERICS * 2];
+        method_ctx omc = operator_context(cg, e, ors0, picked, ocb);
+        mark_method_ret_snull(cg, ors, "()", 2, od, &omc, picked);
         return orty.tag == TC_IRT_VOID ? TC_VREG_NONE : od;
     }
     return CG_UNHANDLED;

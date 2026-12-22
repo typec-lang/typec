@@ -145,6 +145,19 @@ struct tc_expr {
     tc_expr    **rest_group;
 };
 
+static inline int tc_reverse_marker(const tc_expr *ix) {
+    return ix && !ix->paren && ix->kind == TC_E_UNARY && ix->op == TC_TOK_MINUS;
+}
+
+static inline int tc_reverse_index(const tc_expr *e) {
+    return e && e->nlist == 1 && tc_reverse_marker(e->list[0]);
+}
+
+static inline const char *tc_index_operator(const tc_expr *e, int write) {
+    if (tc_reverse_index(e)) return write ? "[-]=" : "[-]";
+    return write ? "[]=" : "[]";
+}
+
 /* TC_E_STRUCT item i is a bare name `x`, short for `x: x`; its fname is the name's own text. */
 static inline int tc_struct_item_bare(const tc_expr *e, int i) {
     return e->fnames && e->fnames[i] && e->list[i] && e->list[i]->kind == TC_E_IDENT && e->list[i]->name == e->fnames[i];
@@ -289,9 +302,11 @@ struct tc_stmt {
     const char **tnames; int *tlens; int ntnames;   /* FOREACH `(a, b) in co(args)`: the tuple bindings */
     void        *coro_inst;           /* FOREACH over `co(args)`: the instance's type (stamped by the checker) */
     int          is_range;            /* FOREACH range form */
-    void        *range_sem;           /* FOREACH range: checker-stamped type of the LOOP VARIABLE (tc_sem*) — annotation
-                                       * if given, else the bounds' integer type. Codegen types the induction/compare
-                                       * from THIS (uint ⇒ unsigned LT_U), never from a fixed i64. */
+    int          direct_iter;
+    union {
+        void    *range_sem;
+        void    *iterator_sem;
+    };
     tc_scase    *scases; int nscases; /* MATCH arms */
     int          exhaustive;          /* MATCH: the checker found its arms cover the subject */
     tc_decl     *fndecl;              /* FNDECL: nested function declaration */
@@ -379,6 +394,7 @@ struct tc_decl {
     int          is_local;
     int          ret_const;     /* FN: `-> const` with a body: the inferred result, deep const */
     int          ret_recursive; /* FN: the inference walk met a call of this function */
+    struct tc_nested_home *nested_home;
     int          is_nested;  /* FN declared as a statement inside a body (TC_S_FNDECL): codegen lifts it where it is declared */
     int          body_stale; /* FN: this body is being checked again (tc_check.c) */
     const char  *src_path;   /* originating module file (multi-file builds; NULL = the root file) */

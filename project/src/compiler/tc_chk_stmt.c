@@ -283,7 +283,7 @@ static void bind_let_name(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_vardecl *v,
     y->type = bind; y->fixed = v->is_const;
     int effc = v->is_const ||                     /* effectively-const: never an assignment target */
                (cc->census_valid && !census_assigned(cc, v->name, v->namelen));
-    if (effc) y->coro_src = coro_expr_src(cc, v->init);
+    if (effc && v->init && v->init->kind == TC_E_COROUTINE) y->coro_fn = v->init->a;
     { int t2, dp2 = 0; if (effc && v->init && cond_static_truth(cc, v->init, &t2, &dp2))
           y->const_truthy = t2 ? 1 : 2; }         /* propagates into TCW09801 (initializer analysis) */
     if (effc && v->init && v->init->kind == TC_E_CALL &&   /* `= V.Ctor(…)` on an (effectively-)const:
@@ -655,6 +655,8 @@ static void check_s_foreach(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret)
         tc_sem *stepper = !found_gi ? NULL
                         : !gi || gi->kind != TCS_FUNCTION ? iterb
                         : gi->elem && gi->elem->kind == TCS_NOMINAL ? gi->elem : NULL;
+        s->direct_iter = stepper && (!gi || gi->kind != TCS_FUNCTION);
+        s->iterator_sem = stepper;
         if (stepper && !iterator_protocol_complete(cc, stepper))
             diag_at(cc, s->line, s->col, TC_RULE_FOREACH_NOT_ITERABLE, "an iterator needs hasNext() -> bool and next() -> (K, V)");
     }
@@ -740,6 +742,7 @@ static void check_s_fndecl(tc_check *cc, tc_stmt *s, tc_scope *sc, tc_sem *ret) 
         check_rest_decl(cc, s->fndecl->line, s->fndecl->col, s->fndecl->params, s->fndecl->nparams, s->fndecl->rest_bad,
                         s->fndecl->is_cfn ? "a coroutine function" : NULL);
         cc->lambda_depth++;
+        save_nested_home(cc, s->fndecl, sc);
         check_fn(cc, s->fndecl, sc);
         cc->lambda_depth--;
         {
@@ -870,6 +873,7 @@ void check_fn(tc_check *cc, tc_decl *d, tc_scope *parent) {
     else census_expr(cc, d->body_expr);
     tc_scope *fs = tc_scope_new(cc->scratch, parent); fs->fn_boundary = 1;
     bind_generics(cc, fs, d->generics, d->ngenerics);
+    cc->scope = fs;
     for (int i = 0; i < d->nparams; i++) {
         tc_param *pm = &d->params[i];
         if (!pm->name) continue;
@@ -880,19 +884,13 @@ void check_fn(tc_check *cc, tc_decl *d, tc_scope *parent) {
         y->fixed = !pm->is_mut;   /* parameters are immutable unless `mut` */
     }
     tc_sem *ret = d->ret ? tc_lower_type_scoped(cc->sem, fs, d->ret) : NULL;
-    {
-        tc_scope *guard_scope = cc->scope;
-        cc->scope = fs;
-        check_guard_result(cc, d->params, d->nparams, d->ret);
-        cc->scope = guard_scope;
-    }
+    check_guard_result(cc, d->params, d->nparams, d->ret);
     void *savret = cc->cur_ret; cc->cur_ret = ret;
     void *savdecl = cc->cur_decl; cc->cur_decl = d;
     void *savyl = cc->yield_lub, *savyl_e = cc->yield_empty; cc->yield_lub = NULL; cc->yield_empty = NULL;
     int sav_cfn = cc->in_cfn; cc->in_cfn = d->is_cfn;
     void *sav_ci = cc->coro_input;
     cc->coro_input = d->is_cfn ? cfn_inputs(cc, d, fs) : NULL;
-    cc->scope = fs;
     check_params(cc, d->params, d->nparams, fs, parent, NULL, d->line, d->col, 0);
     if (d->body_block) {
         check_block_in(cc, d->body_block, fs, ret);
@@ -920,7 +918,12 @@ void check_fn(tc_check *cc, tc_decl *d, tc_scope *parent) {
     check_unused_locals(cc, d->body_block, d->body_expr);
     free(cc->asgn); cc->asgn = sav_asgn; cc->nasgn = sav_nasgn; cc->asgn_cap = sav_cap; cc->census_valid = sav_cv;
     if (d->body_block && !result_names_nothing(fs, d->ret, ret)) check_body_end(cc, ret ? ret : end_result(infer_fn_ret(cc, d), d->ret_empty), d->is_cfn, d->end_flow, d->line, d->col);
-    if (!d->ret) { infer_fn_ret(cc, d); check_result_has_type(cc, d->ret_empty, d->line, d->col); }
+    if (!d->ret) {
+        tc_sem *inferred = infer_fn_ret(cc, d);
+        check_result_has_type(cc, d->ret_empty, d->line, d->col);
+        if (d->ngenerics && !d->ret_recursive && result_has_deferred_type(inferred))
+            diag_at(cc, d->line, d->col, TC_RULE_FUNCTION_NO_COMMON_RESULT_TYPE, "cannot infer a common result across specializations. Declare the return type");
+    }
     if (d->name) record_type(cc, d->name, d->namelen, d->line, infer_fn_ret(cc, d));   /* `@Type(T)` (no name) on the line before a fn checks its return type */
     if (!d->ret && d->ret_recursive)
         diag_at(cc, d->line, d->col, TC_RULE_FUNCTION_RECURSIVE_RESULT_TYPE, "function '%.*s' calls itself: declare its result type", d->namelen, d->name);
@@ -974,6 +977,7 @@ void check_method(tc_check *cc, tc_decl *clsdecl, tc_method *m, tc_scope *parent
     tc_sem *thisT = self_nominal(cc, ms, clsdecl);      /* Class<T,…>, not bare Class */
     tc_scope_add(ms, TC_SYM_TYPE, "Self", 4, clsdecl);     /* `Self` lowers to the class nominal */
     bind_generics(cc, ms, m->generics, m->ngenerics);
+    tc_scope *save = cc->scope; cc->scope = ms;
     for (int i = 0; i < m->nparams; i++) {
         tc_param *pm = &m->params[i];
         if (!pm->name) continue;
@@ -987,12 +991,7 @@ void check_method(tc_check *cc, tc_decl *clsdecl, tc_method *m, tc_scope *parent
     int sav_init = cc->in_init;
     cc->in_init = (m->namelen == 4 && memcmp(m->name, "init", 4) == 0);
     tc_sem *ret = m->ret ? tc_lower_type_scoped(cc->sem, ms, m->ret) : NULL;
-    {
-        tc_scope *guard_scope = cc->scope;
-        cc->scope = ms;
-        check_guard_result(cc, m->params, m->nparams, m->ret);
-        cc->scope = guard_scope;
-    }
+    check_guard_result(cc, m->params, m->nparams, m->ret);
     if (m->is_static && ret) m->sem_ret = ret;
 
     void *saveThis = cc->this_type; cc->this_type = thisT;
@@ -1001,10 +1000,14 @@ void check_method(tc_check *cc, tc_decl *clsdecl, tc_method *m, tc_scope *parent
     void *savdecl = cc->cur_decl; cc->cur_decl = NULL;   /* method generics aren't a tc_decl: the class's and the method's own are found through cur_method */
     void *savmeth = cc->cur_method; cc->cur_method = m;
     void *savyl = cc->yield_lub, *savyl_e = cc->yield_empty; cc->yield_lub = NULL; cc->yield_empty = NULL;
-    tc_scope *save = cc->scope; cc->scope = ms;
     check_params(cc, m->params, m->nparams, ms, parent, clsdecl, m->line, m->col, tc_method_answers_to(m, "[]=", 3));
     tc_dataflow_reset();
-    if (!ret && (m->body_block || m->body_expr)) { infer_method_ret(cc, clsdecl, m); check_result_has_type(cc, m->ret_empty, m->line, m->col); }
+    if (!ret && (m->body_block || m->body_expr)) {
+        tc_sem *inferred = infer_method_ret(cc, clsdecl, m);
+        check_result_has_type(cc, m->ret_empty, m->line, m->col);
+        if ((clsdecl->ngenerics || m->ngenerics) && !m->ret_recursive && result_has_deferred_type(inferred))
+            diag_at(cc, m->line, m->col, TC_RULE_FUNCTION_NO_COMMON_RESULT_TYPE, "cannot infer a common result across specializations. Declare the return type");
+    }
     if (m->body_block) {
         check_block_in(cc, m->body_block, ms, ret);
         if (!result_names_nothing(ms, m->ret, ret)) check_body_end(cc, ret ? ret : end_result(infer_method_ret(cc, clsdecl, m), m->ret_empty), 0, m->end_flow, m->line, m->col);

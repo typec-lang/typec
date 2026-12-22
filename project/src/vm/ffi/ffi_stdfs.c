@@ -10,19 +10,11 @@
 #include "vendor/cwalk/cwalk.h"
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include "tv_win_path.h"
 #include <direct.h>
-#include <io.h>      /* _unlink */
-/* Not MAX_PATH. That is 260, where POSIX gives 4096, so every buffer in this
-   file was a sixteenth of the size the same code has on the other two platforms
-   and a long path was silently truncated rather than refused. The ANSI Win32
-   calls below still cap at 260 unless the executable declares itself long-path
-   aware, which is a separate piece of work -- this only stops the buffer from
-   being the smaller of the two limits. */
-#define PATH_MAX 4096
+#include <io.h>
+#undef PATH_MAX
+#define PATH_MAX TV_FILE_WPATH_MAX
 #else
 #include <unistd.h>
 #include <dirent.h>
@@ -78,10 +70,8 @@ static void ffi_fs_unlink(tv_core* core, tv_reg* args) {
     if (!path) { args[0].i64 = (int64_t)-EINVAL; return; }
 
 #ifdef _WIN32
-    /* _unlink, not DeleteFileA: the line below reports through errno, and the
-       Win32 call sets GetLastError instead -- a refused delete then returned
-       whatever errno happened to hold, including 0 for success. */
-    int rc = _unlink(path);
+    wchar_t name[TV_FILE_WPATH_MAX];
+    int rc = tv_file_wpath(path, name) < 0 ? -1 : _wunlink(name);
 #else
     int rc = unlink(path);
 #endif
@@ -115,8 +105,21 @@ static void ffi_fs_rename(tv_core* core, tv_reg* args) {
     const char* dest = read_path(core, args, 1);
     if (!src || !dest) { args[0].i64 = (int64_t)-EINVAL; return; }
 
+#ifdef _WIN32
+    wchar_t from[PATH_MAX], to[PATH_MAX];
+    if (tv_file_wpath(src, from) < 0 || tv_file_wpath(dest, to) < 0) {
+        args[0].i64 = -errno;
+        return;
+    }
+    if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING)) {
+        args[0].i64 = 0;
+    } else {
+        args[0].i64 = GetLastError() == ERROR_NOT_SAME_DEVICE ? -EXDEV : win_errno();
+    }
+#else
     int rc = rename(src, dest);
-    args[0].i64 = (int64_t)(int32_t)(rc < 0 ? -errno : 0);
+    args[0].i64 = rc == 0 ? 0 : -errno;
+#endif
 }
 
 static void ffi_fs_stat_path(tv_core* core, tv_reg* args) {

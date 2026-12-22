@@ -13,48 +13,23 @@ static int member_category(int mode, int is_static) {
     return mode == MEMBER_ANY || !!is_static == (mode == MEMBER_TYPE);
 }
 
-/* The namespace declaration a PATH expression names: `Outer` (a namespace symbol) or
- * `Outer.Inner` (a nested namespace, any depth). NULL for anything else. Nested namespaces and
- * namespaced types were only reachable one level deep before (layered nspx_nested_namespace,
- * mflx_nested_namespace_member, nspx_namespace_enum). */
-tc_decl *namespace_of_path(tc_check *cc, tc_expr *e) {
+static tc_decl *qualifier_of_path(tc_check *cc, tc_expr *e, tc_decl_kind kind) {
     if (!e || !cc->scope) return NULL;
     if (e->kind == TC_E_IDENT) {
         tc_sym *ns = tc_scope_lookup(cc->scope, e->name, e->namelen);
-        if (!ns || ns->kind != TC_SYM_NAMESPACE) return NULL;
-        if (!(ns->decl && ns->decl->kind == TC_D_NAMESPACE))
-            ns = tc_scope_lookup_decl_kind(cc->scope, e->name, e->namelen, TC_D_NAMESPACE);   /* `extern fs` + `namespace fs` may share the name */
-        if (ns && !name_visible(cc, ns))
+        if (!ns || ns->kind != TC_SYM_NAMESPACE || !ns->decl || ns->decl->kind != kind) return NULL;
+        if (!name_visible(cc, ns))
             diag(cc, e, TC_RULE_TCE001, "'%.*s' is defined in another module and not imported here", e->namelen, e->name);
-        return ns ? ns->decl : NULL;
-    }
-    if (e->kind == TC_E_MEMBER && e->op != TC_TOK_QDOT) {
-        tc_decl *outer = namespace_of_path(cc, e->a);
-        if (!outer) return NULL;
-        for (int si = 0; si < outer->nsubdecls; si++) {
-            tc_decl *sd = outer->subdecls[si];
-            if (sd && sd->kind == TC_D_NAMESPACE && sd->name && name_eq(sd->name, sd->namelen, e->name, e->namelen))
-                return tc_ns_member_hidden(outer, sd, NULL) ? NULL : sd;
-        }
-    }
-    return NULL;
-}
-
-/* The extern declaration a PATH expression names: `lib` or `Outer.Inner.lib`. The symbol may be a
- * namespace of the same name (`extern fs` + `namespace fs` coexist in the merged module). */
-tc_decl *extern_of_path(tc_check *cc, tc_expr *e) {
-    if (!e || !cc->scope) return NULL;
-    if (e->kind == TC_E_IDENT) {
-        tc_sym *ns = tc_scope_lookup(cc->scope, e->name, e->namelen);
-        if (!ns || ns->kind != TC_SYM_NAMESPACE) return NULL;
-        if (ns->decl && ns->decl->kind == TC_D_EXTERN) return ns->decl;
-        ns = tc_scope_lookup_decl_kind(cc->scope, e->name, e->namelen, TC_D_EXTERN);
-        return ns ? ns->decl : NULL;
+        return ns->decl;
     }
     if (e->kind != TC_E_MEMBER || e->op == TC_TOK_QDOT) return NULL;
     tc_decl *outer = namespace_of_path(cc, e->a);
     tc_decl *sd = tc_namespace_child(outer, e->name, e->namelen, NULL);
-    return sd && sd->kind == TC_D_EXTERN && !tc_ns_member_hidden(outer, sd, NULL) ? sd : NULL;
+    return sd && sd->kind == kind && !tc_ns_member_hidden(outer, sd, NULL) ? sd : NULL;
+}
+
+tc_decl *namespace_of_path(tc_check *cc, tc_expr *e) {
+    return qualifier_of_path(cc, e, TC_D_NAMESPACE);
 }
 
 tc_decl *member_type_receiver(tc_check *cc, tc_expr *receiver) {
@@ -97,6 +72,9 @@ tc_sem *member_receiver_type(tc_check *cc, tc_expr *receiver) {
             }
             base = tc_subst(cc->sem, base, binds, n);
         }
+    } else if (kind == TC_T_IMPL && cc->concrete_instance && cc->this_type &&
+               ((tc_sem *)cc->this_type)->decl == d && !receiver->ntlist) {
+        base = cc->this_type;
     } else if (receiver->ntlist)
         base = tc_sem_nominal_g(cc->sem, d, d->name, d->namelen, args, receiver->ntlist);
     receiver->sem = base;
@@ -229,6 +207,9 @@ tc_sem *attr_type(tc_check *cc, tc_decl *d, tc_attr *a) {
     if (a->type_cycle) {
         diag_at(cc, a->line, a->col, TC_RULE_CLASS_UNTYPED_FIELD, "attribute '%.*s' reads itself in its initializer, which gives it no type: write its type", a->namelen, a->name);
         it = P(cc, TCS_ERROR);
+    } else if (d->ngenerics && result_has_deferred_type(it)) {
+        diag_at(cc, a->line, a->col, TC_RULE_CLASS_UNTYPED_FIELD, "cannot infer a common type for attribute '%.*s' across specializations: write its type", a->namelen, a->name);
+        it = P(cc, TCS_ERROR);
     } else if (cc->global_cycles != cycles) {
         diag_at(cc, a->line, a->col, TC_RULE_CLASS_UNTYPED_FIELD, "the initializer of attribute '%.*s' reads a global whose type depends on this attribute: write its type", a->namelen, a->name);
         it = P(cc, TCS_ERROR);
@@ -339,7 +320,8 @@ static tc_sem *numeric_param(tc_sem *p) {
 
 static int literal_arg_fits(tc_expr *arg, tc_sem *p) {
     tc_sem *n = numeric_param(p);
-    return n && (is_int_literal(arg) || n->kind == TCS_F32 || n->kind == TCS_F64);
+    if (!n) return 0;
+    return is_int_literal(arg) ? int_literal_in_range(arg, n->kind) : n->kind == TCS_F32 || n->kind == TCS_F64;
 }
 
 /* Do the candidates the other arguments leave offer one unsuffixed literal argument several numeric types? */
@@ -375,18 +357,22 @@ int pick_overload(tc_check *cc, tc_sem **sigs, const int *minar, int nc, tc_sem 
     if (nok == 0) return TC_OVL_NONE;
     if (nok == 1) return first;                           /* one survivor wins unchecked */
     if (cc->ovl_args && literal_args_ambiguous(cc, sigs, minar, nc, at, na)) cc->ovl_literal_ambiguous = 1;
-    int open = 0;                                         /* an argument still typed by an unbound generic (a call inside a
-                                                           * generic body): the choice is made per instantiation (codegen's
-                                                           * reresolve_overload) — no ambiguity can be reported here */
-    for (int i = 0; i < na; i++) if (tc_sem_contains_named(at[i]) || (at[i] && at[i]->kind == TCS_ERROR)) open = 1;   /* an argument already reported adds no second message */
+    int open = 0;
+    for (int i = 0; i < na; i++)
+        if (tc_sem_contains_named(at[i]) || (at[i] && at[i]->kind == TCS_ERROR) || result_has_deferred_type(at[i])) open = 1;
     for (int tier = 0; tier < 2; tier++) {                /* exact, then assignable */
         int win = -1, nwin = 0;
         for (int c = 0; c < nc; c++) {
             if (!ok[c]) continue;
             int all = 1;
-            for (int i = 0; i < na && all; i++)
-                all = tier == 0 ? at[i] == sigs[c]->members[i]
-                                : ovl_arg_fits(cc->sem, cc->scope, at[i], sigs[c]->members[i]);
+            for (int i = 0; i < na && all; i++) {
+                tc_sem *p = sigs[c]->members[i];
+                tc_expr *arg = !open && cc->ovl_args ? cc->ovl_args[i] : NULL;
+                if (is_int_literal(arg) && numeric_param(p))
+                    all = (tier || at[i] == p) && literal_arg_fits(arg, p);
+                else
+                    all = tier == 0 ? at[i] == p : ovl_arg_fits(cc->sem, cc->scope, at[i], p);
+            }
             if (all) { if (win < 0) win = c; nwin++; }
         }
         if (nwin == 1 || (nwin > 1 && open)) return win;
@@ -447,7 +433,7 @@ static void gather_method_cands(tc_check *cc, tc_decl *d, const char *nm, int nl
 
 /* The signature of a `[]=` as a store with `na` arguments sees it: the written indices, then the
  * value parameter; the omitted index parameters between them take their defaults. */
-static tc_sem *setter_call_sig(tc_check *cc, tc_sem *sig, int na) {
+tc_sem *setter_call_sig(tc_check *cc, tc_sem *sig, int na) {
     if (!sig || sig->kind != TCS_FUNCTION || na < 2 || na > 9 || na >= sig->nmembers) return sig;
     tc_sem *pr[9]; uint8_t pm[9];
     for (int i = 0; i < na - 1; i++) { pr[i] = sig->members[i]; pm[i] = (uint8_t)tc_sem_permissions(sig, i); }
@@ -561,7 +547,7 @@ int method_is_overloaded(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm,
  * when every type the bound admits reaches some overload (overload_covers_params). Returns 0 when
  * the receiver has at most one `nm` (the ordinary argument check applies), 1 otherwise, after
  * reporting TCE09047 at `e` if some admitted type has no overload. */
-int method_overloads_cover(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm, int nl, tc_sem **at, int na) {
+int method_overloads_cover(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm, int nl, tc_sem **at, int na, tc_sem **result) {
     int mode = call_member_mode(cc, e, 0);
     if (!recv) return 0;
     tc_sem *rb = recv->kind == TCS_NULLABLE ? recv->elem : recv;
@@ -571,6 +557,7 @@ int method_overloads_cover(tc_check *cc, tc_expr *e, tc_sem *recv, const char *n
     if (nc <= 1) return 0;
     for (int c = 0; c < nc; c++) gen[c] = cands[c].me->ngenerics > 0;
     tc_sem *miss = NULL, *param = NULL;
+    if (result) *result = open_overload_result(cc, sigs, minar, nc, at, na);
     if (!overload_covers_params(cc, sigs, minar, gen, nc, at, na, &miss, &param))
         report_uncovered(cc, e, nm, nl, miss, param);
     return 1;
@@ -583,7 +570,7 @@ int method_overloads_cover(tc_check *cc, tc_expr *e, tc_sem *recv, const char *n
 int operator_overloads_open(tc_check *cc, tc_expr *e, tc_sem *recv, const char *nm, int nl, tc_sem **at, int na) {
     int open = 0;
     for (int i = 0; i < na && !open; i++) open = scope_param_in(cc, at[i], 0) != NULL;
-    return open && method_overloads_cover(cc, e, recv, nm, nl, at, na);
+    return open && method_overloads_cover(cc, e, recv, nm, nl, at, na, NULL);
 }
 
 /* Does this receiver hide its concrete class: an interface value, or a type parameter whose bound is
@@ -675,9 +662,17 @@ tc_sem *union_bound_operator(tc_check *cc, tc_expr *e, tc_sem *recv, const char 
         for (int k = 0; k < na; k++) aat[k] = tc_subst(cc->sem, at[k], &tb, 1);
         tc_sem *sig = NULL; int outcome = TC_OVL_NONE;
         tc_expr **saved_args = cc->ovl_args;
-        cc->ovl_args = NULL;
+        int saved_ambiguous = cc->ovl_literal_ambiguous;
+        cc->ovl_args = args;
+        cc->ovl_literal_ambiguous = 0;
         tc_method *me = resolve_method_overload(cc, alt, nm, nl, aat, na, 1, &sig, &outcome);
+        int ambiguous = cc->ovl_literal_ambiguous;
         cc->ovl_args = saved_args;
+        cc->ovl_literal_ambiguous = saved_ambiguous;
+        if (ambiguous && e) {
+            diag(cc, e, TC_RULE_LITERAL_AMBIGUOUS, "a literal argument of '%.*s' could take more than one numeric type - give it a suffix", nl, nm);
+            return P(cc, TCS_ERROR);
+        }
         if (outcome == TC_OVL_AMBIGUOUS && e)
             diag(cc, e, TC_RULE_CALL_AMBIGUOUS, "ambiguous call: more than one '%.*s' of '%.*s' accepts these operands", nl, nm, alt->namelen, alt->name);
         int fits = me && sig && sig->kind == TCS_FUNCTION && sig->nmembers == na, has = fits || (me && na > 0);
@@ -806,8 +801,10 @@ tc_sem *resolve_method_call(tc_check *cc, tc_expr *e, tc_sem *recv, const char *
             return P(cc, TCS_ERROR);
         }
     }
-    if (outcome == TC_OVL_AMBIGUOUS && e)
+    if (outcome == TC_OVL_AMBIGUOUS && e) {
         diag(cc, e, TC_RULE_CALL_AMBIGUOUS, "ambiguous call: more than one '%.*s' overload accepts these argument types", nl, nm);
+        if (!op && e->kind == TC_E_CALL) return P(cc, TCS_ERROR);
+    }
     if (e) e->rmethod = me;
     int minar = 0;
     int init_call = nl == 4 && memcmp(nm, "init", 4) == 0;
@@ -1108,11 +1105,9 @@ static int member_string_builtin(tc_check *cc, tc_expr *e, tc_sem **rp) {
     return 0;
 }
 
-static int member_namespace(tc_check *cc, tc_expr *e, tc_sem **rp);
-
 /* One shape of `a.b`: `extern.method` — the FFI function's declared signature. */
 static int member_extern_ffi(tc_check *cc, tc_expr *e, tc_sem **rp) {
-    tc_decl *xd = extern_of_path(cc, e->a);
+    tc_decl *xd = qualifier_of_path(cc, e->a, TC_D_EXTERN);
     if (!xd) return 0;
     for (int mi = 0; mi < xd->nmethods; mi++) {
         tc_method *me = &xd->methods[mi];
@@ -1121,7 +1116,6 @@ static int member_extern_ffi(tc_check *cc, tc_expr *e, tc_sem **rp) {
         (*rp) = method_signature(cc, xd, me);
         return 1;
     }
-    if (member_namespace(cc, e, rp)) return 1;
     diag_general(cc, e->line, e->col, TC_RULE_MEMBER_UNKNOWN, "member '%.*s' not found", e->namelen, e->name);
     (*rp) = P(cc, TCS_ERROR);
     return 1;
@@ -1270,7 +1264,7 @@ static tc_sem *union_alt_member(tc_check *cc, tc_sem *alt, tc_sem *base, const c
  * and every parameter of a function-typed field (`nparams`, the function type's count). */
 int member_min_params(tc_check *cc, tc_expr *mem, int nparams) {
     if (!mem || mem->kind != TC_E_MEMBER || !mem->a) return nparams;
-    if (extern_of_path(cc, mem->a)) return nparams;
+    if (mem->rextern) return nparams;
     tc_decl *nsd = namespace_of_path(cc, mem->a);
     if (nsd) {
         for (int si = 0; si < nsd->nsubdecls; si++) {
@@ -1284,7 +1278,7 @@ int member_min_params(tc_check *cc, tc_expr *mem, int nparams) {
     }
     tc_sem *bt = type_of(cc, mem->a);
     if (bt && bt->kind == TCS_NULLABLE) bt = bt->elem;
-    if (bt && bt->kind == TCS_STRUCT && bt->name && cc->module)
+    if (sem_is_value_struct(bt) && bt->name && cc->module)
         for (int i = 0; i < cc->module->ndecls; i++) {
             tc_decl *d = cc->module->decls[i];
             if (!d || d->kind != TC_D_PROTOTYPE || !name_eq(d->name, d->namelen, bt->name, bt->namelen) || proto_target_decl(cc, d) != bt->decl) continue;
@@ -1547,6 +1541,10 @@ tc_sem *type_of_member(tc_check *cc, tc_expr *e) {
     untyped_empty_use(cc, e->a);
     if (base->kind == TCS_VOID) {
         diag(cc, e, TC_RULE_EXPR_VOID_VALUE, "a void expression cannot be a member receiver");
+        return P(cc, TCS_ERROR);
+    }
+    if (tc_sem_is_deferred(base)) {
+        diag(cc, e, TC_RULE_MEMBER_UNKNOWN, "overloads return different types. Give the receiver an explicit type before accessing '%.*s'", e->namelen, e->name);
         return P(cc, TCS_ERROR);
     }
     if (tuple_not_destructured(cc, e->a, base)) return P(cc, TCS_ERROR);

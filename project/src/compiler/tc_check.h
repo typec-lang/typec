@@ -103,7 +103,8 @@ typedef struct tc_check {
     const tc_type *ann_root;      /* the body of the named type being annotated: not an inline type */
     /* Recheck a private concrete body after phase one validated its source annotations. */
     int         concrete_instance;
-    const void *instance_binds; int ninstance_binds;   /* tc_gbind[]: bind_generics binds these names to their type */
+    const struct tc_instance_bind *instance_binds;
+    int         ninstance_binds;
     const void *ann_mgens; int ann_nmgens;   /* tc_generic[] of the method whose SIGNATURE check_type_ann
                                               * is walking (methods aren't scopes at that point) */
     int         in_callee;        /* typing a CALL's member callee — bare proto-method refs are legal there */

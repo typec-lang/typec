@@ -2824,13 +2824,13 @@ static int sem_shared_handle(const tc_sem *t) {
     return sem_std_shared(t);
 }
 
-static void check_class_members(tc_check *cc, tc_decl *d, tc_type *b, tc_scope *hs) {
+void check_class_initializers(tc_check *cc, tc_decl *d, tc_type *b, tc_scope *hs) {
     tc_scope *saved = cc->scope;
     cc->scope = ann_scope(cc, hs, d);                     /* an initializer into a `T` attribute is judged with the class's parameters in scope */
     for (int k = 0; k < b->nattrs; k++) {                /* check attribute initializers */
         tc_attr *a = &b->attrs[k];
         cc->field_init_of = a->is_static ? NULL : b;
-        tc_sem *at = a->type ? tc_lower_type_scoped(cc->sem, hs, a->type) : (a->init ? attr_type(cc, d, a) : NULL);
+        tc_sem *at = a->type ? tc_lower_type_scoped(cc->sem, cc->scope, a->type) : (a->init ? attr_type(cc, d, a) : NULL);
         uint32_t aline = a->type ? a->type->line : (a->init ? a->init->line : 0);   /* record the attr's type for @Type */
         if (at && a->name && aline) record_type(cc, a->name, a->namelen, aline, at);
         if (a->is_static && !a->is_const && b->kind == TC_T_CLASS && at && at->kind != TCS_ERROR && !sem_shared_handle(at) && !sem_readonly(at))
@@ -2849,6 +2849,10 @@ static void check_class_members(tc_check *cc, tc_decl *d, tc_type *b, tc_scope *
     }
     cc->field_init_of = NULL;
     cc->scope = saved;
+}
+
+static void check_class_members(tc_check *cc, tc_decl *d, tc_type *b, tc_scope *hs) {
+    check_class_initializers(cc, d, b, hs);
     for (int k = 0; k < b->nmethods; k++) {              /* TCE33006 dup method / TCE05005 generic overload */
         tc_method *mk = &b->methods[k];
         for (int j = 0; j < k; j++) {

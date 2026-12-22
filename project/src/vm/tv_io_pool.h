@@ -3,6 +3,7 @@
 #define TV_IO_POOL_H
 
 #include "tcffi/tvffi.h"
+#include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include "tv_thread.h"
@@ -48,6 +49,7 @@ typedef struct tv_io_pool {
     _Atomic uint32_t        alive_threads;
     _Atomic uint32_t        busy_threads;
     _Atomic uint8_t         shutdown;
+    size_t                  queued_requests;
     tv_io_pool_request*          queue_head;
     tv_io_pool_request*          queue_tail;
     tv_mutex_t         queue_mutex;

@@ -423,27 +423,12 @@ static void ffi_socket_connect(tv_core* core, tv_reg* args) {
     int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
     if (rc < 0) {
         int err = tv_sock_errno();
-        if (err == EINPROGRESS || err == EAGAIN) {
+        if (err == EINPROGRESS) {
             tvffi_io_submit_connect(core, fd, ip, port, TV_FD_SOCKET);
             return;
         }
-        if (err == EISCONN) {
-            rc = 0;
-        }
+        rc = -err;
     }
-
-    if (rc < 0 && tv_sock_errno() == EISCONN) {
-        rc = 0;
-    } else if (rc < 0) {
-        int so_err = 0;
-        int so_len = (int)sizeof(so_err);
-        if (tv_sock_getopt((tv_fd_t)fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0) {
-            rc = so_err == 0 ? 0 : -so_err;
-        } else {
-            rc = -tv_sock_errno();
-        }
-    }
-
     args[0].i64 = (int64_t)rc;
 #endif
 }
@@ -454,7 +439,13 @@ static void ffi_parse_ipv4(tv_core* core, tv_reg* args) {
 
     uint32_t result = 0;
     const char* text = tvffi_cstr(core, str);
-    if (text) {
+    if (text && str->len >= 7 && str->len <= 15) {
+        for (size_t i = 0; i + 1 < str->len; i++) {
+            if (text[i] == '0' && (!i || text[i - 1] == '.') && text[i + 1] != '.') {
+                args[0].u64 = 0;
+                return;
+            }
+        }
         struct in_addr addr;
         if (inet_pton(AF_INET, text, &addr) == 1) {
             result = ntohl(addr.s_addr);
@@ -675,7 +666,7 @@ static void ffi_socket_unix_connect(tv_core* core, tv_reg* args) {
     if (rc < 0) {
         int err = tv_sock_errno();
         if (err == EINPROGRESS || err == EAGAIN) {
-            tvffi_io_submit_request(core, TV_IO_OP_CONNECT, fd,
+            tvffi_io_submit_request(core, err == EAGAIN ? TV_IO_OP_POLL_WRITE : TV_IO_OP_CONNECT, fd,
                 NULL, 0, 0, TV_IO_RES_I32, TV_FD_SOCKET);
             return;
         }
